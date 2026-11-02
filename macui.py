@@ -562,6 +562,9 @@ class MacTabChip(tk.Canvas):
         self._draw()
 
     def _on_click(self, e):
+        if getattr(self, "_drag_moved", False):       # the release ends a drag (tab_drag.py), not a click
+            self._drag_moved = False
+            return
         if self._in_close(e.x):
             self.close()
         else:

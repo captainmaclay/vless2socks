@@ -41,6 +41,7 @@ import proxy_groups
 import system_profiles
 import ip_history
 import workspaces
+import tab_drag
 import settings_manager
 import subscriptions
 import proxy_watcher
@@ -403,7 +404,12 @@ BRIDGE_PROBE_INTERVAL_S = 10.0  # end-to-end probe period of an On-Bridge proxy 
 BRIDGE_FALLBACK_THRESHOLD = 2  # failed end-to-end probes (20 s apart) before a bridged node goes direct
 #: How often the Watcher checks TelegramProxy end to end (a DC must answer through it)
 TELEGRAM_SELF_CHECK_S = 60.0
-TELEGRAM_PROBE_TIMEOUT_S = 6.0   # end-to-end MTProto probe of a TelegramProxy (every 20 s, 3 failures = down)
+TELEGRAM_SELF_CHECK_FAST_S = 5.0    # check period until Telegram answers (start, after a failure): quick pick
+TELEGRAM_PICK_TIMEOUT_S = 4.0       # MTProto probe timeout of the quick pick (all TelegramProxies at once)
+TELEGRAM_PROBE_TIMEOUT_S = 6.0
+TG_RESTART_FAILS = 6           # silent Telegram relays in a row through one TelegramProxy -> the Watcher restarts it
+TG_RESTART_COOLDOWN_S = 90.0   # ... at most once per this period per proxy
+NET_CHECK_PERIOD_S = 10.0      # physical adapter IP checked this often (xray outbounds are bound to it)   # end-to-end MTProto probe of a TelegramProxy (every 20 s, 3 failures = down)
 #: Grey example in the "paste a SOCKS5 link" field (documentation address, not a real server)
 SOCKS_LINK_PLACEHOLDER = "socks5://user:pass@203.0.113.10:1080"
 #: Updates from GitHub Releases: first check after start, then every 15 minutes
@@ -1470,8 +1476,10 @@ class ProxyInstance:
         ip_row.pack(anchor="w", pady=(2, 0))
         self.ip_globe_label = tk.Label(ip_row, text="🌐", font=("Segoe UI", 10), bg=C["card"])
         self.ip_globe_label.pack(side=tk.LEFT)
-        self.ip_history_label = tk.Label(ip_row, text="", font=("Segoe UI", 9), fg=C["subtext"], bg=C["card"])
+        self.ip_history_label = tk.Label(ip_row, text="", font=("Segoe UI", 9), fg=C["subtext"], bg=C["card"],
+                                         cursor="hand2")
         self.ip_history_label.pack(side=tk.LEFT, padx=(4, 0))
+        self.ip_history_label.bind("<Button-1>", lambda e: self.app.copy_proxy_ip(self))   # click copies the IP
         self.refresh_ip_labels()
 
         check_geo_btn = tk.Button(
@@ -5731,6 +5739,24 @@ class VlessApp(tk.Tk):
         view.render(rows, reset_scroll=reset_scroll)
         self._sync_selection_bar()
 
+    def copy_proxy_ip(self, inst) -> str:
+        """Click on the IP of a card / the proxy tab: the shown IP (checked now or last confirmed) to the clipboard."""
+        ip = inst.ip_view()["ip"]
+        if not ip:
+            return ""
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(ip)
+        except tk.TclError:
+            return ""
+        self._log(f"📋 IP {ip} ({inst.get_display_name()}) {t('copied_toast')}")
+        try:
+            if getattr(self, "status_bar", None):
+                self.status_bar.set_status(f"📋 {ip} - {t('copied_toast')}", temp_sec=4)
+        except Exception:
+            pass
+        return ip
+
     def _geo_text(self, inst: ProxyInstance) -> str:
         return geo_text_of(inst)
 
@@ -5827,6 +5853,7 @@ class VlessApp(tk.Tk):
             geo=geo_text_of(inst),
             geo_fg=C["yellow"] if inst.ip_view()["country"] != "Unknown" else C["muted"],
             globe=globe_color_of(inst),
+            on_geo_click=(lambda i=inst: self.copy_proxy_ip(i)) if inst.ip_view()["ip"] else None,
             on_order=lambda i=inst: self.prompt_reorder_proxy(i),
             on_rename=lambda i=inst: self.prompt_rename_proxy(i),
             badges=badges,
@@ -5913,6 +5940,7 @@ class VlessApp(tk.Tk):
             geo=geo,
             geo_fg=geo_fg,
             globe=globe_color_of(node) if node is not None else None,
+            on_geo_click=(lambda n=node: self.copy_proxy_ip(n)) if node is not None and node.ip_view()["ip"] else None,
             on_rename=lambda p=pid: self._sp_prompt_rename(p),
             badges=badges,
             badge_edits=edits,
@@ -6606,6 +6634,9 @@ class VlessApp(tk.Tk):
             self._log("👁 [Watcher] Off: no proxies are started automatically.")
         else:
             to_start = proxy_watcher.startup_set(self.instances, self.watcher_targets)
+            # the ones Claude sessions, Telegram and On-Bridge proxies depend on start first (02.11.2026)
+            first = lambda i: (not i.is_system_proxy(), not i.is_telegram_proxy(), not i.is_bridge_node())
+            to_start = sorted(to_start, key=first)
             started = self.start_proxies_throttled(to_start)
             self._log(f"👁 [Watcher] Startup: starting {started} watched proxy(ies) "
                       f"({', '.join(self.watcher_targets)}).")
@@ -6631,7 +6662,9 @@ class VlessApp(tk.Tk):
                 from vless2socks import telegram_proxy
                 if not telegram_proxy.get_tg_dispatcher().is_running():
                     submit_background(self._sync_telegram_dispatcher)
-                elif time.monotonic() - getattr(self, "_tg_self_check_at", 0.0) >= TELEGRAM_SELF_CHECK_S:
+                elif time.monotonic() - getattr(self, "_tg_self_check_at", 0.0) >= (
+                        TELEGRAM_SELF_CHECK_S if getattr(self, "_tg_self_check_ok", False) else TELEGRAM_SELF_CHECK_FAST_S):
+                    # until Telegram answers (after a start or a failure) every 15 s, then every 60 s
                     self._tg_self_check_at = time.monotonic()
                     submit_background(self._telegram_self_check)
             except Exception:
@@ -7184,6 +7217,9 @@ class VlessApp(tk.Tk):
             )
             chip.bind("<Button-3>", lambda e, g=gid: self._open_group_context_menu(g, e.x_root, e.y_root), add="+")
             self._group_tab_widgets[gid] = chip
+        # drag and drop with animation to put the tabs in any order (saved in settings.json)
+        self._tab_reorder = tab_drag.ChipReorder(frame, self._on_group_tabs_reordered, gap=int(6 * self._ui_scale()))
+        self._tab_reorder.set_items(list(self._group_tab_widgets.items()))
         self._place_group_tabs()
 
         current_gid = proxy_groups.group_id_of_view(getattr(self, "overview_view_mode", None))
@@ -7191,6 +7227,15 @@ class VlessApp(tk.Tk):
             self.overview_view_mode = proxy_groups.VIEW_GROUPS
             proxy_groups.set_view_mode(self.overview_view_mode)
             self._style_view_mode_buttons()
+
+    def _on_group_tabs_reordered(self, order: list) -> None:
+        """A tab was dropped (tab_drag.py): save the new order and lay the strip out again."""
+        if order != proxy_groups.get_group_tabs():
+            proxy_groups.set_group_tabs(order)
+            self._log("📁 [Groups] tab order: " + ", ".join(
+                (proxy_groups.get_group(g) or proxy_groups.system_category(g) or {"name": g})["name"] for g in order))
+        self._rebuild_group_tabs()
+        self._style_view_mode_buttons()
 
     def open_group_tabs(self, group_ids: list[str]):
         """Open tabs for the given groups and switch to the last one."""
@@ -7861,6 +7906,94 @@ class VlessApp(tk.Tk):
         submit_background(move)
         return True
 
+    def _restart_failing_telegram(self) -> list:
+        """Watcher self-heal (02.11.2026): the dispatcher sees at once when Telegram gets no answer through a
+        TelegramProxy, but it can only rotate among proxies that may be broken the same way. A running proxy
+        with TG_RESTART_FAILS silent relays in a row is restarted (once per TG_RESTART_COOLDOWN_S) - a manual
+        restart was what brought it back."""
+        if not getattr(self, "watcher_enabled", False):
+            return []
+        try:
+            from vless2socks import telegram_proxy
+            disp = telegram_proxy.get_tg_dispatcher()
+            failing = set(disp.failing(TG_RESTART_FAILS))
+        except Exception:
+            return []
+        if not failing:
+            return []
+        now = time.monotonic()
+        restarted = []
+        for inst in self.instances:
+            if not inst.is_telegram_proxy() or not inst.running or inst.is_transitioning:
+                continue
+            host, port = inst.get_listen()
+            try:
+                key = (host or "127.0.0.1", int(port))
+            except ValueError:
+                continue
+            if key not in failing or now - getattr(inst, "_tg_restart_at", -1e9) < TG_RESTART_COOLDOWN_S:
+                continue
+            inst._tg_restart_at = now
+            disp.clear_failures(*key)
+            self._log(f"✈ [Watcher] TelegramProxy {inst.get_display_name()} :{port}: Telegram gets no answer through it "
+                      f"({TG_RESTART_FAILS}+ in a row) - restarting")
+            inst.restart(blocking=False)
+            restarted.append(inst)
+        return restarted
+
+    def _check_network_route(self) -> None:
+        """Every NET_CHECK_PERIOD_S, in the background: the IP of the physical adapter. Every xray binds its
+        outbound to it (sendThrough); after a network change (another network, a new DHCP lease) a proxy started
+        with the old IP keeps running but cannot open a single connection. Those are restarted. The first check
+        after the GUI starts also catches processes adopted from the previous session (02.11.2026)."""
+        if getattr(self, "_net_check_busy", False):
+            return
+        self._net_check_busy = True
+        self._net_check_at = time.monotonic()
+        running = [i for i in self.instances if i.running and not i.is_transitioning]
+
+        def work():
+            stale, phys = [], None
+            try:
+                from vless2socks import bridge, winroute
+                phys = bridge.physical_interface(winroute.route_print_default(max_age=0))
+                if phys:
+                    stale = [i for i in running if self._bound_to_other_ip(i, phys)]
+            except Exception:
+                stale = []
+
+            def done():
+                self._net_check_busy = False
+                prev = getattr(self, "_phys_ip", None)
+                if phys:
+                    self._phys_ip = phys
+                    if prev and prev != phys:
+                        self._log(f"🌐 [Network] physical adapter IP changed: {prev} -> {phys}")
+                stale_now = [i for i in stale if i in self.instances and i.running and not i.is_transitioning]
+                if stale_now:
+                    self._log(f"🌐 [Network] {len(stale_now)} proxies are bound to an old adapter IP - restarting "
+                              f"(now {phys})")
+                    self.restart_proxies_throttled(stale_now)
+            try:
+                self.after(0, done)
+            except Exception:
+                self._net_check_busy = False
+        threading.Thread(target=work, daemon=True, name="net-route-check").start()
+
+    def _bound_to_other_ip(self, inst, phys: str) -> bool:
+        """Its running xray is bound (sendThrough) to an adapter IP that is not the physical one now.
+        An address the user set explicitly, "none" and On-Bridge proxies (no sendThrough) are left alone."""
+        explicit = str(inst.cfg.get("sendThrough") or "").strip()
+        if explicit and explicit != "auto":
+            return False
+        try:
+            port = int(inst.get_listen()[1])
+            with open(ROOT_DIR / "runtime" / f"xray-config-{port}.json", "r", encoding="utf-8") as f:
+                bound = str(json.load(f)["outbounds"][0].get("sendThrough") or "")
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return False
+        return bool(bound) and bound.count(".") == 3 and bound != phys
+
     def _report_telegram_health(self):
         """Tell the Telegram dispatcher which Telegram proxies passed their tunnel probe,
         so it rotates away from a proxy whose server is down even if its port is open."""
@@ -8126,7 +8259,20 @@ class VlessApp(tk.Tk):
         waiting on them. On failure the dispatcher rotates and drops its open relays."""
         from vless2socks import telegram_proxy
         disp = telegram_proxy.get_tg_dispatcher()
+        if not getattr(self, "_tg_self_check_ok", False):
+            # Not answered yet (program start, after a failure): no 12 s wait through the dispatcher - every
+            # TelegramProxy is probed at once and the first that reaches Telegram takes over (02.11.2026)
+            before = disp.peek_active()
+            picked = disp.pick_working(timeout=TELEGRAM_PICK_TIMEOUT_S)
+            ok = picked is not None
+            if ok and (before is None or (before["host"], before["port"]) != (picked["host"], picked["port"])):
+                disp.drop_relays()             # Telegram reconnects at once through the one that answers
+            self._tg_self_check_ok = ok
+            if ok:
+                self._log(f"✈ [TelegramProxy] Telegram answers through {picked.get('name')} :{picked['port']}")
+            return ok
         ok = disp.self_check()
+        self._tg_self_check_ok = bool(ok)
         if not ok:
             detail = disp.last_self_check[2]
             self._log(f"⚠️ [TelegramProxy] self-check failed ({detail}): rotated, dead tunnels dropped")
@@ -10870,6 +11016,12 @@ class VlessApp(tk.Tk):
                 if inst.apply_health_status(alive):
                     changed = True
         self._report_telegram_health()
+        heal = getattr(type(self), "_restart_failing_telegram", None)
+        if heal is not None:
+            heal(self)
+        net_check = getattr(type(self), "_check_network_route", None)
+        if net_check is not None and time.monotonic() - getattr(self, "_net_check_at", -1e9) >= NET_CHECK_PERIOD_S:
+            net_check(self)
         self._watcher_tick()
         if changed:
             self.update_tray_icon()

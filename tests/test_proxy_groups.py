@@ -158,6 +158,8 @@ _BORROWED = [
     "_scope_instances", "_ws_remove_flow", "_visible_instances", "select_by_updated_today", "_ip_updated_today",
     "_open_select_filter_menu", "refresh_all_geo", "_ws_badge_variants", "set_current_workspace",
     "_sync_workspace_badge", "open_workspace_create_dialog",
+    "_restart_failing_telegram", "_check_network_route", "_bound_to_other_ip", "copy_proxy_ip",
+    "_on_group_tabs_reordered", "_telegram_self_check",
 ]
 
 

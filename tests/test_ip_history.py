@@ -147,6 +147,28 @@ class GuiTest(_Base):
         self.assertIn("185.13.159.159", model.geo)
         self.assertEqual(model.globe, gui.C["muted"])
 
+    def test_click_on_the_geo_line_copies_the_ip(self):
+        ip_history.record(1019, True, "185.13.159.159", "Germany", "DE", now=T0)
+        model = self.app._card_model(self.node, 0, None)
+        self.assertIsNotNone(model.on_geo_click)
+        view = self.app.overview_view
+        with mock.patch.object(view, "_current_width", return_value=1400):   # wide enough for the geo line
+            view.render([model])
+        self.app.update_idletasks()
+        cv = self.app.overview_view.canvas
+        # the geo line by its tag (its text may be cut short on a narrow canvas)
+        tag = [tg for i in cv.find_all() for tg in cv.gettags(i) if tg.endswith("geo")][0]
+        with mock.patch.object(self.app, "clipboard_append") as clip, mock.patch.object(self.app, "clipboard_clear"):
+            self.app.overview_view.rows[0].on_geo_click()           # what the click binding calls
+        clip.assert_called_once_with("185.13.159.159")
+        with mock.patch.object(self.app, "clipboard_append"), mock.patch.object(self.app, "clipboard_clear"):
+            self.assertEqual(self.app.copy_proxy_ip(self.node), "185.13.159.159")
+        clip.assert_called_once_with("185.13.159.159")
+        self.assertIn("<Button-1>", cv.tag_bind(tag))
+        # nothing confirmed yet: the line is not clickable
+        other = self.add_proxy(1180, "other", system=False)
+        self.assertIsNone(self.app._card_model(other, 1, None).on_geo_click)
+
     def test_history_dialog_lists_records(self):
         ip_history.record(1019, True, "1.1.1.1", "Germany", now=T0)
         ip_history.record(1019, False, error="timeout", now=T0 + 60)

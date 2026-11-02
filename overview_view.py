@@ -71,6 +71,8 @@ class CardModel:
     # IP globe before the geo text (SYSTEM_PROFILE_SPEC.md 16): its color - green when this run of
     # the proxy confirmed the IP, gray when not; None: no globe
     globe: Optional[str] = None
+    # click on the geo line (flag, country, IP...): copy the IP (SYSTEM_PROFILE_SPEC.md 16); None: not clickable
+    on_geo_click: Optional[Callable[[], Any]] = None
 
 
 @dataclass
@@ -244,7 +246,8 @@ class OverviewView:
         change is just new colors / a new label on the dot and the first button."""
         first = m.buttons[0] if m.buttons else None
         return (
-            m.checked, m.order_text, m.name, m.ports, m.geo, m.geo_fg, m.globe, tuple(m.badges), m.on_rename is None,
+            m.checked, m.order_text, m.name, m.ports, m.geo, m.geo_fg, m.globe, m.on_geo_click is None,
+            tuple(m.badges), m.on_rename is None,
             tuple((b.name, b.label, b.bg, b.fg, b.enabled) for b in m.buttons[1:]),
             (first.name, tuple(first.width_labels), first.bold) if first else None,
             bool(first and first.width_labels),
@@ -689,7 +692,13 @@ class OverviewView:
             gx += globe_w
         geo = self._fit(self.f_small_b, m.geo, limit - gx)
         if geo:
-            cv.create_text(gx, dy, text=geo, font=self.f_small_b, fill=m.geo_fg, anchor="w", tags=(tag,))
+            geo_tag = f"{tag}geo"
+            cv.create_text(gx, dy, text=geo, font=self.f_small_b, fill=m.geo_fg, anchor="w", tags=(tag, geo_tag))
+            if m.on_geo_click is not None:
+                on_click = m.on_geo_click
+                cv.tag_bind(geo_tag, "<Button-1>", lambda ev, f=on_click: f())
+                cv.tag_bind(geo_tag, "<Enter>", lambda ev: cv.config(cursor="hand2"))
+                cv.tag_bind(geo_tag, "<Leave>", lambda ev: cv.config(cursor=""))
 
     def _draw_header(self, m: HeaderModel, y: int, width: int, tag: str) -> None:
         cv, C, px = self.canvas, self.C, self.px

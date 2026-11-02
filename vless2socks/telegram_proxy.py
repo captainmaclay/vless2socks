@@ -374,6 +374,16 @@ class TelegramProxyDispatcher:
                 logger.warning("Telegram Proxy: '%s' %d раз(а) подряд без ответа от сервера — исключён на %ds",
                                proxy.get("name"), count, int(self.FAIL_COOLDOWN_S))
 
+    def failing(self, min_count: int) -> List[Tuple[str, int]]:
+        """(host, port) of the upstreams with at least `min_count` silent relays in a row - the GUI
+        restarts those (a live xray with a dead route only comes back after a restart, 02.11.2026)."""
+        with self._lock:
+            return [key for key, (count, _at) in self._failures.items() if count >= min_count]
+
+    def clear_failures(self, host: str, port: int) -> None:
+        with self._lock:
+            self._failures.pop((host, int(port)), None)
+
     def rotate_to_next(self) -> Optional[Dict[str, Any]]:
         """Принудительно переключиться на следующий рабочий прокси."""
         with self._lock:
@@ -806,11 +816,42 @@ class TelegramProxyDispatcher:
         if ok:
             logger.info("Telegram Proxy self-check OK: %s", detail)
             return True
-        nxt = self.rotate_to_next()
+        # Quick pick (02.11.2026): every upstream at once, a real MTProto request through each; the first
+        # in pool order that answers takes over. Rotating one step per self-check took minutes when the
+        # first few upstreams were dead (their xray is up, their server does not reach Telegram).
+        nxt = self.pick_working()
+        if nxt is None:
+            nxt = self.rotate_to_next()
         dropped = self.drop_relays()
         logger.warning("Telegram Proxy self-check FAILED (%s): ротация на '%s', закрыто туннелей: %d",
                        detail, (nxt or {}).get("name"), dropped)
         return False
+
+    def pick_working(self, timeout: float = 6.0) -> Optional[Dict[str, Any]]:
+        """Probe every upstream in parallel (probe_mtproto through its own port) and switch to the first one
+        (pool order) where a Telegram DC answers; None when none does. Blocking: a few seconds at most."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        pool = self.get_pool()
+        if not pool:
+            return None
+        with ThreadPoolExecutor(max_workers=min(8, len(pool)), thread_name_prefix="tg-pick") as ex:
+            results = list(ex.map(lambda p: probe_mtproto(p["host"], p["port"], timeout=timeout)[0], pool))
+        with self._lock:
+            for idx, (proxy, ok) in enumerate(zip(pool, results)):
+                key = self._key(proxy)
+                if ok:
+                    self._failures.pop(key, None)
+            good = [i for i, ok in enumerate(results) if ok]
+            if not good or not self._pool:
+                logger.warning("Telegram Proxy quick pick: Telegram answers through none of %d upstreams", len(pool))
+                return None
+            target = pool[good[0]]
+            idx = next((i for i, p in enumerate(self._pool) if self._key(p) == self._key(target)), None)
+            if idx is None:
+                return None
+            logger.info("Telegram Proxy quick pick: answering %d of %d", len(good), len(pool))
+            return self._switch_to(idx, "быстрый подбор")
 
 
 # ── Глобальный экземпляр диспетчера ─────────────────────────────────
