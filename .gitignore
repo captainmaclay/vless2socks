@@ -43,3 +43,6 @@ proxys/lnk
 # SystemProfile store (account e-mails) and local resume checkpoints
 system_profiles.json
 checkpoints/
+# Proxy IP history (local data, travels in .hbak backups)
+ip_history.json
+ip_history.json.tmp

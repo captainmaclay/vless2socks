@@ -126,3 +126,70 @@ def fetch_host_ip(timeout: float = 10.0) -> str:
         return ip
     except Exception:
         return ""
+
+
+# ── quick pick: which bridge reaches the On-Bridge proxy's server (SYSTEM_PROFILE_SPEC.md 15) ──
+def reaches_server(bridge_port: int, host: str, port: int, sni: str = "", tls: bool = True,
+                   timeout: float = 4.0, bridge_host: str = "127.0.0.1") -> bool:
+    """Through the bridge's local SOCKS5: CONNECT to the server, then (TLS / Reality) a TLS handshake
+    with the server's SNI. xray answers CONNECT before it reaches the upstream, so only the handshake
+    proves the bridge carries traffic to this server. Without TLS the CONNECT reply has to do."""
+    import socket
+    import ssl
+
+    try:
+        s = socket.create_connection((bridge_host, bridge_port), timeout=timeout)
+    except OSError:
+        return False
+    try:
+        s.settimeout(timeout)
+        s.sendall(b"\x05\x01\x00")
+        if s.recv(2) != b"\x05\x00":
+            return False
+        name = host.encode("idna")
+        s.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + int(port).to_bytes(2, "big"))
+        reply = s.recv(10)
+        if len(reply) < 2 or reply[1] != 0:
+            return False
+        if not tls:
+            return True
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with ctx.wrap_socket(s, server_hostname=sni or host, do_handshake_on_connect=False) as t:
+            t.do_handshake()
+        return True
+    except (OSError, ssl.SSLError, ValueError):
+        return False
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def quick_pick(bridge_ports: list, host: str, port: int, sni: str = "", tls: bool = True,
+               timeout: float = 4.0) -> dict:
+    """All bridges at once (a few seconds in total): {bridge_port: reaches the server}."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not bridge_ports:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(8, len(bridge_ports)), thread_name_prefix="bridge-pick") as pool:
+        results = list(pool.map(lambda p: reaches_server(p, host, port, sni, tls, timeout), bridge_ports))
+    return dict(zip(bridge_ports, results))
+
+
+def server_of(url: str):
+    """(host, port, sni, tls) of a vless / socks proxy URL, None when it cannot go through a bridge."""
+    try:
+        from .url import SocksServer, VlessServer, parse_proxy_url
+        srv = parse_proxy_url(url, strict=False)
+    except Exception:
+        return None
+    if isinstance(srv, VlessServer):
+        tls = str(srv.security or "").lower() in ("tls", "reality", "xtls")
+        return srv.address, int(srv.port), srv.sni or "", tls
+    if isinstance(srv, SocksServer):
+        return srv.address, int(srv.port), "", False
+    return None

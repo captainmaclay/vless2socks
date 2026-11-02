@@ -91,7 +91,7 @@ class TestMembership(unittest.TestCase):
         p = pw.pills(self.all, [group_key("g1"), FLAG_TELEGRAM], groups)
         self.assertEqual([(x.label, x.up, x.total, x.state) for x in p],
                          [("TelegramProxy", 1, 1, "ok"), ("SystemProxy", 0, 1, "down"),
-                          ("WorkProxy", 0, 0, "none"), ("Finland", 0, 1, "down")])
+                          ("WorkProxy", 0, 0, "none"), ("Bridge", 0, 0, "none"), ("Finland", 0, 1, "down")])
         p = pw.pills(self.all, [ALL], groups)
         self.assertEqual((p[-1].label, p[-1].up, p[-1].total, p[-1].state), ("All", 1, 3, "partial"))
 

@@ -152,7 +152,7 @@ _BORROWED = [
     "_ipc_on_refresh", "_sp_refresh_views", "_ipc_on_command", "_ipc_sp_apply",
     "_bridge_ports", "_bridge_state", "_bridge_nodes", "_on_bridges_changed", "_set_on_bridge_many",
     "_set_bridge_many", "_migrate_bridge_ports", "_refresh_topology", "_topology_row",
-    "restart_proxies_throttled",
+    "restart_proxies_throttled", "_geo_text", "_globe_color", "_check_ip_many", "_toggle_host_ip", "_group_actions", "start_group", "stop_group", "_on_bridge_down",
 ]
 
 
@@ -806,7 +806,7 @@ class TestGroupTabsGui(_TempSettingsMixin, unittest.TestCase):
             proxy_groups.delete_group(g["id"])
         dlg = self._picker()
         labels = [str(b.cget("text")).strip() for b in self._all_boxes(dlg)]
-        self.assertEqual(labels, ["🧩 Профили для GUI", "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy", "🌉 Bridge"])
+        self.assertEqual(labels, ["🧩 Профили (SystemProfile)", "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy", "🌉 Bridge"])
         # a 1-px line sets them apart from the (empty) user groups below
         lines = [w for w in dlg.rows_frame.winfo_children()
                  if isinstance(w, tk.Frame) and int(w.cget("height")) == 1]
@@ -825,10 +825,10 @@ class TestGroupTabsGui(_TempSettingsMixin, unittest.TestCase):
         menu = self.app._card_context_menu
         labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
                   if menu.type(i) != "separator"]
-        self.assertEqual(labels[2], f"↪ {gui.t('ctx_on_bridge')}")
-        self.assertEqual(labels[3:8], [gui.t("pick_system_categories"), "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy",
+        self.assertEqual(labels[2:4], [f"↪ {gui.t('ctx_on_bridge')}", f"🌐 {gui.t('ctx_check_ip')}"])
+        self.assertEqual(labels[4:9], [gui.t("pick_system_categories"), "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy",
                                        "🌉 Bridge"])
-        self.assertEqual(labels[8:11], [gui.t("pick_user_groups"), "📁 Alpha", "📁 Beta"])
+        self.assertEqual(labels[9:12], [gui.t("pick_user_groups"), "📁 Alpha", "📁 Beta"])
         self.assertEqual(labels[-1], gui.t("ctx_delete_proxy"))
         with mock.patch.object(_GroupsTestApp, "delete_proxies_flow") as flow:
             menu.invoke(menu.index("end"))

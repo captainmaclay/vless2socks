@@ -42,6 +42,11 @@ class Button:
     short_width_labels: tuple[str, ...] = ()
 
 
+GLOBE = "🌐"
+EYE_SHUT = "👁"          # host IP hidden: click shows it
+EYE_OPEN = "🙈"          # host IP shown: click hides it
+
+
 @dataclass
 class CardModel:
     key: Hashable                      # the proxy
@@ -60,6 +65,9 @@ class CardModel:
     buttons: list[Button] = field(default_factory=list)               # right side, left to right
     checked: Optional[bool] = None                                    # None: no checkbox
     on_check: Optional[Callable[[bool], Any]] = None
+    # IP globe before the geo text (SYSTEM_PROFILE_SPEC.md 16): its color - green when this run of
+    # the proxy confirmed the IP, gray when not; None: no globe
+    globe: Optional[str] = None
 
 
 @dataclass
@@ -73,6 +81,8 @@ class HeaderModel:
     # (saved, or nothing to save) and False to keep editing (e.g. invalid name).
     on_rename: Optional[Callable[[str, bool], bool]] = None
     select_button: Optional[Button] = None
+    # group actions after the count: ▶ start / ■ stop the whole group (left to right)
+    actions: list[Button] = field(default_factory=list)
 
 
 @dataclass
@@ -82,6 +92,9 @@ class TopologyModel:
     button: Optional[Button] = None             # the mode switch, right after the chain
     note: str = ""                              # muted text after the button (e.g. "checked 12:03")
     key: Hashable = "__topology__"
+    # eye after the first stage (host IP hidden behind asterisks until clicked); None: no eye
+    eye: Optional[Callable[[], Any]] = None
+    eye_open: bool = False
 
 
 @dataclass
@@ -228,7 +241,7 @@ class OverviewView:
         change is just new colors / a new label on the dot and the first button."""
         first = m.buttons[0] if m.buttons else None
         return (
-            m.checked, m.order_text, m.name, m.ports, m.geo, m.geo_fg, tuple(m.badges), m.on_rename is None,
+            m.checked, m.order_text, m.name, m.ports, m.geo, m.geo_fg, m.globe, tuple(m.badges), m.on_rename is None,
             tuple((b.name, b.label, b.bg, b.fg, b.enabled) for b in m.buttons[1:]),
             (first.name, tuple(first.width_labels), first.bold) if first else None,
             bool(first and first.width_labels),
@@ -643,6 +656,10 @@ class OverviewView:
         ports = self._fit(self.f_mono, m.ports, limit - x)
         cv.create_text(x, dy, text=ports, font=self.f_mono, fill=C["subtext"], anchor="w", tags=(tag,))
         gx = x + self._w(self.f_mono, ports) + px(12)
+        globe_w = self._w(self.f_small_b, GLOBE) + px(4)
+        if m.globe and gx + globe_w <= limit:          # narrow card: no room, no globe (never clipped)
+            cv.create_text(gx, dy, text=GLOBE, font=self.f_small_b, fill=m.globe, anchor="w", tags=(tag, f"{tag}globe"))
+            gx += globe_w
         geo = self._fit(self.f_small_b, m.geo, limit - gx)
         if geo:
             cv.create_text(gx, dy, text=geo, font=self.f_small_b, fill=m.geo_fg, anchor="w", tags=(tag,))
@@ -663,6 +680,12 @@ class OverviewView:
                         lambda ev: self._start_edit(m, name_x, mid, name_item, opened_by=ev))
         cv.create_text(x, mid, text=m.count_text, font=self.f_small, fill=C["subtext"], anchor="w", tags=(tag,))
         x += self._w(self.f_small, m.count_text) + px(10)
+        for action in m.actions:
+            bw = self._w(self.f_small_b, action.label) + px(16)
+            self._button(x + bw, mid - self.BTN_H / 2, self.BTN_H, action, tag, m.key, font=self.f_small_b)
+            x += bw + px(4)
+        if m.actions:
+            x += px(6)
         if m.select_button:
             bw = self._w(self.f_small_b, m.select_button.label) + px(16)
             self._button(x + bw, mid - self.BTN_H / 2, self.BTN_H, m.select_button, tag, m.key, font=self.f_small_b)
@@ -686,6 +709,10 @@ class OverviewView:
             text = self._fit(self.f_small_b, text, max(px(40), limit - x))
             cv.create_text(x, mid, text=text, font=self.f_small_b, fill=color, anchor="w", tags=(tag, f"{tag}stage{i}"))
             x += self._w(self.f_small_b, text)
+            if i == 0 and m.eye is not None:
+                x += px(6)
+                x = self._text_button(x, mid, EYE_OPEN if m.eye_open else EYE_SHUT, self.f_small_b,
+                                      C["blue"] if m.eye_open else C["subtext"], m.eye, tag, m.key, "eye")
         x += px(12)
         if m.button:
             self._button(x + btn_w, mid - self.BTN_H / 2, self.BTN_H, m.button, tag, m.key, font=self.f_small_b)

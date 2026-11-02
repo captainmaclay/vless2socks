@@ -66,7 +66,7 @@ class SystemProfileGui(_Base):
     # ── section and cards ──
     def test_create_button_adds_a_saved_profile_card(self):
         self.app.refresh_overview()
-        self.assertIn("Профили для GUI", _texts(self.app))          # SystemProfile group, user-facing name
+        self.assertIn("Профили (SystemProfile)", _texts(self.app))   # SystemProfile group, user-facing name
         self.app.overview_view.invoke(_buttons(self.app, "sp_create")[0])
         texts = _texts(self.app)
         for text in ("Profile-1", "{1}", f" 👤 {gui.t('sp_not_signed_in')} ", "SystemProxy: " + gui.t("sp_not_pinned")):

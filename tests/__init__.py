@@ -18,7 +18,7 @@ import sys
 
 _APP_DIR = os.path.normcase(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _PROTECTED_NAMES = {"settings.json", "instances.json", "config.json", ".env", ".vless2socks.lock",
-                    "claude_accounts.json"}
+                    "claude_accounts.json", "ip_history.json", "ip_history.json.tmp"}
 _PROTECTED_DIRS = [os.path.normcase(p) for p in (
     r"C:\MyFiles\Proxy", os.path.join(os.path.expanduser("~"), "Documents", "VlessBackups"))]
 _WRITE_EVENTS = {"os.remove", "os.rename", "os.replace", "os.rmdir", "shutil.rmtree", "os.truncate",
@@ -90,6 +90,9 @@ def _isolate_data_files() -> None:
     backup_manager.INSTANCES_FILE = tmp / "instances.json"
     backup_manager.CONFIG_FILE = tmp / "config.json"
     backup_manager.DEFAULT_BACKUP_DIR = tmp / "backups"
+    backup_manager.IP_HISTORY_FILE = tmp / "ip_history.json"
+    import ip_history
+    ip_history.STORE_FILE = tmp / "ip_history.json"
     try:
         import gui
     except Exception:

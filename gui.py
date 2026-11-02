@@ -39,6 +39,7 @@ import backup_manager
 import geo_ip
 import proxy_groups
 import system_profiles
+import ip_history
 import settings_manager
 import subscriptions
 import proxy_watcher
@@ -394,7 +395,9 @@ _LEAK_CHECK_SLOTS = threading.BoundedSemaphore(3)
 #: Proxies starting at the same time on "Start all" / autostart
 START_CONCURRENCY = 6
 START_SPACING_MS = 400
+HOST_IP_MASK = "***.***.***.***"   # host IP on the Overview until the eye is clicked
 TOPOLOGY_PERIOD_S = 120.0     # Main-Proxy-Bridge line: host / tunnel IPs re-measured this often
+BRIDGE_PROBE_INTERVAL_S = 10.0  # end-to-end probe period of an On-Bridge proxy (others: 20 s)
 BRIDGE_FALLBACK_THRESHOLD = 2  # failed end-to-end probes (20 s apart) before a bridged node goes direct
 #: How often the Watcher checks TelegramProxy end to end (a DC must answer through it)
 TELEGRAM_SELF_CHECK_S = 60.0
@@ -968,6 +971,8 @@ class ProxyInstance:
         self._bridge_failed: set = set()
         self._bridge_port: Optional[int] = None
         self._bridge_direct = False
+        #: time of the last IP check that passed in this run of the proxy (0: none yet - gray globe)
+        self._ip_confirmed_at = 0.0
         self._start_time = 0.0
         self._was_healthy = False
         self._last_recovery_restart = 0.0
@@ -1456,6 +1461,14 @@ class ProxyInstance:
             fg=C["text"], bg=C["card"]
         )
         self.geo_card_label.pack(anchor="w", pady=(2, 0))
+        # IP history line (16): globe (green - confirmed in this run), last confirmed IP, date, stable days
+        ip_row = tk.Frame(geo_left, bg=C["card"])
+        ip_row.pack(anchor="w", pady=(2, 0))
+        self.ip_globe_label = tk.Label(ip_row, text="🌐", font=("Segoe UI", 10), bg=C["card"])
+        self.ip_globe_label.pack(side=tk.LEFT)
+        self.ip_history_label = tk.Label(ip_row, text="", font=("Segoe UI", 9), fg=C["subtext"], bg=C["card"])
+        self.ip_history_label.pack(side=tk.LEFT, padx=(4, 0))
+        self.refresh_ip_labels()
 
         check_geo_btn = tk.Button(
             geo_box, text=t("btn_check_geo"), font=("Segoe UI", 9),
@@ -1463,6 +1476,11 @@ class ProxyInstance:
             relief=tk.FLAT, padx=10, pady=3, command=self.check_geo_now,
         )
         check_geo_btn.pack(side=tk.RIGHT, padx=8, pady=6)
+        tk.Button(
+            geo_box, text=t("btn_ip_history"), font=("Segoe UI", 9),
+            bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
+            relief=tk.FLAT, padx=10, pady=3, command=lambda: IpHistoryDialog(self.app, self),
+        ).pack(side=tk.RIGHT, padx=(8, 0), pady=6)
 
         # 3. Network Settings (Host / Port / Free Port)
         settings = tk.Frame(self.frame, bg=bg)
@@ -2799,6 +2817,8 @@ class ProxyInstance:
 
         def _mark_stopped():
             self.geo_info["verified"] = False
+            self._ip_confirmed_at = 0.0          # this run has no confirmed IP yet (gray globe)
+            self._dispatch_ui(self.refresh_ip_labels)
             self.geo_info["ip"] = ""
             if self.frame and self.geo_card_label:
                 try:
@@ -2821,6 +2841,8 @@ class ProxyInstance:
 
         def _on_result(data: dict[str, Any]):
             self.geo_info.update(data)
+            self._record_ip_check(data)
+            self._dispatch_ui(self.refresh_ip_labels)
             self._log(f"Geo IP: {self.geo_info.get('flag')} {self.geo_info.get('country')} ({self.geo_info.get('ip') or 'no IP'})")
             if self.frame and self.geo_card_label:
                 try:
@@ -2837,6 +2859,65 @@ class ProxyInstance:
             geo_ip.fetch_geo_async(host, port, _on_result, fallback_url=url)
 
         submit_background(_probe)
+
+    # ── IP history (ip_history.py, SYSTEM_PROFILE_SPEC.md 16) ──
+    def _record_ip_check(self, data: dict) -> None:
+        """One IP check of this proxy into ip_history.json (also from the geo worker thread)."""
+        try:
+            port = int(self.get_listen()[1])
+        except ValueError:
+            return
+        ok = bool(data.get("verified") and data.get("ip"))
+        try:
+            ip_history.record(port, ok, ip=data.get("ip", ""), country=data.get("country", ""),
+                              flag=data.get("flag", ""), error=data.get("error", ""),
+                              name=self.get_display_name())
+        except Exception:
+            pass
+        if ok:
+            self._ip_confirmed_at = time.time()
+
+    def ip_view(self) -> dict:
+        """What the GUI shows about the IP: the IP checked in this run, else the last confirmed one;
+        when it was last confirmed, days confirmed and unchanged, and whether this run confirmed it."""
+        try:
+            port = int(self.get_listen()[1])
+        except ValueError:
+            port = 0
+        e = ip_history.entry(port) if port else {}
+        live = bool(self.geo_info.get("verified") and self.geo_info.get("ip") and self._ip_confirmed_at)
+        return {
+            "ip": self.geo_info.get("ip") if live else e.get("last_ip", ""),
+            "flag": (self.geo_info.get("flag") if live else e.get("last_flag")) or self.geo_info.get("flag", "🌐"),
+            "country": (self.geo_info.get("country") if live else e.get("last_country"))
+                       or self.geo_info.get("country", "Unknown"),
+            "updated_at": e.get("last_ok_at", 0.0),
+            "stable_days": ip_history.stable_days(e),
+            "confirmed": bool(self.running and self._ip_confirmed_at),
+        }
+
+    def ip_summary(self) -> str:
+        """'185.13.159.159 · 02.11 10:15 · 5 дн.' ('' when the proxy was never confirmed)."""
+        v = self.ip_view()
+        if not v["ip"]:
+            return ""
+        parts = [v["ip"]]
+        if v["updated_at"]:
+            parts.append(time.strftime("%d.%m.%y %H:%M", time.localtime(v["updated_at"])))
+        parts.append(t("ip_stable_days", n=v["stable_days"]))
+        return " · ".join(parts)
+
+    def refresh_ip_labels(self) -> None:
+        """Proxy tab: the IP line (globe color, last confirmed IP, date, stable days)."""
+        lbl, globe = getattr(self, "ip_history_label", None), getattr(self, "ip_globe_label", None)
+        if lbl is None or globe is None:
+            return
+        try:
+            v = self.ip_view()
+            globe.config(fg=C["green"] if v["confirmed"] else C["muted"])
+            lbl.config(text=t("ip_line", summary=self.ip_summary()) if v["ip"] else t("ip_never_confirmed"))
+        except tk.TclError:
+            pass
 
     def _dispatch_ui(self, fn):
         """Safely schedule a function on the main thread, or invoke directly if not in Tk mainloop or test environment."""
@@ -3190,6 +3271,8 @@ class ProxyInstance:
 
         geo_ip.invalidate_cache(h, port)
         self.geo_info["verified"] = False
+        self._ip_confirmed_at = 0.0          # this run has no confirmed IP yet (gray globe)
+        self._dispatch_ui(self.refresh_ip_labels)
         self.geo_info["ip"] = ""
         if self.frame and self.geo_card_label:
             try:
@@ -3283,6 +3366,8 @@ class ProxyInstance:
         self._upstream_failures = 0
         self._recovery_restart_count = 0
         self.geo_info["verified"] = False
+        self._ip_confirmed_at = 0.0          # this run has no confirmed IP yet (gray globe)
+        self._dispatch_ui(self.refresh_ip_labels)
         self.geo_info["ip"] = ""
         if self.frame and self.geo_card_label:
             try:
@@ -3476,7 +3561,9 @@ class ProxyInstance:
             if (now - start_time) < STARTUP_GRACE_PERIOD_S:
                 return True
 
-            if now - getattr(self, "_last_tunnel_probe", 0.0) >= 20.0:
+            # On-Bridge proxies are probed twice as often: a dead route is noticed in ~20 s
+            probe_every = BRIDGE_PROBE_INTERVAL_S if self._bridge_route_active() else 20.0
+            if now - getattr(self, "_last_tunnel_probe", 0.0) >= probe_every:
                 self._last_tunnel_probe = now
                 try:
                     # System_Proxy nodes (SystemProfile sets): end-to-end probe - xray accepts a
@@ -3541,20 +3628,16 @@ class ProxyInstance:
                         self._set_state("error")
                         self.app.update_overview_card(self)
                         changed = True
+                        # a bridge went down: the On-Bridge proxies riding it move on now (auto-rotation)
+                        if self.is_bridge_node() and hasattr(self.app, "_on_bridge_down"):
+                            self.app._on_bridge_down(self)
 
-                    # Bridge: this bridge does not carry the node - try the next one (or direct when none
-                    # is left) at once, without the self-recovery cooldown
+                    # On-Bridge: this bridge does not carry the proxy - quick pick of a bridge that does
+                    # (or direct when none), at once, without the self-recovery cooldown
                     if (getattr(self, "_upstream_failures", 0) >= BRIDGE_FALLBACK_THRESHOLD
                             and self._bridge_route_active() and not self._manual_stop):
-                        failed_port = getattr(self, "_bridge_port", None)
-                        if failed_port is not None:
-                            self._bridge_failed = set(getattr(self, "_bridge_failed", set())) | {failed_port}
-                        else:
-                            self._bridge_direct = True
                         self._consecutive_unhealthy = 0
-                        self._log(f"🌉 [Bridge] {self.get_display_name()}: no egress through bridge :{failed_port} "
-                                  f"({getattr(self, '_upstream_reason', '')}) - restarting with the next bridge")
-                        self.restart(blocking=False)
+                        self._repick_bridge(getattr(self, "_upstream_reason", "") or "no egress")
                         return True
 
                     # Only consider self-recovery after confirmed consecutive failures
@@ -3823,6 +3906,45 @@ class ProxyInstance:
         """On-Bridge, not a bridge itself, and not yet fallen back to direct."""
         return self.is_on_bridge() and not self.is_bridge_node() and not getattr(self, "_bridge_direct", False)
 
+    def _repick_bridge(self, reason: str) -> None:
+        """The bridge in use does not carry this On-Bridge proxy: mark it failed, quick-pick a bridge that
+        reaches the proxy's server (all bridges at once, a few seconds) and restart through it."""
+        if getattr(self, "_bridge_picking", False):
+            return
+        failed_port = getattr(self, "_bridge_port", None)
+        if failed_port is not None:
+            self._bridge_failed = set(getattr(self, "_bridge_failed", set())) | {failed_port}
+        self._log(f"🌉 [Bridge] no egress through bridge :{failed_port} ({reason}) - picking another bridge")
+        self._bridge_picking = True
+        self._bridge_pick_async()
+
+    def _bridge_pick_async(self) -> None:
+        threading.Thread(target=self._bridge_pick_and_restart, daemon=True, name="bridge-pick").start()
+
+    def _bridge_pick_and_restart(self) -> None:
+        """Worker: test every remaining bridge against this proxy's server, drop the ones that fail,
+        then restart (the restart takes the first bridge left, or goes direct)."""
+        from vless2socks import bridge
+        try:
+            try:
+                own = int(self.get_listen()[1])
+            except ValueError:
+                own = 0
+            failed = set(getattr(self, "_bridge_failed", set()))
+            candidates = [p for p in self.app._bridge_ports()
+                          if p != own and p not in failed and self.app._bridge_state(p) in ("up", "starting")]
+            info = bridge.server_of(str(self.cfg.get("url", "")))
+            if info and candidates:
+                results = bridge.quick_pick(candidates, *info)
+                failed |= {p for p, ok in results.items() if not ok}
+                good = [p for p in candidates if results.get(p)]
+                self._safe_log(f"🌉 [Bridge] quick pick: {', '.join(f':{p}' for p in good) or 'no bridge'} "
+                               f"reaches {info[0]}:{info[1]}" + ("" if good else " - going direct"))
+            self._bridge_failed = failed
+        finally:
+            self._bridge_picking = False
+        self._dispatch_ui(lambda: self.restart(blocking=False))
+
     def _upstream_fail_limit(self) -> int:
         # Through a bridge a dead route moves on sooner (~40 s): the Claude session of the set may ride on it
         return BRIDGE_FALLBACK_THRESHOLD if self._bridge_route_active() else SELF_RECOVERY_FAIL_THRESHOLD
@@ -3865,6 +3987,78 @@ def _center_over(win: tk.Toplevel, parent: tk.Misc) -> None:
         win.geometry(f"+{max(0, x)}+{max(0, y)}")
     except Exception:
         pass
+
+
+def geo_text_of(inst: "ProxyInstance") -> str:
+    """Card geo line (SYSTEM_PROFILE_SPEC.md 16): flag, country, then the IP checked now or the last confirmed
+    one with the date it was last confirmed and the days it has been confirmed and unchanged."""
+    v = inst.ip_view()
+    flag = "" if v["flag"] in ("", "🌐") else f"{v['flag']} "     # the globe is drawn before it already
+    text = f"{flag}{v['country']}"
+    summary = inst.ip_summary()
+    return f"{text} · {summary}" if summary else text
+
+
+def globe_color_of(inst: "ProxyInstance") -> str:
+    """Green globe: an IP check passed in this run of the proxy; gray: not (yet) / stopped."""
+    return C["green"] if inst.ip_view()["confirmed"] else C["muted"]
+
+
+# ── IP history dialog (ip_history.py, SYSTEM_PROFILE_SPEC.md 16) ──
+class IpHistoryDialog(tk.Toplevel):
+    """Proxy tab -> "Connection history": the IP checks of the last 60 days, newest first.
+    Consecutive checks with the same outcome are one row (from - to, number of checks)."""
+
+    def __init__(self, app: "VlessApp", inst: "ProxyInstance", show: bool = True):
+        super().__init__(app)
+        self.app, self.inst = app, inst
+        bg = C["bg"]
+        self.title(t("ip_history_title", name=inst.get_display_name()))
+        self.configure(bg=bg)
+        self.transient(app)
+        v = inst.ip_view()
+        head = t("ip_line", summary=inst.ip_summary()) if v["ip"] else t("ip_never_confirmed")
+        tk.Label(self, text=head, font=("Segoe UI", 10, "bold"), fg=C["text"], bg=bg).pack(anchor="w", padx=12, pady=(10, 2))
+        tk.Label(self, text=t("ip_history_hint", days=ip_history.RETENTION_DAYS), font=("Segoe UI", 8),
+                 fg=C["subtext"], bg=bg).pack(anchor="w", padx=12, pady=(0, 6))
+        cols = ("from", "to", "n", "result", "ip", "info")
+        frame = tk.Frame(self, bg=bg)
+        frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 6))
+        self.tree = ttk.Treeview(frame, columns=cols, show="headings", height=14)
+        widths = {"from": 120, "to": 120, "n": 60, "result": 70, "ip": 130, "info": 260}
+        for c in cols:
+            self.tree.heading(c, text=t(f"ip_col_{c}"))
+            self.tree.column(c, width=widths[c], anchor="w", stretch=(c == "info"))
+        sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.rows = []
+        try:
+            port = int(inst.get_listen()[1])
+        except ValueError:
+            port = 0
+        fmt = lambda ts: time.strftime("%d.%m.%y %H:%M", time.localtime(ts)) if ts else ""
+        for r in ip_history.history(port) if port else []:
+            ok = bool(r.get("ok"))
+            row = (fmt(r.get("from")), fmt(r.get("to")), str(r.get("n", 1)),
+                   "✓" if ok else "✗", r.get("ip", "") if ok else "",
+                   r.get("country", "") if ok else r.get("error", ""))
+            self.rows.append(row)
+            self.tree.insert("", tk.END, values=row)
+        if not self.rows:
+            self.tree.insert("", tk.END, values=("", "", "", "", "", t("ip_history_empty")))
+        tk.Button(self, text=t("btn_close_dialog"), font=("Segoe UI", 9), bg=C["overlay"], fg=C["text"],
+                  relief=tk.FLAT, padx=12, pady=3, command=self.destroy).pack(anchor="e", padx=12, pady=(0, 10))
+        self.bind("<Escape>", lambda e: self.destroy())
+        if show:
+            _center_over(self, app)
+            try:
+                self.grab_set()
+            except tk.TclError:
+                pass
+        else:
+            self.withdraw()
 
 
 # ── Proxy Groups Manager Dialog ───────────────────────────────
@@ -5349,6 +5543,12 @@ class VlessApp(tk.Tk):
         view.render(rows, reset_scroll=reset_scroll)
         self._sync_selection_bar()
 
+    def _geo_text(self, inst: ProxyInstance) -> str:
+        return geo_text_of(inst)
+
+    def _globe_color(self, inst: ProxyInstance) -> str:
+        return globe_color_of(inst)
+
     def _card_model(self, inst: ProxyInstance, idx: int, group_badge: Optional[str]) -> CardModel:
         """Everything one proxy card shows, as data."""
         h, port = inst.get_listen()
@@ -5436,8 +5636,9 @@ class VlessApp(tk.Tk):
             order_text=f"#{format_order(inst.get_order())}",
             name=inst.get_display_name(),
             ports=ports_text,
-            geo=f"{flag} {country}" + (f" ({ip})" if ip else ""),
-            geo_fg=C["yellow"] if country != "Unknown" else C["muted"],
+            geo=geo_text_of(inst),
+            geo_fg=C["yellow"] if inst.ip_view()["country"] != "Unknown" else C["muted"],
+            globe=globe_color_of(inst),
             on_order=lambda i=inst: self.prompt_reorder_proxy(i),
             on_rename=lambda i=inst: self.prompt_rename_proxy(i),
             badges=badges,
@@ -5494,10 +5695,8 @@ class VlessApp(tk.Tk):
                                     if getattr(node, "_bridge_direct", False) else " · ↪ On-Bridge"))
             if no_egress:
                 node_text += f" · {t('sp_no_egress')}"
-            ip = node.geo_info.get("ip", "")
-            country = node.geo_info.get("country", "Unknown")
-            geo = f"{node.geo_info.get('flag', '🌐')} {country}" + (f" ({ip})" if ip else "")
-            geo_fg = C["yellow"] if country != "Unknown" else C["muted"]
+            geo = geo_text_of(node)
+            geo_fg = C["yellow"] if node.ip_view()["country"] != "Unknown" else C["muted"]
 
         badges, edits = [], {}
         # The logical number is shown once, as {L} on the left; clicking it edits it (no "№ L" badge)
@@ -5525,6 +5724,7 @@ class VlessApp(tk.Tk):
             ports=f"SystemProxy: {node_text}",
             geo=geo,
             geo_fg=geo_fg,
+            globe=globe_color_of(node) if node is not None else None,
             on_rename=lambda p=pid: self._sp_prompt_rename(p),
             badges=badges,
             badge_edits=edits,
@@ -5587,6 +5787,39 @@ class VlessApp(tk.Tk):
         if hasattr(self, "watcher_refresh"):
             self.watcher_refresh()
         self.refresh_overview()
+
+    def _check_ip_many(self, instances: list) -> int:
+        """Overview right click -> "Check IP": a fresh IP check (no geo cache) of each proxy; the result
+        goes into the IP history (16). Stopped proxies are skipped. Returns how many were checked."""
+        checked = 0
+        for inst in instances:
+            if inst not in self.instances or not inst.running:
+                continue
+            h, p = inst.get_listen()
+            try:
+                geo_ip.invalidate_cache(h, int(p))
+            except (ValueError, Exception):
+                pass
+            inst.check_geo_now()
+            checked += 1
+        self._log(f"🌐 [IP] manual check: {checked} of {len(instances)} (stopped proxies skipped)")
+        return checked
+
+    def _on_bridge_down(self, bridge_inst: "ProxyInstance") -> int:
+        """Auto-rotation: a bridge stopped answering - every running On-Bridge proxy riding it re-picks a
+        bridge now instead of waiting for its own probes to fail. Returns how many were moved."""
+        try:
+            port = int(bridge_inst.get_listen()[1])
+        except ValueError:
+            return 0
+        riders = [i for i in self.instances if i is not bridge_inst and i.running and not i.is_transitioning
+                  and i._bridge_route_active() and getattr(i, "_bridge_port", None) == port]
+        if riders:
+            self._log(f"🌉 [Bridge] bridge {bridge_inst.get_display_name()} :{port} does not answer - "
+                      f"moving {len(riders)} On-Bridge proxies")
+        for inst in riders:
+            inst._repick_bridge(f"bridge :{port} down")
+        return len(riders)
 
     def _set_on_bridge_many(self, instances: list, on: bool) -> None:
         """Selection / profile card: On-Bridge for several proxies (bridges themselves are skipped)."""
@@ -5654,7 +5887,12 @@ class VlessApp(tk.Tk):
     def _topology_row(self) -> TopologyModel:
         """host_ip -> bridges -> vless2socks -> Vendor C, each stage with its state color."""
         host_ip = getattr(self, "_host_ip", "")
-        stages = [("🖥 host", host_ip or t("topo_checking"), C["text"])]
+        shown = getattr(self, "_host_ip_shown", False)      # hidden by default, not saved (spec 15)
+        if not host_ip:
+            host_text = t("topo_checking")
+        else:
+            host_text = host_ip if shown else HOST_IP_MASK
+        stages = [("🖥 host", host_text, C["text"])]
 
         bridges = self._bridge_nodes()
         up = [b for b in bridges if self._bridge_state(int(b.get_listen()[1])) == "up"]
@@ -5693,7 +5931,13 @@ class VlessApp(tk.Tk):
         note = ""
         if getattr(self, "_host_ip_at", 0):
             note = t("topo_checked", time=time.strftime("%H:%M", time.localtime(self._host_ip_at)))
-        return TopologyModel(stages=stages, button=None, note=note)
+        return TopologyModel(stages=stages, button=None, note=note,
+                             eye=self._toggle_host_ip if host_ip else None, eye_open=shown)
+
+    def _toggle_host_ip(self) -> None:
+        """Eye next to the host IP: show it / hide it behind asterisks again (this GUI session only)."""
+        self._host_ip_shown = not getattr(self, "_host_ip_shown", False)
+        self.refresh_overview()
 
     def restart_proxies_throttled(self, instances: list) -> int:
         """Restart proxies START_CONCURRENCY at a time, System_Proxy nodes (Vendor C sets) first,
@@ -5925,6 +6169,8 @@ class VlessApp(tk.Tk):
             menu.add_checkbutton(label=f"↪ {t('sp_ctx_on_bridge', port=profile['pinned_port'])}", variable=via_var,
                                  state=tk.DISABLED if node.is_bridge_node() else tk.NORMAL,
                                  command=lambda n=node, v=via_var: self._set_on_bridge_many([n], bool(v.get())))
+            menu.add_command(label=f"🌐 {t('sp_ctx_check_ip', port=profile['pinned_port'])}",
+                             command=lambda n=node: self._check_ip_many([n]))
         menu.add_separator()
         menu.add_command(label=t("sp_ctx_rename"), command=lambda: self._sp_prompt_rename(pid))
         menu.add_command(label=t("sp_ctx_delete"), foreground=C["red"], activeforeground=C["red"],
@@ -6257,7 +6503,7 @@ class VlessApp(tk.Tk):
                    "down": ("#4a262a", "#f38ba8"), "none": ("#2f2f38", "#9399b2")}
     # no U+FE0F (emoji presentation): Tk draws it as a wide blank after the icon
     PILL_ICONS = {proxy_watcher.FLAG_TELEGRAM: "✈", proxy_watcher.FLAG_SYSTEM: "⚙",
-                  proxy_watcher.FLAG_WORK: "💼", proxy_watcher.ALL: "◉"}
+                  proxy_watcher.FLAG_WORK: "💼", proxy_watcher.FLAG_BRIDGE: "🌉", proxy_watcher.ALL: "◉"}
 
     def watcher_refresh(self):
         """Re-read the status pills: TelegramProxy, SystemProxy, then All or each selected group."""
@@ -6808,7 +7054,51 @@ class VlessApp(tk.Tk):
             first=first,
             on_rename=on_rename,
             select_button=select_button,
+            actions=self._group_actions(members),
         )
+
+    def _group_actions(self, members: list) -> list:
+        """▶ / ■ next to a group header: start / stop the whole group (only proxies that need it)."""
+        if not members:
+            return []
+        # Always active: the header is not redrawn on every proxy state change, so a disabled state
+        # would go stale; each action only touches the proxies that need it
+        return [
+            OverviewButton("▶", lambda m=list(members): self.start_group(m), bg=MAC["green"], fg="#ffffff",
+                           bold=True, name="group_start"),
+            OverviewButton("■", lambda m=list(members): self.stop_group(m), bg=MAC["red"], fg="#ffffff",
+                           bold=True, name="group_stop"),
+        ]
+
+    def start_group(self, members: list) -> int:
+        """▶ on a group header: start its stopped proxies (queued, START_CONCURRENCY at a time)."""
+        queued = self.start_proxies_throttled([i for i in members if i in self.instances])
+        self._log(f"▶ [Group] start: {queued} of {len(members)} proxies queued")
+        self.update_tray_icon()
+        self._update_header_stats()
+        self.refresh_overview()
+        return queued
+
+    def stop_group(self, members: list, confirm: bool = True) -> int:
+        """■ on a group header: stop its running proxies. Running SystemProxy nodes carry Claude sessions
+        (this one too) - ask first."""
+        running = [i for i in members if i in self.instances and (i.running or i.process) and not i.is_transitioning]
+        if not running:
+            return 0
+        system = [i for i in running if i.is_system_proxy()]
+        if confirm and system and not messagebox.askyesno(
+                t("group_stop_title"),
+                t("group_stop_system_confirm", n=len(running), sys_n=len(system),
+                  names=", ".join(i.get_display_name() for i in system[:5])),
+                icon=messagebox.WARNING, parent=self):
+            return 0
+        for inst in running:
+            inst.stop_async()
+        self._log(f"■ [Group] stop: {len(running)} of {len(members)} proxies")
+        self.update_tray_icon()
+        self._update_header_stats()
+        self.refresh_overview()
+        return len(running)
 
     # ── Overview Selection Mode ───────────────────────────────
     def _style_select_mode_button(self):
@@ -6948,6 +7238,9 @@ class VlessApp(tk.Tk):
                          command=lambda c=list(chosen): self._set_on_bridge_many(c, True))
         menu.add_command(label=f"↪ {t('ctx_on_bridge_off_many', n=len(chosen))}",
                          command=lambda c=list(chosen): self._set_on_bridge_many(c, False))
+        menu.add_separator()
+        menu.add_command(label=f"🌐 {t('ctx_check_ip_many', n=len(chosen))}",
+                         command=lambda c=list(chosen): self._check_ip_many(c))
         try:
             menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
         finally:
@@ -6991,6 +7284,7 @@ class VlessApp(tk.Tk):
         menu.add_checkbutton(label=f"↪ {t('ctx_on_bridge')}", variable=on_bridge_var,
                              state=tk.DISABLED if inst.is_bridge_node() else tk.NORMAL,
                              command=lambda: self._set_on_bridge_many([inst], bool(on_bridge_var.get())))
+        menu.add_command(label=f"🌐 {t('ctx_check_ip')}", command=lambda: self._check_ip_many([inst]))
 
         def after_flag_change():
             # members of the system tabs, the Watcher pills and what it keeps up changed

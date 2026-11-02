@@ -23,7 +23,7 @@ import tempfile
 from vless2socks.config import load_config
 from vless2socks.tunnel_probe import probe_socks5_tunnel
 from vless2socks.xray import config_builder
-from tests.test_proxy_groups import _texts
+from tests.test_proxy_groups import _buttons, _texts
 from tests.test_system_profile_gui import _Base
 
 HAPP_ROUTES_TUN_FIRST = (
@@ -285,6 +285,8 @@ class BridgeGuiTest(_Base):
         def fail_twice():
             with mock.patch.object(gui, "is_port_alive", return_value=True), \
                  mock.patch.object(gui, "probe_socks5_tunnel", return_value=(False, "no data")), \
+                 mock.patch.object(n, "_bridge_pick_async", n._bridge_pick_and_restart), \
+                 mock.patch.object(n, "_dispatch_ui", lambda fn: fn()), \
                  mock.patch.object(n, "restart") as restart:
                 alive = True
                 for _ in range(gui.BRIDGE_FALLBACK_THRESHOLD):
@@ -313,6 +315,64 @@ class BridgeGuiTest(_Base):
         self.assertEqual(n._bridge_failed, set())                     # starts over from the first bridge
         self.assertEqual(n._runtime_cfg()["bridgeVia"], "127.0.0.1:1191")
 
+    def _sync_pick(self, inst):
+        return (mock.patch.object(inst, "_bridge_pick_async", inst._bridge_pick_and_restart),
+                mock.patch.object(inst, "_dispatch_ui", lambda fn: fn()))
+
+    def test_quick_pick_skips_bridges_that_do_not_reach_the_server(self):
+        b3 = self.add_proxy(1193, "USA 4", system=False)
+        b3.cfg["bridge"], b3.running, b3.healthy = True, True, True
+        n = self.node
+        n.cfg["url"] = "vless://11111111-2222-3333-4444-555555555555@ger2.example:443?type=tcp&security=tls&sni=x.example#t"
+        n.running, n._bridge_port = True, 1191
+        p1, p2 = self._sync_pick(n)
+        with p1, p2, mock.patch.object(bridge, "quick_pick", return_value={1192: False, 1193: True}) as pick, \
+             mock.patch.object(n, "restart") as restart:
+            n._repick_bridge("no egress")
+        self.assertEqual(pick.call_args[0][:3], ([1192, 1193], "ger2.example", 443))
+        restart.assert_called_once_with(blocking=False)
+        self.assertEqual(n._bridge_failed, {1191, 1192})
+        self.assertEqual(n._runtime_cfg()["bridgeVia"], "127.0.0.1:1193")
+        self.assertFalse(n._bridge_picking)
+
+    def test_bridge_down_moves_its_riders_at_once(self):
+        other = self.add_proxy(1181, "other", system=False)
+        other.cfg["on_bridge"] = True
+        for inst, via in ((self.node, 1191), (other, 1192)):
+            inst.running, inst._bridge_port = True, via
+        with mock.patch.object(gui.ProxyInstance, "_repick_bridge") as repick:
+            self.assertEqual(self.app._on_bridge_down(self.b1), 1)
+        repick.assert_called_once()
+        # the bridge turning unhealthy calls it
+        b = self.b1
+        b.running, b.healthy, b._start_time = True, True, 0.0
+        b.process = mock.Mock(poll=mock.Mock(return_value=None))
+        with mock.patch.object(self.app, "_on_bridge_down", create=True) as down:
+            b.apply_health_status(False)
+        down.assert_called_once_with(b)
+
+    def test_on_bridge_proxies_are_probed_every_10_s(self):
+        n = self.node
+        n.running, n._start_time = True, 0.0
+        with mock.patch.object(gui, "is_port_alive", return_value=True), \
+             mock.patch.object(gui, "probe_socks5_tunnel", return_value=(True, "ok")) as probe, \
+             mock.patch.object(gui.time, "time", return_value=1000.0):
+            n._last_tunnel_probe = 1000.0 - gui.BRIDGE_PROBE_INTERVAL_S
+            n.check_health_sync()
+        self.assertEqual(probe.call_count, 1)
+        self.assertEqual(gui.BRIDGE_PROBE_INTERVAL_S, 10.0)
+
+    def test_watcher_always_keeps_bridges_up_and_shows_a_pill(self):
+        import proxy_watcher
+        plain = self.add_proxy(1180, "plain", system=False)
+        self.assertTrue(proxy_watcher.is_watched(self.b1, ["group:x"]))
+        self.assertFalse(proxy_watcher.is_watched(plain, ["group:x"]))
+        for b in (self.b1, self.b2):
+            b.cfg["url"] = "vless://11111111-2222-3333-4444-555555555555@a.example:443#b"
+        pills = {p.key: p for p in proxy_watcher.pills(self.app.instances, ["all"], [])}
+        self.assertEqual((pills["flag:bridge"].label, pills["flag:bridge"].up, pills["flag:bridge"].total),
+                         ("Bridge", 2, 2))
+
     def test_on_bridge_setting_restarts_running_proxy(self):
         free = self.add_proxy(1180, "free", system=False)
         free.running = True
@@ -336,9 +396,23 @@ class BridgeGuiTest(_Base):
         self.app._host_ip, self.app._host_ip_at = "109.0.0.1", 1.0
         self.app.refresh_overview()
         texts = _texts(self.app)
-        self.assertIn("🖥 host 109.0.0.1", texts)
+        self.assertIn(f"🖥 host {gui.HOST_IP_MASK}", texts)              # hidden until the eye is clicked
+        self.assertNotIn("🖥 host 109.0.0.1", texts)
         self.assertIn(f"🌉 Bridge 2/2 · {gui.t('topo_bridge_via', n=1)}", texts)
         self.assertIsNotNone(self.app.overview_view.topology_slot)
+        # the eye shows it, a second click hides it again
+        eye = _buttons(self.app, "eye", "__topology__")
+        self.assertEqual(len(eye), 1)
+        self.app.overview_view.invoke(eye[0])
+        self.app.update_idletasks()
+        self.assertIn("🖥 host 109.0.0.1", _texts(self.app))
+        self.app.overview_view.invoke(_buttons(self.app, "eye", "__topology__")[0])
+        self.app.update_idletasks()
+        self.assertIn(f"🖥 host {gui.HOST_IP_MASK}", _texts(self.app))
+
+    def test_no_eye_before_the_first_measurement(self):
+        self.app._host_ip = ""
+        self.assertIsNone(self.app._topology_row().eye)
 
     def test_overview_right_click_sets_bridge_and_on_bridge(self):
         free = self.add_proxy(1193, "USA 4", system=False)

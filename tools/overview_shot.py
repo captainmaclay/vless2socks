@@ -70,6 +70,18 @@ node5.cfg["on_bridge"], node5._bridge_port = True, 1081
 node5._upstream_failures = gui.SELF_RECOVERY_FAIL_THRESHOLD
 node5.healthy = False
 
+# IP history (16): every SystemProxy confirmed 12 days ago and again 2 days ago; SystemProxy1..2
+# re-checked in this run (green globe), the others show their last confirmed IP (gray globe)
+import ip_history  # noqa: E402
+mock.patch.object(ip_history, "STORE_FILE", tmp / "ip_history.json").start()
+ip_history.reload()
+for n, port in enumerate(range(1015, 1020), start=1):
+    for ago in (12, 2):
+        ip_history.record(port, True, geo[n - 1][2], geo[n - 1][1], geo[n - 1][0], now=1793600000.0 - ago * 86400)
+    inst = app.instances[n - 1]
+    if n <= 2:
+        inst.geo_info["verified"], inst._ip_confirmed_at = True, 1793600000.0
+
 PX_PER_PT = app.winfo_fpixels("1i") / 72
 FONTS = {("Segoe UI", "normal"): "segoeui.ttf", ("Segoe UI", "bold"): "segoeuib.ttf",
          ("Consolas", "normal"): "consola.ttf", ("Consolas", "bold"): "consolab.ttf"}

@@ -5,13 +5,13 @@ It replaces the separate Zapret2 Watcher and the per-proxy "auto reconnect" swit
 * What is watched is a selection of targets: ``all``, the flags TelegramProxy and
   SystemProxy, and proxy groups. Picking a flag or a group drops ``all``; picking
   ``all`` drops the rest; an empty selection falls back to ``all``.
-* SystemProxy and WorkProxy proxies are always watched, whatever the selection: they
-  carry the system-wide and the work traffic, so a selection of a few groups must not
+* SystemProxy, WorkProxy and Bridge proxies are always watched, whatever the selection: they
+  carry the system-wide and the work traffic and the On-Bridge proxies, so a selection of a few groups must not
   leave them down after a restart.
 * At program start only watched proxies are started (when the Watcher is on).
 * While the Watcher is on, a watched proxy that is down (and was not stopped by the
   user) is brought back up, with pauses between attempts from the reconnect intervals.
-* Status pills: TelegramProxy, SystemProxy and every selected group, as running/total.
+* Status pills: TelegramProxy, SystemProxy, WorkProxy, Bridge and every selected group, as running/total.
 
 This module has no Tk code; the GUI drives it (see VlessApp).
 """
@@ -29,6 +29,7 @@ ALL = "all"
 FLAG_TELEGRAM = "flag:telegram"
 FLAG_SYSTEM = "flag:system"
 FLAG_WORK = "flag:work"
+FLAG_BRIDGE = "flag:bridge"
 FLAGS = (FLAG_TELEGRAM, FLAG_SYSTEM, FLAG_WORK)
 GROUP_PREFIX = "group:"
 
@@ -108,9 +109,15 @@ def _is_work(inst: Any) -> bool:
     return bool(check()) if callable(check) else False
 
 
+def _is_bridge(inst: Any) -> bool:
+    check = getattr(inst, "is_bridge_node", None)
+    return bool(check()) if callable(check) else False
+
+
 def always_watched(inst: Any) -> bool:
-    """SystemProxy and WorkProxy are kept up whatever the selection."""
-    return bool(inst.is_system_proxy()) or _is_work(inst)
+    """SystemProxy, WorkProxy and Bridge are kept up whatever the selection (On-Bridge proxies,
+    Vendor C sets among them, ride the bridges - SYSTEM_PROFILE_SPEC.md 15)."""
+    return bool(inst.is_system_proxy()) or _is_work(inst) or _is_bridge(inst)
 
 
 def is_watched(inst: Any, targets: Sequence[str]) -> bool:
@@ -154,10 +161,11 @@ def _count(instances: Sequence[Any], belongs) -> tuple[int, int]:
 
 
 def pills(instances: Sequence[Any], targets: Sequence[str], groups: Sequence[dict]) -> list[Pill]:
-    """TelegramProxy, SystemProxy and WorkProxy always; then ``All`` or every selected group."""
+    """TelegramProxy, SystemProxy, WorkProxy and Bridge always; then ``All`` or every selected group."""
     out = [Pill(FLAG_TELEGRAM, "TelegramProxy", *_count(instances, lambda i: i.is_telegram_proxy())),
            Pill(FLAG_SYSTEM, "SystemProxy", *_count(instances, lambda i: i.is_system_proxy())),
-           Pill(FLAG_WORK, "WorkProxy", *_count(instances, _is_work))]
+           Pill(FLAG_WORK, "WorkProxy", *_count(instances, _is_work)),
+           Pill(FLAG_BRIDGE, "Bridge", *_count(instances, _is_bridge))]
     if ALL in targets:
         out.append(Pill(ALL, "All", *_count(instances, lambda i: True)))
         return out

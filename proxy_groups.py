@@ -36,8 +36,8 @@ SYSTEM_PREFIX = "sys:"
 # flag ("check" is empty), its members are the SystemProfiles. FLAG_CATEGORIES are the ones a proxy can carry.
 PROFILE_CATEGORY_ID = "sys:profile"
 SYSTEM_CATEGORIES: tuple[dict[str, str], ...] = (
-    # Shown as "Профили для GUI" (user, 02.11.2026); in code and specs it is still SystemProfile
-    {"id": PROFILE_CATEGORY_ID, "name": "Профили для GUI", "icon": "🧩", "check": ""},
+    # Shown as "Профили (SystemProfile)" (user, 02.11.2026); in code and specs it is SystemProfile
+    {"id": PROFILE_CATEGORY_ID, "name": "Профили (SystemProfile)", "icon": "🧩", "check": ""},
     {"id": "sys:system", "name": "SystemProxy", "icon": "⚙", "check": "is_system_proxy"},
     {"id": "sys:telegram", "name": "TelegramProxy", "icon": "✈", "check": "is_telegram_proxy"},
     {"id": "sys:work", "name": "WorkProxy", "icon": "💼", "check": "is_work_proxy"},
