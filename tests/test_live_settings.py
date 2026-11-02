@@ -68,7 +68,7 @@ class _OptionsApp(_GroupsTestApp):
 
 
 for _n in ("_build_options_tab", "apply_telegram_port", "_save_start_port", "_on_options_auto_reconnect_toggled",
-           "_on_force_restart_toggled", "open_launchers_guide_modal", "run_quick_launcher_generation",
+           "_on_force_restart_toggled",
            "_build_localization_tab", "_apply_language"):
     setattr(_OptionsApp, _n, getattr(gui.VlessApp, _n))
 

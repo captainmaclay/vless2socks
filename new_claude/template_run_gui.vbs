@@ -10,7 +10,7 @@ Const MAX_TRIES = 4
 Const RETRY_MS = 1000
 
 ' 1. Pre-launch IP check against vless2socks with floating Mac UI toast notification
-ret = WshShell.Run("pythonw ""C:\MyFiles\vless2socks\new_claude\verify_and_notify.py"" --port {SOCKS_PORT} --app ""Vendor C GUI""", 0, True)
+ret = WshShell.Run("pythonw ""C:\MyFiles\vless2socks\new_claude\verify_and_notify.py"" --port {SOCKS_PORT} --app ""Vendor C GUI""{PROFILE_ARG}", 0, True)
 If ret <> 0 Then WScript.Quit 1
 
 ' 2. WSLg health check (retried while wsl.exe itself is not ready):

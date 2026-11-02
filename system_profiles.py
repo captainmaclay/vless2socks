@@ -1,0 +1,462 @@
+"""SystemProfile: a Vendor C instance (CLI in Windows + Claude Desktop GUI in WSL + its Chrome) as a
+vless2socks entity. Spec: SYSTEM_PROFILE_SPEC.md.
+
+A SystemProfile has a service number ``id`` (given once, never changed or reused: it names
+``~/.claude-<id>``, ``claude-gui-<id>``, ``google-chrome-profile-<id>``, ``Cli-Profile-<id>``) and a
+logical number ``logical`` (GUI order and the ``{L}`` prefix of shortcut names, unique, swapped on
+conflict). It is pinned to one node with the System_Proxy flag by that node's port - the port is the
+source of truth about a node, and a pinned node cannot change its port. A SystemProfile listens on no
+port and runs no process: CLI and GUI go straight to the pinned node's port.
+
+Stored in ``system_profiles.json`` next to ``instances.json``. This module only reads, checks and
+writes that data; the GUI owns the file while it runs (external tools go through IPC).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+from vless2socks.paths import APP_DIR
+
+STORE_FILE = APP_DIR / "system_profiles.json"
+VERSION = 1
+
+# Where add_vendor_c_*_instance.py put shortcuts: Desktop, C:\MyFiles\Proxy\ink, <project>\proxys\ink
+SHORTCUT_DIRS = (
+    Path(os.environ.get("USERPROFILE") or Path.home()) / "Desktop",
+    Path(r"C:\MyFiles\Proxy\ink"),
+    APP_DIR / "proxys" / "ink",
+)
+SHORTCUT_RE = re.compile(r"^\{(\d+)\}(Cli|Gui)-Profile-(\d+)\.lnk$")
+# Windows side of an installed Vendor C set (add_vendor_c_cli_instance.py / add_vendor_c_gui_instance.py)
+CLI_BAT_DIR = Path(r"C:\MyFiles\Proxy")
+GUI_VBS_DIR = Path(r"C:\MyFiles\herdrCenter")
+USER_HOME = Path(os.environ.get("USERPROFILE") or Path.home())
+# Change of the pinned SystemProxy: done by an agent only (SYSTEM_PROFILE_REPIN_SPEC.md), the GUI gives the prompt
+REPIN_SPEC = APP_DIR / "SYSTEM_PROFILE_REPIN_SPEC.md"
+REPIN_TEMPLATE = APP_DIR / "new_claude" / "prompts" / "system_profile_repin_prompt.md"
+REPIN_TEMPLATE_CUT = "---8<---"
+TARGET_PLACEHOLDER = "<<ВПИШИТЕ номер или название SystemProxy>>"
+
+
+class SystemProfileError(ValueError):
+    """A rejected operation; ``code`` picks the GUI text, ``detail`` names what is involved."""
+
+    def __init__(self, code: str, detail: str = ""):
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+# ── storage ───────────────────────────────────────────────────
+
+def empty() -> dict[str, Any]:
+    return {"version": VERSION, "next_id": 1, "profiles": []}
+
+
+def load(path: Optional[Path] = None) -> dict[str, Any]:
+    """The stored data; a missing file is an empty store, a broken one is an error (never silently reset)."""
+    path = Path(path or STORE_FILE)
+    if not path.exists():
+        return empty()
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not isinstance(data.get("profiles"), list):
+        raise SystemProfileError("bad_store", str(path))
+    data.setdefault("version", VERSION)
+    data.setdefault("next_id", max((p["id"] for p in data["profiles"]), default=0) + 1)
+    return data
+
+
+def save(data: dict[str, Any], path: Optional[Path] = None) -> None:
+    """Atomic write: a temporary file next to the target, then replace."""
+    path = Path(path or STORE_FILE)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# ── nodes (instances.json entries) ────────────────────────────
+
+def node_port(cfg: dict[str, Any]) -> Optional[int]:
+    try:
+        return int(str(cfg.get("listen", "")).rsplit(":", 1)[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def is_system_proxy(cfg: dict[str, Any]) -> bool:
+    return bool(cfg.get("system_proxy") or cfg.get("System_Proxy"))
+
+
+def find_node(nodes: Iterable[dict[str, Any]], port: int) -> dict[str, Any]:
+    """The one node listening on ``port``."""
+    found = [n for n in nodes if node_port(n) == int(port)]
+    if not found:
+        raise SystemProfileError("node_not_found", str(port))
+    if len(found) > 1:
+        raise SystemProfileError("node_ambiguous", str(port))
+    return found[0]
+
+
+# ── profiles ──────────────────────────────────────────────────
+
+def get(data: dict[str, Any], pid: int) -> dict[str, Any]:
+    for p in data["profiles"]:
+        if p["id"] == int(pid):
+            return p
+    raise SystemProfileError("no_profile", str(pid))
+
+
+def ordered(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Profiles in GUI order (logical number)."""
+    return sorted(data["profiles"], key=lambda p: (p["logical"], p["id"]))
+
+
+def profile_for_port(data: dict[str, Any], port: int) -> Optional[dict[str, Any]]:
+    for p in data["profiles"]:
+        if p.get("pinned_port") == int(port):
+            return p
+    return None
+
+
+def installed(p: dict[str, Any]) -> tuple[bool, bool]:
+    """(CLI, GUI) of the Vendor C set present on the Windows side: the CLI bat of the pinned port,
+    the GUI's VBS launcher of the profile id. Cheap file checks (the WSL side is not queried)."""
+    port = p.get("pinned_port")
+    cli = port is not None and (CLI_BAT_DIR / f"Vendor_C_Socket_{port}.bat").exists()
+    gui = (GUI_VBS_DIR / f"run_claude_gui_{p['id']}.vbs").exists()
+    return cli, gui
+
+
+def shown_email(p: dict[str, Any]) -> str:
+    """Manual email label wins over the detected one; '' means not signed in."""
+    return (p.get("email_manual") or p.get("email") or "").strip()
+
+
+def _touch(p: dict[str, Any]) -> None:
+    p["updated_at"] = int(time.time())
+
+
+def create(data: dict[str, Any], name: str = "", pid: Optional[int] = None,
+           logical: Optional[int] = None) -> dict[str, Any]:
+    """New SystemProfile, not pinned. ``pid`` only for taking over existing ~/.claude-<N> sets (migration)."""
+    if pid is None:
+        pid = data["next_id"]
+    pid = int(pid)
+    if pid < 1:
+        raise SystemProfileError("bad_id", str(pid))
+    if any(p["id"] == pid for p in data["profiles"]):
+        raise SystemProfileError("id_taken", str(pid))
+    if logical is None:
+        logical = max((p["logical"] for p in data["profiles"]), default=0) + 1
+    logical = int(logical)
+    if logical < 1:
+        raise SystemProfileError("bad_logical", str(logical))
+    if any(p["logical"] == logical for p in data["profiles"]):
+        raise SystemProfileError("logical_taken", str(logical))
+    now = int(time.time())
+    p = {"id": pid, "logical": logical, "name": name.strip(), "pinned_port": None, "email": "",
+         "email_manual": "", "manual_ip": "", "created_at": now, "updated_at": now}
+    data["profiles"].append(p)
+    data["next_id"] = max(int(data["next_id"]), pid + 1)   # ids are never reused
+    return p
+
+
+def pin(data: dict[str, Any], pid: int, port: int, nodes: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Pin the System_Proxy node listening on ``port``. Pinning is permanent at this stage: an already
+    pinned profile must be unpinned first (only under SYSTEM_PROFILE_REPIN_SPEC.md)."""
+    p = get(data, pid)
+    if p.get("pinned_port") is not None:
+        raise SystemProfileError("already_pinned", str(p["pinned_port"]))
+    node = find_node(list(nodes), port)
+    if not is_system_proxy(node):
+        raise SystemProfileError("not_system_proxy", str(port))
+    other = profile_for_port(data, port)
+    if other is not None:
+        raise SystemProfileError("node_taken", str(other["id"]))
+    p["pinned_port"] = int(port)
+    _touch(p)
+    return p
+
+
+def unpin(data: dict[str, Any], pid: int) -> Optional[int]:
+    """Drop the pin and return the old port. Whether the set's processes are stopped is checked by the caller
+    (SYSTEM_PROFILE_SPEC.md 7.6) - this is only the data change."""
+    p = get(data, pid)
+    old = p.get("pinned_port")
+    p["pinned_port"] = None
+    _touch(p)
+    return old
+
+
+def set_logical(data: dict[str, Any], pid: int, logical: int) -> dict[int, tuple[int, int]]:
+    """Set the logical number; a number held by another profile is swapped with it.
+    Returns {id: (old, new)} of every changed profile (for renaming shortcuts)."""
+    logical = int(logical)
+    if logical < 1:
+        raise SystemProfileError("bad_logical", str(logical))
+    p = get(data, pid)
+    old = p["logical"]
+    if old == logical:
+        return {}
+    changes = {p["id"]: (old, logical)}
+    for q in data["profiles"]:
+        if q is not p and q["logical"] == logical:
+            q["logical"] = old
+            _touch(q)
+            changes[q["id"]] = (logical, old)
+    p["logical"] = logical
+    _touch(p)
+    return changes
+
+
+def set_name(data: dict[str, Any], pid: int, name: str) -> None:
+    p = get(data, pid)
+    p["name"] = (name or "").strip()
+    _touch(p)
+
+
+def set_email(data: dict[str, Any], pid: int, email: str) -> None:
+    """Detected account email (vendor_c_sync from the CLI profile)."""
+    p = get(data, pid)
+    p["email"] = (email or "").strip()
+    _touch(p)
+
+
+def set_email_manual(data: dict[str, Any], pid: int, email: str) -> None:
+    """Manual email label; empty restores the detected one."""
+    p = get(data, pid)
+    p["email_manual"] = (email or "").strip()
+    _touch(p)
+
+
+def set_manual_ip(data: dict[str, Any], pid: int, ip: str) -> None:
+    """IP typed by hand (later: "similar proxies"); empty clears it."""
+    ip = (ip or "").strip()
+    if ip:
+        try:
+            ip = str(ipaddress.ip_address(ip))
+        except ValueError:
+            raise SystemProfileError("bad_ip", ip) from None
+    p = get(data, pid)
+    p["manual_ip"] = ip
+    _touch(p)
+
+
+def delete(data: dict[str, Any], pid: int) -> None:
+    """Remove a profile that has no pinned node. Its id stays used (next_id is not lowered).
+    The installed Vendor C set is checked by the caller (remove it with remove_vendor_c_socket.py first)."""
+    p = get(data, pid)
+    if p.get("pinned_port") is not None:
+        raise SystemProfileError("pinned", str(p["pinned_port"]))
+    data["profiles"].remove(p)
+
+
+def validate(data: dict[str, Any], nodes: Optional[Iterable[dict[str, Any]]] = None) -> list[str]:
+    """Problems of stored data (SYSTEM_PROFILE_SPEC.md 4.3) as 'code: detail' strings; [] = consistent."""
+    problems = []
+    ids = [p["id"] for p in data["profiles"]]
+    logicals = [p["logical"] for p in data["profiles"]]
+    ports = [p["pinned_port"] for p in data["profiles"] if p.get("pinned_port") is not None]
+    for name, values in (("id", ids), ("logical", logicals), ("pinned_port", ports)):
+        dup = sorted({v for v in values if values.count(v) > 1})
+        if dup:
+            problems.append(f"duplicate_{name}: {dup}")
+    if ids and int(data["next_id"]) <= max(ids):
+        problems.append(f"next_id_too_low: {data['next_id']} <= {max(ids)}")
+    if nodes is not None:
+        nodes = list(nodes)
+        for p in data["profiles"]:
+            port = p.get("pinned_port")
+            if port is None:
+                continue
+            try:
+                node = find_node(nodes, port)
+            except SystemProfileError as e:
+                problems.append(f"{e.code}: profile {p['id']} port {port}")
+                continue
+            if not is_system_proxy(node):
+                problems.append(f"not_system_proxy: profile {p['id']} port {port}")
+    return problems
+
+
+# ── install parameters of a SystemProfile (add_vendor_c_*_instance.py --profile N, SYSTEM_PROFILE_SPEC.md 5, 7.2) ──
+
+def set_params(pid: int, data: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """id, pinned port and names of the Vendor C set of SystemProfile N. A set is installed only for a pinned
+    profile (I2): an unpinned one is an error."""
+    data = data if data is not None else load()
+    p = get(data, pid)
+    if p.get("pinned_port") is None:
+        raise SystemProfileError("not_pinned", f"Profile-{p['id']}")
+    pid, logical = int(p["id"]), int(p["logical"])
+    return {
+        "id": pid,
+        "port": int(p["pinned_port"]),
+        "logical": logical,
+        "cli_shortcut": shortcut_name("cli", logical, pid)[:-4],
+        "gui_shortcut": shortcut_name("gui", logical, pid)[:-4],
+        "workdir": str(USER_HOME / "Downloads" / f"Cli-Profile-{pid}"),
+    }
+
+
+def verify_profile_arg(instance_id: Any) -> str:
+    """' --profile N' for verify_and_notify when the id is a SystemProfile number, '' otherwise."""
+    return f" --profile {int(instance_id)}" if str(instance_id).strip().isdigit() else ""
+
+
+# ── the set's processes (unpin only while they are stopped, SYSTEM_PROFILE_SPEC.md 7.6) ──
+
+def gui_launcher_settings(pid: int) -> dict[str, str]:
+    """DISTRO / WSL_USER written into run_claude_gui_<id>.vbs by add_vendor_c_gui_instance.py ({} if absent)."""
+    vbs = GUI_VBS_DIR / f"run_claude_gui_{int(pid)}.vbs"
+    try:
+        text = vbs.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    return dict(re.findall(r'^\s*Const\s+(DISTRO|WSL_USER)\s*=\s*"([^"]*)"', text, re.M))
+
+
+def running_set_processes(pid: int, timeout: float = 20.0) -> list[str]:
+    """What of Vendor C set N runs now: the CLI holding %USERPROFILE%\\.claude-N (seen as a failed rename,
+    rolled back at once) and the WSL GUI (launcher claude-gui-N, Claude Desktop / Chrome / crashpad with
+    data in /home/<user>/.claude-N/). [] = stopped. A check that cannot run counts as running."""
+    pid = int(pid)
+    found = []
+    profile = USER_HOME / f".claude-{pid}"
+    if profile.is_dir():
+        probe = profile.with_name(f"{profile.name}.unpin-check-{os.getpid()}")
+        try:
+            profile.rename(probe)
+        except OSError as e:
+            found.append(f"Windows: CLI uses {profile} ({e.strerror or e})")
+        else:
+            probe.rename(profile)
+    conf = gui_launcher_settings(pid)
+    if conf:                                     # GUI set installed: ask WSL
+        distro = conf.get("DISTRO") or "Ubuntu-24.04"
+        pattern = rf"(--user-data-dir=|--database=)/home/[^/ ]+/\.claude-{pid}/|/usr/local/bin/claude-gui-{pid}( |$)"
+        try:
+            r = subprocess.run(["wsl.exe", "-d", distro, "-u", "root", "--", "bash", "-c",
+                                f"ps -eo pid=,args= | grep -E -- '{pattern}' | grep -v grep | cut -c1-140"],
+                               capture_output=True, timeout=timeout,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            found += [f"WSL: {line.strip()}" for line in r.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+        except (OSError, subprocess.SubprocessError) as e:
+            found.append(f"WSL: check failed ({e})")
+    return found
+
+
+# ── prompt of the "Change SystemProxy" window (SYSTEM_PROFILE_SPEC.md 8.4) ──
+
+def repin_values(p: dict[str, Any], current_node: str, target: str = "", now: Optional[str] = None) -> dict[str, str]:
+    """Placeholder values of the repin prompt for profile p; current_node = '<name> (порт P, IP X)' or ''."""
+    pid = int(p["id"])
+    wsl_user = gui_launcher_settings(pid).get("WSL_USER") or "<wsl_user>"
+    wsl_home = f"/home/{wsl_user}/.claude-{pid}"
+    email = shown_email(p)
+    return {
+        "SP_ID": str(pid),
+        "SP_LOGICAL": str(p["logical"]),
+        "SP_NAME": p.get("name") or f"Profile-{pid}",
+        "SP_EMAIL": email or "не авторизован",
+        "SP_MANUAL_IP": p.get("manual_ip") or "не задан",
+        "CUR_NODE": current_node or "не закреплён",
+        "CUR_PORT": str(p["pinned_port"]) if p.get("pinned_port") is not None else "-",
+        "WIN_PROFILE": str(USER_HOME / f".claude-{pid}"),
+        "WSL_HOME": wsl_home,
+        "CHROME_PROFILE": f"{wsl_home}/.config/google-chrome-profile-{pid}",
+        "TARGET_SYSTEM_PROXY": target.strip() or TARGET_PLACEHOLDER,
+        "SPEC_PATH": str(REPIN_SPEC),
+        "PROJECT_DIR": str(APP_DIR),
+        "DATE": now or time.strftime("%d.%m.%Y %H:%M"),
+    }
+
+
+def render_repin_prompt(values: dict[str, str], template: Optional[str] = None) -> str:
+    """The prompt text: the template part after '---8<---' with {{NAME}} replaced. An unknown placeholder
+    is an error (the template and the GUI must agree)."""
+    if template is None:
+        template = REPIN_TEMPLATE.read_text(encoding="utf-8")
+    # the cut is a line of its own (the template's comment mentions the marker in its text)
+    parts = re.split(rf"^{re.escape(REPIN_TEMPLATE_CUT)}[ \t]*\r?$", template, maxsplit=1, flags=re.M)
+    if len(parts) == 2:
+        template = parts[1]
+
+    def sub(m: "re.Match[str]") -> str:
+        if m.group(1) not in values:
+            raise SystemProfileError("bad_template", m.group(0))
+        return values[m.group(1)]
+
+    return re.sub(r"\{\{([A-Z_]+)\}\}", sub, template).strip() + "\n"
+
+
+# ── shortcuts {L}Cli-Profile-N / {L}Gui-Profile-N ─────────────
+
+def shortcut_name(kind: str, logical: int, pid: int) -> str:
+    """'cli' / 'gui' -> '{L}Cli-Profile-N.lnk' / '{L}Gui-Profile-N.lnk'."""
+    return f"{{{int(logical)}}}{'Cli' if kind == 'cli' else 'Gui'}-Profile-{int(pid)}.lnk"
+
+
+def rename_shortcuts(changes: dict[int, tuple[int, int]], dirs: Optional[Iterable[Path]] = None) -> list[tuple[Path, Path]]:
+    """Give the shortcuts of changed profiles their new {L} prefix in every shortcut folder.
+
+    Two phases (all to temporary names, then all to final names), so swapping 1 <-> 3 never collides.
+    Any failure rolls every file back to its old name and raises SystemProfileError('shortcut_rename').
+    A profile's shortcuts are found by the 'Profile-N' part, whatever {L} they carry now.
+    Returns [(old path, new path)]."""
+    dirs = [Path(d) for d in (dirs if dirs is not None else SHORTCUT_DIRS)]
+    plan = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for f in d.iterdir():
+            m = SHORTCUT_RE.match(f.name)
+            if m and int(m.group(3)) in changes:
+                pid = int(m.group(3))
+                target = d / shortcut_name(m.group(2).lower(), changes[pid][1], pid)
+                if target != f:
+                    plan.append((f, target))
+    done_tmp, done_final = [], []
+    try:
+        for src, _ in plan:
+            tmp = src.with_name(f"~tmp-{os.getpid()}-{src.name}")
+            src.rename(tmp)
+            done_tmp.append((src, tmp))
+        for (src, tmp), (_, dst) in zip(done_tmp, plan):
+            if dst.exists():
+                raise FileExistsError(str(dst))
+            tmp.rename(dst)
+            done_final.append((src, tmp, dst))
+    except OSError as e:
+        for src, tmp, dst in reversed(done_final):
+            try:
+                dst.rename(tmp)
+            except OSError:
+                pass
+        for src, tmp in reversed(done_tmp):
+            try:
+                tmp.rename(src)
+            except OSError:
+                pass
+        raise SystemProfileError("shortcut_rename", str(e)) from None
+    return [(src, dst) for src, dst in plan]

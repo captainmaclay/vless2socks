@@ -1,0 +1,16 @@
+{
+  "AutoLaunchProtocolsFromOrigins": [
+    {
+      "protocol": "claude",
+      "allowed_origins": [
+        "https://claude.ai",
+        "https://*.claude.ai",
+        "https://anthropic.com",
+        "https://*.anthropic.com"
+      ]
+    }
+  ],
+  "URLAllowlist": [
+    "claude://*"
+  ]
+}

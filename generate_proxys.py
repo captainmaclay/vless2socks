@@ -186,6 +186,7 @@ def discover_instances(proj_dir):
         1015: "gold",    # System Proxy (Amber Gold)
         1016: "gold",    # System Proxy 2 (Amber Gold)
         1017: "gold",    # System Proxy 3 (Amber Gold)
+        1018: "gold",    # System Proxy 4 (Amber Gold)
         1030: "blue",    # WorkProxy (Royal Blue)
         1020: "purple",  # Russia-0.1 (Violet Purple)
         1021: "orange",  # 02-Russia (Vivid Orange)

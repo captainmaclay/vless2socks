@@ -4,6 +4,7 @@ import io
 import json
 import struct
 import subprocess
+import sys
 from PIL import Image
 
 def recolor_image(img, theme):
@@ -186,6 +187,8 @@ def discover_instances(proj_dir):
         1015: "gold",    # System Proxy (Amber Gold)
         1016: "gold",    # System Proxy 2 (Amber Gold)
         1017: "gold",    # System Proxy 3 (Amber Gold)
+        1018: "gold",    # System Proxy 4 (Amber Gold)
+        1019: "gold",    # System Proxy 5 (Amber Gold)
         1030: "blue",    # WorkProxy (Royal Blue)
         1020: "purple",  # Russia-0.1 (Violet Purple)
         1021: "orange",  # 02-Russia (Vivid Orange)
@@ -290,15 +293,26 @@ def main():
     core_proxies = discover_instances(proj_dir)
     print(f"Discovered {len(core_proxies)} proxy instances.")
 
+    # --only-missing: only ports without Chrome_Socket_<port>.bat yet (new proxies); existing
+    # batch files, shortcuts and icons are left as they are
+    only_missing = "--only-missing" in sys.argv[1:]
+    if only_missing:
+        core_proxies = [p for p in core_proxies
+                        if not os.path.isfile(os.path.join(target_dir, f"Chrome_Socket_{p[0]}.bat"))]
+        print(f"--only-missing: {len(core_proxies)} new: {', '.join(str(p[0]) for p in core_proxies) or '-'}")
+        if not core_proxies:
+            return
+
     # Generate or refresh unique colored icons
     themes_generated = set()
     for port, label, profile, theme, ico_file in core_proxies:
         if theme not in themes_generated:
             ico_path = os.path.join(ico_dir, ico_file)
-            build_ico(orig_frames, theme, ico_path)
-            # Also copy to C:\MyFiles\Proxy\ico for compatibility
             myfiles_ico = os.path.join(myfiles_dir, "ico", ico_file)
-            build_ico(orig_frames, theme, myfiles_ico)
+            if not (only_missing and os.path.isfile(ico_path) and os.path.isfile(myfiles_ico)):
+                build_ico(orig_frames, theme, ico_path)
+                # Also copy to C:\MyFiles\Proxy\ico for compatibility
+                build_ico(orig_frames, theme, myfiles_ico)
             themes_generated.add(theme)
 
     # Generate .bat files

@@ -58,7 +58,11 @@ export https_proxy='http://127.0.0.1:11016'
 export http_proxy='http://127.0.0.1:11016'
 export all_proxy='socks5h://127.0.0.1:1016'
 
-claude-desktop --no-sandbox --ozone-platform=x11 --password-store=gnome-libsecret \
+/usr/lib/claude-desktop/claude-desktop --no-sandbox \
+  --ozone-platform-hint=auto \
+  --enable-features=WaylandWindowDecorations \
+  --force-device-scale-factor="$SCALE_FACTOR" \
+  --password-store=basic \
   --proxy-server="socks5://127.0.0.1:1016" \
   --user-data-dir="$USER_DATA_DIR" "$@" &
 ```
@@ -84,6 +88,22 @@ Chromium сетевой стек (`NetworkService`) направляет все 
   rm -f "$PID_FILE" 2>/dev/null
   ```
   Другие экземпляры Vendor C Desktop не затрагиваются.
+
+### 2.5. Браузерная аутентификация SSO в WSLg и маршрутизация Chrome
+Для авторизации через SSO («Continue with SSO») без утечки трафика за пределы прокси и в полном соответствии с правилами netfilter:
+1. **Google Chrome в WSLg:** Установлен пакет `google-chrome-stable` (графический вывод окон через WSLg).
+2. **Диверсия бинарника Chrome (`dpkg-divert`):**
+   Оригинальный бинарник переименован в `/usr/bin/google-chrome-stable.binary`, что предотвращает его перезапись системными обновлениями apt.
+3. **Прокси-враппер `/usr/local/bin/wsl-browser-open`:**
+   Скрипт перехватывает вызовы `xdg-open` и браузера из Electron, динамически определяя активный SOCKS5-порт инстанса (1015, 1016, 1017, 1018...), создает изолированный профиль `~/.config/google-chrome-proxy-<порт>` и запускает Chrome с флагом `--proxy-server="socks5://127.0.0.1:<PORT>"`.
+4. **Сквозная обработка схемы `claude://` и передача токена:**
+   - Через `xdg-mime default com.anthropic.Claude.desktop x-scheme-handler/claude` зарегистрирован обработчик URI-схемы.
+   - Создан системный перехватчик `/usr/local/bin/claude-desktop` ([`claude-desktop-wrapper.sh`](new_claude/claude-desktop-wrapper.sh)), определяющий целевой `--user-data-dir` активного инстанса и нормализующий путь `/sso-callback`. При клике «Open Claude» он передает токен в существующий `SingletonSocket` запущенного окна, завершая вход.
+   - В `/etc/opt/chrome/policies/managed/claude-protocol.json` настроена политика `AutoLaunchProtocolsFromOrigins` для мгновенного запуска без блокирующих всплывающих окон.
+5. **Предотвращение синтаксических ошибок сетевого стека Chromium (`ERR_NO_SUPPORTED_PROXIES`):**
+   - Лаунчеры инстансов обращаются напрямую к `/usr/lib/claude-desktop/claude-desktop`.
+   - Обертка `/usr/local/bin/claude-desktop` имеет passthrough-фильтр: при наличии `--user-data-dir=` среди переданных аргументов она не дублирует флаги.
+   - Значения путей и сокетов фильтруются через `head -1` и очищаются от символов перевода строки `tr -d '\r\n'`, что гарантирует корректный парсинг аргументов Chromium (код ошибки net -336).
 
 ---
 

@@ -31,12 +31,21 @@ T = TypeVar("T")
 # the user's groups, cannot be renamed or deleted, and always exist, so they can be
 # opened as Overview tabs even before the user creates a group of their own.
 SYSTEM_PREFIX = "sys:"
+#
+# SystemProfile (SYSTEM_PROFILE_SPEC.md 8.2) is a category of its own entities, not of proxies: it has no
+# flag ("check" is empty), its members are the SystemProfiles. FLAG_CATEGORIES are the ones a proxy can carry.
+PROFILE_CATEGORY_ID = "sys:profile"
 SYSTEM_CATEGORIES: tuple[dict[str, str], ...] = (
+    # Shown as "Профили для GUI" (user, 02.11.2026); in code and specs it is still SystemProfile
+    {"id": PROFILE_CATEGORY_ID, "name": "Профили для GUI", "icon": "🧩", "check": ""},
     {"id": "sys:system", "name": "SystemProxy", "icon": "⚙", "check": "is_system_proxy"},
     {"id": "sys:telegram", "name": "TelegramProxy", "icon": "✈", "check": "is_telegram_proxy"},
     {"id": "sys:work", "name": "WorkProxy", "icon": "💼", "check": "is_work_proxy"},
+    # Bridges: proxies others go through when they have On-Bridge (vless2socks/bridge.py)
+    {"id": "sys:bridge", "name": "Bridge", "icon": "🌉", "check": "is_bridge_node"},
 )
 SYSTEM_IDS = tuple(c["id"] for c in SYSTEM_CATEGORIES)
+FLAG_CATEGORIES = tuple(c for c in SYSTEM_CATEGORIES if c["check"])
 
 
 def is_system_category(group_id: Optional[str]) -> bool:

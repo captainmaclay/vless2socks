@@ -18,6 +18,7 @@ from .url import (
     parse_wireguard_conf,
     server_from_mapping,
     WireGuardServer,
+    OpenVPNServer,
 )
 
 __all__ = ["AppConfig", "load_config", "ConfigError"]
@@ -25,7 +26,7 @@ __all__ = ["AppConfig", "load_config", "ConfigError"]
 
 @dataclass
 class AppConfig:
-    server: VlessServer | SocksServer | WireGuardServer
+    server: VlessServer | SocksServer | WireGuardServer | OpenVPNServer
     listen_host: str = "127.0.0.1"
     listen_port: int = 1081
     username: str = ""
@@ -51,6 +52,9 @@ class AppConfig:
     #: "host:port" локального SOCKS5 для трафика, который WireGuard-профиль с неполным
     #: AllowedIPs (split tunnel) не может отправить в туннель. Пусто — всё идёт в туннель.
     fallback_proxy: str = ""
+    #: "host:port" локального SOCKS5 узла-моста (Bridge): исходящее соединение к серверу идёт через него
+    #: (sockopt.dialerProxy). Пусто - напрямую. Пишется GUI только в рабочий конфиг узла.
+    bridge_via: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -222,5 +226,6 @@ def load_config(
         work_proxy=is_wp,
         telegram_proxy=is_tp,
         fallback_proxy=str(data.get("fallbackProxy") or data.get("fallback_proxy") or "").strip(),
+        bridge_via=str(data.get("bridgeVia") or "").strip(),
     )
 

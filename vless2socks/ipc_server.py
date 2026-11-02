@@ -17,6 +17,7 @@ from .logging_setup import get_logger
 log = get_logger("vless2socks.ipc")
 
 DEFAULT_IPC_PORT = 10199
+COMMANDS_WITH_ARGS = ("GET_SYSTEM_PROFILES", "SP_SET_EMAIL", "SP_PIN", "SP_UNPIN")
 
 
 def send_ipc_command(cmd: str, port: int = DEFAULT_IPC_PORT, timeout: float = 1.5) -> Optional[str]:
@@ -27,6 +28,24 @@ def send_ipc_command(cmd: str, port: int = DEFAULT_IPC_PORT, timeout: float = 1.
             s.sendall(f"{cmd.strip()}\n".encode("utf-8"))
             resp = s.recv(1024)
             return resp.decode("utf-8", errors="replace").strip()
+    except (OSError, socket.timeout):
+        return None
+
+
+def send_ipc_request(cmd: str, port: int = DEFAULT_IPC_PORT, timeout: float = 10.0) -> Optional[str]:
+    """Like send_ipc_command, but reads the whole one-line answer (a JSON reply can be longer than 1 KB).
+    None when no instance answers."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(f"{cmd.strip()}\n".encode("utf-8"))
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            return buf.decode("utf-8", errors="replace").strip()
     except (OSError, socket.timeout):
         return None
 
@@ -46,11 +65,15 @@ class SingleInstanceIpcServer:
         on_show: Optional[Callable[[], None]] = None,
         on_restart: Optional[Callable[[], None]] = None,
         on_refresh: Optional[Callable[[], None]] = None,
+        on_command: Optional[Callable[[str, list], str]] = None,
     ) -> None:
         self.port = port
         self.on_show = on_show
         self.on_restart = on_restart
         self.on_refresh = on_refresh
+        # Commands with arguments (SystemProfile: GET_SYSTEM_PROFILES, SP_SET_EMAIL, SP_PIN, SP_UNPIN):
+        # on_command(NAME, args as sent - not upper-cased) -> one-line reply
+        self.on_command = on_command
         self._server_sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
         self._running = False
@@ -99,7 +122,19 @@ class SingleInstanceIpcServer:
                     return
 
                 cmd = data.upper()
-                if cmd == "SHOW":
+                name, *args = data.split()
+                name = name.upper()
+                if name in COMMANDS_WITH_ARGS:
+                    log.info(f"Received IPC command: {name}")
+                    reply = '{"ok": false, "error": "not supported"}'
+                    if self.on_command:
+                        try:
+                            reply = self.on_command(name, args)
+                        except Exception as e:
+                            log.warning(f"Error in on_command {name}: {e}")
+                            reply = '{"ok": false, "error": "internal error"}'
+                    conn.sendall(f"{reply}\n".encode("utf-8"))
+                elif cmd == "SHOW":
                     log.info("Received IPC command: SHOW")
                     if self.on_show:
                         try:

@@ -236,6 +236,45 @@ class TestTelegramProxyRotationDispatcher(unittest.TestCase):
             third = dispatcher.rotate_to_next()
             self.assertEqual(third["port"], 1081)
 
+    def test_port_probes_do_not_hold_the_lock(self):
+        """set_health() from the GUI thread must not wait for port probes of other threads
+        (they used to run under the lock: the Overview froze for seconds)."""
+        dispatcher = TelegramProxyDispatcher(listen_port=19999)
+        dispatcher.set_pool([
+            {"name": "Proxy-A", "listen": "127.0.0.1:1081", "telegram_proxy": True},
+            {"name": "Proxy-B", "listen": "127.0.0.1:1082", "telegram_proxy": True},
+        ])
+        probing = threading.Event()
+
+        def slow_probe(host, port, timeout=0.6):
+            probing.set()
+            time.sleep(1.0)
+            return True
+
+        for op in (dispatcher.get_active_proxy, dispatcher.rotate_to_next):
+            probing.clear()
+            with patch("vless2socks.telegram_proxy.is_endpoint_reachable", side_effect=slow_probe):
+                worker = threading.Thread(target=op)
+                worker.start()
+                self.assertTrue(probing.wait(2.0))
+                started = time.monotonic()
+                dispatcher.set_health("127.0.0.1", 1081, True)
+                self.assertLess(time.monotonic() - started, 0.2, op.__name__)
+                worker.join(5.0)
+
+    def test_choice_is_dropped_when_pool_changes_during_probe(self):
+        """A pool replaced while probing: the stale choice is not applied to the new pool."""
+        dispatcher = TelegramProxyDispatcher(listen_port=19999)
+        dispatcher.set_pool([{"name": "Proxy-A", "listen": "127.0.0.1:1081", "telegram_proxy": True}])
+
+        def probe_and_replace(host, port, timeout=0.6):
+            dispatcher.set_pool([{"name": "Proxy-C", "listen": "127.0.0.1:1083", "telegram_proxy": True}])
+            return True
+
+        with patch("vless2socks.telegram_proxy.is_endpoint_reachable", side_effect=probe_and_replace):
+            active = dispatcher.get_active_proxy()
+        self.assertEqual(active["port"], 1083)
+
 
 class TestTelegramProxyUIIntegration(unittest.TestCase):
 

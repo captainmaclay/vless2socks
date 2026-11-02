@@ -39,3 +39,7 @@ proxys/lnk
 
 # Local desktop shortcut (absolute paths of this machine)
 /vless2socks.lnk
+
+# SystemProfile store (account e-mails) and local resume checkpoints
+system_profiles.json
+checkpoints/

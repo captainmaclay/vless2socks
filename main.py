@@ -23,6 +23,7 @@ from vless2socks.backend import XRAY, resolve_backend
 from vless2socks.config import DEFAULT_CONFIG, AppConfig, load_config
 from vless2socks.doctor import format_report, run_diagnostics
 from vless2socks.logging_setup import configure_console, get_logger, setup_logging
+from vless2socks.openvpn import OpenVPNError
 from vless2socks.selftest import check_tunnel
 from vless2socks.socks5 import Socks5Server
 from vless2socks.url import ConfigError
@@ -152,8 +153,36 @@ async def run_server(config: AppConfig) -> int:
 
     log.info("движок: %s", choice)
     if choice.name == XRAY:
-        return await _run_with_xray(config, choice)
+        try:
+            async with openvpn_tunnel(config) as tunnel:
+                return await _run_with_xray(config, choice, tunnel)
+        except OpenVPNError as exc:
+            log.error("OpenVPN: %s", exc)
+            return 2
     return await _run_with_python(config)
+
+
+@contextlib.asynccontextmanager
+async def openvpn_tunnel(config: AppConfig):
+    """Для OpenVPN-профиля поднять туннель до xray (xray привязывается к его адаптеру), иначе ничего."""
+    from vless2socks.url import OpenVPNServer
+
+    if not isinstance(config.server, OpenVPNServer):
+        yield None
+        return
+    from vless2socks.openvpn import OpenVPNTunnel
+
+    profile = Path(config.server.profile)
+    if not profile.is_absolute():
+        profile = Path(__file__).resolve().parent / profile
+    tunnel = OpenVPNTunnel(profile, via=config.server.via)
+    state = await tunnel.start()
+    config.server.interface = state.interface
+    config.server.dns = state.dns
+    try:
+        yield tunnel
+    finally:
+        await tunnel.stop()
 
 
 async def _run_with_python(config: AppConfig) -> int:
@@ -189,7 +218,7 @@ async def _run_with_python(config: AppConfig) -> int:
     return 0
 
 
-async def _run_with_xray(config: AppConfig, choice) -> int:
+async def _run_with_xray(config: AppConfig, choice, tunnel=None) -> int:
     from vless2socks.xray import XrayProcess, XrayStartupError
 
     if config.listen_port == 0:
@@ -215,6 +244,9 @@ async def _run_with_xray(config: AppConfig, choice) -> int:
     supervisor = asyncio.ensure_future(process.supervise())
     try:
         while not stop.is_set() and not supervisor.done():
+            if tunnel is not None and tunnel.done():
+                log.error("OpenVPN: туннель оборвался (%s)", (tunnel.log_tail() or ["—"])[-1])
+                return 2
             await asyncio.sleep(0.5)
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
@@ -239,7 +271,11 @@ async def run_test(config: AppConfig, probe: str | None) -> int:
              config.server.describe(), host, port, path)
 
     if choice.name == XRAY:
-        ok, message = await _test_via_xray(config, choice, host, port, path)
+        try:
+            async with openvpn_tunnel(config):
+                ok, message = await _test_via_xray(config, choice, host, port, path)
+        except OpenVPNError as exc:
+            ok, message = False, f"OpenVPN: {exc}"
     else:
         ok, message = await check_tunnel(config, host, port, path)
 
@@ -283,15 +319,16 @@ async def running_proxy(config: AppConfig, choice):
     if choice.name == XRAY:
         from vless2socks.xray import XrayProcess
 
-        process = XrayProcess(
-            config, xray_path=choice.xray_path, restart=False,
-            legacy_vnext=config.xray_legacy_config,
-        )
-        await process.start()
-        try:
-            yield config.listen_host, config.listen_port
-        finally:
-            await process.stop()
+        async with openvpn_tunnel(config):
+            process = XrayProcess(
+                config, xray_path=choice.xray_path, restart=False,
+                legacy_vnext=config.xray_legacy_config,
+            )
+            await process.start()
+            try:
+                yield config.listen_host, config.listen_port
+            finally:
+                await process.stop()
         return
 
     server = Socks5Server(config)

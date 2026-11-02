@@ -361,6 +361,25 @@ One service decides which proxies are kept up (it replaces the former Zapret2 Wa
 
 ---
 
+## 🧩 GUI profiles (SystemProfile) & 🌉 Bridge
+
+*New in 1.3.0. Full specification: [`SYSTEM_PROFILE_SPEC.md`](SYSTEM_PROFILE_SPEC.md) (section 0 is the feature summary).*
+
+### GUI profiles ("Профили для GUI", SystemProfile)
+- A Vendor C set (CLI on Windows, Claude Desktop and Chrome in WSL) is its own entity: a permanent service number N (folders `.claude-N`, launchers, Chrome profile) and a logical number `{L}` for order and shortcut names.
+- Shown above every proxy on the Overview, as its own group tab; created with **+ GUI profile**; e-mail, manual IP and CLI/GUI install state on the card; click `{L}` to renumber (numbers swap on collision).
+- **Pinned to one SystemProxy** by port: one proxy per profile, a pinned proxy cannot change port, lose its System_Proxy flag or be deleted; launching a set without a pinned proxy is blocked. Changing the pinned proxy is done by an agent from a prompt built in the **Change SystemProxy** window. A new vless link on a pinned proxy asks first: the exit IP of the profile changes.
+- SystemProxy health is checked end to end (a reply must come back through the server); a proxy without egress turns the profile card red with **no egress**.
+
+### Bridge / On-Bridge
+- **🌉 Bridge** - flag of a proxy: other proxies may go through it (system group *Bridge*).
+- **↪ On-Bridge** - setting of a proxy: it reaches its own VLESS server through a bridge (xray `dialerProxy` to the bridge's local SOCKS5). The exit IP of the proxy stays the same.
+- Set both from the Overview (right click on a proxy card, on a profile card, or on a selection) or on the proxy tab. The first working bridge (Overview order) is used; on failure the next one, then direct.
+- A line above the cards shows the chain: `host -> 🌉 Bridge -> vless2socks -> Vendor C`.
+
+### Chrome per proxy
+`python setup_helpers\07_generate_chrome_instances.py --only-missing` creates a Chrome launcher (own profile, `--proxy-server=socks5://127.0.0.1:<port>`) and shortcuts only for proxies that do not have one yet.
+
 ## 🚀 Antigravity Agent Skills Suite
 
 vless2socks comes integrated with custom autonomous skills designed for Google DeepMind **Antigravity** and **Gemini AI** coding agents.

@@ -1,40 +1,29 @@
-"""Claude account number from a proxy port: the GUI passes ports as strings."""
+"""claude_accounts is the old name of vendor_c_accounts: same functions, SystemProfile-based numbers."""
 
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from claude_accounts import get_default_account_num
+import claude_accounts
+import vendor_c_accounts
 
 
-class TestDefaultAccountNum(unittest.TestCase):
-    def test_string_ports_from_get_listen(self):
-        self.assertEqual(get_default_account_num("1015"), 1)
-        self.assertEqual(get_default_account_num("1016"), 2)
-        self.assertEqual(get_default_account_num("1020"), 3)
-        self.assertEqual(get_default_account_num("1081"), 1)   # clean fallback instead of absurd 67
+class TestCompatibilityLayer(unittest.TestCase):
+    def test_same_functions(self):
+        for name in ("get_default_account_num", "get_vendor_c_account_for_port", "sync_claude_account",
+                     "parse_claude_config", "get_claude_config_candidates"):
+            self.assertIs(getattr(claude_accounts, name), getattr(vendor_c_accounts, name), name)
 
-    def test_int_ports_unchanged(self):
-        self.assertEqual(get_default_account_num(1015), 1)
-        self.assertEqual(get_default_account_num(1016), 2)
-        self.assertEqual(get_default_account_num(1020), 3)
-        self.assertEqual(get_default_account_num(1021), 4)
-        self.assertEqual(get_default_account_num(1030), 5)
-        self.assertEqual(get_default_account_num(1081), 1)
-        self.assertEqual(get_default_account_num(1000), 1)
-
-    def test_config_override_wins(self):
-        self.assertEqual(get_default_account_num("1081", {"claude_account_num": 3}), 3)
-        self.assertEqual(get_default_account_num("1081", {"claude_account_num": "4"}), 4)
-
-    def test_bad_port_falls_back_to_first_account(self):
-        self.assertEqual(get_default_account_num(""), 1)
-        self.assertEqual(get_default_account_num(None), 1)
-        self.assertEqual(get_default_account_num("abc"), 1)
+    def test_number_is_the_systemprofile_id_or_0(self):
+        with mock.patch.object(vendor_c_accounts, "get_system_profile", return_value={"id": 4}):
+            self.assertEqual(claude_accounts.get_default_account_num("1018"), 4)
+        with mock.patch.object(vendor_c_accounts, "get_system_profile", return_value=None):
+            self.assertEqual(claude_accounts.get_default_account_num("1081", {"claude_account_num": 3}), 0)
 
 
 if __name__ == "__main__":

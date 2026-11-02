@@ -15,6 +15,8 @@ __all__ = [
     "VlessServer",
     "SocksServer",
     "WireGuardServer",
+    "OpenVPNServer",
+    "parse_openvpn_url",
     "parse_vless_url",
     "parse_socks_url",
     "parse_wireguard_url",
@@ -758,7 +760,92 @@ def parse_wireguard_conf(
     )
 
 
-def parse_proxy_url(url: str, *, strict: bool = True) -> VlessServer | SocksServer | WireGuardServer:
+@dataclass
+class OpenVPNServer:
+    """Профиль OpenVPN: самодостаточный client.ovpn (сертификаты внутри) + auth.txt рядом.
+
+    Ссылка openvpn://host:port?proto=udp&profile=<путь к client.ovpn>#remark — адрес и порт
+    в ней только для показа и гео, подключается openvpn по самому профилю. interface и dns
+    заполняются при запуске, когда туннель поднят."""
+
+    address: str
+    port: int
+    profile: str
+    proto: str = "udp"
+    remark: str = ""
+    #: "host:port" локального SOCKS5, через который openvpn ходит к серверу (если прямой
+    #: OpenVPN режет DPI провайдера). Пусто — напрямую.
+    via: str = ""
+    strict: bool = True
+    unsupported: list[Any] = field(default_factory=list)
+    security: str = "none"
+    network: str = "udp"
+    alpn: tuple[str, ...] = ()
+    sni: str = ""
+    interface: str = ""
+    dns: list[str] = field(default_factory=list)
+
+    @property
+    def speaks_tls_on_the_wire(self) -> bool:
+        return False
+
+    @property
+    def allow_insecure(self) -> bool:
+        return False
+
+    def __post_init__(self) -> None:
+        self.address = str(self.address).strip().strip("[]")
+        if not self.address:
+            raise ConfigError("не указан адрес сервера OpenVPN")
+        try:
+            self.port = int(self.port)
+        except (TypeError, ValueError):
+            raise ConfigError(f"некорректный порт: {self.port!r}") from None
+        if not 1 <= self.port <= 65535:
+            raise ConfigError(f"порт вне диапазона 1..65535: {self.port}")
+        self.profile = str(self.profile or "").strip()
+        if not self.profile:
+            raise ConfigError("не указан профиль OpenVPN (.ovpn)")
+        self.proto = "tcp" if str(self.proto).lower().startswith("tcp") else "udp"
+        self.network = self.proto
+        self.remark = str(self.remark or "").strip()
+        self.via = str(self.via or "").strip()
+        if self.via:
+            host, _, port = self.via.rpartition(":")
+            if not host or not port.isdigit() or not 1 <= int(port) <= 65535:
+                raise ConfigError(f"прокси для подключения — host:port, а не {self.via!r}")
+
+    def describe(self) -> str:
+        tag = f" ({self.remark})" if self.remark else ""
+        return f"openvpn://{self.address}:{self.port}/{self.proto}{tag}"
+
+    def to_url(self) -> str:
+        from urllib.parse import quote
+        frag = f"#{quote(self.remark, safe='')}" if self.remark else ""
+        via = f"&via={quote(self.via, safe='')}" if self.via else ""
+        return (f"openvpn://{self.address}:{self.port}/?proto={self.proto}"
+                f"&profile={quote(self.profile, safe='')}{via}{frag}")
+
+
+def parse_openvpn_url(url: str, *, strict: bool = True) -> OpenVPNServer:
+    """Разбор ссылки openvpn://host:port?proto=udp&profile=...#remark."""
+    url = str(url).strip()
+    if not url.lower().startswith(("openvpn://", "ovpn://")):
+        raise ConfigError("ссылка должна начинаться с openvpn://")
+    parts = urlsplit(url)
+    params = {k.lower(): v for k, v in parse_qsl(parts.query, keep_blank_values=True)}
+    return OpenVPNServer(
+        address=parts.hostname or "",
+        port=parts.port or 1194,
+        profile=params.get("profile", ""),
+        proto=params.get("proto", "udp"),
+        remark=unquote(parts.fragment) if parts.fragment else "",
+        via=params.get("via", ""),
+        strict=strict,
+    )
+
+
+def parse_proxy_url(url: str, *, strict: bool = True) -> VlessServer | SocksServer | WireGuardServer | OpenVPNServer:
     """Универсальный парсер: определяет vless://, socks5://, wireguard://, сырой raw .conf текст или путь к .conf файлу."""
     url = str(url).strip()
     lower = url.lower()
@@ -775,10 +862,12 @@ def parse_proxy_url(url: str, *, strict: bool = True) -> VlessServer | SocksServ
         return parse_socks_url(url, strict=strict)
     if lower.startswith(("wireguard://", "wg://")):
         return parse_wireguard_url(url, strict=strict)
-    raise ConfigError("неподдерживаемый протокол: ожидается vless://, socks5://, wireguard:// или .conf")
+    if lower.startswith(("openvpn://", "ovpn://")):
+        return parse_openvpn_url(url, strict=strict)
+    raise ConfigError("неподдерживаемый протокол: ожидается vless://, socks5://, wireguard://, openvpn:// или .conf")
 
 
-def server_from_mapping(data: dict[str, Any], *, strict: bool = True) -> VlessServer | SocksServer | WireGuardServer:
+def server_from_mapping(data: dict[str, Any], *, strict: bool = True) -> VlessServer | SocksServer | WireGuardServer | OpenVPNServer:
     """Собрать :class:`VlessServer`, :class:`SocksServer` или :class:`WireGuardServer` из словаря config.json."""
     if "url" in data and data["url"]:
         url_str = str(data["url"]).strip()
@@ -801,6 +890,9 @@ def server_from_mapping(data: dict[str, Any], *, strict: bool = True) -> VlessSe
                 elif isinstance(raw_al, (list, tuple)):
                     server.allowed_ips = [str(a).strip() for a in raw_al if str(a).strip()]
             return server
+
+        if url_str.lower().startswith(("openvpn://", "ovpn://")):
+            return parse_openvpn_url(url_str, strict=strict)
 
         server = parse_vless_url(url_str, strict=strict)
         # Явные поля конфига перекрывают то, что пришло из ссылки.

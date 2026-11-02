@@ -94,9 +94,22 @@ def check_backend(config: AppConfig) -> tuple[CheckResult, str, str]:
 def check_parameters(config: AppConfig, backend: str = "") -> CheckResult:
     """Убедиться, что все параметры ссылки выбранный движок умеет."""
     from .backend import XRAY
-    from .url import SocksServer, WireGuardServer
+    from .url import OpenVPNServer, SocksServer, WireGuardServer
 
     server = config.server
+    if isinstance(server, OpenVPNServer):
+        from .openvpn import find_openvpn
+        exe = find_openvpn()
+        notes = [
+            f"сервер:    {server.address}:{server.port}/{server.proto}",
+            f"протокол:  openvpn",
+            f"профиль:   {server.profile}",
+            f"openvpn:   {exe or 'не установлен'}",
+        ]
+        if not exe:
+            return CheckResult("Параметры ссылки", Status.FAIL, "OpenVPN не установлен", notes=notes)
+        return CheckResult("Параметры ссылки", Status.OK, "OpenVPN профиль", notes=notes)
+
     if isinstance(server, WireGuardServer):
         notes = [
             f"сервер:    {server.address}:{server.port}",

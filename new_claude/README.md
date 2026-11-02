@@ -27,6 +27,30 @@ python C:\MyFiles\vless2socks\new_claude\add_vendor_c_cli_instance.py --id 3 --p
 
 *(Доступен интерактивный режим с мастером: запустите с флагом `--interactive`).*
 
+### Установка набора для SystemProfile (основной путь, `SYSTEM_PROFILE_SPEC.md`):
+```cmd
+python C:\MyFiles\vless2socks\new_claude\add_vendor_c_cli_instance.py --profile 6 --color green
+python C:\MyFiles\vless2socks\new_claude\add_vendor_c_gui_instance.py --profile 6 --color green
+```
+Номер и порт берутся из SystemProfile 6 (он должен быть закреплён за SystemProxy), ярлыки - `{L}Cli-Profile-6` / `{L}Gui-Profile-6`, рабочая папка CLI - `Downloads\Cli-Profile-6`, проверка при запуске - с `--profile 6`.
+
+### Смена SystemProxy у SystemProfile (только агентом, `SYSTEM_PROFILE_REPIN_SPEC.md`):
+```cmd
+python C:\MyFiles\vless2socks\new_claude\repin_system_profile.py --profile 6 --port 1022 --dry-run
+```
+
+### Чистое удаление сокета (CLI + GUI + Chrome в WSL):
+```cmd
+python C:\MyFiles\vless2socks\new_claude\remove_vendor_c_socket.py --port 1020 --dry-run
+python C:\MyFiles\vless2socks\new_claude\remove_vendor_c_socket.py --port 1020 --yes
+```
+
+### Чистая переустановка сокета (удаление + установка с прежними параметрами + проверки):
+```cmd
+python C:\MyFiles\vless2socks\new_claude\reinstall_vendor_c_socket.py --port 1020 --yes
+```
+Что удаляется, что сохраняется, бэкап и проверки: `howToCreate.md`, разделы 6 и 7.
+
 ---
 
 ## 2. Защита от утечек и Mac UI Оповещения (`verify_and_notify.py`)
@@ -45,16 +69,19 @@ python C:\MyFiles\vless2socks\new_claude\add_vendor_c_cli_instance.py --id 3 --p
 ## 3. Архитектурные действия скрипта
 
 1. **Внутри WSL (Linux):**
-   - Создает изолированный домашний каталог `/home/79251/.claude-<id>` с конфигурацией `/home/79251/.claude-<id>/.config/Claude`.
+   - Создает изолированный домашний каталог `/home/ubuntu/.claude-<id>` с конфигурацией `/home/ubuntu/.claude-<id>/.config/Claude`.
    - Настраивает изолированный сессионный DBus и runtime-каталог `/run/user/1000/claude-<id>` (предотвращает конфликты сокетов).
    - Точечно переопределяет прокси только для этого инстанса (`SOCKS5 127.0.0.1:<port>`, `HTTP 127.0.0.1:<http_port>`), не затрагивая глобальный прокси WSL (`/etc/profile.d/herdr_claude_env.sh`).
    - Устанавливает лаунчер `/usr/local/bin/claude-gui-<id>` с контролем PID, фокусом существующего окна и фоновым демоном очистки процессов при закрытии окна.
+   - Разворачивает динамический враппер браузера `/usr/local/bin/wsl-browser-open` (`wsl-browser-open.sh`), перехватывающий вызовы `google-chrome` через `dpkg-divert` и направляющий SSO-авторизацию Claude через SOCKS5-сокет инстанса с возвратом сессии по `claude://`.
+   - Устанавливает умный протокольный маршрутизатор `/usr/local/bin/claude-desktop` (`claude-desktop-wrapper.sh`) с защитой passthrough от дублирования флагов и очисткой переносов строк, предотвращая ошибку Chromium `net::ERR_NO_SUPPORTED_PROXIES`.
+   - Применяет Chrome policy `AutoLaunchProtocolsFromOrigins` (`chrome-protocol-policy.json`) для мгновенного обратного вызова `claude://` без диалогов подтверждения.
 
 2. **На стороне Windows:**
    - Генерирует бесшумный VBS-лаунчер `C:\MyFiles\herdrCenter\run_claude_gui_<id>.vbs` с интеграцией проверки `verify_and_notify.py` (без появления консоли cmd).
    - Создает `.bat` лаунчеры в папке прокси: `C:\MyFiles\Proxy\Vendor_C_Socket_<port>.bat` (и алиас `Claude_Socket_<port>.bat`).
    - Генерирует или подбирает цветную multi-res иконку `C:\MyFiles\Proxy\ico\claude_<color>.ico`.
-   - Создает ярлык на Рабочем столе Windows: `C:\Users\79251\Desktop\GUI_<port>.lnk` (для GUI) или `CLI_<port>.lnk` (для CLI).
+   - Создает ярлык на Рабочем столе Windows: `C:\Users\Admin\Desktop\GUI_<port>.lnk` (для GUI) или `CLI_<port>.lnk` (для CLI).
    - Создает резервную копию ярлыка в каталоге `C:\MyFiles\Proxy\ink\`.
    - Обновляет кэш иконок Windows (`ie4uinit.exe -show`).
 
@@ -63,9 +90,16 @@ python C:\MyFiles\vless2socks\new_claude\add_vendor_c_cli_instance.py --id 3 --p
 ## 4. Файловая структура
 
 - `init_wsl_keyring.sh` — скрипт автоматического провижининга и валидации GNOME Keyring в WSL2.
+- `wsl-browser-open.sh` — динамический прокси-враппер Google Chrome для авторизации SSO в WSLg.
+   - Устанавливает умный протокольный маршрутизатор `/usr/local/bin/claude-desktop` (`claude-desktop-wrapper.sh`) с защитой passthrough от дублирования флагов и очисткой переносов строк, предотвращая ошибку Chromium `net::ERR_NO_SUPPORTED_PROXIES`.
+   - Применяет Chrome policy `AutoLaunchProtocolsFromOrigins` (`chrome-protocol-policy.json`) для мгновенного обратного вызова `claude://` без диалогов подтверждения.
+- `claude-desktop-wrapper.sh` — умный обработчик протокола `claude://` для передачи SSO токена в изолированный профиль.
+- `chrome-protocol-policy.json` — политика Chrome для доверенного открытия схем `claude://` без диалогов.
 - `verify_and_notify.py` — проверка соответствия IP vless2socks и отрисовка Mac UI тоста (4s/5s fadeout).
 - `add_vendor_c_gui_instance.py` (алиас: `add_claude_gui_instance.py`) — мастер настройки GUI инстансов в WSL2/WSLg.
 - `add_vendor_c_cli_instance.py` (алиас: `add_claude_cli_instance.py`) — мастер настройки CLI инстансов на Windows.
+- `remove_vendor_c_socket.py` — чистое удаление CLI_<port>, GUI_<port> и Chrome-профилей сокета в WSL (с бэкапом и проверкой остатков).
+- `reinstall_vendor_c_socket.py` — чистая переустановка сокета: удаление + оба мастера с прежними id/цветами/именами + проверки.
 - `create_desktop_shortcut.ps1` — PowerShell-утилита генерации ярлыков (UTF-8 BOM).
 - `template_claude_gui.sh` — шаблон лаунчера WSL.
 - `template_run_gui.vbs` — шаблон бесшумного запуска Windows с pre-launch проверкой.

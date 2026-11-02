@@ -319,27 +319,44 @@ class TelegramProxyDispatcher:
 
         First choice: healthy (by the GUI and by recent relays) and reachable, starting from
         the current one in pool order. If none is, any reachable one, so Telegram still gets
-        a chance through a proxy the probe may have misjudged."""
+        a chance through a proxy the probe may have misjudged.
+
+        The network probes run outside the lock: holding it through them (up to ~0.9 s per
+        dead port) queued every Telegram connection and the GUI thread's set_health()."""
         with self._lock:
             if not self._pool:
                 return None
-            total = len(self._pool)
+            pool = list(self._pool)
+            total = len(pool)
             order = [(self._current_index + step) % total for step in range(total)]
-            reachable: Dict[int, bool] = {}
+            usable = {idx: self._usable(pool[idx]) for idx in order}
+        reachable: Dict[int, bool] = {}
 
-            def is_up(idx: int) -> bool:
-                if idx not in reachable:
-                    cand = self._pool[idx]
-                    reachable[idx] = is_endpoint_reachable(cand["host"], cand["port"])
-                return reachable[idx]
+        def is_up(idx: int) -> bool:
+            if idx not in reachable:
+                reachable[idx] = is_endpoint_reachable(pool[idx]["host"], pool[idx]["port"])
+            return reachable[idx]
 
-            for idx in order:
-                if self._usable(self._pool[idx]) and is_up(idx):
-                    return self._switch_to(idx, "РОТАЦИЯ (текущий недоступен)")
+        chosen, reason = None, ""
+        for idx in order:
+            if usable[idx] and is_up(idx):
+                chosen, reason = idx, "РОТАЦИЯ (текущий недоступен)"
+                break
+        else:
             for idx in order:
                 if is_up(idx):
-                    return self._switch_to(idx, "РОТАЦИЯ (нет здоровых, берём доступный)")
-            return self._pool[self._current_index]
+                    chosen, reason = idx, "РОТАЦИЯ (нет здоровых, берём доступный)"
+                    break
+        return self._commit_choice(pool, chosen, reason)
+
+    def _commit_choice(self, pool: List[Dict[str, Any]], idx: Optional[int], reason: str) -> Optional[Dict[str, Any]]:
+        """Apply a choice made on a pool snapshot, unless set_pool() replaced the pool meanwhile."""
+        with self._lock:
+            if not self._pool:
+                return None
+            if idx is None or self._pool != pool:
+                return self._pool[min(self._current_index, len(self._pool) - 1)]
+            return self._switch_to(idx, reason)
 
     def report_result(self, proxy: Optional[Dict[str, Any]], ok: Optional[bool]) -> None:
         """Outcome of one relay. After FAIL_THRESHOLD silent relays in a row the proxy
@@ -362,16 +379,23 @@ class TelegramProxyDispatcher:
         with self._lock:
             if not self._pool:
                 return None
-            total = len(self._pool)
+            pool = list(self._pool)
+            total = len(pool)
             if total <= 1:
-                return self._pool[0]
+                return pool[0]
             order = [(self._current_index + step) % total for step in range(1, total + 1)]
-            for usable_only in (True, False):
-                for idx in order:
-                    cand = self._pool[idx]
-                    if (not usable_only or self._usable(cand)) and is_endpoint_reachable(cand["host"], cand["port"]):
-                        return self._switch_to(idx, "ручная ротация")
-            return self._pool[self._current_index]
+            usable = {idx: self._usable(pool[idx]) for idx in order}
+        # probes outside the lock (see get_active_proxy)
+        reachable: Dict[int, bool] = {}
+        for usable_only in (True, False):
+            for idx in order:
+                if usable_only and not usable[idx]:
+                    continue
+                if idx not in reachable:
+                    reachable[idx] = is_endpoint_reachable(pool[idx]["host"], pool[idx]["port"])
+                if reachable[idx]:
+                    return self._commit_choice(pool, idx, "ручная ротация")
+        return self._commit_choice(pool, None, "")
 
     async def _in_thread(self, fn, *args):
         """Run a blocking pool operation (it connects to local ports) off the event loop."""

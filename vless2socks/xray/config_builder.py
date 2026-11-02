@@ -12,7 +12,7 @@ import copy
 from typing import Any
 
 from ..config import AppConfig
-from ..url import SocksServer, VlessServer, WireGuardServer
+from ..url import OpenVPNServer, SocksServer, VlessServer, WireGuardServer
 
 __all__ = ["build_xray_config", "describe_config", "redact_config"]
 
@@ -51,13 +51,11 @@ def get_physical_gateway_ip() -> str | None:
     from ..winroute import route_print_default
     if sys.platform == "win32":
         try:
-            out = route_print_default()
-            for line in out.splitlines():
-                parts = line.strip().split()
-                if len(parts) >= 5 and parts[0] == "0.0.0.0" and parts[1] == "0.0.0.0":
-                    gateway, iface = parts[2], parts[3]
-                    if not iface.startswith(("172.19.", "127.", "169.254.")):
-                        return iface
+            # Not simply the first 0.0.0.0/0 line: Happ adds its own full default route
+            # (10.6.7.2 -> 10.6.7.1) next to the Wi-Fi one, and the order is not guaranteed.
+            # Tunnel adapters (split /1 routes, on-link, 172.19.x) are skipped (bridge.py).
+            from ..bridge import physical_interface
+            return physical_interface(route_print_default())
         except Exception:
             pass
     return None
@@ -76,11 +74,22 @@ def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[
         primary_outbound = _socks_outbound(config.server)
     elif isinstance(config.server, WireGuardServer):
         primary_outbound = _wireguard_outbound(config.server)
+    elif isinstance(config.server, OpenVPNServer):
+        primary_outbound = _openvpn_outbound(config.server)
     else:
         primary_outbound = _vless_outbound(config.server, legacy_vnext=legacy_vnext)
 
     send_through = getattr(config, "send_through", "")
-    if send_through == "none":
+    bridge_via = getattr(config, "bridge_via", "") if isinstance(config.server, (VlessServer, SocksServer)) else ""
+    if isinstance(config.server, OpenVPNServer):
+        pass  # выход задаёт привязка к адаптеру туннеля, физический IP её бы сломал
+    elif bridge_via:
+        # Bridge: к серверу узла идём через локальный SOCKS5 узла-моста (bridge.py); свой сокет
+        # outbound не открывает, привязка к адаптеру не нужна - её делает сам мост
+        from ..bridge import OUTBOUND_TAG
+        stream = primary_outbound.setdefault("streamSettings", {})
+        stream.setdefault("sockopt", {})["dialerProxy"] = OUTBOUND_TAG
+    elif send_through == "none":
         pass
     elif send_through and send_through != "auto":
         primary_outbound["sendThrough"] = send_through
@@ -92,6 +101,9 @@ def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[
             primary_outbound["sendThrough"] = phys_ip
 
     outbounds = [primary_outbound]
+    if bridge_via:
+        from ..bridge import outbound as bridge_outbound
+        outbounds.append(bridge_outbound(bridge_via))
     routing = None
     dns = None
 
@@ -165,6 +177,14 @@ def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[
         }
     else:
         outbounds.append(_direct_outbound())
+
+    if isinstance(config.server, OpenVPNServer):
+        # Имена разрешает xray через DNS, полученный от сервера, и тоже через туннель:
+        # системный резолвер ответил бы мимо VPN (утечка и чужая геолокация).
+        dns = {
+            "servers": list(config.server.dns or _DEFAULT_SPLIT_DNS),
+            "queryStrategy": "UseIPv4",
+        }
 
     res = {
         "log": {"loglevel": _LOG_LEVELS.get(config.log_level.lower(), "warning")},
@@ -334,6 +354,17 @@ def _wireguard_outbound(server: WireGuardServer) -> dict[str, Any]:
     }
 
 
+def _openvpn_outbound(server: OpenVPNServer) -> dict[str, Any]:
+    if not server.interface:
+        raise ValueError("OpenVPN: адаптер туннеля ещё не известен (туннель не поднят)")
+    return {
+        "tag": "proxy",
+        "protocol": "freedom",
+        "settings": {"domainStrategy": "UseIPv4"},
+        "streamSettings": {"sockopt": {"interface": server.interface}},
+    }
+
+
 def _direct_outbound() -> dict[str, Any]:
     # Правил маршрутизации нет, поэтому весь трафик уходит в первый outbound.
     # Этот нужен только чтобы xray было куда отправить служебные соединения.
@@ -476,6 +507,14 @@ def describe_config(config: dict[str, Any]) -> str:
     inbound = config["inbounds"][0]
     outbound = config["outbounds"][0]
     proto = outbound.get("protocol", "vless")
+
+    if proto == "freedom" and outbound.get("tag") == "proxy":
+        iface = outbound.get("streamSettings", {}).get("sockopt", {}).get("interface", "?")
+        return "\n".join([
+            f"inbound:  socks {inbound['listen']}:{inbound['port']} "
+            f"({inbound['settings']['auth']}, udp={inbound['settings']['udp']})",
+            f"outbound: openvpn-туннель [адаптер {iface}]",
+        ])
 
     if proto == "wireguard":
         settings = outbound.get("settings", {})

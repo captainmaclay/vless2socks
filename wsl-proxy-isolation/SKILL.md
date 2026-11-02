@@ -28,6 +28,10 @@ description: >-
    - Изоляция восстанавливается мгновенно с первой секунды старта дистрибутива.
 4. **Гарантия свободы Windows-хоста (Direct IP):**
    - Хостовые процессы Windows (`node.exe`, IDE, браузеры) не блокируются; правила Windows Firewall очищаются (`Remove-NetFirewallRule -DisplayName 'Claude Node Isolate'`).
+5. **Изоляция браузерного трафика и SSO-авторизации (WSLg Browser Containment):**
+   - В WSL2 установлен `google-chrome-stable` с диверсией бинарника через `dpkg-divert` и динамическим враппером `/usr/local/bin/wsl-browser-open`.
+   - Вся браузерная активность, инициируемая графическими клиентами (Claude Desktop, Electron), динамически изолируется в per-socket профили `~/.config/google-chrome-proxy-<порт>` и направляется строго через SOCKS5-сокет инстанса (`--proxy-server="socks5://127.0.0.1:<port>"`).
+   - Это гарантирует, что веб-навигация и OAuth/SSO-авторизация беспрепятственно работают в условиях жестких правил `nftables` (drop non-loopback) и не создают утечек трафика на хост Windows.
 
 ---
 

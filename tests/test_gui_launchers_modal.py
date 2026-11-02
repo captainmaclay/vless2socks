@@ -1,11 +1,13 @@
-"""Unit & Integration tests for GUI Launchers & Shortcuts guide modal dialog."""
+"""Regression: the Options-tab launchers generator row (and its guide modal) was removed.
 
-import os
+The .bat / .lnk / .ico generators themselves stay (vless2socks.ink, generate_proxys.py,
+setup_helpers/07_generate_chrome_instances.py); only the GUI entry point is gone.
+"""
+
 import sys
 import unittest
 from pathlib import Path
 
-# Ensure application root is in python path
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -13,20 +15,25 @@ if str(ROOT) not in sys.path:
 import gui
 import i18n
 
+REMOVED_KEYS = (
+    "btn_launchers_guide", "lbl_launchers_guide_title", "lbl_launchers_guide_desc",
+    "dlg_launchers_title", "btn_quick_generate_launchers", "btn_copy_prompt", "btn_prompt_copied",
+    "btn_open_proxy_dir", "launchers_generated_success", "launchers_generating",
+)
 
-class TestLaunchersGuideModal(unittest.TestCase):
+
+class TestLaunchersRowRemoved(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Never a bare VlessApp(): it loaded the user's real settings / instances and adopted
-        # (then killed on exit) the running proxies. The sandbox has temp files, no kill paths.
+        # Never a bare VlessApp(): the sandbox has temp settings / instances and no kill paths.
         from unittest import mock
         from tests.ui_sandbox import Sandbox
         import vless2socks.ink as ink
-        # The generator writes launchers into the real C:\MyFiles\Proxy: record the call instead
+        # Any call into the generator would write the real C:\MyFiles\Proxy: record it instead
         cls.generated = []
         cls._gen_patch = mock.patch.object(
             ink, "generate_proxy_workspace",
-            side_effect=lambda **kw: cls.generated.append(kw) or {"proxy_dir": kw.get("target_dir")})
+            side_effect=lambda **kw: cls.generated.append(kw) or {"workspace": kw.get("target_dir")})
         cls._gen_patch.start()
         cls.sb = Sandbox(language="ru")
         cls.app = cls.sb.app
@@ -39,76 +46,34 @@ class TestLaunchersGuideModal(unittest.TestCase):
         finally:
             cls._gen_patch.stop()
 
-    def test_options_tab_has_launchers_card_as_first_item(self):
-        """Verify the launchers guide card exists in options tab."""
-        self.assertTrue(hasattr(self.app, "open_launchers_guide_modal"))
-        self.assertTrue(hasattr(self.app, "run_quick_launcher_generation"))
+    def test_handlers_removed(self):
+        self.assertFalse(hasattr(gui.VlessApp, "open_launchers_guide_modal"))
+        self.assertFalse(hasattr(gui.VlessApp, "run_quick_launcher_generation"))
 
-    def test_open_modal_and_verify_components(self):
-        """Open the modal dialog and verify all sections, prompts, and buttons."""
-        self.app.open_launchers_guide_modal()
-        self.app.update()
+    def test_i18n_keys_removed(self):
+        for lang, table in i18n.TRANSLATIONS.items():
+            for key in REMOVED_KEYS:
+                self.assertNotIn(key, table, f"{lang}: {key}")
 
-        # Find the open Toplevel dialog
-        toplevels = [w for w in self.app.winfo_children() if isinstance(w, gui.tk.Toplevel)]
-        self.assertGreaterEqual(len(toplevels), 1, "Expected modal Toplevel dialog to exist")
-        modal = toplevels[-1]
+    def test_options_tab_has_no_generator_row(self):
+        self.app.update_idletasks()
 
-        # Verify title
-        self.assertTrue(modal.title())
-
-        # Recursively collect all descendant widgets
-        def get_all_widgets(w):
-            res = [w]
+        def walk(w):
+            yield w
             for c in w.winfo_children():
-                res.extend(get_all_widgets(c))
-            return res
+                yield from walk(c)
 
-        descendants = get_all_widgets(modal)
-        all_labels = [w.cget("text") for w in descendants if isinstance(w, gui.tk.Label)]
-        all_buttons = [w.cget("text") for w in descendants if isinstance(w, gui.tk.Button)]
-
-        # Verify architecture & prompt contents
-        all_text_concat = " ".join(all_labels)
-        self.assertIn("Proxy", all_text_concat)
-        self.assertIn("ink", all_text_concat)
-        self.assertIn("ico", all_text_concat)
-        self.assertIn("vless2socks.ink", all_text_concat)
-        self.assertIn("proxy-launcher-generator", all_text_concat)
-        self.assertIn("Xshell", all_text_concat)
-
-        # Verify buttons exist (Copy, Generate, Open folder, Close)
-        button_texts = " ".join(all_buttons)
-        self.assertTrue(any("копир" in b.lower() or "copy" in b.lower() for b in all_buttons))
-        self.assertTrue(any("Сгенерировать" in b or "Generate" in b for b in all_buttons))
-        self.assertTrue(any("Открыть" in b or "Open" in b for b in all_buttons))
-
-        # Find first copy button and invoke it
-        copy_buttons = [b for b in descendants if isinstance(b, gui.tk.Button) and ("копир" in b.cget("text").lower() or "copy" in b.cget("text").lower())]
-        self.assertGreaterEqual(len(copy_buttons), 1)
-        copy_buttons[0].invoke()
-        self.app.update()
-
-        # Check clipboard content
-        clipboard_content = self.app.clipboard_get()
-        self.assertIn("vless2socks.ink", clipboard_content)
-        self.assertIn("proxy-launcher-generator", clipboard_content)
-
-        # Destroy modal cleanly
-        modal.destroy()
-        self.app.update()
-
-    def test_run_quick_launcher_generation_direct(self):
-        """Verify run_quick_launcher_generation runs without raising unhandled exceptions."""
-        import tkinter as tk
-        dummy_lbl = tk.Label(self.app, text="ready")
-        self.app.run_quick_launcher_generation(status_lbl=dummy_lbl)
-        import time
-        deadline = time.monotonic() + 5
-        while not self.generated and time.monotonic() < deadline:
-            self.app.update()
-            time.sleep(0.02)
-        self.assertEqual(len(self.generated), 1)                  # the (stubbed) generator was called
+        texts = []
+        for w in walk(self.app):
+            try:
+                texts.append(str(w.cget("text")))
+            except Exception:
+                pass
+        joined = "\n".join(texts)
+        for needle in ("Генератор батников", "Сгенерировать / обновить", "Как создать батники",
+                       "lbl_launchers_guide", "btn_quick_generate_launchers"):
+            self.assertNotIn(needle, joined)
+        self.assertEqual(self.generated, [])
         self.assertEqual(self.sb.kill_attempts, [])
 
 

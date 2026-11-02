@@ -25,6 +25,9 @@ try:
 except ImportError:
     Image = None
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import system_profiles  # noqa: E402  (--profile N: parameters from a SystemProfile)
+
 COLOR_HUES = {
     "gold": 0.12,
     "orange": 0.07,
@@ -41,6 +44,7 @@ PORT_THEMES = {
     1015: ("terracotta", "Claude GUI (Socket 1015)"),
     1016: ("gold", "Claude Code GUI 2 (Socket 1016)"),
     1017: ("gold", "Claude Code GUI 3 (Socket 1017)"),
+    1018: ("gold", "Claude Code GUI 4 (Socket 1018)"),
     1020: ("purple", "Russia-0.1 1020"),
     1021: ("orange", "02-Russia 1021"),
     1030: ("blue", "WorProxy 1030"),
@@ -153,6 +157,9 @@ def deploy_wsl_launcher(distro, instance_id, socks_port, http_port, wsl_user="ub
 
     health_src = to_wsl_path("wslg_health.sh")
     keyring_src = to_wsl_path("init_wsl_keyring.sh")
+    browser_src = to_wsl_path("wsl-browser-open.sh")
+    claude_wrapper_src = to_wsl_path("claude-desktop-wrapper.sh")
+    chrome_policy_src = to_wsl_path("chrome-protocol-policy.json")
     # `install` writes a new inode: a launcher that is running right now keeps reading its old copy
     # (bash reads scripts incrementally, overwriting in place with `tee` would corrupt it).
     cmd = (
@@ -165,6 +172,31 @@ def deploy_wsl_launcher(distro, instance_id, socks_port, http_port, wsl_user="ub
         f"tr -d '\\r' < '{keyring_src}' > /tmp/init-wsl-keyring.new && "
         f"sudo install -m 755 -o root -g root /tmp/init-wsl-keyring.new /usr/local/bin/init-wsl-keyring.sh && "
         f"rm -f /tmp/init-wsl-keyring.new && "
+        f"tr -d '\\r' < '{browser_src}' > /tmp/wsl-browser-open.new && "
+        f"sudo install -m 755 -o root -g root /tmp/wsl-browser-open.new /usr/local/bin/wsl-browser-open && "
+        f"rm -f /tmp/wsl-browser-open.new && "
+        f"tr -d '\\r' < '{claude_wrapper_src}' > /tmp/claude-desktop.new && "
+        f"sudo install -m 755 -o root -g root /tmp/claude-desktop.new /usr/local/bin/claude-desktop && "
+        f"rm -f /tmp/claude-desktop.new && "
+        f"sudo ln -sf /usr/local/bin/claude-desktop /usr/bin/claude-desktop && "
+        f"sudo mkdir -p /etc/opt/chrome/policies/managed /etc/chromium/policies/managed && "
+        f"tr -d '\\r' < '{chrome_policy_src}' | sudo tee /etc/opt/chrome/policies/managed/claude-protocol.json >/dev/null && "
+        f"sudo cp /etc/opt/chrome/policies/managed/claude-protocol.json /etc/chromium/policies/managed/claude-protocol.json && "
+        f"sudo sed -i 's|^Exec=claude-desktop.*|Exec=/usr/local/bin/claude-desktop %U|' /usr/share/applications/com.anthropic.Claude.desktop 2>/dev/null || true && "
+        f"sudo update-desktop-database 2>/dev/null || true && "
+        f"if ! dpkg-divert --list | grep -q '/usr/bin/google-chrome-stable'; then "
+        f"  if [ -f /usr/bin/google-chrome-stable ] && [ ! -L /usr/bin/google-chrome-stable ]; then "
+        f"    sudo dpkg-divert --add --rename --divert /usr/bin/google-chrome-stable.binary /usr/bin/google-chrome-stable 2>/dev/null || true; "
+        f"  fi; "
+        f"fi && "
+        f"sudo ln -sf /usr/local/bin/wsl-browser-open /usr/bin/google-chrome-stable 2>/dev/null || true && "
+        f"sudo ln -sf /usr/local/bin/wsl-browser-open /usr/local/bin/google-chrome 2>/dev/null || true && "
+        f"sudo ln -sf /usr/local/bin/wsl-browser-open /usr/local/bin/x-www-browser 2>/dev/null || true && "
+        f"sudo update-alternatives --install /usr/bin/x-www-browser x-www-browser /usr/local/bin/wsl-browser-open 300 2>/dev/null || true && "
+        f"sudo update-alternatives --set x-www-browser /usr/local/bin/wsl-browser-open 2>/dev/null || true && "
+        f"sudo update-alternatives --install /usr/bin/gnome-www-browser gnome-www-browser /usr/local/bin/wsl-browser-open 300 2>/dev/null || true && "
+        f"sudo update-alternatives --set gnome-www-browser /usr/local/bin/wsl-browser-open 2>/dev/null || true && "
+        f"xdg-mime default com.anthropic.Claude.desktop x-scheme-handler/claude 2>/dev/null || true && "
         f"if [ '{instance_id}' = '1' ]; then sudo install -m 755 -o root -g root {target_bin} /usr/local/bin/claude-gui; fi && "
         f"mkdir -m 700 -p /home/{wsl_user}/.claude-{instance_id}/.config /run/user/{uid}/claude-{instance_id} 2>/dev/null && "
         f"sudo chown -R {wsl_user}:{wsl_user} /home/{wsl_user}/.claude-{instance_id} 2>/dev/null || true && "
@@ -175,6 +207,9 @@ def deploy_wsl_launcher(distro, instance_id, socks_port, http_port, wsl_user="ub
     print(f"[+] Installed WSL launcher: {target_bin}")
     print("[+] Installed WSLg health check: /usr/local/bin/wslg-health")
     print("[+] Installed keyring provisioner: /usr/local/bin/init-wsl-keyring.sh")
+    print("[+] Installed dynamic browser wrapper: /usr/local/bin/wsl-browser-open")
+    print("[+] Installed Claude protocol handler wrapper: /usr/local/bin/claude-desktop")
+    print("[+] Installed Chrome protocol policy: /etc/opt/chrome/policies/managed/claude-protocol.json")
 
     if os.path.exists(temp_script_path):
         os.remove(temp_script_path)
@@ -222,7 +257,8 @@ def ensure_wslconfig_idle_timeout():
     return True
 
 
-def deploy_windows_launchers(distro, instance_id, socks_port, shortcut_name, icon_path, wsl_user="ubuntu"):
+def deploy_windows_launchers(distro, instance_id, socks_port, shortcut_name, icon_path, wsl_user="ubuntu",
+                             port_shortcut=True):
     """Creates VBS silent runner with pre-launch IP verification, batch file, and Windows shortcuts."""
     herdr_dir = r"C:\MyFiles\herdrCenter"
     proxy_dir = r"C:\MyFiles\Proxy"
@@ -240,12 +276,13 @@ def deploy_windows_launchers(distro, instance_id, socks_port, shortcut_name, ico
             INSTANCE_ID=instance_id,
             SOCKS_PORT=socks_port,
             DISTRO=distro,
-            WSL_USER=wsl_user
+            WSL_USER=wsl_user,
+            PROFILE_ARG=system_profiles.verify_profile_arg(instance_id),
         )
     else:
         vbs_content = (
             'Set WshShell = CreateObject("WScript.Shell")\n'
-            f'ret = WshShell.Run("pythonw ""C:\\MyFiles\\vless2socks\\new_claude\\verify_and_notify.py"" --port {socks_port} --app ""Vendor C GUI""", 0, True)\n'
+            f'ret = WshShell.Run("pythonw ""C:\\MyFiles\\vless2socks\\new_claude\\verify_and_notify.py"" --port {socks_port} --app ""Vendor C GUI""{system_profiles.verify_profile_arg(instance_id)}", 0, True)\n'
             'If ret = 0 Then\n'
             f'    WshShell.Run "wsl.exe -d {distro} bash -lc ""/usr/local/bin/claude-gui-{instance_id}""", 0, False\n'
             'End If\n'
@@ -274,7 +311,7 @@ def deploy_windows_launchers(distro, instance_id, socks_port, shortcut_name, ico
     # 3. Create Desktop & Proxy Shortcuts via PowerShell helper
     ps_helper = os.path.join(os.path.dirname(__file__), "create_desktop_shortcut.ps1")
     names_to_create = [shortcut_name]
-    if shortcut_name != f"GUI_{socks_port}":
+    if port_shortcut and shortcut_name != f"GUI_{socks_port}":   # no GUI_<port> for {L}Gui-Profile-N sets
         names_to_create.append(f"GUI_{socks_port}")
 
     for s_name in names_to_create:
@@ -300,8 +337,13 @@ def main():
     parser.add_argument("--color", help="Icon color theme (terracotta/original, gold, purple, blue, cyan, green, red, orange, pink, black)")
     parser.add_argument("--distro", default=None, help="WSL distribution name (auto-detected if omitted)")
     parser.add_argument("--interactive", action="store_true", help="Prompt for parameters interactively")
+    parser.add_argument("--profile", type=int, help="SystemProfile N: id, pinned port and {L}Gui-Profile-N name from it")
 
     args = parser.parse_args()
+    if args.profile is not None:
+        params = system_profiles.set_params(args.profile)
+        args.id, args.port = str(params["id"]), params["port"]
+        args.name = args.name or params["gui_shortcut"]
 
     distro = args.distro or get_default_distro()
     wsl_user = get_wsl_user(distro)
@@ -368,7 +410,8 @@ def main():
         socks_port=socks_port,
         shortcut_name=shortcut_name,
         icon_path=out_ico,
-        wsl_user=wsl_user
+        wsl_user=wsl_user,
+        port_shortcut=args.profile is None,
     )
 
     print("\n[SUCCESS] Setup complete!")
@@ -380,7 +423,7 @@ def main():
     print(f"  - WSL Profile: /home/{wsl_user}/.claude-{instance_id}/.config/Claude")
     print(f"  - WSL Launcher: /usr/local/bin/claude-gui-{instance_id}")
     print(f"  - Windows VBS: C:\\MyFiles\\herdrCenter\\run_claude_gui_{instance_id}.vbs")
-    print(f"  - Desktop Shortcuts: {shortcut_name}.lnk, GUI_{socks_port}.lnk")
+    print(f"  - Desktop Shortcuts: {shortcut_name}.lnk" + ("" if args.profile is not None else f", GUI_{socks_port}.lnk"))
 
 
 if __name__ == "__main__":

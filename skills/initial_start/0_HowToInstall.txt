@@ -95,6 +95,7 @@
 - Назначь Ubuntu дефолтным дистрибутивом: `wsl --set-default Ubuntu-24.04`.
 - Установи сетевые пакеты ядра внутри Ubuntu в НЕИНТЕРАКТИВНОМ режиме:
   `DEBIAN_FRONTEND=noninteractive apt-get update && apt-get install -y -o Dpkg::Options::="--force-confold" nftables iptables curl`.
+- Установи Google Chrome для SSO-входа GUI-инстансов и утилиты лаунчеров GUI: `apt-get install -y xdg-utils xdotool x11-utils jq`, затем официальный `google-chrome-stable_current_amd64.deb` с dl.google.com через `apt-get install -y ./<deb>`. Пакет сам подключает свой apt-репозиторий. Мастер `add_vendor_c_gui_instance.py` Chrome НЕ ставит, он только делает `dpkg-divert` бинарника на `wsl-browser-open`, поэтому без этого пункта SSO в GUI не откроется. При повторном запуске после шага 4 apt и curl идут через базовый сокет из `/etc/profile.d/herdr_claude_env.sh`.
 - Скрипт-раннер: `powershell -File C:\proj\vless2socks\setup_helpers\03_initialize_ubuntu_environment.ps1`.
 
 ШАГ 4: Применение сетевой тюрьмы ядра Linux на сокет 1015

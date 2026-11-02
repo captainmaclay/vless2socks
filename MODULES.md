@@ -740,3 +740,20 @@ check_geo_now() → fetch_geo_async(host, port, callback)
               │
               └── callback(result) → update geo_card_label in UI
 ```
+
+---
+
+## OpenVPN Support
+
+OpenVPN profiles are served as ordinary SOCKS5 ports, like VLESS and WireGuard.
+
+| Module | Role |
+|--------|------|
+| `vless2socks/openvpn.py` | `build_profile()` folds a .ovpn plus picked files (CA, cert, key, PKCS#12, tls-auth/tls-crypt/-v2) into one self-contained `client.ovpn` (+ `auth.txt`, `askpass.txt`); `OpenVPNTunnel` starts `openvpn.exe` through the OpenVPN Interactive Service (no admin; direct spawn when elevated), drives it over the management interface in client mode (openvpn quits if `main.py` dies) and reports the tunnel adapter, local IP and pushed DNS |
+| `vless2socks/url.py` → `OpenVPNServer` | `openvpn://host:port/?proto=udp&profile=<client.ovpn>[&via=host:port]#remark`; `via` = local SOCKS5 openvpn reaches the server through (when the ISP blocks OpenVPN) |
+| `vless2socks/xray/config_builder.py` → `_openvpn_outbound()` | `freedom` outbound bound to the tunnel adapter (`sockopt.interface`), DNS from the server, no `sendThrough` |
+| `main.py` → `openvpn_tunnel()` | brings the tunnel up before xray and down after; the proxy exits with code 2 when the tunnel drops so the GUI reconnects |
+| `openvpn_dialog.py` | profile editor on the proxy tab ("⚙ Configure OpenVPN"): load/paste .ovpn, certificate/key files, login/password, key password, SOCKS5 upstream, OpenVPN install via winget |
+| `entry_clipboard.py` | Ctrl+V/C/X/A (EN/RU layouts) and right-click Paste/Copy/Cut menu for `tk.Entry`, shared by `gui.py` and the inline badge editors in `overview_view.py` |
+
+System routing is untouched: `--route-nopull` plus `--pull-filter ignore` for `redirect-gateway`, `block-outside-dns`, `dhcp-option`, routes; the only route added is `0.0.0.0/0` with metric 9999 on the tunnel adapter, which the bound xray socket uses. Profiles live in `instances/openvpn/<id>/`. Tests: `tests/test_openvpn_support.py`.

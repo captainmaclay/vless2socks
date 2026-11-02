@@ -21,6 +21,9 @@ import subprocess
 import sys
 from PIL import Image
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import system_profiles  # noqa: E402  (--profile N: parameters from a SystemProfile)
+
 COLOR_HUES = {
     "gold": 0.12,
     "orange": 0.07,
@@ -37,6 +40,7 @@ PORT_THEMES = {
     1015: ("gold", "Vendor C Socket 1015"),
     1016: ("gold", "Vendor C Socket 1016 (Profile 2)"),
     1017: ("gold", "Vendor C Socket 1017 (Profile 3)"),
+    1018: ("gold", "Vendor C Socket 1018 (Profile 4)"),
     1020: ("purple", "Vendor C Socket 1020 (Profile 3)"),
     1021: ("orange", "Vendor C Socket 1021 (Profile 4)"),
     1030: ("blue", "Vendor C Socket 1030"),
@@ -109,7 +113,7 @@ chcp 65001 >nul
 title Vendor C Code (Instance {instance_id} - Socket {socks_port})
 
 REM 1. Pre-launch IP Verification with Mac UI floating notification (Research Sandbox)
-python "C:\\MyFiles\\vless2socks\\new_claude\\verify_and_notify.py" --port {socks_port} --app "Vendor C CLI"
+python "C:\\MyFiles\\vless2socks\\new_claude\\verify_and_notify.py" --port {socks_port} --app "Vendor C CLI"{system_profiles.verify_profile_arg(instance_id)}
 if errorlevel 1 (
     echo [BLOCKED] IP verification failed. Launch aborted to prevent leak!
     timeout /t 3 >nul
@@ -246,8 +250,16 @@ def main():
     parser.add_argument("--name", help="Display name for Desktop shortcut")
     parser.add_argument("--color", help="Icon color theme (gold, purple, blue, cyan, green, red, orange, pink, black)")
     parser.add_argument("--interactive", action="store_true", help="Prompt for parameters interactively")
+    parser.add_argument("--profile", type=int,
+                        help="SystemProfile N: id, pinned port, {L}Cli-Profile-N name and work folder Cli-Profile-N from it")
 
     args = parser.parse_args()
+    work_dir = None
+    if args.profile is not None:
+        params = system_profiles.set_params(args.profile)
+        args.id, args.port = str(params["id"]), params["port"]
+        args.name = args.name or params["cli_shortcut"]
+        work_dir = params["workdir"]
 
     if args.interactive or not args.id or not args.port:
         print("=== Interactive Setup: New Isolated Vendor C Code CLI (Research Environment) ===")
@@ -276,7 +288,7 @@ def main():
         instance_id = "2"
     config_dir_name = f".claude-{instance_id}"   # one naming for every instance: ~/.claude-<N>
     config_dir_path = os.path.join(os.environ.get("USERPROFILE") or os.path.expanduser("~"), config_dir_name)
-    bat_path = deploy_cli_bat(instance_id, socks_port, config_dir_name)
+    bat_path = deploy_cli_bat(instance_id, socks_port, config_dir_name, work_dir)
     create_cli_shortcut(shortcut_name, bat_path, out_ico)
     skills_ok = setup_profile_skills(config_dir_path)
 

@@ -144,7 +144,15 @@ _BORROWED = [
     "_copy_tg_proxy_link", "_open_card_context_menu", "_report_telegram_health",
     "_rebuild_group_tabs", "open_group_tabs", "close_group_tab", "open_group_tab_picker",
     "_place_group_tabs", "_relayout", "_ui_scale", "current_layout", "_adaptive_rows", "_fit_notebook_tabs",
-    "_count_variants", "_selected_variants",
+    "_count_variants", "_selected_variants", "_open_group_context_menu", "delete_proxies_flow",
+    "SP_CARD", "_sp_node", "_sp_installed", "_sp_card_model", "_sp_rows", "_sp_profile_of", "_sp_error",
+    "_sp_change", "_sp_create", "_sp_prompt_rename", "_sp_prompt_logical", "_sp_set_logical", "_sp_set_email", "_sp_set_manual_ip",
+    "_sp_delete", "_open_sp_context_menu", "_sp_title", "_sp_node_line", "_add_sp_node_menu", "_sp_pin",
+    "_sp_unpin_flow", "_sp_lock_reason", "_sp_repin_candidates", "_sp_node_desc", "_open_repin_modal",
+    "_ipc_on_refresh", "_sp_refresh_views", "_ipc_on_command", "_ipc_sp_apply",
+    "_bridge_ports", "_bridge_state", "_bridge_nodes", "_on_bridges_changed", "_set_on_bridge_many",
+    "_set_bridge_many", "_migrate_bridge_ports", "_refresh_topology", "_topology_row",
+    "restart_proxies_throttled",
 ]
 
 
@@ -163,6 +171,8 @@ class _GroupsTestApp(tk.Tk):
         self.overview_view = gui.OverviewView(self.overview_canvas, gui.C)
         self.selection_count_lbl = tk.Label(self)
         self.bulk_group_btn = tk.Button(self)
+        self.system_profiles_data = gui.system_profiles.empty()
+        self.system_profiles_error = ""
 
     def after(self, ms, func=None, *args):
         # Same contract as VlessApp.after: worker threads queue, the GUI thread schedules
@@ -250,11 +260,16 @@ class TestProxyGroupsGui(_TempSettingsMixin, unittest.TestCase):
         self.assertEqual(order, ["Alpha", "in-alpha", "Beta", "Unsorted", "loose"])
         self.assertIn(gui.t("group_empty_hint"), flat)
 
-        # first header at the top, a gap before every following group
+        # Main-Proxy-Bridge line on top, then the SystemProfile section (SYSTEM_PROFILE_SPEC.md 8.1),
+        # a gap before every following group
         view = self.app.overview_view
+        self.assertEqual(view.topology_slot[0], view.FIRST_HEADER_GAP)
         heads = view.header_slots
-        a_y, b_y, u_y = heads[a["id"]][0], heads[[g for g in heads if g not in (a["id"], None)][0]][0], heads[None][0]
-        self.assertEqual(a_y, view.FIRST_HEADER_GAP)
+        sp_y = heads[proxy_groups.PROFILE_CATEGORY_ID][0]
+        self.assertEqual(sp_y, view.FIRST_HEADER_GAP + view.HEADER_H + view.FIRST_HEADER_GAP)
+        user = [g for g in heads if g not in (a["id"], None, proxy_groups.PROFILE_CATEGORY_ID)]
+        a_y, b_y, u_y = heads[a["id"]][0], heads[user[0]][0], heads[None][0]
+        self.assertEqual(a_y, sp_y + view.HEADER_H + view.FIRST_HEADER_GAP + view.HEADER_GAP)
         card_end = view.card_slots[self.app.instances[1]][0][0] + view.CARD_H + view.CARD_GAP
         self.assertEqual(b_y, card_end + view.HEADER_GAP)
         # Beta's empty-group hint row sits between Beta and Unsorted
@@ -433,6 +448,82 @@ class TestProxyGroupsGui(_TempSettingsMixin, unittest.TestCase):
             self.assertFalse(self.app.delete_group_flow(a, self.app))
         choice.assert_not_called()
         self.assertEqual(len(proxy_groups.load_groups()), 1)
+
+    def test_delete_empty_group_asks_no_choice(self):
+        a = proxy_groups.create_group("Alpha")
+        self._add_proxy(1081, "loose")
+        with mock.patch.object(gui.messagebox, "askyesno", return_value=True) as ask, \
+                mock.patch.object(_GroupsTestApp, "_ask_choice") as choice:
+            self.assertTrue(self.app.delete_group_flow(a, self.app))
+        ask.assert_called_once()
+        choice.assert_not_called()
+        self.assertEqual(proxy_groups.load_groups(), [])
+
+    def _wait_removal(self):
+        for th in list(gui.threading.enumerate()):
+            if th.name == "remove-group-proxies":
+                th.join(5)
+
+    def test_delete_proxies_flow_confirms_and_removes(self):
+        p1 = self._add_proxy(1081, "one")
+        p2 = self._add_proxy(1082, "two")
+        keep = self._add_proxy(1083, "keep")
+        self.app._selected = {p1, p2, keep}
+        with mock.patch.object(gui.messagebox, "askyesno", return_value=False), \
+                mock.patch.object(gui.ProxyInstance, "destroy") as destroy:
+            self.assertFalse(self.app.delete_proxies_flow([p1, p2]))
+        destroy.assert_not_called()
+        self.assertEqual(len(self.app.instances), 3)
+
+        with mock.patch.object(gui.messagebox, "askyesno", return_value=True) as ask, \
+                mock.patch.object(gui.ProxyInstance, "destroy") as destroy:
+            self.assertTrue(self.app.delete_proxies_flow([p1, p2]))
+            self._wait_removal()
+        self.assertIn("• one (:1081)", ask.call_args.args[1])
+        self.assertEqual(self.app.instances, [keep])
+        self.assertEqual(destroy.call_count, 2)
+        self.assertEqual(self.app._selected, {keep})
+
+    def test_delete_proxies_flow_keeps_the_last_proxy(self):
+        only = self._add_proxy(1081, "only")
+        with mock.patch.object(gui.messagebox, "showinfo") as info, \
+                mock.patch.object(gui.messagebox, "askyesno") as ask:
+            self.assertFalse(self.app.delete_proxies_flow([only]))
+        info.assert_called_once()
+        ask.assert_not_called()
+        self.assertEqual(self.app.instances, [only])
+
+    def test_right_click_on_header_opens_group_menu(self):
+        a = proxy_groups.create_group("Alpha")
+        self._add_proxy(1081, "in-alpha", a["id"])
+        self.app.overview_view_mode = proxy_groups.VIEW_GROUPS
+        self.app._render_overview()
+        view = self.app.overview_view
+        top, _tag = view.header_slots[a["id"]]
+        self.assertEqual(view.header_at(top + view.HEADER_H / 2), (True, a["id"]))
+        self.assertEqual(view.header_at(-50), (False, None))
+        view.on_header_context = mock.Mock()
+        view.on_card_context = mock.Mock()
+        event = mock.Mock(x=view.PAD_X + 400, y=int(top + view.HEADER_H / 2), x_root=10, y_root=20)
+        view._on_context(event)
+        view.on_header_context.assert_called_once_with(a["id"], 10, 20)
+        view.on_card_context.assert_not_called()
+
+    def test_group_context_menu_deletes_via_flow(self):
+        a = proxy_groups.create_group("Alpha")
+        with mock.patch.object(tk.Menu, "tk_popup", lambda *a, **k: None):
+            self.app._open_group_context_menu(a["id"], 0, 0)
+            menu = self.app._group_context_menu
+            labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1) if menu.type(i) != "separator"]
+            self.assertEqual(labels, ["📁 Alpha", gui.t("ctx_rename_group"), gui.t("ctx_delete_group")])
+            with mock.patch.object(_GroupsTestApp, "delete_group_flow") as flow:
+                menu.invoke(menu.index("end"))
+            flow.assert_called_once_with(a, self.app)
+            # system categories and Unsorted have no group menu
+            self.app._group_context_menu = None
+            self.app._open_group_context_menu("sys:work", 0, 0)
+            self.app._open_group_context_menu(None, 0, 0)
+            self.assertIsNone(self.app._group_context_menu)
 
     def test_group_membership_persists_in_config(self):
         a = proxy_groups.create_group("Alpha")
@@ -715,7 +806,7 @@ class TestGroupTabsGui(_TempSettingsMixin, unittest.TestCase):
             proxy_groups.delete_group(g["id"])
         dlg = self._picker()
         labels = [str(b.cget("text")).strip() for b in self._all_boxes(dlg)]
-        self.assertEqual(labels, ["⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy"])
+        self.assertEqual(labels, ["🧩 Профили для GUI", "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy", "🌉 Bridge"])
         # a 1-px line sets them apart from the (empty) user groups below
         lines = [w for w in dlg.rows_frame.winfo_children()
                  if isinstance(w, tk.Frame) and int(w.cget("height")) == 1]
@@ -734,8 +825,14 @@ class TestGroupTabsGui(_TempSettingsMixin, unittest.TestCase):
         menu = self.app._card_context_menu
         labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
                   if menu.type(i) != "separator"]
-        self.assertEqual(labels[2:6], [gui.t("pick_system_categories"), "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy"])
-        self.assertEqual(labels[6:9], [gui.t("pick_user_groups"), "📁 Alpha", "📁 Beta"])
+        self.assertEqual(labels[2], f"↪ {gui.t('ctx_on_bridge')}")
+        self.assertEqual(labels[3:8], [gui.t("pick_system_categories"), "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy",
+                                       "🌉 Bridge"])
+        self.assertEqual(labels[8:11], [gui.t("pick_user_groups"), "📁 Alpha", "📁 Beta"])
+        self.assertEqual(labels[-1], gui.t("ctx_delete_proxy"))
+        with mock.patch.object(_GroupsTestApp, "delete_proxies_flow") as flow:
+            menu.invoke(menu.index("end"))
+        flow.assert_called_once_with([self.pa])
 
     def test_picker_opens_checked_groups(self):
         self.app.open_group_tabs([self.a["id"]])

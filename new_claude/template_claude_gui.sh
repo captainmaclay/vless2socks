@@ -19,6 +19,7 @@ export http_proxy='http://127.0.0.1:{HTTP_PORT}'
 export all_proxy='socks5h://127.0.0.1:{SOCKS_PORT}'
 
 # 3. Isolated environment variables
+export BROWSER="/usr/local/bin/wsl-browser-open"
 export DISPLAY=${DISPLAY:-:0}
 USER_UID=$(id -u)
 USER_GID=$(id -g)
@@ -315,7 +316,9 @@ fi
 # 12. Launch Claude Desktop with HiDPI scaling, Wayland support, and basic password store
 # ==============================================================================
 start_instance() {
-    claude-desktop --no-sandbox \
+    local CLAUDE_BIN="/usr/lib/claude-desktop/claude-desktop"
+    [ -x "$CLAUDE_BIN" ] || CLAUDE_BIN="claude-desktop"
+    "$CLAUDE_BIN" --no-sandbox \
                    --ozone-platform-hint=auto \
                    --enable-features=WaylandWindowDecorations \
                    --force-device-scale-factor="$SCALE_FACTOR" \

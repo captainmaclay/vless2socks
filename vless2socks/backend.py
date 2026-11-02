@@ -45,7 +45,7 @@ def resolve_backend(config: AppConfig) -> BackendChoice:
             f"backend={requested!r} — допустимо: {', '.join(VALID)}"
         )
 
-    from .url import SocksServer, WireGuardServer
+    from .url import OpenVPNServer, SocksServer, WireGuardServer
 
     if isinstance(config.server, SocksServer):
         if requested == PYTHON:
@@ -64,6 +64,15 @@ def resolve_backend(config: AppConfig) -> BackendChoice:
             )
         path, version = _locate_xray(config, required=True)
         return BackendChoice(XRAY, "WireGuard через xray", path, version)
+
+    if isinstance(config.server, OpenVPNServer):
+        if requested == PYTHON:
+            raise ConfigError(
+                "backend=python не поддерживает OpenVPN. "
+                "Используйте backend=xray или auto."
+            )
+        path, version = _locate_xray(config, required=True)
+        return BackendChoice(XRAY, "OpenVPN-туннель, SOCKS5 через xray", path, version)
 
     unsupported = config.server.unsupported
     params = ", ".join(f"{u.param}={u.value}" for u in unsupported)

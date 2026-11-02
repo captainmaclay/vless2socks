@@ -35,6 +35,40 @@ except ImportError:
     fetch_geo_via_socks = None
     extract_country_hint = None
 
+import system_profiles  # noqa: E402  (SYSTEM_PROFILE_SPEC.md 9.2)
+
+
+def system_profile_gate(port: int, profile_id=None) -> tuple:
+    """(allowed, text) - may a Vendor C set start on this port? Only when a SystemProfile is pinned to the
+    port, the node there carries System_Proxy and (when the launcher names its profile) it is that very
+    SystemProfile (SYSTEM_PROFILE_SPEC.md I1, I2, 9.2). text: the profile, or why the launch is blocked."""
+    try:
+        data = system_profiles.load()
+    except Exception as e:
+        return False, f"system_profiles.json не читается ({e})"
+    if profile_id is not None:
+        try:
+            own = system_profiles.get(data, int(profile_id))
+        except (system_profiles.SystemProfileError, ValueError):
+            return False, f"нет SystemProfile Profile-{profile_id}"
+        if own.get("pinned_port") is None:
+            return False, f"Profile-{profile_id} не закреплён ни за каким SystemProxy"
+        if own["pinned_port"] != port:
+            return False, f"Profile-{profile_id} закреплён за :{own['pinned_port']}, а лаунчер идёт на :{port}"
+    profile = system_profiles.profile_for_port(data, port)
+    if profile is None:
+        return False, f"за портом :{port} не закреплён ни один SystemProfile"
+    try:
+        with open(os.path.join(VLESS2SOCKS_DIR, "instances.json"), "r", encoding="utf-8") as f:
+            node = system_profiles.find_node(json.load(f), port)
+    except system_profiles.SystemProfileError as e:
+        return False, f"узел на :{port}: {e.code}"
+    except Exception as e:
+        return False, f"instances.json не читается ({e})"
+    if not system_profiles.is_system_proxy(node):
+        return False, f"у узла на :{port} нет флага System_Proxy"
+    return True, f"Profile-{profile['id']}"
+
 
 def is_port_listening(host: str = "127.0.0.1", port: int = 1016, timeout: float = 0.3) -> bool:
     """Fast probe to check if the local proxy port is listening."""
@@ -143,6 +177,34 @@ def fetch_live_proxy_ip(port: int, timeout: float = 2.0) -> str:
         except Exception:
             pass
 
+    return ""
+
+
+def fetch_direct_ip(timeout: float = 2.0) -> str:
+    """Queries the direct ISP IP without any proxy (leak reference)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for url in ("http://api.ipify.org?format=json", "http://ip-api.com/json"):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "curl/7.88.1"})
+            with opener.open(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                ip = data.get("ip") or data.get("query")
+                if ip:
+                    return ip.strip()
+        except Exception:
+            continue
+    return ""
+
+
+def get_pinned_expected_ip(port: int) -> str:
+    """Optional strict pin: "expected_ip" field of the instance in instances.json."""
+    try:
+        with open(os.path.join(VLESS2SOCKS_DIR, "instances.json"), "r", encoding="utf-8") as f:
+            for inst in json.load(f):
+                if inst.get("listen", "").endswith(f":{port}"):
+                    return str(inst.get("expected_ip") or "").strip()
+    except Exception:
+        pass
     return ""
 
 
@@ -277,11 +339,20 @@ def spawn_detached_toast(success: bool, app_label: str, detected_ip: str, expect
             pass
 
 
-def verify_and_notify(port: int, app_name: str, target_ip_override: str = None) -> int:
+def verify_and_notify(port: int, app_name: str, target_ip_override: str = None, profile_id=None) -> int:
     """Performs the check, displays the Mac UI toast (non-blocking on success), and returns 0 or 1."""
-    # 1. Determine expected IP
-    if target_ip_override:
-        expected_ip = target_ip_override
+    # 0. SystemProfile gate: no pinned SystemProfile of this set on this port - no launch, no network probe
+    allowed, gate_text = system_profile_gate(port, profile_id)
+    if not allowed:
+        print(f"[BLOCKED] SystemProfile: {gate_text}")
+        show_mac_toast(success=False, app_label=f"{app_name} ({port})", detected_ip="-",
+                       expected_ip=f"SystemProfile: {gate_text}", country="")
+        return 1
+
+    # 1. Determine expected IP (override > pinned expected_ip > resolved VLESS server host)
+    pinned_ip = target_ip_override or get_pinned_expected_ip(port)
+    if pinned_ip:
+        expected_ip = pinned_ip
         country = ""
     else:
         expected_ip, country = get_expected_vless2socks_ip(port)
@@ -296,11 +367,18 @@ def verify_and_notify(port: int, app_name: str, target_ip_override: str = None) 
     if detected_ip and expected_ip:
         if detected_ip == expected_ip:
             success = True
-        elif port != 1015 and detected_ip == base_1015_ip:
+        elif pinned_ip:
+            # Strict pin set explicitly - any other exit IP is a mismatch
+            success = False
+        elif port != 1015 and detected_ip in (base_1015_ip, fetch_live_proxy_ip(1015)):
             # Dangerous leak into base 1015
             success = False
         else:
-            success = False
+            # Relay/CDN servers exit from a different IP than the resolved entry host
+            # (e.g. brunsk.un1.pro 195.133.53.23 -> exit 66.151.34.182).
+            # Accept only if the exit IP is not the direct ISP IP.
+            direct_ip = fetch_direct_ip()
+            success = bool(direct_ip) and detected_ip != direct_ip
     elif detected_ip and not expected_ip:
         # If no expected IP recorded, accept any non-empty IP that is not 1015 if port!=1015
         if port != 1015 and detected_ip == base_1015_ip:
@@ -352,6 +430,8 @@ def main():
     parser.add_argument("--port", type=int, default=1016, help="Proxy socket port (default: 1016)")
     parser.add_argument("--app", default="Vendor C GUI", help="Application name for the notification (default: Vendor C GUI)")
     parser.add_argument("--target-ip", default=None, help="Explicit target IP to check against")
+    parser.add_argument("--profile", type=int, default=None,
+                        help="SystemProfile id of the launching set (its launcher must go to that profile's pinned port)")
 
     # Standalone detached toast mode
     parser.add_argument("--show-toast-only", action="store_true", help="Directly render toast window and exit")
@@ -373,7 +453,8 @@ def main():
         )
         sys.exit(0)
 
-    exit_code = verify_and_notify(port=args.port, app_name=args.app, target_ip_override=args.target_ip)
+    exit_code = verify_and_notify(port=args.port, app_name=args.app, target_ip_override=args.target_ip,
+                                  profile_id=args.profile)
     sys.exit(exit_code)
 
 

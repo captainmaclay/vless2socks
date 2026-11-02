@@ -3,14 +3,16 @@ name: claude_wsl_gui
 description: >-
   Спецификация запуска Linux GUI-клиента Claude Desktop (Electron) в WSL2/WSLg с маршрутизацией через
   локальные сокеты vless2socks: цепочка ярлык → VBS → pre-flight IP-чекер → WSL-лаунчер, изоляция профилей,
-  математика HiDPI (Windows scaling × Weston × Chromium DIP), персистентность геометрии окна через xdotool/xprop,
+  математика HiDPI (Windows scaling × Weston × Chromium DIP), интеграция с Google Chrome в WSLg для SSO-входа
+  через динамический прокси-враппер wsl-browser-open, персистентность геометрии окна через xdotool/xprop,
   жизненный цикл процесса (close-to-hide, Singleton locks, lockfile, ретраи), WSLg COPY MODE и диагностика.
 ---
 
 # Claude Desktop GUI в WSL2/WSLg через vless2socks
 
 Скилл описывает, как устроен и как чинить запуск изолированных инстансов Claude Desktop для Linux внутри
-WSL2 (WSLg), где весь трафик каждого инстанса идёт через свой сокет vless2socks (`1015`, `1016`, ...).
+WSL2 (WSLg), где весь трафик каждого инстанса идёт через свой сокет vless2socks (`1015`, `1016`, ...),
+а также как работает сквозная SSO-авторизация в браузере Google Chrome внутри WSL с привязкой к тому же сокету.
 
 Связанные материалы:
 - [`skills/wsl_gui_hidpi/SKILL.md`](../wsl_gui_hidpi/SKILL.md) — история устранения диалога `Unlock Login Keyring` и первичная настройка HiDPI.
@@ -19,11 +21,10 @@ WSL2 (WSLg), где весь трафик каждого инстанса идё
 
 > [!IMPORTANT]
 > **Шаблоны — единственный источник истины.** С 2026-10-23 исправления раздела 7 живут в
-> `new_claude/template_claude_gui.sh`, `new_claude/template_run_gui.vbs` и `new_claude/wslg_health.sh`;
-> оба инстанса (1015, 1016) переразвёрнуты из них через `update_launchers.py`. Рендер шаблона для инстанса 1
-> побайтно совпадает с лаунчером, отлаженным вручную. Правки вносятся в шаблон с последующим
-> `python new_claude/update_launchers.py`, а не в `/usr/local/bin/claude-gui-*` напрямую: деплой перезапишет
-> ручные изменения.
+> `new_claude/template_claude_gui.sh`, `new_claude/template_run_gui.vbs`, `new_claude/wslg_health.sh` и
+> `new_claude/wsl-browser-open.sh`; инстансы разворачиваются и обновляются через `update_launchers.py`.
+> Правки вносятся в шаблон с последующим `python new_claude/update_launchers.py`, а не в `/usr/local/bin/claude-gui-*`
+> напрямую: деплой перезапишет ручные изменения.
 
 ---
 
@@ -38,7 +39,13 @@ WSL2 (WSLg), где весь трафик каждого инстанса идё
          │      exit 10 → wsl.exe --shutdown                              (самолечение COPY MODE)
          └─ 3. wsl.exe -d Ubuntu-24.04 -u ubuntu bash -lc /usr/local/bin/claude-gui-<id>   (не ждём)
                  └─ claude-desktop --proxy-server=socks5://127.0.0.1:<SOCKS> --user-data-dir=... &
-                       └─ X11-окно → XWayland → Weston (RDP RAIL) → msrdc.exe → окно Windows
+                       ├─ X11-окно → XWayland → Weston (RDP RAIL) → msrdc.exe → окно Windows
+                       └─ Авторизация «Continue with SSO» / «Sign In»
+                            └─ xdg-open / $BROWSER (вызывает /usr/local/bin/wsl-browser-open)
+                                 ├─ Детект сокета SOCKS5 (ALL_PROXY / HTTP_PROXY / HOME / PPID / claude-desktop)
+                                 ├─ Изолированный профиль: ~/.config/google-chrome-proxy-<порт>
+                                 └─ /usr/bin/google-chrome-stable.binary --proxy-server=socks5://127.0.0.1:<port>
+                                      └─ OAuth Callback: claude://... → xdg-open → com.anthropic.Claude.desktop (вход выполнен)
 ```
 
 | Компонент | Путь | Кто генерирует |
@@ -48,9 +55,11 @@ WSL2 (WSLg), где весь трафик каждого инстанса идё
 | BAT-обёртки | `C:\MyFiles\Proxy\{Vendor_C_GUI_<id>,Claude_GUI_<id>,Claude_GUI_Socket_<port>}.bat` | `add_vendor_c_gui_instance.py` |
 | WSL-лаунчер | `/usr/local/bin/claude-gui-<id>` (инстанс 1 ещё копируется в `claude-gui`) | [`template_claude_gui.sh`](../../new_claude/template_claude_gui.sh) через `str.replace()` |
 | Проверка WSLg (общая для всех инстансов) | `/usr/local/bin/wslg-health` | [`wslg_health.sh`](../../new_claude/wslg_health.sh), ставит `deploy_wsl_launcher` |
+| Прокси-враппер браузера WSL | `/usr/local/bin/wsl-browser-open` | [`wsl-browser-open.sh`](../../new_claude/wsl-browser-open.sh), ставит `deploy_wsl_launcher` |
+| Диверсия оригинального Chrome | `/usr/bin/google-chrome-stable.binary` | `dpkg-divert --add --rename --divert ... /usr/bin/google-chrome-stable` |
 | Pre-flight чекер | `new_claude/verify_and_notify.py` | — |
 | Деплой одного инстанса | — | [`add_vendor_c_gui_instance.py`](../../new_claude/add_vendor_c_gui_instance.py) `--id --port --color --name` |
-| Переразвёртывание 1 и 2 | — | [`update_launchers.py`](../../new_claude/update_launchers.py) |
+| Переразвёртывание 1–4 | — | [`update_launchers.py`](../../new_claude/update_launchers.py) |
 
 Плейсхолдеры шаблонов: `{INSTANCE_ID}`, `{SOCKS_PORT}`, `{HTTP_PORT}` (по умолчанию `SOCKS + 10000`), `{WSL_USER}`, `{DISTRO}`.
 Деплоер также подставляет `{UID}`, но лаунчер намеренно берёт UID в рантайме (`USER_UID=$(id -u)`): так
@@ -97,6 +106,43 @@ WSL2 работает в `networkingMode=mirrored` (`%USERPROFILE%\.wslconfig`),
 Test-NetConnection 127.0.0.1 -Port 1015          # TcpTestSucceeded : True (процесс xray)
 python C:\MyFiles\vless2socks\new_claude\verify_and_notify.py --port 1015; $LASTEXITCODE
 ```
+
+### 2.3. Маршрутизация системного браузера (Google Chrome / SSO Auth)
+В дистрибутиве WSL установлены правила netfilter (`wsl-proxy-isolation/SKILL.md`), которые сбрасывают любой прямой трафик в интернет кроме loopback `127.0.0.1`.
+При нажатии на кнопку **«Continue with SSO»** или **«Sign In»** внутри Claude Desktop Electron вызывает системный браузер через `xdg-open` или переменную окружения `$BROWSER`.
+
+Для корректной работы SSO и сохранения полной сетевой изоляции контура:
+1. **Google Chrome внутри WSLg:** Установлен пакет `google-chrome-stable` (рендеринг окон через WSLg Wayland/X11, без вызова хостового Windows-браузера).
+2. **Диверсия бинарника Chrome (`dpkg-divert`):**
+   ```bash
+   sudo dpkg-divert --add --rename --divert /usr/bin/google-chrome-stable.binary /usr/bin/google-chrome-stable
+   ```
+   Это гарантирует, что системные обновления через `apt` не сотрут враппер.
+3. **Интеллектуальный враппер `/usr/local/bin/wsl-browser-open`:**
+   - **Детект порта сокета:** Извлекает порт SOCKS5 автоматически:
+     - из `$ALL_PROXY` / `$all_proxy`;
+     - из `$HTTP_PROXY` / `$http_proxy` (если порт $\ge 11000$, вычитает 10000);
+     - из `$HOME` (`.claude-1` $\rightarrow$ 1015, `.claude-2` $\rightarrow$ 1016, `.claude-3` $\rightarrow$ 1017, `.claude-4` $\rightarrow$ 1018);
+     - из родительского процесса Electron (`/proc/$PPID/environ` и `ps -o args= -p $PPID`);
+     - из активного инстанса `claude-desktop` (`--proxy-server=socks5://127.0.0.1:<PORT>`).
+   - **Изолированный профиль:** Для каждого сокета создается собственный каталог данных:
+     `CHROME_DATA_DIR="${HOME}/.config/google-chrome-proxy-${PORT}"`
+   - **Параметры запуска:** Chrome запускается с флагами `--proxy-server="socks5://127.0.0.1:${PORT}"`, `--user-data-dir="${CHROME_DATA_DIR}"`, `--no-first-run`, `--no-default-browser-check`, `--enable-features=WaylandWindowDecorations` и отвязывается в фон (`nohup ... &; disown; exit 0`), предотвращая блокировку родительского процесса Electron.
+4. **Сквозная передача токена SSO и политика Chrome:**
+   - Chrome policy в `/etc/opt/chrome/policies/managed/claude-protocol.json` (`AutoLaunchProtocolsFromOrigins` для `claude://` с `https://claude.ai` и `URLAllowlist`) гарантирует, что Chrome мгновенно вызывает системный обработчик без блокирующих модальных окон.
+   - Зарегистрирован MIME-обработчик схемы `claude://`:
+     `xdg-mime default com.anthropic.Claude.desktop x-scheme-handler/claude`
+
+### 2.4. Обработка протокола `claude://` (умный враппер `/usr/local/bin/claude-desktop`)
+При клике на «Open Claude» на странице `claude.ai/sso-callback` браузер или `xdg-open` вызывает `claude-desktop "claude://..."`.
+
+**Проблема стандартного вызова:**
+Оригинальный бинарник `/usr/lib/claude-desktop/claude-desktop` при запуске без параметров ищет `SingletonLock` в `~/.config/Claude` (`/home/ubuntu/.config/Claude`). Но работающий инстанс запущен в изолированном каталоге `/home/ubuntu/.claude-<id>/.config/Claude`. В результате дефолтный Electron не находит работающего инстанса, считает себя первым экземпляром, стартует без `--proxy-server`, блокируется netfilter и умирает — а рабочий инстанс так и не получает токен.
+
+**Решение — умный перехватчик `/usr/local/bin/claude-desktop`:**
+1. **Нормализация URL:** Claude Desktop (`app.asar`) требует строгий путь `claude://claude.ai/sso-callback?code=...&state=...`. Если браузер передаёт платформенный суффикс `/sso-callback/desktop-app`, враппер автоматически нормализует его в `/sso-callback`, предотвращая отклонение токена проверкой в Electron.
+2. **Определение целевого инстанса:** Враппер инспектирует дерево процессов вызова (Chrome `google-chrome-proxy-<порт>`) или активные процессы `claude-desktop --user-data-dir=...` и извлекает точный путь `--user-data-dir` и `--proxy-server` нужного инстанса.
+3. **Бесшовная передача в SingleInstanceLock:** Враппер запускает `/usr/lib/claude-desktop/claude-desktop --user-data-dir="<профиль_инстанса>" --proxy-server="<прокси>" "$@"`. Electron мгновенно обнаруживает существующий `SingletonSocket` работающего окна, передаёт ему событие `second-instance` с токеном авторизации и завершается (`exit 0`). Рабочее окно Claude мгновенно входит в систему и загружает рабочее пространство `claude.ai`.
 
 ---
 
@@ -343,9 +389,29 @@ rdp_allocate_shared_memory: Failed to open "/mnt/shared_memory/{...}" with error
    `secret-tool` и прямо пишет, что `safeStorage` остаётся на `basic_text`. Демон запускается с пустым паролем
    `printf ""`, так же как в лаунчере (шаг 8) и по регламенту `wsl_gui_hidpi`; self-test с ним проходит
    (проверено 2026-10-23 на остановленном и заново запущенном демоне).
-9. **Логин через браузер.** В дистрибутиве нет браузера: `xdg-open: no method available for opening 'https://claude.com/cai/login/...'`.
-   OAuth-вход из GUI не откроет страницу автоматически.
-10. **Нативный Wayland.** См. 4.3: при переходе Electron на Wayland `xdotool` перестанет видеть окно.
+9. **Логин через браузер и OAuth/SSO (РЕШЕНО):**
+   Раньше в дистрибутиве не было браузера: `xdg-open: no method available for opening 'https://claude.com/cai/login/...'`,
+   а правила netfilter WSL блокировали весь прямой интернет, кроме loopback.
+   **Решение:**
+   - В WSL2 установлен `google-chrome-stable`.
+   - Выполнена диверсия бинарника:
+     `sudo dpkg-divert --add --rename --divert /usr/bin/google-chrome-stable.binary /usr/bin/google-chrome-stable`
+   - Создан враппер [`new_claude/wsl-browser-open.sh`](../../new_claude/wsl-browser-open.sh) (`/usr/local/bin/wsl-browser-open`),
+     который динамически определяет порт сокета инстанса (`ALL_PROXY`, `HTTP_PROXY`, `HOME`, PPID или активный Claude),
+     создаёт изолированный профиль `~/.config/google-chrome-proxy-<порт>` и запускает Chrome с
+     `--proxy-server="socks5://127.0.0.1:<PORT>"`, отвязываясь в фон.
+   - Симлинки `/usr/bin/google-chrome-stable`, `/usr/local/bin/google-chrome`, `/usr/local/bin/x-www-browser` и системные
+     альтернативы `x-www-browser`/`gnome-www-browser` переключены на враппер.
+   - В `template_claude_gui.sh` экспортируется `export BROWSER="/usr/local/bin/wsl-browser-open"`.
+   - Зарегистрирован обработчик `x-scheme-handler/claude` (`com.anthropic.Claude.desktop`), поэтому при завершении входа
+     в браузере обратный callback `claude://...` автоматически возвращает токен сессии в запущенный Claude Desktop.
+10. **`ERR_NO_SUPPORTED_PROXIES` (-336) при конфликте флагов или переносе строк (РЕШЕНО):**
+    Экран *«Couldn't connect to Claude - ERR_NO_SUPPORTED_PROXIES»* не является баном прокси со стороны Anthropic/Cloudflare. Это сугубо локальная внутренняя ошибка сетевого стека Chromium (`net::ERR_NO_SUPPORTED_PROXIES`, код -336). Она возникает, если аргумент `--proxy-server` передан дважды, повреждён или содержит символ перевода строки `\n` (например, при извлечении из `ps` без `head -1` или повторном оборачивании лаунчера).
+    **Решение:**
+    - Лаунчеры `claude-gui-<N>` запускают напрямую бинарник `/usr/lib/claude-desktop/claude-desktop`.
+    - Протокольный перехватчик [`claude-desktop-wrapper.sh`](../../new_claude/claude-desktop-wrapper.sh) снабжён защитой passthrough: если в аргументах уже передан `--user-data-dir=`, он не добавляет повторные флаги, а сразу передаёт управление.
+    - Переменные `TARGET_DATA_DIR` и `TARGET_PROXY` извлекаются строго по первой строке (`head -1`) и очищаются через `tr -d '\r\n'`.
+11. **Нативный Wayland.** См. 4.3: при переходе Electron на Wayland `xdotool` перестанет видеть окно.
 
 ---
 
@@ -385,8 +451,11 @@ bash -x /usr/local/bin/claude-gui-1                                   # поша
 | [`new_claude/template_claude_gui.sh`](../../new_claude/template_claude_gui.sh) | Шаблон WSL-лаунчера (разделы 3–7) |
 | [`new_claude/template_run_gui.vbs`](../../new_claude/template_run_gui.vbs) | Шаблон VBS-раннера: pre-flight → `wslg-health` (ретраи) → самолечение → запуск |
 | [`new_claude/wslg_health.sh`](../../new_claude/wslg_health.sh) | Детект WSLg COPY MODE (exit 0/10/11) |
-| [`new_claude/add_vendor_c_gui_instance.py`](../../new_claude/add_vendor_c_gui_instance.py) | Иконка (HSV), `.wslconfig` (`instanceIdleTimeout=-1`), лаунчер + `wslg-health` + `init-wsl-keyring.sh` через `install`, VBS, BAT, ярлыки |
-| [`new_claude/update_launchers.py`](../../new_claude/update_launchers.py) | Переразвёртывание инстансов 1 (1015) и 2 (1016) из шаблонов |
+| [`new_claude/wsl-browser-open.sh`](../../new_claude/wsl-browser-open.sh) | Динамический SOCKS5-враппер Google Chrome в WSLg для SSO-авторизации |
+| [`new_claude/claude-desktop-wrapper.sh`](../../new_claude/claude-desktop-wrapper.sh) | Умный перехватчик `claude://` и маршрутизатор токенов SSO в активный `user-data-dir` |
+| [`new_claude/chrome-protocol-policy.json`](../../new_claude/chrome-protocol-policy.json) | Политика Chrome для автоматического вызова протокола `claude://` без диалогов |
+| [`new_claude/add_vendor_c_gui_instance.py`](../../new_claude/add_vendor_c_gui_instance.py) | Иконка (HSV), `.wslconfig` (`instanceIdleTimeout=-1`), лаунчер + `wslg-health` + `init-wsl-keyring.sh` + `wsl-browser-open` + `claude-desktop` wrapper через `install`, VBS, BAT, ярлыки |
+| [`new_claude/update_launchers.py`](../../new_claude/update_launchers.py) | Переразвёртывание инстансов 1 (1015), 2 (1016), 3 (1017) и 4 (1018) из шаблонов |
 | [`new_claude/create_desktop_shortcut.ps1`](../../new_claude/create_desktop_shortcut.ps1) | `.lnk` в трёх каталогах + сброс кэша иконок |
 | [`new_claude/verify_and_notify.py`](../../new_claude/verify_and_notify.py) | Pre-flight IP + тост |
 | [`new_claude/init_wsl_keyring.sh`](../../new_claude/init_wsl_keyring.sh) | Беспарольный keyring + self-test `secret-tool` (см. Gotcha 8) |
@@ -409,8 +478,9 @@ sed -e 's/{INSTANCE_ID}/1/g; s/{SOCKS_PORT}/1015/g; s/{HTTP_PORT}/11015/g; s/{WS
 1. `verify_and_notify.py --port 1015` возвращает `0`; тост зелёный.
 2. Клик по ярлыку: окно появляется, заголовок в Windows без `[WARN:COPY MODE]`.
 3. Два быстрых клика: в `launcher.log` строка `launcher already running (lock busy, holder N)`, `claude-desktop` один
-   (проверено на 1015 и 1016).
+   (проверено на 1015, 1016, 1017, 1018).
 4. Крестик, затем клик в течение 9 с: `reopen requested, shutting down instance for relaunch` → `lock acquired after waiting` → `window found`.
 5. Закрыть окно и подождать больше 1 минуты: `wsl -l -v` показывает Running, в `weston.log` нет `rdp_allocate_shared_memory: Failed`.
 6. `wsl --terminate Ubuntu-24.04` → клик по ярлыку: VBS выполняет `wsl --shutdown`, окно рисуется нормально.
 7. Размер и позицию окна сохранить → закрыть → открыть: окно на прежнем месте (`window-geometry.conf`).
+8. SSO-авторизация: клик по «Continue with SSO» в окне Claude открывает Google Chrome внутри WSLg через сокет инстанса (например, 1018); после авторизации схема `claude://` передаёт сессию обратно в Electron.

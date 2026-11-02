@@ -1,0 +1,216 @@
+"""SystemProfile model tests (SYSTEM_PROFILE_SPEC.md 3, 4, 5.1, 7): numbers, pinning by port, storage, shortcuts."""
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import system_profiles as sp
+from system_profiles import SystemProfileError
+
+
+def node(port, system=True):
+    return {"listen": f"127.0.0.1:{port}", "system_proxy": system, "name": f"n{port}"}
+
+
+NODES = [node(1015), node(1016), node(1019), node(1030, system=False)]
+
+
+class Numbers(unittest.TestCase):
+    def test_ids_are_given_once_and_never_reused(self):
+        d = sp.empty()
+        a, b = sp.create(d), sp.create(d)
+        self.assertEqual((a["id"], b["id"]), (1, 2))
+        sp.delete(d, 2)
+        self.assertEqual(sp.create(d)["id"], 3)
+
+    def test_takeover_of_existing_profile_number(self):
+        d = sp.empty()
+        p = sp.create(d, pid=5, logical=5)
+        self.assertEqual((p["id"], p["logical"], d["next_id"]), (5, 5, 6))
+        self.assertEqual(sp.create(d)["id"], 6)
+        with self.assertRaises(SystemProfileError) as e:
+            sp.create(d, pid=5)
+        self.assertEqual(e.exception.code, "id_taken")
+
+    def test_logical_default_and_uniqueness(self):
+        d = sp.empty()
+        sp.create(d, logical=3)
+        self.assertEqual(sp.create(d)["logical"], 4)
+        with self.assertRaises(SystemProfileError) as e:
+            sp.create(d, logical=3)
+        self.assertEqual(e.exception.code, "logical_taken")
+
+    def test_logical_swap_reports_both_changes(self):
+        d = sp.empty()
+        sp.create(d, pid=5, logical=3)
+        sp.create(d, pid=1, logical=1)
+        self.assertEqual(sp.set_logical(d, 5, 1), {5: (3, 1), 1: (1, 3)})
+        self.assertEqual([p["id"] for p in sp.ordered(d)], [5, 1])
+        self.assertEqual(sp.set_logical(d, 5, 1), {})
+        self.assertEqual(sp.set_logical(d, 5, 7), {5: (1, 7)})
+
+    def test_bad_logical(self):
+        d = sp.empty()
+        sp.create(d)
+        with self.assertRaises(SystemProfileError):
+            sp.set_logical(d, 1, 0)
+
+
+class Pinning(unittest.TestCase):
+    def setUp(self):
+        self.d = sp.empty()
+        self.a = sp.create(self.d)
+        self.b = sp.create(self.d)
+
+    def code(self, fn, *args):
+        with self.assertRaises(SystemProfileError) as e:
+            fn(*args)
+        return e.exception.code
+
+    def test_pin_by_port(self):
+        sp.pin(self.d, 1, 1019, NODES)
+        self.assertEqual(sp.profile_for_port(self.d, 1019)["id"], 1)
+        self.assertIsNone(sp.profile_for_port(self.d, 1015))
+
+    def test_only_system_proxy_existing_unique_node(self):
+        self.assertEqual(self.code(sp.pin, self.d, 1, 1030, NODES), "not_system_proxy")
+        self.assertEqual(self.code(sp.pin, self.d, 1, 1099, NODES), "node_not_found")
+        self.assertEqual(self.code(sp.pin, self.d, 1, 1015, NODES + [node(1015)]), "node_ambiguous")
+
+    def test_one_node_one_profile(self):
+        sp.pin(self.d, 1, 1019, NODES)
+        self.assertEqual(self.code(sp.pin, self.d, 2, 1019, NODES), "node_taken")
+
+    def test_pinning_is_permanent_until_unpinned(self):
+        sp.pin(self.d, 1, 1019, NODES)
+        self.assertEqual(self.code(sp.pin, self.d, 1, 1015, NODES), "already_pinned")
+        self.assertEqual(sp.unpin(self.d, 1), 1019)
+        sp.pin(self.d, 1, 1015, NODES)
+        self.assertEqual(self.a["pinned_port"], 1015)
+
+    def test_pinned_profile_cannot_be_deleted(self):
+        sp.pin(self.d, 1, 1019, NODES)
+        self.assertEqual(self.code(sp.delete, self.d, 1), "pinned")
+
+
+class Fields(unittest.TestCase):
+    def test_email_manual_wins_and_empty_restores(self):
+        d = sp.empty()
+        sp.create(d)
+        sp.set_email(d, 1, "auto@example.com")
+        sp.set_email_manual(d, 1, "label")
+        self.assertEqual(sp.shown_email(sp.get(d, 1)), "label")
+        sp.set_email_manual(d, 1, "")
+        self.assertEqual(sp.shown_email(sp.get(d, 1)), "auto@example.com")
+
+    def test_manual_ip(self):
+        d = sp.empty()
+        sp.create(d)
+        sp.set_manual_ip(d, 1, " 185.13.159.159 ")
+        self.assertEqual(sp.get(d, 1)["manual_ip"], "185.13.159.159")
+        sp.set_manual_ip(d, 1, "2001:DB8::1")
+        self.assertEqual(sp.get(d, 1)["manual_ip"], "2001:db8::1")
+        with self.assertRaises(SystemProfileError):
+            sp.set_manual_ip(d, 1, "999.1.1.1")
+        sp.set_manual_ip(d, 1, "")
+        self.assertEqual(sp.get(d, 1)["manual_ip"], "")
+
+
+class Storage(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "system_profiles.json"
+
+    def test_missing_file_is_empty_store(self):
+        self.assertEqual(sp.load(self.path), sp.empty())
+
+    def test_round_trip_leaves_no_temp_files(self):
+        d = sp.empty()
+        sp.create(d, pid=4, logical=2, name="Work")
+        sp.pin(d, 4, 1015, NODES)
+        sp.save(d, self.path)
+        self.assertEqual(sp.load(self.path), d)
+        self.assertEqual([f.name for f in Path(self.tmp.name).iterdir()], ["system_profiles.json"])
+
+    def test_broken_file_is_an_error_not_a_reset(self):
+        self.path.write_text('{"profiles": 5}', encoding="utf-8")
+        with self.assertRaises(SystemProfileError):
+            sp.load(self.path)
+        self.path.write_text("not json", encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError):
+            sp.load(self.path)
+
+    def test_validate(self):
+        d = sp.empty()
+        sp.create(d)
+        sp.create(d)
+        self.assertEqual(sp.validate(d, NODES), [])
+        d["profiles"][1]["logical"] = 1
+        d["profiles"][0]["pinned_port"] = 1030
+        d["profiles"][1]["pinned_port"] = 1099
+        d["next_id"] = 1
+        problems = " ".join(sp.validate(d, NODES))
+        for code in ("duplicate_logical", "next_id_too_low", "not_system_proxy", "node_not_found"):
+            self.assertIn(code, problems)
+
+
+class Shortcuts(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dirs = [Path(self.tmp.name) / "Desktop", Path(self.tmp.name) / "ink"]
+        for d in self.dirs:
+            d.mkdir()
+
+    def make(self, *names):
+        for d in self.dirs:
+            for n in names:
+                (d / n).write_text(n, encoding="utf-8")
+
+    def names(self, d):
+        return sorted(f.name for f in d.iterdir())
+
+    def test_name_format(self):
+        self.assertEqual(sp.shortcut_name("cli", 3, 5), "{3}Cli-Profile-5.lnk")
+        self.assertEqual(sp.shortcut_name("gui", 1, 5), "{1}Gui-Profile-5.lnk")
+
+    def test_rename_keeps_profile_part_and_ignores_other_files(self):
+        self.make("{3}Cli-Profile-5.lnk", "{3}Gui-Profile-5.lnk", "CLI_1019.lnk", "Chrome Socket 1019.lnk")
+        moved = sp.rename_shortcuts({5: (3, 1)}, self.dirs)
+        self.assertEqual(len(moved), 4)
+        for d in self.dirs:
+            self.assertEqual(self.names(d), ["CLI_1019.lnk", "Chrome Socket 1019.lnk", "{1}Cli-Profile-5.lnk", "{1}Gui-Profile-5.lnk"])
+            self.assertEqual((d / "{1}Cli-Profile-5.lnk").read_text(encoding="utf-8"), "{3}Cli-Profile-5.lnk")
+
+    def test_swap_does_not_collide(self):
+        self.make("{1}Cli-Profile-1.lnk", "{3}Cli-Profile-5.lnk")
+        sp.rename_shortcuts({5: (3, 1), 1: (1, 3)}, self.dirs)
+        for d in self.dirs:
+            self.assertEqual(self.names(d), ["{1}Cli-Profile-5.lnk", "{3}Cli-Profile-1.lnk"])
+            self.assertEqual((d / "{1}Cli-Profile-5.lnk").read_text(encoding="utf-8"), "{3}Cli-Profile-5.lnk")
+
+    def test_failure_rolls_everything_back(self):
+        self.make("{3}Cli-Profile-5.lnk", "{3}Gui-Profile-5.lnk")
+        (self.dirs[1] / "{1}Gui-Profile-5.lnk").write_text("foreign", encoding="utf-8")   # target already taken
+        before = [self.names(d) for d in self.dirs]
+        with self.assertRaises(SystemProfileError) as e:
+            sp.rename_shortcuts({5: (3, 1)}, self.dirs)
+        self.assertEqual(e.exception.code, "shortcut_rename")
+        self.assertEqual([self.names(d) for d in self.dirs], before)
+        self.assertEqual((self.dirs[1] / "{1}Gui-Profile-5.lnk").read_text(encoding="utf-8"), "foreign")
+
+    def test_missing_folder_is_skipped(self):
+        self.make("{3}Cli-Profile-5.lnk")
+        sp.rename_shortcuts({5: (3, 2)}, self.dirs + [Path(self.tmp.name) / "absent"])
+        self.assertIn("{2}Cli-Profile-5.lnk", self.names(self.dirs[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()

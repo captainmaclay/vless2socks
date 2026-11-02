@@ -13,8 +13,10 @@ from __future__ import annotations
 import tkinter as tk
 import tkinter.font as tkfont
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Callable, Hashable, Optional
 
+from entry_clipboard import attach_clipboard_and_context_menu
 from macui import MAC, draw_rounded, lighten, set_rounded_fill
 
 
@@ -52,6 +54,9 @@ class CardModel:
     on_order: Optional[Callable[[], Any]] = None
     on_rename: Optional[Callable[[], Any]] = None
     badges: list[tuple[str, str]] = field(default_factory=list)      # (text, color)
+    # Inline edit of a badge by double click: badge index -> (initial text, on_rename);
+    # on_rename has the HeaderModel contract (text, from_blur) -> True when the edit is over
+    badge_edits: dict[int, tuple[str, Callable[[str, bool], bool]]] = field(default_factory=dict)
     buttons: list[Button] = field(default_factory=list)               # right side, left to right
     checked: Optional[bool] = None                                    # None: no checkbox
     on_check: Optional[Callable[[bool], Any]] = None
@@ -68,6 +73,15 @@ class HeaderModel:
     # (saved, or nothing to save) and False to keep editing (e.g. invalid name).
     on_rename: Optional[Callable[[str, bool], bool]] = None
     select_button: Optional[Button] = None
+
+
+@dataclass
+class TopologyModel:
+    """Main-Proxy-Bridge chain above the cards: host_ip -> tunnel -> vless2socks -> Vendor C."""
+    stages: list[tuple[str, str, str]]          # (title, value, color) left to right
+    button: Optional[Button] = None             # the mode switch, right after the chain
+    note: str = ""                              # muted text after the button (e.g. "checked 12:03")
+    key: Hashable = "__topology__"
 
 
 @dataclass
@@ -106,6 +120,8 @@ class OverviewView:
         self._uid = 0
         self._width = 0
         self._editor: Optional[tk.Entry] = None
+        self._editor_finish: Optional[Callable[..., None]] = None
+        self._editor_serial: Optional[int] = None    # event that opened the inline editor
         self._deferred: Optional[list] = None      # rows waiting for an inline edit to end
 
         self._layout_metrics()
@@ -124,6 +140,8 @@ class OverviewView:
         canvas.bind("<Motion>", self._on_motion, add="+")
         # Right click on a card: the app shows its menu for that card's key
         self.on_card_context: Optional[Callable[[Hashable, int, int], Any]] = None
+        # ... and on a section header: its group key (None for Unsorted)
+        self.on_header_context: Optional[Callable[[Hashable, int, int], Any]] = None
         canvas.bind("<Button-3>", self._on_context, add="+")
         canvas.bind("<Leave>", lambda _e: self._set_hover(None), add="+")
 
@@ -153,6 +171,7 @@ class OverviewView:
         self._hovered = None
         self.card_slots = {}
         self.header_slots = {}
+        self.topology_slot = None
         width = self._current_width()
         y = 0
         for row in rows:
@@ -169,6 +188,12 @@ class OverviewView:
                 self._draw_header(row, y, width, tag)
                 self.header_slots[row.key] = (y, tag)
                 y += self.HEADER_H + self.FIRST_HEADER_GAP
+            elif isinstance(row, TopologyModel):
+                y += self.FIRST_HEADER_GAP
+                tag = self._new_tag("topo")
+                self._draw_topology(row, y, width, tag)
+                self.topology_slot = (y, tag)       # not a group header: no group context menu
+                y += self.HEADER_H
             elif isinstance(row, HintModel):
                 if row.big:
                     cv.create_text(width // 2, y + self.EMPTY_H // 2, text=row.text, font=self.f_empty, fill=self.C["subtext"])
@@ -430,6 +455,11 @@ class OverviewView:
         return None
 
     def _on_click(self, event) -> None:
+        # the canvas never takes the focus, so a click beside the inline editor is no FocusOut;
+        # the press that opened the editor (2nd click of the double click) is not "beside" it
+        opening = self._editor_serial is not None and getattr(event, "serial", None) == self._editor_serial
+        if self._editor is not None and not opening:
+            self._close_editor(save=True)
         tag = self._button_tag_at(event)
         if tag is not None:
             self.invoke(tag)
@@ -443,12 +473,24 @@ class OverviewView:
                     return key
         return None
 
+    def header_at(self, y: float) -> tuple[bool, Hashable]:
+        """(True, group key) of the section header drawn at canvas height y (its whole
+        row, not just the text), else (False, None); Unsorted's key is None."""
+        for key, (top, _tag) in self.header_slots.items():
+            if top <= y <= top + self.HEADER_H:
+                return True, key
+        return False, None
+
     def _on_context(self, event) -> None:
-        if self.on_card_context is None:
-            return
-        key = self.card_key_at(self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        key = self.card_key_at(x, y)
         if key is not None:
-            self.on_card_context(key, event.x_root, event.y_root)
+            if self.on_card_context is not None:
+                self.on_card_context(key, event.x_root, event.y_root)
+            return
+        found, key = self.header_at(y)
+        if found and self.on_header_context is not None:
+            self.on_header_context(key, event.x_root, event.y_root)
 
     def _on_motion(self, event) -> None:
         self._set_hover(self._button_tag_at(event))
@@ -581,12 +623,19 @@ class OverviewView:
         if m.on_rename:
             bx = self._text_button(bx, ty, "✎", self.f_small, C["subtext"], m.on_rename, tag, m.key, "rename") + px(6)
         bh = (self.NAME_H - px(2)) / 2
-        for text, color in m.badges:
+        for i, (text, color) in enumerate(m.badges):
             w = self._w(self.f_badge, text) + px(10)
             if bx + w > limit:
                 break
-            draw_rounded(cv, bx, ty - bh, bx + w, ty + bh, int(bh), C["hover"], gloss=False, tags=(tag,))
-            cv.create_text(bx + w / 2, ty, text=text, font=self.f_badge, fill=color, tags=(tag,))
+            btag = f"{tag}badge{i}"
+            draw_rounded(cv, bx, ty - bh, bx + w, ty + bh, int(bh), C["hover"], gloss=False, tags=(tag, btag))
+            text_item = cv.create_text(bx + w / 2, ty, text=text, font=self.f_badge, fill=color, tags=(tag, btag))
+            if i in m.badge_edits:
+                value, on_rename = m.badge_edits[i]
+                edit = SimpleNamespace(name=value, on_rename=on_rename)
+                cv.tag_bind(btag, "<Double-Button-1>",
+                            lambda ev, e=edit, x0=bx, it=text_item: self._start_edit(e, x0, ty, it, self.f_badge,
+                                                                                     opened_by=ev))
             bx += w + px(6)
 
         # ports + geo, cut to the space left of the buttons
@@ -610,7 +659,8 @@ class OverviewView:
         if m.on_rename:
             x = self._text_button(x, mid, "✎", self.f_small, C["subtext"],
                                   lambda: self._start_edit(m, name_x, mid, name_item), tag, m.key, "rename") + px(6)
-            cv.tag_bind(name_item, "<Double-Button-1>", lambda _e: self._start_edit(m, name_x, mid, name_item))
+            cv.tag_bind(name_item, "<Double-Button-1>",
+                        lambda ev: self._start_edit(m, name_x, mid, name_item, opened_by=ev))
         cv.create_text(x, mid, text=m.count_text, font=self.f_small, fill=C["subtext"], anchor="w", tags=(tag,))
         x += self._w(self.f_small, m.count_text) + px(10)
         if m.select_button:
@@ -619,11 +669,40 @@ class OverviewView:
             x += bw + px(10)
         cv.create_line(x, mid, width - self.PAD_X, mid, fill=C["overlay"], tags=(tag,))
 
+    def _draw_topology(self, m: TopologyModel, y: int, width: int, tag: str) -> None:
+        cv, C, px = self.canvas, self.C, self.px
+        mid = y + self.HEADER_H / 2
+        x = self.PAD_X
+        cv.create_text(x, mid, text="🧭", font=self.f_head_icon, fill=C["blue"], anchor="w", tags=(tag,))
+        x += self._w(self.f_head_icon, "🧭") + px(6)
+        btn_w = (self._w(self.f_small_b, m.button.label) + px(16)) if m.button else 0
+        limit = width - self.PAD_X - btn_w - px(10)
+        arrow = "  →  "
+        for i, (title, value, color) in enumerate(m.stages):
+            if i:
+                cv.create_text(x, mid, text=arrow, font=self.f_small, fill=C["muted"], anchor="w", tags=(tag,))
+                x += self._w(self.f_small, arrow)
+            text = f"{title} {value}".strip()
+            text = self._fit(self.f_small_b, text, max(px(40), limit - x))
+            cv.create_text(x, mid, text=text, font=self.f_small_b, fill=color, anchor="w", tags=(tag, f"{tag}stage{i}"))
+            x += self._w(self.f_small_b, text)
+        x += px(12)
+        if m.button:
+            self._button(x + btn_w, mid - self.BTN_H / 2, self.BTN_H, m.button, tag, m.key, font=self.f_small_b)
+            x += btn_w + px(8)
+        if m.note:
+            cv.create_text(x, mid, text=m.note, font=self.f_small, fill=C["muted"], anchor="w", tags=(tag,))
+
     # ── inline group rename ─────────────────────────────────
-    def _start_edit(self, m: HeaderModel, x: int, mid: float, name_item: int) -> None:
-        self._close_editor()
+    def _start_edit(self, m: HeaderModel, x: int, mid: float, name_item: int, font=None, opened_by=None) -> None:
+        """Inline editor over a group name or a card badge (m: anything with .name / .on_rename).
+
+        opened_by: the double-click event; the canvas' own <Button-1> sees that same press
+        and must not take it for a click beside the editor."""
+        self._close_editor(save=True)
+        self._editor_serial = getattr(opened_by, "serial", None)
         cv = self.canvas
-        entry = tk.Entry(cv, font=self.f_head, width=24, bg=self.C["card"], fg=self.C["text"],
+        entry = tk.Entry(cv, font=font or self.f_head, width=max(24, len(m.name) + 4), bg=self.C["card"], fg=self.C["text"],
                          insertbackground=self.C["text"], relief=tk.FLAT)
         entry.insert(0, m.name)
         entry.select_range(0, tk.END)
@@ -647,6 +726,7 @@ class OverviewView:
                     return
             state["done"] = True
             self._editor = None
+            self._editor_finish = None
             try:
                 cv.delete(win)
                 cv.itemconfig(name_item, state="normal")
@@ -660,16 +740,28 @@ class OverviewView:
         entry.bind("<Return>", lambda e: finish(True))
         entry.bind("<KP_Enter>", lambda e: finish(True))
         entry.bind("<Escape>", lambda e: finish(False))
-        entry.bind("<FocusOut>", lambda e: finish(True, from_blur=True))
+        entry.bind("<FocusOut>", lambda e: None if getattr(entry, "menu_active", False)
+                   else finish(True, from_blur=True))
+        attach_clipboard_and_context_menu(entry, self.C)
+        self._editor_finish = finish
         entry.focus_set()
 
-    def _close_editor(self) -> None:
+    def _close_editor(self, save: bool = False) -> None:
+        """End the inline edit the proper way (the hidden text comes back, the entry window goes),
+        saving what was typed when `save`; a value the owner rejects is dropped."""
+        finish = getattr(self, "_editor_finish", None)
+        if self._editor is not None and finish is not None:
+            if save:
+                finish(True, True)
+            if self._editor is not None:
+                finish(False)
         if self._editor is not None:
             try:
                 self._editor.destroy()
             except tk.TclError:
                 pass
             self._editor = None
+        self._editor_finish = None
 
     @property
     def editor(self) -> Optional[tk.Entry]:
