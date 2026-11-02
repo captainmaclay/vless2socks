@@ -38,6 +38,8 @@ INSTANCES_FILE = ROOT_DIR / "instances.json"
 CONFIG_FILE = ROOT_DIR / "config.json"
 # IP history of the proxies, 60 days (ip_history.py, SYSTEM_PROFILE_SPEC.md 16)
 IP_HISTORY_FILE = ROOT_DIR / "ip_history.json"
+# GUI profiles (SystemProfile): numbers, pins, e-mails - the backup is encrypted (MODULES.md rule)
+SYSTEM_PROFILES_FILE = ROOT_DIR / "system_profiles.json"
 
 DEFAULT_BACKUP_DIR = Path.home() / "Documents" / "VlessBackups"
 
@@ -161,7 +163,8 @@ def derive_key(password: str, salt: bytes) -> bytes:
 
 
 def create_backup_archive() -> bytes:
-    """Pack instances.json, config.json, settings.json, .env and ip_history.json into in-memory zip bytes."""
+    """Pack instances.json, config.json, settings.json, .env, ip_history.json and system_profiles.json
+    into in-memory zip bytes (every setting travels with backups - MODULES.md, Configuration Files)."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         if INSTANCES_FILE.exists():
@@ -174,6 +177,8 @@ def create_backup_archive() -> bytes:
             zf.write(ENV_FILE, arcname=".env")
         if IP_HISTORY_FILE.exists():
             zf.write(IP_HISTORY_FILE, arcname="ip_history.json")
+        if SYSTEM_PROFILES_FILE.exists():
+            zf.write(SYSTEM_PROFILES_FILE, arcname="system_profiles.json")
 
         manifest = {
             "version": "1.0",
@@ -271,6 +276,8 @@ def restore_encrypted_backup(hbak_file: Path | str, password: str) -> int:
             zf.extract("config.json", path=ROOT_DIR)
         if "settings.json" in namelist:
             zf.extract("settings.json", path=ROOT_DIR)
+        if "system_profiles.json" in namelist:
+            zf.extract("system_profiles.json", path=ROOT_DIR)
         if "ip_history.json" in namelist:
             zf.extract("ip_history.json", path=ROOT_DIR)
             try:

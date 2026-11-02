@@ -33,18 +33,39 @@ MAC = {
     "label_3": "#6c6c75",        # disabled text
     "separator": "#3f3f47",
     "chip_border": "#4a4a54",
+    "dark_btn": "#2c2c33",       # calm buttons: dark body, accent label / outline
+    "dark_btn_hi": "#3a3a42",
+    # calm start / stop: a gray button with a soft green / red label instead of a bright fill
+    "start_fg": "#8fd19e",
+    "stop_fg": "#f0959d",
+    "busy_fg": "#f5c07a",
 }
 
-# variant -> (fill, text color)
+# variant -> (fill, text color). Accent variants are calm (02.11.2026): a dark button whose accent
+# color is only its outline and label (OUTLINES), no bright fill - like Start / Stop.
+DARK_FILL = "#2c2c33"
 VARIANTS = {
-    "primary": (MAC["accent"], "#ffffff"),
-    "success": (MAC["green"], "#ffffff"),
-    "danger": (MAC["red"], "#ffffff"),
-    "warning": (MAC["orange"], "#1d1d1f"),
+    "primary": (DARK_FILL, "#7db8ff"),
+    "success": (DARK_FILL, "#8fd19e"),
+    "danger": (DARK_FILL, "#f0959d"),
+    "warning": (DARK_FILL, "#f5c07a"),
     "secondary": (MAC["control"], MAC["label"]),
+    "start": (MAC["control"], MAC["start_fg"]),     # Start / Start all: calm, not a bright green fill
+    "stop": (MAC["control"], MAC["stop_fg"]),       # Stop / Stop all
     "tinted": (MAC["control"], "#64a8ff"),
-    "violet": ("#8b5cf6", "#ffffff"),      # "Update version": a new release is out
+    "violet": (DARK_FILL, "#b9a3ff"),      # "Update version": a new release is out
     "ghost": ("", MAC["label"]),
+}
+
+# accent outline of the calm variants (a muted tone of the accent)
+OUTLINES = {
+    "primary": "#3d6fa8",
+    "success": "#3f7a4f",
+    "danger": "#8a4a50",
+    "warning": "#8a6a3a",
+    "violet": "#5f4d99",
+    "start": "#3f7a4f",
+    "stop": "#8a4a50",
 }
 
 RADIUS = 7          # design px
@@ -252,8 +273,8 @@ class MacButton(tk.Canvas):
         if self._fg_override is not None:
             fg = self._fg_override
         if self._selected and self._variant in ("secondary", "ghost", "tinted"):
-            fill = MAC["accent"]
-            fg = "#ffffff"
+            fill = "#2f4560"            # calm selected state (no bright accent fill)
+            fg = "#cfe3ff"
         if self._state == tk.DISABLED:
             return (mix(fill, self["bg"], 0.45) if fill else ""), MAC["label_3"]
         if self._pressed:
@@ -267,8 +288,10 @@ class MacButton(tk.Canvas):
         w = self.winfo_width() if self.winfo_width() > 1 else self._req[0]
         h = self.winfo_height() if self.winfo_height() > 1 else self._req[1]
         fill, fg = self.colors()
+        border = "" if self._fill_override is not None else OUTLINES.get(self._variant, "")
         if fill:
-            draw_rounded(self, 0, 0, w, h, self.px(RADIUS), fill, gloss=self._variant != "ghost")
+            draw_rounded(self, 0, 0, w, h, self.px(RADIUS), fill, border=border,
+                         gloss=self._variant != "ghost" and not border)
         cw = self._content_width() if self._text else (self._image.width() if self._image else 0)
         x = (w - cw) / 2
         if self._image is not None:

@@ -40,6 +40,7 @@ import geo_ip
 import proxy_groups
 import system_profiles
 import ip_history
+import workspaces
 import settings_manager
 import subscriptions
 import proxy_watcher
@@ -395,12 +396,14 @@ _LEAK_CHECK_SLOTS = threading.BoundedSemaphore(3)
 #: Proxies starting at the same time on "Start all" / autostart
 START_CONCURRENCY = 6
 START_SPACING_MS = 400
+SP_PIN_TOP_KEY = "sp_pin_top"       # Options -> View: SystemProfiles pinned above the list / groups / WorkSpace views
 HOST_IP_MASK = "***.***.***.***"   # host IP on the Overview until the eye is clicked
 TOPOLOGY_PERIOD_S = 120.0     # Main-Proxy-Bridge line: host / tunnel IPs re-measured this often
 BRIDGE_PROBE_INTERVAL_S = 10.0  # end-to-end probe period of an On-Bridge proxy (others: 20 s)
 BRIDGE_FALLBACK_THRESHOLD = 2  # failed end-to-end probes (20 s apart) before a bridged node goes direct
 #: How often the Watcher checks TelegramProxy end to end (a DC must answer through it)
 TELEGRAM_SELF_CHECK_S = 60.0
+TELEGRAM_PROBE_TIMEOUT_S = 6.0   # end-to-end MTProto probe of a TelegramProxy (every 20 s, 3 failures = down)
 #: Grey example in the "paste a SOCKS5 link" field (documentation address, not a real server)
 SOCKS_LINK_PLACEHOLDER = "socks5://user:pass@203.0.113.10:1080"
 #: Updates from GitHub Releases: first check after start, then every 15 minutes
@@ -1408,7 +1411,8 @@ class ProxyInstance:
 
         self.toggle_btn = tk.Button(
             top, text=t("btn_on"), font=("Segoe UI", 10, "bold"),
-            bg=C["green"], fg="#1e1e2e", activebackground=C["teal"],
+            bg=MAC["control"], fg=MAC["start_fg"], activebackground=MAC["control_hi"],
+            activeforeground=MAC["start_fg"],
             relief=tk.FLAT, padx=14, pady=3, command=self.toggle_async,
         )
         self.toggle_btn.pack(side=tk.RIGHT, padx=(8, 0))
@@ -1735,7 +1739,7 @@ class ProxyInstance:
 
         edit_socks_btn = tk.Button(
             socks_btns, text=t("btn_edit_socks"), font=("Segoe UI", 9, "bold"),
-            bg=C["blue"], fg="#1e1e2e", activebackground=C["teal"],
+            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
             relief=tk.FLAT, padx=10, pady=4, command=self.open_socks_dialog,
         )
         edit_socks_btn.pack(side=tk.LEFT, padx=(0, 6))
@@ -1772,7 +1776,7 @@ class ProxyInstance:
 
         edit_wg_btn = tk.Button(
             wg_btns, text=t("btn_edit_wireguard"), font=("Segoe UI", 9, "bold"),
-            bg=C["blue"], fg="#1e1e2e", activebackground=C["teal"],
+            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
             relief=tk.FLAT, padx=10, pady=4, command=self.open_wireguard_dialog,
         )
         edit_wg_btn.pack(side=tk.LEFT, padx=(0, 6))
@@ -1803,7 +1807,7 @@ class ProxyInstance:
         ovpn_btns.pack(side=tk.RIGHT, padx=8, pady=8)
         tk.Button(
             ovpn_btns, text=t("btn_edit_openvpn"), font=("Segoe UI", 9, "bold"),
-            bg=C["blue"], fg="#1e1e2e", activebackground=C["teal"],
+            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
             relief=tk.FLAT, padx=10, pady=4, command=self.open_openvpn_dialog,
         ).pack(side=tk.LEFT)
 
@@ -2133,7 +2137,7 @@ class ProxyInstance:
 
         tk.Button(
             grp_link, text=t("btn_socks_apply_link"), font=("Segoe UI", 9, "bold"),
-            bg=C["blue"], fg="#1e1e2e", activebackground=C["teal"], relief=tk.FLAT,
+            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"], relief=tk.FLAT,
             padx=14, pady=3, command=apply_link,
         ).pack(anchor="e", padx=12, pady=(4, 10))
         link_ent.bind("<Return>", apply_link)
@@ -3568,8 +3572,14 @@ class ProxyInstance:
                 try:
                     # System_Proxy nodes (SystemProfile sets): end-to-end probe - xray accepts a
                     # SOCKS CONNECT before reaching the server, so the shallow probe passes a dead upstream
-                    deep = self._deep_probe()
-                    ok, reason = probe_socks5_tunnel(h, p, timeout=4.0 if deep else 2.5, deep=deep)
+                    if self.is_telegram_proxy():
+                        # TelegramProxy: a Telegram DC must answer MTProto through this proxy (resPQ) -
+                        # its server can be up for the web and still not reach Telegram (02.11.2026)
+                        from vless2socks.telegram_proxy import probe_mtproto
+                        ok, reason = probe_mtproto(h, p, timeout=TELEGRAM_PROBE_TIMEOUT_S)
+                    else:
+                        deep = self._deep_probe()
+                        ok, reason = probe_socks5_tunnel(h, p, timeout=4.0 if deep else 2.5, deep=deep)
                     if not ok:
                         self._upstream_failures = getattr(self, "_upstream_failures", 0) + 1
                         self._upstream_reason = reason
@@ -3739,11 +3749,12 @@ class ProxyInstance:
         h, port = self.get_listen()
         http_port = self.get_http_port()
         states = {
-            "stopped":  (C["red"],    t("status_stopped"), t("btn_on"),  C["green"]),
-            "starting": (C["yellow"], t("status_starting"), "⏳ ...",    C["yellow"]),
-            "running":  (C["green"],  t("status_running", port=port, http_port=http_port), t("btn_off"), C["red"]),
-            "stopping": (C["yellow"], "Остановка...",      "⏳ ...",    C["yellow"]),
-            "error":    (C["red"],    t("status_error"),   t("btn_on"),  C["green"]),
+            # last column: the label color of the calm gray Start / Stop button (MAC start_fg / stop_fg)
+            "stopped":  (C["red"],    t("status_stopped"), t("btn_on"),  MAC["start_fg"]),
+            "starting": (C["yellow"], t("status_starting"), "⏳ ...",    MAC["busy_fg"]),
+            "running":  (C["green"],  t("status_running", port=port, http_port=http_port), t("btn_off"), MAC["stop_fg"]),
+            "stopping": (C["yellow"], "Остановка...",      "⏳ ...",    MAC["busy_fg"]),
+            "error":    (C["red"],    t("status_error"),   t("btn_on"),  MAC["start_fg"]),
         }
         dot_color, label_text, btn_text, btn_color = states.get(state, states["stopped"])
         btn_state = tk.DISABLED if state in ("starting", "stopping") else tk.NORMAL
@@ -3753,7 +3764,8 @@ class ProxyInstance:
             if self.status_label and self.status_label.winfo_exists():
                 self.status_label.config(text=label_text)
             if self.toggle_btn and self.toggle_btn.winfo_exists():
-                self.toggle_btn.config(text=btn_text, bg=btn_color, state=btn_state)
+                self.toggle_btn.config(text=btn_text, bg=MAC["control"], fg=btn_color,
+                                       activeforeground=btn_color, disabledforeground=btn_color, state=btn_state)
         except Exception:
             pass
 
@@ -4004,6 +4016,150 @@ def globe_color_of(inst: "ProxyInstance") -> str:
     return C["green"] if inst.ip_view()["confirmed"] else C["muted"]
 
 
+# ── New WorkSpace dialog (workspaces.py, SYSTEM_PROFILE_SPEC.md 17) ──
+class WorkspaceCreateDialog(tk.Toplevel):
+    """"+" next to the header WorkSpace selector: a name, the source shown ("Display": all proxies or one
+    WorkSpace), then groups and proxies picked with mass selection. "Create" makes the WorkSpace and shows it."""
+
+    def __init__(self, app: "VlessApp", show: bool = True):
+        super().__init__(app)
+        self.app = app
+        bg = C["bg"]
+        self.title(t("ws_create_title"))
+        self.configure(bg=bg)
+        self.transient(app)
+        fam = ui_font(app).cget("family")
+        number = max((w["number"] for w in workspaces.load()), default=0) + 1
+
+        top = tk.Frame(self, bg=bg)
+        top.pack(fill=tk.X, padx=12, pady=(12, 4))
+        tk.Label(top, text=t("ws_create_name"), font=(fam, 9), fg=C["subtext"], bg=bg).grid(row=0, column=0, sticky="w")
+        self.name_var = tk.StringVar(master=self, value=f"WorkSpace{number}")
+        tk.Entry(top, textvariable=self.name_var, font=(fam, 10), width=28, bg=C["overlay"], fg=C["text"],
+                 insertbackground=C["text"], relief=tk.FLAT).grid(row=0, column=1, sticky="w", padx=(8, 0), ipady=2)
+        tk.Label(top, text=t("ws_create_source"), font=(fam, 9), fg=C["subtext"], bg=bg).grid(
+            row=1, column=0, sticky="w", pady=(6, 0))
+        self._sources = [("", t("ws_all_proxies"))] + [(w["id"], w["name"]) for w in workspaces.load()]
+        self.source_var = tk.StringVar(master=self, value=self._sources[0][1])
+        src = ttk.Combobox(top, textvariable=self.source_var, values=[n for _, n in self._sources],
+                           state="readonly", width=26)
+        src.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=(6, 0))
+        src.bind("<<ComboboxSelected>>", lambda e: self._fill())
+
+        mass = tk.Frame(self, bg=bg)
+        mass.pack(fill=tk.X, padx=12, pady=(6, 4))
+        for text, cmd in ((t("btn_select_all"), self.select_all), (t("btn_clear_selection"), self.clear_all),
+                          (t("filter_updated_today"), self.select_updated_today)):
+            MacButton(mass, text=text, variant="secondary", command=cmd).pack(side=tk.LEFT, padx=(0, 6))
+
+        box = tk.Frame(self, bg=bg)
+        box.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 6))
+        self._canvas = tk.Canvas(box, bg=bg, highlightthickness=0, width=560, height=380)
+        sb = ttk.Scrollbar(box, orient="vertical", command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=sb.set)
+        self._canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self._inner = tk.Frame(self._canvas, bg=bg)
+        self._canvas.create_window((0, 0), window=self._inner, anchor="nw")
+        self._inner.bind("<Configure>", lambda e: self._canvas.configure(scrollregion=self._canvas.bbox("all")))
+
+        bottom = tk.Frame(self, bg=bg)
+        bottom.pack(fill=tk.X, padx=12, pady=(0, 12))
+        self.count_lbl = tk.Label(bottom, text="", font=(fam, 9), fg=C["subtext"], bg=bg)
+        self.count_lbl.pack(side=tk.LEFT)
+        MacButton(bottom, text=t("btn_cancel_dialog"), variant="secondary", command=self.destroy).pack(side=tk.RIGHT)
+        MacButton(bottom, text=t("ws_create_btn"), variant="primary", command=self.create).pack(side=tk.RIGHT, padx=(0, 6))
+
+        self.group_vars: dict = {}
+        self.proxy_vars: dict = {}
+        self._fill()
+        self.bind("<Escape>", lambda e: self.destroy())
+        if show:
+            _center_over(self, app)
+            try:
+                self.grab_set()
+            except tk.TclError:
+                pass
+        else:
+            self.withdraw()
+
+    def source_pool(self) -> list:
+        """Proxies offered: all, or those of the WorkSpace picked as "Display"."""
+        ws_id = next((i for i, n in self._sources if n == self.source_var.get()), "")
+        ws = workspaces.get(ws_id) if ws_id else None
+        return workspaces.members(ws, self.app.instances) if ws is not None else list(self.app.instances)
+
+    def _fill(self) -> None:
+        for w in self._inner.winfo_children():
+            w.destroy()
+        bg, fam = C["bg"], ui_font(self.app).cget("family")
+        pool = self.source_pool()
+        groups = proxy_groups.load_groups()
+        known = {g["id"] for g in groups}
+        self.group_vars, self.proxy_vars = {}, {}
+
+        def check(text, var, color):
+            tk.Checkbutton(self._inner, text=text, variable=var, font=(fam, 9), fg=color, bg=bg,
+                           selectcolor=C["overlay"], activebackground=bg, activeforeground=C["blue"],
+                           anchor="w", command=self._update_count).pack(fill=tk.X, anchor="w")
+
+        tk.Label(self._inner, text=t("ws_create_groups"), font=(fam, 8, "bold"), fg=C["subtext"], bg=bg).pack(
+            anchor="w", pady=(2, 2))
+        for g in groups:
+            n = sum(1 for i in pool if g["id"] in i.get_group_ids(known))
+            if not n:
+                continue
+            var = tk.BooleanVar(master=self, value=False)
+            self.group_vars[g["id"]] = var
+            check(f"📁 {g['name']}   ({n})", var, C["text"])
+        tk.Label(self._inner, text=t("ws_create_proxies"), font=(fam, 8, "bold"), fg=C["subtext"], bg=bg).pack(
+            anchor="w", pady=(8, 2))
+        for inst in pool:
+            var = tk.BooleanVar(master=self, value=False)
+            self.proxy_vars[inst] = var
+            check(f"{inst.get_display_name()}   :{inst.get_listen()[1]}", var, C["text"])
+        self._update_count()
+
+    def _update_count(self) -> None:
+        try:
+            self.count_lbl.config(text=t("ws_create_count", groups=sum(v.get() for v in self.group_vars.values()),
+                                         proxies=sum(v.get() for v in self.proxy_vars.values())))
+        except tk.TclError:
+            pass
+
+    def select_all(self) -> None:
+        for v in list(self.group_vars.values()) + list(self.proxy_vars.values()):
+            v.set(True)
+        self._update_count()
+
+    def clear_all(self) -> None:
+        for v in list(self.group_vars.values()) + list(self.proxy_vars.values()):
+            v.set(False)
+        self._update_count()
+
+    def select_updated_today(self) -> None:
+        """Mass selection: only the proxies whose IP was confirmed today (groups are left as they are)."""
+        for inst, v in self.proxy_vars.items():
+            v.set(self.app._ip_updated_today(inst))
+        self._update_count()
+
+    def create(self) -> Optional[dict]:
+        ws = workspaces.create()
+        workspaces.rename(ws["id"], self.name_var.get())
+        for gid, v in self.group_vars.items():
+            if v.get():
+                workspaces.set_group(ws["id"], gid, True)
+        for inst, v in self.proxy_vars.items():
+            if v.get():
+                workspaces.set_proxy(inst.cfg, ws["id"], True)
+        ws = workspaces.get(ws["id"])
+        self.app._log(f"🗂 [WorkSpace] created {ws['name']}: {len(workspaces.members(ws, self.app.instances))} proxies")
+        self.destroy()
+        self.app._ws_changed()
+        self.app.set_current_workspace(ws["id"])
+        return ws
+
+
 # ── IP history dialog (ip_history.py, SYSTEM_PROFILE_SPEC.md 16) ──
 class IpHistoryDialog(tk.Toplevel):
     """Proxy tab -> "Connection history": the IP checks of the last 60 days, newest first.
@@ -4086,7 +4242,7 @@ class GroupsManagerDialog(tk.Toplevel):
         ).pack(side=tk.LEFT)
         tk.Button(
             header, text=t("btn_new_group"), font=("Segoe UI", 9, "bold"),
-            bg=C["green"], fg="#1e1e2e", activebackground=C["teal"],
+            bg=MAC["dark_btn"], fg=C["green"], activebackground=MAC["dark_btn_hi"], activeforeground=C["green"], highlightthickness=1, highlightbackground=C["green"], highlightcolor=C["green"],
             relief=tk.FLAT, padx=10, pady=3, cursor="hand2", command=self._create,
         ).pack(side=tk.RIGHT, padx=(24, 0))
 
@@ -4233,7 +4389,7 @@ class GroupTabPickerDialog(tk.Toplevel):
         ).pack(side=tk.LEFT)
         tk.Button(
             header, text=t("btn_new_group"), font=("Segoe UI", 9, "bold"),
-            bg=C["green"], fg="#1e1e2e", activebackground=C["teal"],
+            bg=MAC["dark_btn"], fg=C["green"], activebackground=MAC["dark_btn_hi"], activeforeground=C["green"], highlightthickness=1, highlightbackground=C["green"], highlightcolor=C["green"],
             relief=tk.FLAT, padx=10, pady=3, cursor="hand2", command=self._create,
         ).pack(side=tk.RIGHT, padx=(24, 0))
         tk.Label(self, text=t("pick_groups_hint"), font=("Segoe UI", 8), fg=C["subtext"], bg=bg).pack(anchor="w", padx=16, pady=(0, 8))
@@ -4255,7 +4411,7 @@ class GroupTabPickerDialog(tk.Toplevel):
         self.footer.pack(fill=tk.X, padx=16, pady=(10, 14))
         self.open_btn = tk.Button(
             self.footer, text=t("btn_open_group_tabs"), font=("Segoe UI", 9, "bold"),
-            bg=C["blue"], fg="#1e1e2e", activebackground=C["teal"], disabledforeground=C["muted"],
+            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"], disabledforeground=C["muted"],
             relief=tk.FLAT, padx=12, pady=3, cursor="hand2", command=self._confirm,
         )
         self.open_btn.pack(side=tk.RIGHT)
@@ -4412,7 +4568,7 @@ class SubscriptionDialog(tk.Toplevel):
         footer = tk.Frame(self, bg=bg)
         footer.pack(fill=tk.X, padx=18, pady=(8, 14))
         btn = dict(font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=12, pady=3, cursor="hand2")
-        self.next_btn = tk.Button(footer, bg=C["blue"], fg="#1e1e2e", activebackground=C["teal"], **btn)
+        self.next_btn = tk.Button(footer, bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"], **btn)
         self.next_btn.pack(side=tk.RIGHT)
         self.back_btn = tk.Button(footer, text=t("btn_sub_back"), bg=C["overlay"], fg=C["text"], activebackground=C["hover"], **btn)
         self.back_btn.pack(side=tk.RIGHT, padx=(0, 6))
@@ -5077,12 +5233,17 @@ class VlessApp(tk.Tk):
         self.top_bar = tk.Frame(self, bg=C["surface"], height=46)
         self.top_bar.pack(fill=tk.X)
 
+        # WorkSpace shown (17): its name and ▾ where the app badge was; "+" next to it creates one
         title_badge = MacButton(
-            self.top_bar, text=t("app_badge"), variant="primary", interactive=False,
-            font=ui_font(self, 9, True), padx=10, pady=4,
+            self.top_bar, text=self._ws_badge_variants()[0], variant="primary",
+            font=ui_font(self, 9, True), padx=10, pady=4, command=self.open_workspace_menu,
         )
-        title_badge.pack(side=tk.LEFT, padx=(10, 8), pady=8)
+        title_badge.pack(side=tk.LEFT, padx=(10, 2), pady=8)
         self.title_badge = title_badge
+        self.workspace_btn = title_badge
+        self.ws_add_btn = MacButton(self.top_bar, text="+", variant="ghost", font=ui_font(self, 10, True),
+                                    padx=6, pady=2, command=self.open_workspace_create_dialog)
+        self.ws_add_btn.pack(side=tk.LEFT, padx=(0, 8), pady=8)
 
         self.count_label = tk.Label(
             self.top_bar, text="", font=(ui_font(self).cget("family"), 9, "bold"), fg=C["text"], bg=C["surface"],
@@ -5271,9 +5432,9 @@ class VlessApp(tk.Tk):
         btn_box.pack(side=tk.RIGHT)
         self.overview_btn_box = btn_box
 
-        self.start_all_btn = MacButton(btn_box, text=t("btn_start_all"), variant="success", command=self.start_all)
+        self.start_all_btn = MacButton(btn_box, text=t("btn_start_all"), variant="start", command=self.start_all)
         self.start_all_btn.pack(side=tk.LEFT, padx=3)
-        self.stop_all_btn = MacButton(btn_box, text=t("btn_stop_all"), variant="danger", command=self.stop_all)
+        self.stop_all_btn = MacButton(btn_box, text=t("btn_stop_all"), variant="stop", command=self.stop_all)
         self.stop_all_btn.pack(side=tk.LEFT, padx=3)
         self.refresh_geo_btn = MacButton(btn_box, text=t("btn_refresh_all_geo"), variant="secondary",
                                          command=self.refresh_all_geo)
@@ -5353,6 +5514,11 @@ class VlessApp(tk.Tk):
         for label_key, command in (("btn_select_all", self.select_all_proxies), ("btn_clear_selection", self.clear_proxy_selection)):
             MacButton(self.selection_bar, text=t(label_key), variant="secondary", command=command).pack(
                 side=tk.LEFT, padx=(0, 6))
+        # Filter (17): select the proxies whose IP was / was not confirmed today - the others are most
+        # likely dead, handy to take them out of a WorkSpace
+        self.select_filter_btn = MacButton(self.selection_bar, text=t("btn_select_filter"), variant="secondary",
+                                           command=lambda: self._open_select_filter_menu(self.select_filter_btn))
+        self.select_filter_btn.pack(side=tk.LEFT, padx=(0, 6))
         self.selection_count_lbl = tk.Label(self.selection_bar, text="", font=(ui_font(self).cget("family"), 9, "bold"),
                                             fg=C["subtext"], bg=bg)
         self.selection_count_lbl.pack(side=tk.LEFT, padx=(8, 0))
@@ -5503,6 +5669,16 @@ class VlessApp(tk.Tk):
             # The tab's group vanished between refreshes: show all groups instead
             self.overview_view_mode = proxy_groups.VIEW_GROUPS
 
+        if workspaces.id_of_view(self.overview_view_mode):
+            # a WorkSpace used to be a view of its own: it is the display setting in the header now (17)
+            proxy_watcher.set_scope(workspaces.id_of_view(self.overview_view_mode))
+            self.overview_view_mode = proxy_groups.VIEW_GROUPS
+            proxy_groups.set_view_mode(self.overview_view_mode)
+        ws = proxy_watcher.scope_ws()
+        # the WorkSpace shown (header selector) narrows every view to its proxies
+        pool = workspaces.members(ws, self.instances) if ws is not None else self.instances
+        sp_on_top = bool(settings_manager.get_setting(SP_PIN_TOP_KEY, True))
+
         rows: list = []
         if tab_gid == proxy_groups.PROFILE_CATEGORY_ID or not tab_gid:
             # Main-Proxy-Bridge chain on the main Overview (and the SystemProfile tab), above the cards
@@ -5510,33 +5686,45 @@ class VlessApp(tk.Tk):
         if tab_gid == proxy_groups.PROFILE_CATEGORY_ID:
             rows.extend(self._sp_rows(first=True, standalone=True))
         elif system_tab is not None:
-            members = [inst for inst in self.instances if proxy_groups.in_system_category(tab_gid, inst)]
+            members = [inst for inst in pool if proxy_groups.in_system_category(tab_gid, inst)]
             rows.append(self._header_model(system_tab, members, first=True, system=True))
             if not members:
                 rows.append(HintModel(t("system_category_empty_hint")))
             rows.extend(self._card_model(inst, index[inst], None) for inst in members)
         elif tab_group is not None:
-            members = [inst for inst in self.instances if tab_group["id"] in member_ids[inst]]
+            members = [inst for inst in pool if tab_group["id"] in member_ids[inst]]
             rows.append(self._header_model(tab_group, members, first=True))
             if not members:
                 rows.append(HintModel(t("group_empty_hint")))
             rows.extend(self._card_model(inst, index[inst], None) for inst in members)
         elif self.overview_view_mode == proxy_groups.VIEW_GROUPS:
-            # SystemProfiles go above every proxy (SYSTEM_PROFILE_SPEC.md 8.1)
-            rows.extend(self._sp_rows(first=True, standalone=False))
-            if not self.instances and not groups:
+            # SystemProfiles go above every proxy (SYSTEM_PROFILE_SPEC.md 8.1) unless unpinned (Options -> View)
+            if sp_on_top:
+                rows.extend(self._sp_rows(first=True, standalone=False))
+            if ws is not None:
+                rows.append(HintModel(t("ws_view_title", name=ws["name"], n=len(pool)), italic=False))
+                if not pool:
+                    rows.append(HintModel(t("ws_empty_hint")))
+            elif not self.instances and not groups:
                 rows.append(HintModel(t("empty_overview"), italic=False, big=True))
-            sections = proxy_groups.partition(self.instances, groups, lambda i: member_ids[i])
+            sections = proxy_groups.partition(pool, groups, lambda i: member_ids[i])
             for group, members in sections:
+                if ws is not None and not members:
+                    continue                 # a WorkSpace shows only the groups it has proxies of
                 rows.append(self._header_model(group, members, first=False))
                 if group is not None and not members:
                     rows.append(HintModel(t("group_empty_hint")))
                 rows.extend(self._card_model(inst, index[inst], None) for inst in members)
         else:
-            rows.extend(self._sp_rows(first=True, standalone=False))
-            if not self.instances:
+            if sp_on_top:
+                rows.extend(self._sp_rows(first=True, standalone=False))
+            if ws is not None:
+                rows.append(HintModel(t("ws_view_title", name=ws["name"], n=len(pool)), italic=False))
+                if not pool:
+                    rows.append(HintModel(t("ws_empty_hint")))
+            elif not self.instances:
                 rows.append(HintModel(t("empty_overview"), italic=False, big=True))
-            for inst in self.instances:
+            for inst in pool:
                 badge = ", ".join(names[g] for g in member_ids[inst]) or None
                 rows.append(self._card_model(inst, index[inst], badge))
 
@@ -5605,11 +5793,11 @@ class VlessApp(tk.Tk):
         shorts = ("▶", "⏹", "⏳")
         common = dict(bold=True, name="toggle", width_labels=widths, short_width_labels=shorts)
         if inst.is_transitioning:
-            toggle = OverviewButton("⏳ ...", None, bg=MAC["orange"], fg="#1d1d1f", enabled=False, short="⏳", **common)
+            toggle = OverviewButton("⏳ ...", None, bg=MAC["control"], fg=MAC["busy_fg"], enabled=False, short="⏳", **common)
         elif inst.running:
-            toggle = OverviewButton(t("btn_off"), inst.toggle_async, bg=MAC["red"], fg="#ffffff", short="⏹", **common)
+            toggle = OverviewButton(t("btn_off"), inst.toggle_async, bg=MAC["control"], fg=MAC["stop_fg"], short="⏹", **common)
         else:
-            toggle = OverviewButton(t("btn_on"), inst.toggle_async, bg=MAC["green"], fg="#ffffff", short="▶", **common)
+            toggle = OverviewButton(t("btn_on"), inst.toggle_async, bg=MAC["control"], fg=MAC["start_fg"], short="▶", **common)
         buttons = [toggle]
         buttons += [
             # no per-card geo button: geo is checked after every start; "Refresh all geo"
@@ -6404,6 +6592,8 @@ class VlessApp(tk.Tk):
         proxy_groups.set_view_mode(mode)
         self._style_view_mode_buttons()
         self._render_overview(reset_scroll=True)
+        if hasattr(self, "_update_header_stats"):
+            self._update_header_stats()          # "Tabs | Active" follow the open WorkSpace (17)
 
     # ── Watcher ───────────────────────────────────────────────
     def watcher_allows(self, inst) -> bool:
@@ -6527,7 +6717,7 @@ class VlessApp(tk.Tk):
             self._watcher_pills_flow = responsive.Flow(frame, left=list(self._watcher_pills.values()),
                                                        gap=int(6 * self._ui_scale()))
         for p in pills:
-            icon = self.PILL_ICONS.get(p.key, "📁")
+            icon = self.PILL_ICONS.get(p.key, "🗂" if p.key.startswith(proxy_watcher.WORKSPACE_PREFIX) else "📁")
             fill, fg = self.PILL_COLORS[p.state]
             text = f"{icon} {p.label}  {p.up}/{p.total}" if p.total else f"{icon} {p.label}  —"
             pill = self._watcher_pills[p.key]
@@ -6575,20 +6765,25 @@ class VlessApp(tk.Tk):
             row.pack(fill=tk.X)
             rows[key] = row
 
-        total = sum(1 for i in self.instances if proxy_watcher.has_url(i.cfg))
-        add(proxy_watcher.ALL, f"◉  {t('watcher_all')}", str(total))
+        # Scope = the WorkSpace shown in the header (17): "All proxies" and every count below follow it
+        scope_ws = proxy_watcher.scope_ws()
+        pool = workspaces.members(scope_ws, self.instances) if scope_ws is not None else list(self.instances)
+        total = sum(1 for i in pool if proxy_watcher.has_url(i.cfg))
+        all_label = t("watcher_all") if scope_ws is None else t("watcher_all_ws", name=scope_ws["name"])
+        add(proxy_watcher.ALL, f"◉  {all_label}", str(total))
         section(t("watcher_flags"))
-        add(proxy_watcher.FLAG_TELEGRAM, "✈  TelegramProxy",
-            str(sum(1 for i in self.instances if i.is_telegram_proxy())))
+        # TelegramProxy is always watched now (no row): it must not stay down after a narrow start
         tk.Label(inner, text=t("watcher_always"), font=ui_font(self, 8, False), fg=MAC["label_2"],
                  bg=MAC["control"], justify=tk.LEFT).pack(anchor="w", padx=int(32 * s), pady=(int(2 * s), int(2 * s)))
         section(t("watcher_groups"))
         groups = proxy_groups.load_groups()
-        counts = proxy_groups.member_counts(i.cfg for i in self.instances)
+        counts = proxy_groups.member_counts(i.cfg for i in pool)
         if not groups:
             tk.Label(inner, text=t("watcher_no_groups"), font=ui_font(self, 8, False), fg=MAC["label_3"],
                      bg=MAC["control"]).pack(anchor="w", padx=int(32 * s), pady=int(4 * s))
         for g in groups:
+            if scope_ws is not None and not counts.get(g["id"], 0):
+                continue                          # a WorkSpace lists only the groups it has proxies of
             add(proxy_watcher.group_key(g["id"]), f"📁  {g['name']}", str(counts.get(g["id"], 0)))
         self._watcher_rows = rows
         tk.Frame(inner, bg=MAC["separator"], height=1).pack(fill=tk.X, pady=(int(6 * s), int(4 * s)))
@@ -6749,12 +6944,12 @@ class VlessApp(tk.Tk):
         if hasattr(self, "btn_restart_services"):
             rows["top"] = AdaptiveRow(
                 items=[
-                    Adaptive(self.title_badge, variants(t("app_badge"), t("app_badge"), ""), hide_at=2),
+                    Adaptive(self.title_badge, self._ws_badge_variants()),
                     Adaptive(self.count_label, self._count_variants()),
                     Adaptive(self.btn_restart_services, variants(f"🔄 {t('btn_restart_services')}", t("short_restart"))),
                     Adaptive(self.add_proxy_btn, variants(t("btn_new_tab"), t("short_new_tab"), "＋")),
                 ],
-                fixed=[self.btn_restart_arrow, self.btn_update_version], gap=int(60 * s))
+                fixed=[self.ws_add_btn, self.btn_restart_arrow, self.btn_update_version], gap=int(60 * s))
         if hasattr(self, "start_all_btn"):
             rows["header"] = AdaptiveRow(
                 items=[
@@ -6783,6 +6978,8 @@ class VlessApp(tk.Tk):
                  if isinstance(c, MacButton) and c not in (self.bulk_group_btn, self.bulk_delete_btn)],
                 [variants(t("btn_select_all"), t("short_select_all"), "☑"),
                  variants(t("btn_clear_selection"), t("short_clear_selection"), "☐")])]
+            sel_items = [a for a in sel_items if a.widget is not self.select_filter_btn]
+            sel_items.append(Adaptive(self.select_filter_btn, variants(t("btn_select_filter"), "🔎 ▾", "🔎")))
             rows["selection"] = AdaptiveRow(
                 items=sel_items + [Adaptive(self.selection_count_lbl, self._selected_variants()),
                                    Adaptive(self.bulk_delete_btn, variants(t("btn_delete_selected"),
@@ -6792,9 +6989,15 @@ class VlessApp(tk.Tk):
         self._rows_cache = rows
         return rows
 
+    def _scope_instances(self) -> list:
+        """The proxies the header counts and "Refresh all geo" work on: the open WorkSpace's (17), else all."""
+        ws = proxy_watcher.scope_ws()
+        return workspaces.members(ws, self.instances) if ws is not None else list(self.instances)
+
     def _count_variants(self):
-        running = sum(1 for inst in self.instances if inst.running)
-        total = len(self.instances)
+        scope = self._scope_instances()
+        running = sum(1 for inst in scope if inst.running)
+        total = len(scope)
         full = t("count_summary", total=total, running=running)
         short = t("short_count_summary", total=total, running=running)
         return [full, short, short]
@@ -7064,10 +7267,10 @@ class VlessApp(tk.Tk):
         # Always active: the header is not redrawn on every proxy state change, so a disabled state
         # would go stale; each action only touches the proxies that need it
         return [
-            OverviewButton("▶", lambda m=list(members): self.start_group(m), bg=MAC["green"], fg="#ffffff",
-                           bold=True, name="group_start"),
-            OverviewButton("■", lambda m=list(members): self.stop_group(m), bg=MAC["red"], fg="#ffffff",
-                           bold=True, name="group_stop"),
+            OverviewButton("▶", lambda m=list(members): self.start_group(m), bg=MAC["control"], fg=MAC["start_fg"],
+                           bold=True, name="group_start", icon="play"),
+            OverviewButton("■", lambda m=list(members): self.stop_group(m), bg=MAC["control"], fg=MAC["stop_fg"],
+                           bold=True, name="group_stop", icon="stop"),
         ]
 
     def start_group(self, members: list) -> int:
@@ -7128,9 +7331,44 @@ class VlessApp(tk.Tk):
             self._selected.discard(inst)
         self._sync_selection_ui()
 
+    def _visible_instances(self) -> list:
+        """Proxies of the open view: a WorkSpace, a group or system category tab, else all."""
+        mode = getattr(self, "overview_view_mode", "")
+        pool = self._scope_instances()                    # the WorkSpace shown, or all
+        gid = proxy_groups.group_id_of_view(mode)
+        if gid and proxy_groups.system_category(gid) is not None:
+            return [i for i in pool if proxy_groups.in_system_category(gid, i)]
+        if gid:
+            return [i for i in pool if gid in i.get_group_ids({gid})]
+        return pool
+
     def select_all_proxies(self):
-        self._selected = set(self.instances)
+        self._selected = set(self._visible_instances())
         self._sync_selection_ui()
+
+    def _ip_updated_today(self, inst) -> bool:
+        """The proxy's IP was confirmed today (local date) - IP history (16)."""
+        try:
+            at = ip_history.entry(int(inst.get_listen()[1])).get("last_ok_at", 0)
+        except ValueError:
+            return False
+        return bool(at) and time.strftime("%Y-%m-%d", time.localtime(at)) == time.strftime("%Y-%m-%d")
+
+    def select_by_updated_today(self, updated: bool = True) -> int:
+        """Filter "Updated today": select the proxies of the open view whose IP was (or was not) confirmed today."""
+        self._selected = {i for i in self._visible_instances() if self._ip_updated_today(i) == updated}
+        self._sync_selection_ui()
+        return len(self._selected)
+
+    def _open_select_filter_menu(self, anchor) -> None:
+        menu = self._ws_menu(self)
+        menu.add_command(label=t("filter_updated_today"), command=lambda: self.select_by_updated_today(True))
+        menu.add_command(label=t("filter_not_updated_today"), command=lambda: self.select_by_updated_today(False))
+        self._select_filter_menu = menu
+        try:
+            menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
+        finally:
+            menu.grab_release()
 
     def clear_proxy_selection(self):
         self._selected = set()
@@ -7241,6 +7479,8 @@ class VlessApp(tk.Tk):
         menu.add_separator()
         menu.add_command(label=f"🌐 {t('ctx_check_ip_many', n=len(chosen))}",
                          command=lambda c=list(chosen): self._check_ip_many(c))
+        menu.add_cascade(label=t("ctx_workspace_many", n=len(chosen)),
+                         menu=self._ws_submenu_for_proxies(menu, list(chosen)))
         try:
             menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
         finally:
@@ -7285,6 +7525,7 @@ class VlessApp(tk.Tk):
                              state=tk.DISABLED if inst.is_bridge_node() else tk.NORMAL,
                              command=lambda: self._set_on_bridge_many([inst], bool(on_bridge_var.get())))
         menu.add_command(label=f"🌐 {t('ctx_check_ip')}", command=lambda: self._check_ip_many([inst]))
+        menu.add_cascade(label=t("ctx_workspace"), menu=self._ws_submenu_for_proxies(menu, [inst]))
 
         def after_flag_change():
             # members of the system tabs, the Watcher pills and what it keeps up changed
@@ -7337,6 +7578,184 @@ class VlessApp(tk.Tk):
         finally:
             menu.grab_release()
 
+    # ── WorkSpace (workspaces.py, SYSTEM_PROFILE_SPEC.md 17) ──
+    def _ws_menu(self, parent: tk.Menu) -> tk.Menu:
+        return tk.Menu(parent, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
+                       activeforeground=C["blue"], font=("Segoe UI", 9), selectcolor=C["blue"])
+
+    def _ws_changed(self) -> None:
+        self.save_all()
+        if hasattr(self, "watcher_refresh"):
+            self.watcher_refresh()
+        self.refresh_overview()
+
+    def _ws_set_proxies(self, instances: list, ws_id: str, member: bool) -> int:
+        """Send proxies to WorkSpace{N} / take them out (their groups and other WorkSpaces stay)."""
+        ws = workspaces.get(ws_id)
+        if member or ws is None:
+            changed = sum(1 for inst in instances if workspaces.set_proxy(inst.cfg, ws_id, member))
+        else:                      # unticked: out of the WorkSpace even when it came in through a group
+            changed = sum(1 for inst in instances if workspaces.remove_proxy(ws, inst.cfg))
+        if changed:
+            ws = workspaces.get(ws_id)
+            self._log(f"🗂 [WorkSpace] {ws['name'] if ws else ws_id}: {'+' if member else '-'}{changed} proxies")
+            self._ws_changed()
+        return changed
+
+    def _ws_set_group(self, group_id: str, ws_id: str, member: bool) -> bool:
+        changed = workspaces.set_group(ws_id, group_id, member)
+        if changed:
+            self._ws_changed()
+        return changed
+
+    def _ws_new(self, then=None) -> dict:
+        ws = workspaces.create()
+        self._log(f"🗂 [WorkSpace] created {ws['name']}")
+        if then is not None:
+            then(ws)
+        self._ws_changed()
+        return ws
+
+    def _ws_submenu_for_proxies(self, parent: tk.Menu, instances: list) -> tk.Menu:
+        """"🗂 WorkSpace ▸" of a proxy card / selection: tick the WorkSpaces these proxies are sent to."""
+        sub = self._ws_menu(parent)
+        sub._vars = []
+        for ws in workspaces.load():
+            var = tk.BooleanVar(value=all(workspaces.contains(ws, i.cfg) for i in instances))
+            sub._vars.append(var)
+            sub.add_checkbutton(label=f"🗂 {ws['name']}", variable=var,
+                                command=lambda w=ws["id"], v=var: self._ws_set_proxies(instances, w, bool(v.get())))
+        if workspaces.load():
+            sub.add_separator()
+        sub.add_command(label=t("ws_new_and_add"),
+                        command=lambda: self._ws_new(lambda ws: [workspaces.set_proxy(i.cfg, ws["id"], True) for i in instances]))
+        return sub
+
+    def _ws_submenu_for_group(self, parent: tk.Menu, group_id: str) -> tk.Menu:
+        sub = self._ws_menu(parent)
+        sub._vars = []
+        for ws in workspaces.load():
+            var = tk.BooleanVar(value=group_id in ws["groups"])
+            sub._vars.append(var)
+            sub.add_checkbutton(label=f"🗂 {ws['name']}", variable=var,
+                                command=lambda w=ws["id"], v=var: self._ws_set_group(group_id, w, bool(v.get())))
+        if workspaces.load():
+            sub.add_separator()
+        sub.add_command(label=t("ws_new_and_add"),
+                        command=lambda: self._ws_new(lambda ws: workspaces.set_group(ws["id"], group_id, True)))
+        return sub
+
+    def _ws_badge_variants(self) -> list:
+        """Header selector text (17): the WorkSpace shown, or "All proxies"; narrower variants for a small window."""
+        ws = proxy_watcher.scope_ws()
+        name = ws["name"] if ws is not None else t("ws_all_proxies")
+        return [f"🗂 {name} ▾", f"🗂 {name} ▾", "🗂 ▾"]
+
+    def set_current_workspace(self, ws_id: str) -> None:
+        """Header selector: show (and let the Watcher keep up) only this WorkSpace; "" = all proxies."""
+        ws_id = proxy_watcher.set_scope(ws_id)
+        ws = workspaces.get(ws_id) if ws_id else None
+        self._log(f"🗂 [WorkSpace] shown: {ws['name'] if ws else 'all proxies'}")
+        self._sync_workspace_badge()
+        self._selected = set()
+        self._render_overview(reset_scroll=True)
+        if hasattr(self, "_update_header_stats"):
+            self._update_header_stats()
+        if hasattr(self, "watcher_refresh"):
+            self.watcher_refresh()
+        if getattr(self, "watcher_enabled", False) and hasattr(self, "_watcher_tick"):
+            self.after(0, self._watcher_tick)
+
+    def _sync_workspace_badge(self) -> None:
+        btn = getattr(self, "title_badge", None)
+        variants_now = self._ws_badge_variants()
+        row = (getattr(self, "_rows_cache", None) or {}).get("top")
+        try:
+            if row is not None:
+                row.items[0].variants = variants_now
+                btn.config(text=row.items[0].variant(row.level))
+            elif btn is not None:
+                btn.config(text=variants_now[0])
+        except (tk.TclError, AttributeError, IndexError):
+            pass
+
+    def open_workspace_menu(self) -> None:
+        """Header "🗂 <WorkSpace> ▾": which WorkSpace is shown (All proxies or one); rename / delete it; new one."""
+        btn = getattr(self, "title_badge", None)
+        menu = self._ws_menu(self)
+        cur = proxy_watcher.get_scope()
+        self._ws_view_var = tk.StringVar(value=cur)
+        menu.add_radiobutton(label=f"{t('ws_all_proxies')}   ({len(self.instances)})", variable=self._ws_view_var,
+                             value="", command=lambda: self.set_current_workspace(""))
+        for ws in workspaces.load():
+            n = len(workspaces.members(ws, self.instances))
+            menu.add_radiobutton(label=f"🗂 {ws['name']}   ({n})", variable=self._ws_view_var, value=ws["id"],
+                                 command=lambda w=ws["id"]: self.set_current_workspace(w))
+        menu.add_separator()
+        menu.add_command(label=t("ws_create"), command=self.open_workspace_create_dialog)
+        if cur:
+            menu.add_command(label=t("ws_rename"), command=lambda: self._ws_rename(cur))
+            menu.add_command(label=t("ws_delete"), foreground=C["red"], activeforeground=C["red"],
+                             command=lambda: self._ws_delete(cur))
+        self._workspace_menu = menu
+        try:
+            if btn is not None:
+                menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def open_workspace_create_dialog(self, show: bool = True) -> "WorkspaceCreateDialog":
+        """"+" next to the header selector: name, source ("Display": all proxies or a WorkSpace), then pick
+        groups and proxies with mass selection."""
+        return WorkspaceCreateDialog(self, show=show)
+
+    def _ws_remove_flow(self, ws: dict, members: list, parent: Optional[tk.Misc] = None) -> bool:
+        """Delete in a WorkSpace view: take the proxies out of this WorkSpace only; they stay in the app."""
+        names = "\n".join(f"• {inst.get_display_name()} (:{inst.get_listen()[1]})" for inst in members[:15])
+        if len(members) > 15:
+            names += f"\n… +{len(members) - 15}"
+        if not messagebox.askyesno(t("ws_title"), t("ws_remove_confirm", name=ws["name"], count=len(members), names=names),
+                                   parent=parent or self):
+            return False
+        changed = sum(1 for inst in members if workspaces.remove_proxy(ws, inst.cfg))
+        self._selected = getattr(self, "_selected", set()) - set(members)
+        self._log(f"🗂 [WorkSpace] {ws['name']}: -{changed} proxies (the proxies stay in the app)")
+        self._ws_changed()
+        if hasattr(self, "_update_header_stats"):
+            self._update_header_stats()
+        return True
+
+    def _ws_rename(self, ws_id: str) -> None:
+        ws = workspaces.get(ws_id)
+        if ws is None:
+            return
+        res = simpledialog.askstring(t("ws_title"), t("ws_rename_prompt", name=ws["name"]),
+                                     initialvalue=ws["name"], parent=self)
+        if res is not None:
+            workspaces.rename(ws_id, res)
+            self._sync_workspace_badge()
+            self._ws_changed()
+
+    def _ws_delete(self, ws_id: str, confirm: bool = True) -> bool:
+        """Delete a WorkSpace: its groups and proxies stay as they are, only the selection goes."""
+        ws = workspaces.get(ws_id)
+        if ws is None:
+            return False
+        if confirm and not messagebox.askyesno(t("ws_title"), t("ws_delete_confirm", name=ws["name"]), parent=self):
+            return False
+        workspaces.delete(ws_id)
+        for inst in self.instances:
+            workspaces.set_proxy(inst.cfg, ws_id, False)
+            workspaces.forget(inst.cfg, ws_id)            # its exclusions too
+        key = proxy_watcher.workspace_key(ws_id)
+        if key in getattr(self, "watcher_targets", []):
+            self.watcher_targets = proxy_watcher.set_targets([k for k in self.watcher_targets if k != key])
+        if proxy_watcher.get_scope() in ("", ws_id):
+            self.set_current_workspace("")           # it was shown: back to all proxies
+        self._log(f"🗂 [WorkSpace] deleted {ws['name']}")
+        self._ws_changed()
+        return True
+
     def _open_group_context_menu(self, group_id, x_root: int, y_root: int):
         """Right click on a section header or a group tab: rename / delete a user group
         (system categories and Unsorted have no menu)."""
@@ -7357,6 +7776,8 @@ class VlessApp(tk.Tk):
         menu.add_command(label=t("ctx_rename_group"), command=rename)
         menu.add_command(label=t("ctx_delete_group"), foreground=C["red"], activeforeground=C["red"],
                          command=lambda: self.delete_group_flow(group, self))
+        menu.add_separator()
+        menu.add_cascade(label=t("ctx_workspace"), menu=self._ws_submenu_for_group(menu, group["id"]))
         self._group_context_menu = menu
         try:
             menu.tk_popup(x_root, y_root)
@@ -7364,11 +7785,15 @@ class VlessApp(tk.Tk):
             menu.grab_release()
 
     def delete_proxies_flow(self, members: list, parent: Optional[tk.Misc] = None) -> bool:
-        """Confirm and delete proxies (card menu, selection bar); at least one proxy stays."""
+        """Confirm and delete proxies (card menu, selection bar); at least one proxy stays. In a WorkSpace view
+        "delete" only takes them out of the WorkSpace (17): a proxy is erased only from the general list."""
         parent = parent or self
         members = [inst for inst in members if inst in self.instances]
         if not members:
             return False
+        ws = proxy_watcher.scope_ws()                     # a WorkSpace is shown: delete = take out of it
+        if ws is not None:
+            return self._ws_remove_flow(ws, members, parent)
         locked = [f"• {inst.get_display_name()} (:{inst.get_listen()[1]}) - {self._sp_lock_reason(inst)}"
                   for inst in members if self._sp_lock_reason(inst)]
         if locked:                         # a pinned node is never deleted (SYSTEM_PROFILE_SPEC.md I4)
@@ -7576,8 +8001,12 @@ class VlessApp(tk.Tk):
                 win.destroy()
             tk.Button(
                 win, text=label, font=("Segoe UI", 9, "bold"),
-                bg=C[color], fg="#1e1e2e" if color != "overlay" else C["text"],
-                activebackground=C["hover"], relief=tk.FLAT, padx=12, pady=5, cursor="hand2",
+                bg=MAC["dark_btn"] if color != "overlay" else C["overlay"],
+                fg=C[color] if color != "overlay" else C["text"],
+                activebackground=C["hover"], activeforeground=C[color] if color != "overlay" else C["text"],
+                highlightthickness=1 if color != "overlay" else 0,
+                highlightbackground=C[color], highlightcolor=C[color],
+                relief=tk.FLAT, padx=12, pady=5, cursor="hand2",
                 anchor="w", command=choose,
             ).pack(fill=tk.X, padx=18, pady=3)
         tk.Frame(win, bg=C["bg"], height=12).pack()
@@ -7603,6 +8032,7 @@ class VlessApp(tk.Tk):
         if not members:
             # nothing to choose for an empty group: the confirmation above is enough
             proxy_groups.delete_group(group["id"])
+            workspaces.drop_group(group["id"])
             self.on_groups_changed()
             return True
         choice = self._ask_choice(
@@ -7617,6 +8047,7 @@ class VlessApp(tk.Tk):
             for inst in members:
                 proxy_groups.remove_group_ref(inst.cfg, group["id"])
             proxy_groups.delete_group(group["id"])
+            workspaces.drop_group(group["id"])
             self.save_all()
             self.on_groups_changed()
             return True
@@ -7634,6 +8065,7 @@ class VlessApp(tk.Tk):
             for inst in shared:
                 proxy_groups.remove_group_ref(inst.cfg, group["id"])
             proxy_groups.delete_group(group["id"])
+            workspaces.drop_group(group["id"])
             self._remove_instances(exclusive)  # saves, also the trimmed memberships of shared proxies
             self.on_groups_changed()
             return True
@@ -7936,6 +8368,13 @@ class VlessApp(tk.Tk):
             except ValueError:
                 messagebox.showerror(t("app_title"), t("err_invalid_number"), parent=self)
 
+    def _on_sp_pin_top_toggled(self) -> None:
+        """Options -> View: SystemProfiles above the list / groups / WorkSpace views, or only in their own group."""
+        on = bool(self.sp_pin_top_var.get())
+        settings_manager.set_setting(SP_PIN_TOP_KEY, on)
+        self._log(f"🖼 [View] SystemProfile pinned on top: {'on' if on else 'off'}")
+        self.refresh_overview()
+
     def _save_start_port(self) -> bool:
         """Options: persist the first port new proxies may take (part of settings.json, so of backups)."""
         try:
@@ -8119,6 +8558,20 @@ class VlessApp(tk.Tk):
         responsive.Flow(self.layout_presets_frame, left=self.layout_preset_buttons,
                         gap=int(6 * self._ui_scale()))
 
+        # 0.4. View: GUI profiles (SystemProfile) pinned above the list / groups / WorkSpace views (17)
+        card_view = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
+        card_view.pack(fill=tk.X, pady=6, padx=2)
+        tk.Label(card_view, text=f"  🖼 {t('opt_view_title')}", font=(family, 10, "bold"),
+                 fg=C["text"], bg=C["card"]).pack(anchor="w", padx=12, pady=(10, 2))
+        self.sp_pin_top_var = tk.BooleanVar(value=bool(settings_manager.get_setting(SP_PIN_TOP_KEY, True)))
+        tk.Checkbutton(card_view, text=f"  {t('opt_sp_pin_top')}", variable=self.sp_pin_top_var,
+                       font=(family, 9), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
+                       activebackground=C["card"], activeforeground=C["blue"],
+                       command=self._on_sp_pin_top_toggled, wraplength=640, justify=tk.LEFT,
+                       ).pack(anchor="w", padx=32, pady=(0, 2))
+        tk.Label(card_view, text=t("opt_sp_pin_top_desc"), font=(family, 8), fg=C["subtext"], bg=C["card"],
+                 wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 10))
+
         # 0.5. Start port for new proxies (manual "Add" and subscriptions)
         card_port = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
         card_port.pack(fill=tk.X, pady=6, padx=2)
@@ -8137,7 +8590,7 @@ class VlessApp(tk.Tk):
         start_port_entry.bind("<Return>", lambda e: self._save_start_port())
         tk.Button(
             port_row, text=t("btn_save_start_port"), font=("Segoe UI", 9, "bold"),
-            bg=C["blue"], fg="#1e1e2e", activebackground=C["teal"],
+            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
             relief=tk.FLAT, padx=10, pady=2, cursor="hand2", command=self._save_start_port,
         ).pack(side=tk.LEFT)
         self.start_port_status = tk.Label(port_row, text="", font=("Segoe UI", 8, "bold"), fg=C["green"], bg=C["card"])
@@ -8330,7 +8783,7 @@ class VlessApp(tk.Tk):
         self.tg_link_options_button = tk.Button(
             tg_link_row, image=self._tg_icon_options, compound=tk.LEFT,
             text=f"  {t('btn_copy_tg_link_options')}" if self._tg_icon_options else f"✈  {t('btn_copy_tg_link_options')}",
-            font=("Segoe UI", 9, "bold"), bg=C["blue"], fg="#1e1e2e", activebackground=C["teal"],
+            font=("Segoe UI", 9, "bold"), bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
             relief=tk.FLAT, padx=10, pady=3, cursor="hand2", command=self._copy_tg_proxy_link,
         )
         self.tg_link_options_button.pack(side=tk.LEFT)
@@ -8392,7 +8845,7 @@ class VlessApp(tk.Tk):
 
         save_pwd_btn = tk.Button(
             pwd_row, text=t("btn_save_pwd"), font=("Segoe UI", 9, "bold"),
-            bg=C["blue"], fg="#1e1e2e", activebackground=C["teal"], relief=tk.FLAT, padx=10, pady=2,
+            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"], relief=tk.FLAT, padx=10, pady=2,
             command=self._save_master_pwd,
         )
         save_pwd_btn.pack(side=tk.LEFT)
@@ -8482,13 +8935,13 @@ class VlessApp(tk.Tk):
 
         tk.Button(
             btn_action_row, text=t("btn_export_hbak"), font=("Segoe UI", 9, "bold"),
-            bg=C["green"], fg="#1e1e2e", activebackground=C["teal"], relief=tk.FLAT, padx=14, pady=4,
+            bg=MAC["dark_btn"], fg=C["green"], activebackground=MAC["dark_btn_hi"], activeforeground=C["green"], highlightthickness=1, highlightbackground=C["green"], highlightcolor=C["green"], relief=tk.FLAT, padx=14, pady=4,
             command=self._export_backup,
         ).pack(side=tk.LEFT, padx=(0, 8))
 
         tk.Button(
             btn_action_row, text=t("btn_restore_hbak"), font=("Segoe UI", 9, "bold"),
-            bg=C["yellow"], fg="#1e1e2e", activebackground="#f9e2af", relief=tk.FLAT, padx=14, pady=4,
+            bg=MAC["dark_btn"], fg=C["yellow"], activebackground=MAC["dark_btn_hi"], activeforeground=C["yellow"], highlightthickness=1, highlightbackground=C["yellow"], highlightcolor=C["yellow"], relief=tk.FLAT, padx=14, pady=4,
             command=self._restore_backup,
         ).pack(side=tk.LEFT)
 
@@ -8517,7 +8970,7 @@ class VlessApp(tk.Tk):
 
         tk.Button(
             sec4, text=t("btn_wipe_all"), font=("Segoe UI", 9, "bold"),
-            bg=C["red"], fg="#1e1e2e", activebackground="#eba0ac", relief=tk.FLAT, padx=14, pady=4,
+            bg=MAC["dark_btn"], fg=C["red"], activebackground=MAC["dark_btn_hi"], activeforeground=C["red"], highlightthickness=1, highlightbackground=C["red"], highlightcolor=C["red"], relief=tk.FLAT, padx=14, pady=4,
             command=self._danger_wipe_all,
         ).pack(anchor="w", padx=10, pady=(4, 10))
 
@@ -8571,7 +9024,7 @@ class VlessApp(tk.Tk):
 
             btn_rest = tk.Button(
                 row, text=t("btn_restore_this"), font=("Segoe UI", 8, "bold"),
-                bg=C["blue"], fg="#1e1e2e", activebackground=C["teal"],
+                bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
                 relief=tk.FLAT, padx=8, pady=1,
                 command=lambda fp=b["filepath"]: self._restore_specific_backup(fp),
             )
@@ -8772,21 +9225,21 @@ class VlessApp(tk.Tk):
 
         self.wsl_btn_apply = tk.Button(
             btn_bar, text=t("btn_wsl_apply"), font=("Segoe UI", 9, "bold"),
-            bg=C["green"], fg="#1e1e2e", activebackground=C["teal"], relief=tk.FLAT, padx=12, pady=5,
+            bg=MAC["dark_btn"], fg=C["green"], activebackground=MAC["dark_btn_hi"], activeforeground=C["green"], highlightthickness=1, highlightbackground=C["green"], highlightcolor=C["green"], relief=tk.FLAT, padx=12, pady=5,
             command=self._wsl_apply_isolation,
         )
         self.wsl_btn_apply.pack(side=tk.LEFT, padx=(0, 6))
 
         self.wsl_btn_test = tk.Button(
             btn_bar, text=t("btn_wsl_test"), font=("Segoe UI", 9, "bold"),
-            bg=C["blue"], fg="#1e1e2e", activebackground=C["teal"], relief=tk.FLAT, padx=12, pady=5,
+            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"], relief=tk.FLAT, padx=12, pady=5,
             command=self._wsl_run_diagnostic,
         )
         self.wsl_btn_test.pack(side=tk.LEFT, padx=6)
 
         self.wsl_btn_remove = tk.Button(
             btn_bar, text=t("btn_wsl_remove"), font=("Segoe UI", 9),
-            bg=C["red"], fg="#1e1e2e", activebackground="#eba0ac", relief=tk.FLAT, padx=12, pady=5,
+            bg=MAC["dark_btn"], fg=C["red"], activebackground=MAC["dark_btn_hi"], activeforeground=C["red"], highlightthickness=1, highlightbackground=C["red"], highlightcolor=C["red"], relief=tk.FLAT, padx=12, pady=5,
             command=self._wsl_remove_isolation,
         )
         self.wsl_btn_remove.pack(side=tk.LEFT, padx=6)
@@ -9404,7 +9857,8 @@ class VlessApp(tk.Tk):
         self._update_header_stats()
 
     def refresh_all_geo(self):
-        for inst in self.instances:
+        """"Refresh all geo": every proxy, or only the open WorkSpace's (17)."""
+        for inst in self._scope_instances():
             inst.check_geo_now()
 
     def request_save(self, delay_ms: int = 1000):
@@ -9455,8 +9909,9 @@ class VlessApp(tk.Tk):
                 return
             except tk.TclError:
                 pass
-        running = sum(1 for inst in self.instances if inst.running)
-        total = len(self.instances)
+        scope = self._scope_instances()
+        running = sum(1 for inst in scope if inst.running)
+        total = len(scope)
         try:
             if hasattr(self, "count_label") and self.count_label and self.count_label.winfo_exists():
                 self.count_label.config(text=t("count_summary", total=total, running=running))

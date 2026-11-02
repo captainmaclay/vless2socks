@@ -88,6 +88,19 @@ class BackupTest(_Store):
         self.assertEqual(ip_history.entry(1019)["last_ip"], "1.1.1.1")
 
 
+class SettingsInBackupTest(_Store):
+    def test_settings_profiles_and_history_all_go_into_the_backup(self):
+        """MODULES.md rule: every setting travels with backups (settings.json flags, instances.json,
+        system_profiles.json, ip_history.json)."""
+        (self.tmp / "settings.json").write_text('{"sp_pin_top": false, "workspaces": []}', "utf-8")
+        (self.tmp / "system_profiles.json").write_text('{"version": 1, "profiles": []}', "utf-8")
+        ip_history.record(1019, True, "1.1.1.1", now=T0)
+        with mock.patch.object(backup_manager, "SETTINGS_FILE", self.tmp / "settings.json"),              mock.patch.object(backup_manager, "SYSTEM_PROFILES_FILE", self.tmp / "system_profiles.json"),              mock.patch.object(backup_manager, "IP_HISTORY_FILE", self.tmp / "ip_history.json"):
+            names = zipfile.ZipFile(io.BytesIO(backup_manager.create_backup_archive())).namelist()
+        for name in ("settings.json", "system_profiles.json", "ip_history.json"):
+            self.assertIn(name, names)
+
+
 class GuiTest(_Base):
     def setUp(self):
         super().setUp()

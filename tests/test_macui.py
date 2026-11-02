@@ -69,15 +69,24 @@ class TestMacButton(_TkCase):
         b._on_press()
         pressed = b.colors()[0]
         lum = lambda c: sum(macui._rgb(c))
-        self.assertEqual(normal, MAC["accent"])
+        self.assertEqual(normal, MAC["dark_btn"])               # calm: dark body, accent outline + label
         self.assertGreater(lum(hover), lum(normal))
         self.assertLess(lum(pressed), lum(normal))
+
+    def test_accent_variants_are_calm_outlined(self):
+        """02.11.2026: no bright fills - a dark body, the accent only as outline and label."""
+        for variant in ("primary", "success", "danger", "warning", "violet", "start", "stop"):
+            b = self.show(MacButton(self.frame, text="X", variant=variant))
+            fill, fg = b.colors()
+            self.assertIn(fill, (MAC["dark_btn"], MAC["control"]), variant)
+            self.assertNotIn(fg, ("#ffffff", "#1d1d1f"), variant)
+            self.assertIn(variant, macui.OUTLINES)
 
     def test_selected_secondary_turns_accent(self):
         b = self.show(MacButton(self.frame, text="Select"))
         self.assertEqual(b.colors()[0], MAC["control"])
         b.config(selected=True)
-        self.assertEqual(b.colors(), (MAC["accent"], "#ffffff"))
+        self.assertEqual(b.colors(), ("#2f4560", "#cfe3ff"))     # calm selected state (no bright fill)
 
     def test_width_labels_keep_width_stable(self):
         b = self.show(MacButton(self.frame, text="Restart", width_labels=("⏳ Restarting services…", "✅ Done")))
@@ -99,7 +108,7 @@ class TestMacButton(_TkCase):
         b = self.show(MacButton(self.frame, text="BADGE", variant="primary", interactive=False))
         self.assertEqual(str(b.cget("cursor")), "")
         b._on_enter()
-        self.assertEqual(b.colors()[0], MAC["accent"])   # no hover tint
+        self.assertEqual(b.colors()[0], MAC["dark_btn"])   # no hover tint
 
     def test_icon_only_is_square_or_wider(self):
         img = tk.PhotoImage(master=self.root, width=16, height=16)

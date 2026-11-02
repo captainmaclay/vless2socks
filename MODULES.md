@@ -589,6 +589,27 @@ Package exports: `XrayProcess`, `XrayStartupError`, `build_xray_config`, `XRAY`.
 
 ## Configuration Files
 
+> **Rule: every setting travels with backups (since 02.11.2026).** Every user-facing option, flag or
+> selection of the app - Options, Overview view state, Watcher selection, groups, WorkSpaces,
+> proxy flags (System_Proxy, TelegramProxy, WorkProxy, Bridge, On-Bridge, killswitch, ...) - must be
+> stored in a file that `backup_manager` puts into the `.hbak` backup and restores from it:
+> app-wide settings in `settings.json` (with a default in `settings_manager.DEFAULT_SETTINGS`),
+> per-proxy settings in that proxy's object in `instances.json`. Data with its own file is added to
+> `create_backup_archive()` / `restore_encrypted_backup()` explicitly (example: `ip_history.json`).
+> A new setting that lives anywhere else (registry, a side file, memory only) is a bug. Runtime state
+> (process ids, `instances/.instance_<id>.json`, caches, `runtime/`) is not a setting and is not backed up.
+>
+> | Setting | Where | In backup |
+> |---|---|---|
+> | Options, language, ports, backups, Watcher (`watcher_enabled`, `watcher_targets`) | `settings.json` | yes |
+> | Groups (`proxy_groups`), group tabs, Overview view (`overview_view_mode`) | `settings.json` | yes |
+> | WorkSpaces (`workspaces`), "SystemProfile - pin on top" (`sp_pin_top`) | `settings.json` | yes |
+> | Per-proxy flags and memberships (`system_proxy`, `telegram_proxy`, `work_proxy`, `bridge`, `on_bridge`, `killswitch`, `groups`, `workspaces`, `order`, `name`) | `instances.json` | yes |
+> | Proxy IP history (60 days) | `ip_history.json` | yes |
+> | Master password | `.env` | yes |
+> | GUI profiles (SystemProfile): numbers, pins, names, e-mails | `system_profiles.json` | yes (the backup is encrypted) |
+
+
 ### `config.json` — Single Proxy Config
 
 ```json

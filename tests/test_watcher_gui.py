@@ -82,8 +82,9 @@ class WatcherGuiTest(unittest.TestCase):
 
     def test_menu_lists_all_flags_and_groups(self):
         rows = self.open_menu()
-        self.assertEqual(list(rows)[:2], [ALL, FLAG_TELEGRAM])
-        self.assertNotIn(FLAG_SYSTEM, rows)             # SystemProxy / WorkProxy are always watched
+        self.assertEqual(list(rows)[0], ALL)
+        self.assertNotIn(FLAG_SYSTEM, rows)             # SystemProxy / WorkProxy / Bridge / TelegramProxy:
+        self.assertNotIn(FLAG_TELEGRAM, rows)           # always watched, no row
         for g in ("g_all", "g_fin", "g_world"):
             self.assertIn(group_key(g), rows)
         self.assertTrue(rows[ALL].checked)
@@ -95,12 +96,12 @@ class WatcherGuiTest(unittest.TestCase):
         self.click_row(group_key("g_fin"))
         self.assertFalse(rows[ALL].checked)
         self.assertTrue(rows[group_key("g_fin")].checked)
-        self.click_row(FLAG_TELEGRAM)
-        self.assertEqual(self.app.watcher_targets, [group_key("g_fin"), FLAG_TELEGRAM])
-        self.assertEqual(pw.get_targets(), [group_key("g_fin"), FLAG_TELEGRAM])          # persisted
+        self.click_row(group_key("g_world"))
+        self.assertEqual(self.app.watcher_targets, [group_key("g_fin"), group_key("g_world")])
+        self.assertEqual(pw.get_targets(), [group_key("g_fin"), group_key("g_world")])          # persisted
         self.click_row(ALL)
         self.assertTrue(rows[ALL].checked)
-        self.assertFalse(rows[group_key("g_fin")].checked or rows[FLAG_TELEGRAM].checked)
+        self.assertFalse(rows[group_key("g_fin")].checked or rows[group_key("g_world")].checked)
 
     def test_menu_closes_on_outside_click_and_escape(self):
         self.open_menu()

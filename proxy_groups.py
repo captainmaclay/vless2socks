@@ -253,6 +253,10 @@ def group_id_of_view(mode: Optional[str]) -> Optional[str]:
 def _valid_view_mode(mode: Any) -> bool:
     if mode in (VIEW_LIST, VIEW_GROUPS):
         return True
+    if isinstance(mode, str) and mode.startswith("ws:"):          # a WorkSpace view (workspaces.py)
+        ws_id = mode[3:]
+        raw = settings_manager.get_setting("workspaces", []) or []
+        return any(isinstance(w, dict) and w.get("id") == ws_id for w in raw)
     gid = group_id_of_view(mode)
     return bool(gid) and gid in get_group_tabs()
 

@@ -146,8 +146,17 @@ def rasterize(path):
     print("saved", path, img.size)
 
 
+# WorkSpace (17): a demo WorkSpace1 with the group "Finland" (FI FINLAND 3) and SystemProxy5 sent by itself
+import workspaces  # noqa: E402
+fin = proxy_groups.create_group("Finland")
+app.instances[5].set_group_membership(fin["id"], True)
+demo_ws = workspaces.create()
+workspaces.set_group(demo_ws["id"], fin["id"], True)
+workspaces.set_proxy(app.instances[4].cfg, demo_ws["id"], True)
+
 for mode, name in ((proxy_groups.VIEW_LIST, "list"), (proxy_groups.VIEW_GROUPS, "groups"),
-                   (proxy_groups.group_view_mode(proxy_groups.PROFILE_CATEGORY_ID), "profile_tab")):
+                   (proxy_groups.group_view_mode(proxy_groups.PROFILE_CATEGORY_ID), "profile_tab"),
+                   (workspaces.view_mode(demo_ws["id"]), "workspace")):
     app.overview_view_mode = mode
     app._render_overview(reset_scroll=True)
     rasterize(OUT / f"overview_{name}.png")

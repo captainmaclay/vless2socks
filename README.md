@@ -180,6 +180,7 @@ Persistent settings saved to `settings.json`:
 - **Master Password** with SHA-256 fingerprint display
 - **Create Encrypted Backup** — exports `.hbak` file (AES-256-GCM)
 - **Restore from Backup** — decrypt and restore all configurations
+- **Every setting is backed up** — all options, flags, groups, WorkSpaces, the Watcher selection and per-proxy flags live in `settings.json` / `instances.json` (plus `ip_history.json`), which go into every `.hbak` (rule in `MODULES.md` → Configuration Files)
 - **Backup Directory** — configurable folder with auto-scan of available snapshots
 - **Auto-Backup** — periodic background backups with configurable interval
 - **Factory Reset** — wipe all instances, configs, and credentials

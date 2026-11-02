@@ -47,6 +47,52 @@ def group_id_of(key: str) -> Optional[str]:
     return key[len(GROUP_PREFIX):] if key.startswith(GROUP_PREFIX) else None
 
 
+WORKSPACE_PREFIX = "workspace:"
+
+
+def workspace_key(ws_id: str) -> str:
+    """Watcher target: every proxy of WorkSpace{N} (its groups and the proxies sent to it, 17)."""
+    return WORKSPACE_PREFIX + str(ws_id)
+
+
+def workspace_id_of(key: str) -> Optional[str]:
+    return key[len(WORKSPACE_PREFIX):] if key.startswith(WORKSPACE_PREFIX) else None
+
+
+#: The WorkSpace shown in the GUI (header selector) is also the Watcher scope - one setting (17)
+SCOPE_KEY = "workspace_current"
+_UNSET = object()
+
+
+def get_scope() -> str:
+    """Watcher scope (17): "" = all proxies, else the id of a WorkSpace whose proxies alone are watched
+    (narrowed further by the selected groups). An unknown WorkSpace falls back to all."""
+    ws_id = str(settings_manager.get_setting(SCOPE_KEY, "") or "")
+    return ws_id if ws_id and ws_id in _known_workspaces() else ""
+
+
+def set_scope(ws_id: str) -> str:
+    ws_id = str(ws_id or "")
+    if ws_id and ws_id not in _known_workspaces():
+        ws_id = ""
+    settings_manager.set_setting(SCOPE_KEY, ws_id)
+    return ws_id
+
+
+def scope_ws():
+    """The WorkSpace dict of the current scope, None for all proxies."""
+    ws_id = get_scope()
+    if not ws_id:
+        return None
+    import workspaces
+    return workspaces.get(ws_id)
+
+
+def _known_workspaces() -> set:
+    raw = settings_manager.get_setting("workspaces", []) or []
+    return {str(w.get("id")) for w in raw if isinstance(w, dict) and w.get("id")}
+
+
 # ── settings ──
 def is_enabled() -> bool:
     value = settings_manager.get_setting(ENABLED_KEY, None)
@@ -81,7 +127,7 @@ def normalize(targets: Iterable[str], known_group_ids: Optional[Iterable[str]] =
         key = str(key)
         if key == ALL:
             return [ALL]
-        if key in FLAGS or (key.startswith(GROUP_PREFIX) and (known is None or group_id_of(key) in known)):
+        if key in FLAGS or (key.startswith(GROUP_PREFIX) and (known is None or group_id_of(key) in known))                 or (key.startswith(WORKSPACE_PREFIX) and workspace_id_of(key) in _known_workspaces()):
             if key not in out:
                 out.append(key)
     return out or [ALL]
@@ -114,23 +160,46 @@ def _is_bridge(inst: Any) -> bool:
     return bool(check()) if callable(check) else False
 
 
+def _is_telegram(inst: Any) -> bool:
+    check = getattr(inst, "is_telegram_proxy", None)
+    return bool(check()) if callable(check) else False
+
+
 def always_watched(inst: Any) -> bool:
-    """SystemProxy, WorkProxy and Bridge are kept up whatever the selection (On-Bridge proxies,
-    Vendor C sets among them, ride the bridges - SYSTEM_PROFILE_SPEC.md 15)."""
-    return bool(inst.is_system_proxy()) or _is_work(inst) or _is_bridge(inst)
+    """SystemProxy, WorkProxy, Bridge and TelegramProxy are kept up whatever the selection: On-Bridge
+    proxies (Vendor C sets among them) ride the bridges (SYSTEM_PROFILE_SPEC.md 15), and Telegram
+    must not stay down after a start with a narrow selection (02.11.2026)."""
+    return bool(inst.is_system_proxy()) or _is_work(inst) or _is_bridge(inst) or _is_telegram(inst)
 
 
-def is_watched(inst: Any, targets: Sequence[str]) -> bool:
-    if ALL in targets or always_watched(inst):
+def is_watched(inst: Any, targets: Sequence[str], ws: Any = _UNSET) -> bool:
+    """Always-watched flags first; then the scope (a WorkSpace or all); inside it ``all`` or the selected
+    flags / groups. Pass `ws` (scope_ws()) when checking many proxies - it reads the settings once."""
+    if always_watched(inst):
+        return True
+    if ws is _UNSET:
+        ws = scope_ws()
+    if ws is not None:
+        import workspaces
+        if not workspaces.contains(ws, inst.cfg):
+            return False
+    if ALL in targets:
         return True
     if FLAG_TELEGRAM in targets and inst.is_telegram_proxy():
         return True
     groups = {group_key(g) for g in proxy_groups.group_ids_of(inst.cfg)}
-    return any(k in groups for k in targets)
+    if any(k in groups for k in targets):
+        return True
+    ws_ids = {workspace_id_of(k) for k in targets if k.startswith(WORKSPACE_PREFIX)}
+    if ws_ids:
+        import workspaces
+        return any(workspaces.contains(ws, inst.cfg) for ws in workspaces.load() if ws["id"] in ws_ids)
+    return False
 
 
 def watched(instances: Iterable[Any], targets: Sequence[str]) -> list[Any]:
-    return [i for i in instances if is_watched(i, targets)]
+    ws = scope_ws()
+    return [i for i in instances if is_watched(i, targets, ws)]
 
 
 def startup_set(instances: Iterable[Any], targets: Sequence[str]) -> list[Any]:
@@ -166,11 +235,23 @@ def pills(instances: Sequence[Any], targets: Sequence[str], groups: Sequence[dic
            Pill(FLAG_SYSTEM, "SystemProxy", *_count(instances, lambda i: i.is_system_proxy())),
            Pill(FLAG_WORK, "WorkProxy", *_count(instances, _is_work)),
            Pill(FLAG_BRIDGE, "Bridge", *_count(instances, _is_bridge))]
+    scope = scope_ws()
+    if scope is not None:
+        import workspaces
+        instances = [i for i in instances if workspaces.contains(scope, i.cfg)]
     if ALL in targets:
-        out.append(Pill(ALL, "All", *_count(instances, lambda i: True)))
+        out.append(Pill(ALL, scope["name"] if scope is not None else "All", *_count(instances, lambda i: True)))
         return out
     names = {str(g["id"]): g.get("name", "") for g in groups}
+    ws_by_id = {}
+    if any(k.startswith(WORKSPACE_PREFIX) for k in targets):
+        import workspaces
+        ws_by_id = {w["id"]: w for w in workspaces.load()}
     for key in targets:
+        ws = ws_by_id.get(workspace_id_of(key) or "")
+        if ws is not None:
+            out.append(Pill(key, ws["name"], *_count(instances, lambda i, w=ws: workspaces.contains(w, i.cfg))))
+            continue
         gid = group_id_of(key)
         if gid is not None and gid in names:
             out.append(Pill(key, names[gid], *_count(
@@ -200,6 +281,7 @@ class Reviver:
     def due(self, instances: Iterable[Any], targets: Sequence[str], enabled: bool) -> list[Any]:
         """Watched proxies that are down and whose pause is over; schedules the next pause."""
         now = self._clock()
+        ws = scope_ws()
         out = []
         for inst in instances:
             key = id(inst)
@@ -207,7 +289,7 @@ class Reviver:
                 self._next_try.pop(key, None)       # up again: the next failure starts from the
                 self._attempts.pop(key, None)       # shortest pause
                 continue
-            if not enabled or not is_watched(inst, targets) or not self.needs_reviving(inst):
+            if not enabled or not is_watched(inst, targets, ws) or not self.needs_reviving(inst):
                 continue
             if key not in self._next_try:
                 self._next_try[key] = now + self._intervals()[0]   # first sight of it down: wait one pause

@@ -75,13 +75,13 @@ class TestMembership(unittest.TestCase):
 
     def test_watched(self):
         self.assertEqual(pw.watched(self.all, [ALL]), self.all)
-        # c is a SystemProxy: watched whatever the selection
-        self.assertEqual(pw.watched(self.all, [group_key("g1")]), [self.a, self.c, self.d])
+        # c is a SystemProxy, b a TelegramProxy: watched whatever the selection (02.11.2026)
+        self.assertEqual(pw.watched(self.all, [group_key("g1")]), [self.a, self.b, self.c, self.d])
         self.assertEqual(pw.watched(self.all, [FLAG_TELEGRAM]), [self.b, self.c])
         self.assertEqual(pw.watched(self.all, [FLAG_SYSTEM, group_key("g2")]), [self.b, self.c])
 
     def test_startup_starts_only_watched_with_a_url(self):
-        self.assertEqual(pw.startup_set(self.all, [group_key("g1")]), [self.a, self.c])
+        self.assertEqual(pw.startup_set(self.all, [group_key("g1")]), [self.a, self.b, self.c])
         self.b.running = True
         self.assertEqual(pw.startup_set(self.all, [ALL]), [self.a, self.c])
 

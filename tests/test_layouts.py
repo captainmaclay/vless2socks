@@ -155,16 +155,17 @@ class TestLayouts(unittest.TestCase):
         self.resize(520, 560)
         self.assertTrue(self.app.overview_view.density[1])                 # buttons on their own line
 
-    def test_hidden_controls_come_back_in_place(self):
-        """The app badge hides at the narrowest level; coming back it must not land
-        after the counter (pack appends to the end of the row)."""
+    def test_workspace_selector_stays_and_keeps_its_place(self):
+        """The header WorkSpace selector (where the app badge was, SYSTEM_PROFILE_SPEC.md 17) never hides:
+        at the narrowest level it shrinks to an icon and stays before the counter."""
         top = self.app.top_bar
         order = lambda: [w for w in top.pack_slaves() if w in (self.app.title_badge, self.app.count_label)]
         self.resize(1280, 800)
         self.assertEqual(order(), [self.app.title_badge, self.app.count_label])
         row = self.app._adaptive_rows()["top"]
-        row.fit(1)                       # force the icon level: badge hidden
-        self.assertFalse(self.app.title_badge.winfo_manager())
+        row.fit(1)                       # force the icon level
+        self.assertTrue(self.app.title_badge.winfo_manager())
+        self.assertEqual(self.app.title_badge.cget("text"), "🗂 ▾")
         self.app._relayout()
         self.assertEqual(order(), [self.app.title_badge, self.app.count_label])
 

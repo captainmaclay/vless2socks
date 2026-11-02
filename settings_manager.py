@@ -56,6 +56,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "wsl_watchdog_auto_recover": True,
     "wsl_watchdog_recover_gui": False,
     "proxy_start_port": 1080,
+    # Options -> View: GUI profiles (SystemProfile) pinned above the list / groups / WorkSpace views
+    "sp_pin_top": True,
+    # WorkSpaces (workspaces.py): [{"id", "number", "name", "groups"}]
+    "workspaces": [],
+    # WorkSpace shown in the GUI and watched by the Watcher ("" = all proxies)
+    "workspace_current": "",
 }
 
 

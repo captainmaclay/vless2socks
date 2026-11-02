@@ -40,6 +40,9 @@ class Button:
     # compact label used when the card is narrow ("▶" for "▶  Start"); "" = same as label
     short: str = ""
     short_width_labels: tuple[str, ...] = ()
+    # drawn icon instead of a text glyph ("play" / "stop"): a square button with the shape exactly
+    # in its center (font glyphs like ▶ carry their own side bearings and sit off-center)
+    icon: str = ""
 
 
 GLOBE = "🌐"
@@ -435,6 +438,8 @@ class OverviewView:
                 font: Optional[tkfont.Font] = None, pad: int = 6) -> int:
         """Draw a button whose right edge is x_right; returns its left edge."""
         font = font or (self.f_small_b if btn.bold else self.f_small)
+        if btn.icon:
+            return self._icon_button(x_right, y, h, btn, owner_tag, owner_key)
         short = getattr(self, "density", (False, False))[0] and bool(btn.short)
         label_now = btn.short if short else btn.label
         extra = btn.short_width_labels if short else btn.width_labels
@@ -507,6 +512,28 @@ class OverviewView:
 
     def _on_motion(self, event) -> None:
         self._set_hover(self._button_tag_at(event))
+
+    def _icon_button(self, x_right: int, y: int, h: int, btn: Button, owner_tag: str, owner_key: Hashable) -> int:
+        """Square button with a drawn play triangle / stop square centered in it."""
+        w = h
+        x0 = x_right - w
+        tag = self._new_tag("btn")
+        cv = self.canvas
+        rect = draw_rounded(cv, x0, y, x_right, y + h, self.px(self.RADIUS), btn.bg, tags=(owner_tag, tag))
+        cx, cy = x0 + w / 2, y + h / 2
+        fill = btn.fg if btn.enabled else self.C["muted"]
+        r = h * 0.22                                   # half the icon size
+        if btn.icon == "play":
+            # optical center of a triangle is its centroid: shift right by r/3 from the box center
+            pts = (cx - r * 0.75, cy - r, cx - r * 0.75, cy + r, cx + r * 1.05, cy)
+            shape = cv.create_polygon(*pts, fill=fill, outline=fill, tags=(owner_tag, tag))
+        else:
+            q = r * 0.85
+            shape = cv.create_rectangle(cx - q, cy - q, cx + q, cy + q, fill=fill, outline=fill, tags=(owner_tag, tag))
+        self._register(tag, btn, owner_key, btn.bg, owner_tag)
+        self._button_shape[tag] = (rect, int(round(w)), int(round(h)))
+        self._last_button = (tag, rect, shape)
+        return x0
 
     def _paint_button(self, tag: str, fill: str) -> None:
         shape = self._button_shape.get(tag)
@@ -681,7 +708,7 @@ class OverviewView:
         cv.create_text(x, mid, text=m.count_text, font=self.f_small, fill=C["subtext"], anchor="w", tags=(tag,))
         x += self._w(self.f_small, m.count_text) + px(10)
         for action in m.actions:
-            bw = self._w(self.f_small_b, action.label) + px(16)
+            bw = self.BTN_H if action.icon else self._w(self.f_small_b, action.label) + px(16)
             self._button(x + bw, mid - self.BTN_H / 2, self.BTN_H, action, tag, m.key, font=self.f_small_b)
             x += bw + px(4)
         if m.actions:

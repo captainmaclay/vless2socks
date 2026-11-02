@@ -153,6 +153,11 @@ _BORROWED = [
     "_bridge_ports", "_bridge_state", "_bridge_nodes", "_on_bridges_changed", "_set_on_bridge_many",
     "_set_bridge_many", "_migrate_bridge_ports", "_refresh_topology", "_topology_row",
     "restart_proxies_throttled", "_geo_text", "_globe_color", "_check_ip_many", "_toggle_host_ip", "_group_actions", "start_group", "stop_group", "_on_bridge_down",
+    "_ws_menu", "_ws_changed", "_ws_set_proxies", "_ws_set_group", "_ws_new", "_ws_submenu_for_proxies",
+    "_ws_submenu_for_group", "open_workspace_menu", "_ws_rename", "_ws_delete", "_on_sp_pin_top_toggled",
+    "_scope_instances", "_ws_remove_flow", "_visible_instances", "select_by_updated_today", "_ip_updated_today",
+    "_open_select_filter_menu", "refresh_all_geo", "_ws_badge_variants", "set_current_workspace",
+    "_sync_workspace_badge", "open_workspace_create_dialog",
 ]
 
 
@@ -515,9 +520,12 @@ class TestProxyGroupsGui(_TempSettingsMixin, unittest.TestCase):
             self.app._open_group_context_menu(a["id"], 0, 0)
             menu = self.app._group_context_menu
             labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1) if menu.type(i) != "separator"]
-            self.assertEqual(labels, ["📁 Alpha", gui.t("ctx_rename_group"), gui.t("ctx_delete_group")])
+            self.assertEqual(labels, ["📁 Alpha", gui.t("ctx_rename_group"), gui.t("ctx_delete_group"),
+                                      gui.t("ctx_workspace")])
+            delete_idx = next(i for i in range(menu.index("end") + 1) if menu.type(i) != "separator"
+                              and menu.entrycget(i, "label") == gui.t("ctx_delete_group"))
             with mock.patch.object(_GroupsTestApp, "delete_group_flow") as flow:
-                menu.invoke(menu.index("end"))
+                menu.invoke(delete_idx)
             flow.assert_called_once_with(a, self.app)
             # system categories and Unsorted have no group menu
             self.app._group_context_menu = None
@@ -825,10 +833,11 @@ class TestGroupTabsGui(_TempSettingsMixin, unittest.TestCase):
         menu = self.app._card_context_menu
         labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
                   if menu.type(i) != "separator"]
-        self.assertEqual(labels[2:4], [f"↪ {gui.t('ctx_on_bridge')}", f"🌐 {gui.t('ctx_check_ip')}"])
-        self.assertEqual(labels[4:9], [gui.t("pick_system_categories"), "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy",
-                                       "🌉 Bridge"])
-        self.assertEqual(labels[9:12], [gui.t("pick_user_groups"), "📁 Alpha", "📁 Beta"])
+        self.assertEqual(labels[2:5], [f"↪ {gui.t('ctx_on_bridge')}", f"🌐 {gui.t('ctx_check_ip')}",
+                                       gui.t("ctx_workspace")])
+        self.assertEqual(labels[5:10], [gui.t("pick_system_categories"), "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy",
+                                        "🌉 Bridge"])
+        self.assertEqual(labels[10:13], [gui.t("pick_user_groups"), "📁 Alpha", "📁 Beta"])
         self.assertEqual(labels[-1], gui.t("ctx_delete_proxy"))
         with mock.patch.object(_GroupsTestApp, "delete_proxies_flow") as flow:
             menu.invoke(menu.index("end"))
