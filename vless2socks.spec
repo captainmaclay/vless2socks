@@ -39,6 +39,7 @@ a = Analysis(
         (os.path.join(root, 'instances.example.json'), '.'),
         (os.path.join(root, 'settings.example.json'), '.'),
         (os.path.join(root, 'app_icon.ico'), '.'),
+        (os.path.join(root, 'v2s.ico'), '.'),        # Пульт профилей: window, taskbar and tray icon (SPEC 20)
     ],
     hiddenimports=[
         'backup_manager',

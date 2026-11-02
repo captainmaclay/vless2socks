@@ -127,3 +127,7 @@ python C:\MyFiles\vless2socks\new_claude\add_vendor_c_cli_instance.py --id 3 --p
 - `--name`: опциональное отображаемое имя ярлыка.
 
 Подробное пошаговое руководство: [`new_claude/howToCreate.md`](new_claude/howToCreate.md).
+
+## Claude Code CLI N и WSL CLI Claude N
+
+С 02.11.2026 CLI-утилита ставится для SystemProfile{N} (`add_vendor_c_cli_instance.py --profile N`, ярлык `{L}_CLI`) - это **Claude Code CLI N** (Windows). Рядом может стоять **WSL CLI Claude N** - тот же Claude Code, но в WSL, в HOME WSL GUI N и через тот же закреплённый SystemProxy (`add_vendor_c_wslcli_instance.py --profile N`, ярлык `{L}_WSL_CLI`). Профили у них разные: Windows `%USERPROFILE%\.claude-N` и WSL `/home/<user>/.claude-N/.claude` - вход в каждом свой. Подробно - `SYSTEM_PROFILE_SPEC.md` 18.

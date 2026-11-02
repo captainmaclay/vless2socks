@@ -178,39 +178,41 @@ class Shortcuts(unittest.TestCase):
         return sorted(f.name for f in d.iterdir())
 
     def test_name_format(self):
-        self.assertEqual(sp.shortcut_name("cli", 3, 5), "{3}Cli-Profile-5.lnk")
-        self.assertEqual(sp.shortcut_name("gui", 1, 5), "{1}Gui-Profile-5.lnk")
+        # {L}_CLI / {L}_GUI / {L}_WSL_CLI, L without braces (user's naming, 02.11.2026)
+        self.assertEqual(sp.shortcut_name("cli", 3, 5), "3_CLI.lnk")
+        self.assertEqual(sp.shortcut_name("gui", 1, 5), "1_GUI.lnk")
+        self.assertEqual(sp.shortcut_name("wslcli", 2, 5), "2_WSL_CLI.lnk")
 
-    def test_rename_keeps_profile_part_and_ignores_other_files(self):
-        self.make("{3}Cli-Profile-5.lnk", "{3}Gui-Profile-5.lnk", "CLI_1019.lnk", "Chrome Socket 1019.lnk")
+    def test_rename_keeps_kind_and_ignores_other_files(self):
+        self.make("3_CLI.lnk", "3_GUI.lnk", "3_WSL_CLI.lnk", "CLI_1019.lnk", "Chrome Socket 1019.lnk")
         moved = sp.rename_shortcuts({5: (3, 1)}, self.dirs)
-        self.assertEqual(len(moved), 4)
+        self.assertEqual(len(moved), 6)
         for d in self.dirs:
-            self.assertEqual(self.names(d), ["CLI_1019.lnk", "Chrome Socket 1019.lnk", "{1}Cli-Profile-5.lnk", "{1}Gui-Profile-5.lnk"])
-            self.assertEqual((d / "{1}Cli-Profile-5.lnk").read_text(encoding="utf-8"), "{3}Cli-Profile-5.lnk")
+            self.assertEqual(self.names(d), ["1_CLI.lnk", "1_GUI.lnk", "1_WSL_CLI.lnk", "CLI_1019.lnk", "Chrome Socket 1019.lnk"])
+            self.assertEqual((d / "1_CLI.lnk").read_text(encoding="utf-8"), "3_CLI.lnk")
 
     def test_swap_does_not_collide(self):
-        self.make("{1}Cli-Profile-1.lnk", "{3}Cli-Profile-5.lnk")
+        self.make("1_CLI.lnk", "3_CLI.lnk")
         sp.rename_shortcuts({5: (3, 1), 1: (1, 3)}, self.dirs)
         for d in self.dirs:
-            self.assertEqual(self.names(d), ["{1}Cli-Profile-5.lnk", "{3}Cli-Profile-1.lnk"])
-            self.assertEqual((d / "{1}Cli-Profile-5.lnk").read_text(encoding="utf-8"), "{3}Cli-Profile-5.lnk")
+            self.assertEqual(self.names(d), ["1_CLI.lnk", "3_CLI.lnk"])
+            self.assertEqual((d / "1_CLI.lnk").read_text(encoding="utf-8"), "3_CLI.lnk")    # profile 5's
+            self.assertEqual((d / "3_CLI.lnk").read_text(encoding="utf-8"), "1_CLI.lnk")    # profile 1's
 
     def test_failure_rolls_everything_back(self):
-        self.make("{3}Cli-Profile-5.lnk", "{3}Gui-Profile-5.lnk")
-        (self.dirs[1] / "{1}Gui-Profile-5.lnk").write_text("foreign", encoding="utf-8")   # target already taken
+        self.make("3_CLI.lnk", "3_GUI.lnk")
+        (self.dirs[1] / "1_GUI.lnk").write_text("foreign", encoding="utf-8")   # target already taken
         before = [self.names(d) for d in self.dirs]
         with self.assertRaises(SystemProfileError) as e:
             sp.rename_shortcuts({5: (3, 1)}, self.dirs)
         self.assertEqual(e.exception.code, "shortcut_rename")
         self.assertEqual([self.names(d) for d in self.dirs], before)
-        self.assertEqual((self.dirs[1] / "{1}Gui-Profile-5.lnk").read_text(encoding="utf-8"), "foreign")
+        self.assertEqual((self.dirs[1] / "1_GUI.lnk").read_text(encoding="utf-8"), "foreign")
 
     def test_missing_folder_is_skipped(self):
-        self.make("{3}Cli-Profile-5.lnk")
+        self.make("3_CLI.lnk")
         sp.rename_shortcuts({5: (3, 2)}, self.dirs + [Path(self.tmp.name) / "absent"])
-        self.assertIn("{2}Cli-Profile-5.lnk", self.names(self.dirs[0]))
-
+        self.assertIn("2_CLI.lnk", self.names(self.dirs[0]))
 
 if __name__ == "__main__":
     unittest.main()

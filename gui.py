@@ -19,6 +19,7 @@ import contextlib
 import functools
 import io
 import json
+import os
 import queue
 import shutil
 import socket
@@ -29,6 +30,8 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 import traceback
+import urllib.parse
+import weakref
 from collections import deque
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
@@ -39,6 +42,11 @@ import backup_manager
 import geo_ip
 import proxy_groups
 import system_profiles
+import chrome_launch
+import ordering
+from tooltip import Tooltip
+import service_names
+import profiles_console
 import ip_history
 import workspaces
 import tab_drag
@@ -398,6 +406,7 @@ _LEAK_CHECK_SLOTS = threading.BoundedSemaphore(3)
 START_CONCURRENCY = 6
 START_SPACING_MS = 400
 SP_PIN_TOP_KEY = "sp_pin_top"       # Options -> View: SystemProfiles pinned above the list / groups / WorkSpace views
+CONSOLE_AUTOSTART_KEY = "profiles_console_autostart"   # Options -> View: open the Пульт профилей with vless2socks
 HOST_IP_MASK = "***.***.***.***"   # host IP on the Overview until the eye is clicked
 TOPOLOGY_PERIOD_S = 120.0     # Main-Proxy-Bridge line: host / tunnel IPs re-measured this often
 BRIDGE_PROBE_INTERVAL_S = 10.0  # end-to-end probe period of an On-Bridge proxy (others: 20 s)
@@ -847,6 +856,13 @@ def telegram_photo(widget: tk.Misc, size: int):
 
 
 @functools.lru_cache(maxsize=8)
+def _log_via_ref(ref, msg: str) -> None:
+    """UI-queue callback of _run_bg workers (GUI thread): log if the app is still alive."""
+    app = ref()
+    if app is not None:
+        app._log(msg)
+
+
 def make_tray_icon(color: str = "green") -> "Image.Image":
     """Create system tray icon image (cached: it is asked for on every status change)."""
     size = 64
@@ -5172,6 +5188,9 @@ class VlessApp(tk.Tk):
         self._update_telegram_dispatcher_pool()
         self._setup_tray()
         self._poll_loop()
+        # Пульт профилей opens with the program (SPEC 20.5); IPC answers before it asks for the profiles
+        if settings_manager.get_setting(CONSOLE_AUTOSTART_KEY, True):
+            self.after(1500, self.open_profiles_console)
 
         # Single-Instance IPC & Wake-from-sleep Auto-Recovery
         self._power_watcher = PowerBroadcastWatcher(on_resume=self._on_power_resume)
@@ -5217,12 +5236,16 @@ class VlessApp(tk.Tk):
 
     def _load_saved_data(self):
         raw_instances = load_instances()
+        sids_added = service_names.ensure_proxy_sids(raw_instances)      # SPEC 21: every proxy has its service name
         self.instances = [ProxyInstance(self, cfg, idx) for idx, cfg in enumerate(raw_instances)]
         self.sort_instances()
         if not self.instances:
             base = load_base_config()
             self.instances = [ProxyInstance(self, base, 0)]
+        if sids_added:
+            self.save_all()
         self._load_system_profiles()
+        self._link_profile_sids()
         self._migrate_bridge_ports()
 
     def _load_system_profiles(self):
@@ -5235,6 +5258,17 @@ class VlessApp(tk.Tk):
             self.system_profiles_data = system_profiles.empty()
             self.system_profiles_error = f"{system_profiles.STORE_FILE}: {err}"
             self._log(f"⚠️ [SystemProfile] {self.system_profiles_error} - profiles are read-only")
+
+    def _link_profile_sids(self) -> None:
+        """Pins made before service names get the sid of their node (SPEC 21); saved once."""
+        if self.system_profiles_error:
+            return
+        try:
+            if system_profiles.link_node_sids(self.system_profiles_data, [i.cfg for i in self.instances]):
+                system_profiles.save(self.system_profiles_data)
+                self._log("🧩 [SystemProfile] pins linked to the nodes' service names")
+        except Exception as err:
+            self._log(f"⚠️ [SystemProfile] service names: {err}")
 
     def _build_main_ui(self):
         # 1. Top Header Bar (active and visible across all pages)
@@ -5312,6 +5346,11 @@ class VlessApp(tk.Tk):
         self.nav_notebook.add(self.overview_frame, text=t("nav_overview"))
         self._build_overview_tab()
 
+        # Tab "Профили": opens the separate Пульт профилей window (profiles_console.py, SPEC 20)
+        self.profiles_frame = tk.Frame(self.nav_notebook, bg=C["bg"])
+        self.nav_notebook.add(self.profiles_frame, text=t("nav_profiles"))
+        self._build_profiles_tab()
+
         # Tabs 2-6 get their (empty) pages right away so the tab strip is complete, but their
         # contents are built one per event-loop turn after the window is already on screen.
         # Tab 2: Proxies (Paginated)
@@ -5387,8 +5426,37 @@ class VlessApp(tk.Tk):
             selected = self.nav_notebook.select()
         except Exception:
             return
+        if selected == str(getattr(self, "profiles_frame", "")):
+            self.open_profiles_console()                 # the tab is the way to the console (SPEC 20)
+            return
         if selected != str(self.overview_frame):
             self._ensure_tab_built(selected)
+
+    def _build_profiles_tab(self) -> None:
+        f = self.profiles_frame
+        box = tk.Frame(f, bg=C["bg"])
+        box.place(relx=0.5, rely=0.4, anchor="center")
+        tk.Label(box, text=f"🧩 {t('profiles_console_title')}", bg=C["bg"], fg=C["text"],
+                 font=(self._font_family(), 16, "bold")).pack(pady=(0, 8))
+        tk.Label(box, text=t("profiles_console_hint"), bg=C["bg"], fg=C["subtext"], justify="center",
+                 wraplength=520, font=(self._font_family(), 10)).pack(pady=(0, 14))
+        MacButton(box, text=t("profiles_console_open"), command=self.open_profiles_console,
+                  variant="secondary").pack()
+
+    def _font_family(self) -> str:
+        try:
+            return tkfont.nametofont("TkDefaultFont").actual("family")
+        except Exception:
+            return "Segoe UI"
+
+    def open_profiles_console(self, icon=None, item=None) -> None:
+        """Bring the Пульт профилей up, start its process when it is not running (off the Tk thread)."""
+        def work(say):
+            try:
+                say(f"🧩 [Пульт профилей] {profiles_console.open_console()}")
+            except Exception as e:
+                say(f"🧩 [Пульт профилей] {e}")
+        self._run_bg("profiles-console", work)
 
     def _ensure_tab_built(self, frame) -> None:
         """Build one tab now if it has not been built yet (frame widget or its path)."""
@@ -5478,6 +5546,14 @@ class VlessApp(tk.Tk):
             command=self.set_overview_view_mode,
         )
         self.view_segmented.pack(side=tk.LEFT)
+        # ⇅ sort by default: lit = by number (#, {L}); dark = the user's drag-and-drop order (SPEC 22)
+        self.sort_default_btn = tk.Label(view_bar, text="⇅", font=ui_font(self, 11, True), padx=8, pady=1,
+                                         cursor="hand2")
+        self.sort_default_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self.sort_default_btn.bind("<Button-1>", lambda e: self.toggle_sort_default())
+        Tooltip(self.sort_default_btn, lambda: t("sort_default_on_tip") if self._sort_default()
+                else t("sort_default_off_tip"))
+        self._style_sort_default_btn()
         self.view_divider = MacDivider(view_bar, height=22)
         self.view_divider.pack(side=tk.LEFT, fill=tk.Y)
         # child of the Overview (not of view_bar) so it can be packed on either line
@@ -5552,6 +5628,7 @@ class VlessApp(tk.Tk):
         self.after_idle(self._relayout)
         self.overview_view.on_card_context = self._open_card_context_menu
         self.overview_view.on_header_context = self._open_group_context_menu
+        self.overview_view.on_card_reorder = self.on_card_reorder
 
         # Smooth mousewheel handling
         def _on_overview_mousewheel(event):
@@ -5685,6 +5762,8 @@ class VlessApp(tk.Tk):
         ws = proxy_watcher.scope_ws()
         # the WorkSpace shown (header selector) narrows every view to its proxies
         pool = workspaces.members(ws, self.instances) if ws is not None else self.instances
+        # card order (SPEC 22): drag positions or the default by #; self.instances keeps its own order (tab pages)
+        pool = self._overview_ordered(pool)
         sp_on_top = bool(settings_manager.get_setting(SP_PIN_TOP_KEY, True))
 
         rows: list = []
@@ -5829,6 +5908,10 @@ class VlessApp(tk.Tk):
             # no per-card geo button: geo is checked after every start; "Refresh all geo"
             # above the list and the proxy tab's own button re-check on demand
             OverviewButton("📁", lambda i=inst: self._open_group_menu(i, None), name="groups"),
+            # "...": the permanent service name Proxy-<n> and what is linked by it (SYSTEM_PROFILE_SPEC.md 21)
+            OverviewButton("…", lambda i=inst: self.show_service_names(i), name="sid"),
+            # Chrome of this proxy's port (chrome_launch.py, SYSTEM_PROFILE_SPEC.md 19): IP check + toast first
+            OverviewButton(t("btn_chrome"), lambda i=inst: self.open_chrome_for(i), name="chrome", short="◎"),
             OverviewButton(t("btn_view_tab"), lambda n=idx: self._jump_to_instance(n), name="view",
                            short=responsive.icon_of(t("btn_view_tab"))),
         ]
@@ -5922,11 +6005,22 @@ class VlessApp(tk.Tk):
         edits[len(badges)] = (manual_ip, lambda text, blur, p=pid: self._sp_set_manual_ip(p, text, blur))
         badges.append((f" 📍 {manual_ip or t('sp_manual_ip_none')} ", C["text"] if manual_ip else C["muted"]))
         cli, gui = self._sp_installed(profile)
-        badges.append((" CLI ✓ " if cli else " CLI – ", C["green"] if cli else C["muted"]))
-        badges.append((" GUI ✓ " if gui else " GUI – ", C["green"] if gui else C["muted"]))
+        wslcli = system_profiles.installed_wslcli(profile)          # WSL CLI Claude N (SPEC 18)
+        # installed component: a click on its badge starts its shortcut {L}_CLI / {L}_GUI / {L}_WSL_CLI (SPEC 8.6)
+        clicks = {}
+        for kind, label, ok in (("cli", "CLI", cli), ("gui", "GUI", gui), ("wslcli", "WSL-CLI", wslcli)):
+            if ok:
+                clicks[len(badges)] = lambda k=kind, p=pid: self._sp_open_component(p, k)
+            badges.append((f" {label} ✓ " if ok else f" {label} – ", C["green"] if ok else C["muted"]))
 
         # SystemProxy: the "Change SystemProxy" window (prompt for an agent); jumping to the node is in the menu
         buttons = [OverviewButton(
+            "…", lambda p=pid: self.show_service_names(None, p), bg=MAC["control"], fg=MAC["label"], name="sp_sid",
+        ), OverviewButton(
+            # Chrome of the port the profile is pinned to NOW (read at click, SPEC 19)
+            t("btn_chrome"), lambda p=pid: self.open_chrome_for_profile(p),
+            bg=MAC["control"], fg=MAC["label"], name="sp_chrome", short="◎", enabled=port is not None,
+        ), OverviewButton(
             t("sp_btn_node"), lambda p=pid: self._open_repin_modal(p),
             bg=MAC["control"], fg=MAC["label"], name="sp_node",
         )]
@@ -5935,7 +6029,7 @@ class VlessApp(tk.Tk):
             dot=dot,
             order_text=f"{{{logical}}}",
             on_order=lambda p=pid: self._sp_prompt_logical(p),
-            name=profile.get("name") or f"Profile-{pid}",
+            name=service_names.shown_name(profile.get("name") or "", service_names.profile_sid(profile)),
             ports=f"SystemProxy: {node_text}",
             geo=geo,
             geo_fg=geo_fg,
@@ -5944,8 +6038,136 @@ class VlessApp(tk.Tk):
             on_rename=lambda p=pid: self._sp_prompt_rename(p),
             badges=badges,
             badge_edits=edits,
+            badge_clicks=clicks,
             buttons=buttons,
         )
+
+    def _sp_open_component(self, pid: int, kind: str) -> None:
+        """CLI / GUI / WSL-CLI badge: start the component's own shortcut {L}_CLI / {L}_GUI / {L}_WSL_CLI - the
+        same chain as from the Desktop (its bat checks the IP with the toast and blocks a launch off the pin)."""
+        try:
+            profile = system_profiles.get(system_profiles.load(), pid)
+        except (system_profiles.SystemProfileError, OSError, ValueError) as e:
+            self._sp_error(e)
+            return
+        lnk = system_profiles.find_shortcut(kind, profile["logical"])
+        name = system_profiles.shortcut_name(kind, profile["logical"])
+        if lnk is None:
+            self._log(f"🧩 [SystemProfile] Profile-{pid}: {name} not found in the shortcut folders")
+            messagebox.showwarning("vless2socks", t("sp_shortcut_missing", name=name))
+            return
+        try:
+            os.startfile(str(lnk))
+            self._log(f"🧩 [SystemProfile] Profile-{pid}: {name} started")
+        except OSError as e:
+            self._log(f"🧩 [SystemProfile] Profile-{pid}: {name}: {e}")
+            messagebox.showerror("vless2socks", f"{name}: {e}")
+
+    # ── Service names (service_names.py, SYSTEM_PROFILE_SPEC.md 21) ──
+    def service_name_lines(self, inst=None, pid=None) -> list:
+        """(label, value) lines of the "…" menu: the service name first, then what is linked by it."""
+        if pid is not None:
+            try:
+                p = system_profiles.get(self.system_profiles_data, pid)
+            except system_profiles.SystemProfileError:
+                return []
+            lines = [(t("sid_service"), service_names.profile_sid(p)),
+                     (t("sid_user_name"), p.get("name") or "-")]
+            node = self._sp_node(p)
+            if node is not None:
+                lines.append((t("sid_pinned_node"), f"{node.cfg.get('sid', '?')} ({node.get_display_name()} :{p['pinned_port']})"))
+            elif p.get("pinned_sid"):
+                lines.append((t("sid_pinned_node"), f"{p['pinned_sid']} (:{p.get('pinned_port')})"))
+            return lines
+        lines = [(t("sid_service"), inst.cfg.get("sid", "")), (t("sid_user_name"), inst.get_display_name())]
+        try:
+            lines.append((t("sid_port"), f":{inst.get_listen()[1]}"))
+        except Exception:
+            pass
+        profile = self._sp_profile_of(inst) if inst.is_system_proxy() else None
+        if profile is not None:
+            lines.append((t("sid_profile"), service_names.profile_sid(profile)))
+        return lines
+
+    def show_service_names(self, inst=None, pid=None) -> None:
+        """Menu at the pointer: service name (permanent), the user's name, links; a click copies the value."""
+        menu = tk.Menu(self, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
+                       activeforeground=C["text"])
+        for label, value in self.service_name_lines(inst, pid):
+            menu.add_command(label=f"{label}: {value}", command=lambda v=value: self._copy_text(v))
+        menu.add_separator()
+        menu.add_command(label=t("sid_hint"), state=tk.DISABLED)
+        x, y = self.winfo_pointerxy()
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _copy_text(self, text: str) -> None:
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(str(text).split(" (")[0])
+            self._log(f"📋 {text}")
+        except tk.TclError:
+            pass
+
+    # ── Chrome in Windows (chrome_launch.py, SYSTEM_PROFILE_SPEC.md 19) ──
+    def open_chrome_for(self, inst: "ProxyInstance") -> None:
+        try:
+            port = int(inst.get_listen()[1])
+        except ValueError:
+            return
+        self._open_chrome(port, None, inst.get_display_name())
+
+    def open_chrome_for_profile(self, pid: int) -> None:
+        """The port comes from system_profiles.json at the click (vless2socks is the source of truth)."""
+        try:
+            port = chrome_launch.port_of_profile(pid)
+        except (chrome_launch.ChromeLaunchError, system_profiles.SystemProfileError) as e:
+            self._log(f"🌐 [Chrome] Profile-{pid}: {e}")
+            chrome_launch.toast_failure(f"Chrome Profile-{pid}", str(e))
+            return
+        self._open_chrome(port, pid, f"Profile-{pid}")
+
+    def _run_bg(self, name: str, work) -> None:
+        """Run work(say) in a daemon thread that holds NO reference to the app: say(msg) logs through the UI
+        queue with a weak reference. A worker owning the last reference would delete the Tcl interpreter from
+        its own thread when the window is gone ("Tcl_AsyncDelete: async handler deleted by the wrong thread")."""
+        q = getattr(self, "_ui_queue", None)
+        ref = weakref.ref(self)
+        if q is None:                                    # minimal test apps: no UI queue, log nothing
+            def say(msg):
+                pass
+        else:
+            def say(msg):
+                q.put((0, _log_via_ref, (ref, msg)))
+        threading.Thread(target=work, args=(say,), daemon=True, name=name).start()
+
+    def _open_chrome(self, port: int, pid, what: str) -> None:
+        """Off the Tk thread: instance files if missing, IP check with the toast, then Chrome."""
+        def work(say):
+            try:
+                chrome_launch.ensure_instance(port)
+                say(f"🌐 [Chrome] {what}: {chrome_launch.launch(port, pid, label=f'Chrome {what}')}")
+            except Exception as e:
+                say(f"🌐 [Chrome] {what}: {e}")
+                if "проверка IP" not in str(e):          # a failed IP check is toasted by verify_and_notify
+                    chrome_launch.toast_failure(f"Chrome {what}", str(e))
+        self._run_bg(f"chrome-{port}", work)
+
+    def _ensure_chrome_instances(self, ports) -> None:
+        """New proxy from the GUI: its Chrome instance (bat + shortcuts) is created at once, in the background."""
+        ports = [int(p) for p in ports]
+
+        def work(say):
+            for p in ports:
+                try:
+                    made = chrome_launch.ensure_instance(p)
+                    if made:
+                        say(f"🌐 [Chrome] instance :{p} created ({len(made)} files)")
+                except Exception as e:
+                    say(f"🌐 [Chrome] instance :{p}: {e}")
+        self._run_bg("chrome-ensure", work)
 
     # ── Bridge (vless2socks/bridge.py, SYSTEM_PROFILE_SPEC.md 15) ──
     def _bridge_nodes(self) -> list:
@@ -6197,7 +6419,7 @@ class VlessApp(tk.Tk):
     def _sp_rows(self, first: bool, standalone: bool) -> list:
         """The SystemProfile section: header with "+ SystemProfile", then the cards by logical number."""
         cat = proxy_groups.system_category(proxy_groups.PROFILE_CATEGORY_ID)
-        profiles = system_profiles.ordered(self.system_profiles_data)
+        profiles = system_profiles.display_ordered(self.system_profiles_data, self._sort_default())
         rows: list = [HeaderModel(
             key=proxy_groups.PROFILE_CATEGORY_ID, icon=cat["icon"], name=cat["name"],
             count_text=f"({len(profiles)})", first=first,
@@ -6218,7 +6440,7 @@ class VlessApp(tk.Tk):
             return None
 
     def _sp_title(self, profile: dict) -> str:
-        name = profile.get("name") or f"Profile-{profile['id']}"
+        name = service_names.shown_name(profile.get("name") or "", service_names.profile_sid(profile))
         return f"SystemProfile {{{profile['logical']}}} · {name}"
 
     def _sp_node_line(self, inst: ProxyInstance, profile: Optional[dict] = None) -> tuple[str, bool]:
@@ -6284,7 +6506,7 @@ class VlessApp(tk.Tk):
 
     def _sp_set_logical(self, pid: int, text: str, from_blur: bool) -> bool:
         """Inline edit of № (logical number): a number held by another profile is swapped; shortcuts
-        {L}Cli/Gui-Profile-N follow (renamed before saving, renamed back if the save fails)."""
+        {L}_CLI / {L}_GUI / {L}_WSL_CLI follow (renamed before saving, renamed back if the save fails)."""
         try:
             logical = int(text.strip())
             if logical < 1:
@@ -6351,7 +6573,7 @@ class VlessApp(tk.Tk):
         if profile.get("pinned_port") is not None:
             self._sp_error(system_profiles.SystemProfileError("pinned", str(profile["pinned_port"])))
             return
-        if any(self._sp_installed(profile)):
+        if any(self._sp_installed(profile)) or system_profiles.installed_wslcli(profile):
             self._sp_error(system_profiles.SystemProfileError("installed", f"Profile-{pid}"))
             return
         if not messagebox.askyesno(t("sp_title"), t("sp_delete_confirm", id=pid), parent=self):
@@ -6612,6 +6834,71 @@ class VlessApp(tk.Tk):
                 chip.set_active(self.overview_view_mode == proxy_groups.group_view_mode(gid))
             except tk.TclError:
                 pass
+
+    # ── Sort toggle (ordering.py, SYSTEM_PROFILE_SPEC.md 22) ──
+    def _sort_default(self) -> bool:
+        return ordering.is_default(settings_manager.get_setting)
+
+    def _style_sort_default_btn(self) -> None:
+        btn = getattr(self, "sort_default_btn", None)
+        if btn is None:
+            return
+        on = self._sort_default()
+        try:
+            btn.configure(bg=C["hover"] if on else MAC["control"], fg=C["blue"] if on else C["muted"])
+        except tk.TclError:
+            pass
+
+    def _overview_ordered(self, insts) -> list:
+        """Proxies in the order their cards are shown (SPEC 22): by #order when "sort by default" is on,
+        else by cfg "dnd_pos" (never-dragged ones by #order)."""
+        default = self._sort_default()
+
+        def key(inst):
+            pos = inst.cfg.get("dnd_pos")
+            try:
+                pos = None if pos is None else float(pos)
+            except (TypeError, ValueError):
+                pos = None
+            return ordering.sort_key(pos, inst.get_order(), default, inst.global_id)
+        return sorted(insts, key=key)
+
+    def on_card_reorder(self, keys: list) -> None:
+        """A card dropped in a new place of its section (overview_view drag and drop, SPEC 22).
+        keys: that section's card keys in the new order. Profiles -> "dnd_pos" in system_profiles.json,
+        proxies -> cfg "dnd_pos" (instances.json) for every proxy so the whole view stays as shown.
+        A drop while "sort by default" is on turns it off: the order shown is the user's from now on."""
+        if not keys:
+            return
+        if self._sort_default():
+            settings_manager.set_setting(ordering.SORT_DEFAULT_KEY, False)
+            self._style_sort_default_btn()
+        view = getattr(self, "overview_view", None)
+        shown = [r.key for r in (view.rows if view is not None else []) if isinstance(r, CardModel)]
+        if isinstance(keys[0], tuple) and keys[0][:1] == (self.SP_CARD,):
+            profiles = [k for k in shown if isinstance(k, tuple) and k[:1] == (self.SP_CARD,)]
+            positions = ordering.reorder(profiles, list(keys))
+            # profiles not on screen (none today) keep their places after the shown ones
+            rest = [p["id"] for p in system_profiles.display_ordered(self.system_profiles_data, False)
+                    if (self.SP_CARD, p["id"]) not in positions]
+            pos = {k[1]: v for k, v in positions.items()}
+            pos.update({pid: float(len(pos) + i) for i, pid in enumerate(rest)})
+            if self._sp_change(lambda d: system_profiles.set_positions(d, pos)):
+                self._log("🧩 [SystemProfile] " + t("dnd_saved_log"))
+            return
+        proxies = [k for k in shown if not isinstance(k, tuple)]
+        # proxies of other WorkSpaces / views keep their order after the shown ones
+        proxies += [i for i in self._overview_ordered(self.instances) if i not in proxies]
+        for inst, pos in ordering.reorder(proxies, list(keys)).items():
+            inst.cfg["dnd_pos"] = pos
+        self.save_all()
+        self._log("📦 " + t("dnd_saved_log"))
+        self.refresh_overview()
+
+    def toggle_sort_default(self) -> None:
+        settings_manager.set_setting(ordering.SORT_DEFAULT_KEY, not self._sort_default())
+        self._style_sort_default_btn()
+        self.refresh_overview()
 
     def set_overview_view_mode(self, mode: str):
         if mode == getattr(self, "overview_view_mode", None):
@@ -8716,7 +9003,17 @@ class VlessApp(tk.Tk):
                        command=self._on_sp_pin_top_toggled, wraplength=640, justify=tk.LEFT,
                        ).pack(anchor="w", padx=32, pady=(0, 2))
         tk.Label(card_view, text=t("opt_sp_pin_top_desc"), font=(family, 8), fg=C["subtext"], bg=C["card"],
-                 wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 10))
+                 wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 6))
+        # Пульт профилей opens with vless2socks (SPEC 20.5), on by default; in settings.json -> in backups
+        self.console_autostart_var = tk.BooleanVar(
+            value=bool(settings_manager.get_setting(CONSOLE_AUTOSTART_KEY, True)))
+        tk.Checkbutton(card_view, text=f"  {t('opt_console_autostart')}", variable=self.console_autostart_var,
+                       font=(family, 9), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
+                       activebackground=C["card"], activeforeground=C["blue"],
+                       command=lambda: settings_manager.set_setting(
+                           CONSOLE_AUTOSTART_KEY, bool(self.console_autostart_var.get())),
+                       wraplength=640, justify=tk.LEFT,
+                       ).pack(anchor="w", padx=32, pady=(0, 10))
 
         # 0.5. Start port for new proxies (manual "Add" and subscriptions)
         card_port = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
@@ -9770,6 +10067,7 @@ class VlessApp(tk.Tk):
         self.title(t("app_title"))
         frames = [
             ("nav_overview", self.overview_frame, self._build_overview_tab),
+            ("nav_profiles", self.profiles_frame, self._build_profiles_tab),
             ("nav_proxies", self.proxies_frame, self._build_proxies_tab),
             ("nav_options", self.options_frame, self._build_options_tab),
             ("nav_backup", self.backup_frame, self._build_backup_tab),
@@ -9846,6 +10144,7 @@ class VlessApp(tk.Tk):
 
         self.current_page = (len(self.instances) - 1) // PAGE_SIZE
         self.save_all()
+        self._ensure_chrome_instances([free_port])          # SPEC 19.3: every new proxy gets its Chrome
         self.refresh_current_page_tabs()
         self.refresh_overview()
         self._update_header_stats()
@@ -9912,6 +10211,7 @@ class VlessApp(tk.Tk):
 
         self.sort_instances()
         self.save_all()
+        self._ensure_chrome_instances(ports)                # SPEC 19.3: every new proxy gets its Chrome
         self.refresh_current_page_tabs()
         self.on_groups_changed()
         self._update_header_stats()
@@ -10026,6 +10326,8 @@ class VlessApp(tk.Tk):
             self.save_all()
 
     def save_all(self):
+        # a new / copied proxy gets its permanent service name before it is written (SPEC 21)
+        service_names.ensure_proxy_sids([inst.cfg for inst in self.instances])
         data = [inst.get_config() for inst in self.instances]
         save_instances(data)
 
@@ -10502,6 +10804,7 @@ class VlessApp(tk.Tk):
         """Build tray context menu with RestartServices and its settings submenu."""
         return pystray.Menu(
             pystray.MenuItem(t("tray_show"), self._show_from_tray, default=True),
+            pystray.MenuItem(f"🧩 {t('profiles_console_title')}", self.open_profiles_console),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 f"🚀 {t('tray_launch_at_startup')}",
@@ -10718,6 +11021,7 @@ class VlessApp(tk.Tk):
             pass
 
     def _sp_refresh_views(self):
+        self._style_sort_default_btn()           # the Пульт профилей may have switched ⇅ (shared setting, 22)
         self.refresh_overview()
         for inst in self.instances:
             if inst.is_system_proxy():
@@ -10730,7 +11034,9 @@ class VlessApp(tk.Tk):
             return json.dumps({"ok": ok, **extra}, ensure_ascii=False)
 
         try:
-            pid = int(args[0]) if name != "GET_SYSTEM_PROFILES" else None
+            pid = int(args[0]) if name not in ("GET_SYSTEM_PROFILES", "SP_SET_ORDER") else None
+            if name == "SP_SET_ORDER":
+                [int(x) for x in args[0].split(",")]
         except (IndexError, ValueError):
             return reply(False, error="bad arguments")
         if name == "SP_UNPIN":
@@ -10743,7 +11049,7 @@ class VlessApp(tk.Tk):
 
         def run():
             try:
-                box["reply"] = self._ipc_sp_apply(name, pid, args[1:])
+                box["reply"] = self._ipc_sp_apply(name, pid, args[1:] if pid is not None else args)
             except Exception as err:
                 box["reply"] = reply(False, error=str(err))
             finally:
@@ -10765,7 +11071,8 @@ class VlessApp(tk.Tk):
                 profiles.append({**p, "node": None if node is None else {
                     "name": node.get_display_name(), "running": bool(node.running),
                     "healthy": bool(node.healthy), "ip": node.geo_info.get("ip", ""),
-                    "country": node.geo_info.get("country", ""), "system_proxy": node.is_system_proxy()}})
+                    "country": node.geo_info.get("country", ""), "system_proxy": node.is_system_proxy(),
+                    "sid": node.cfg.get("sid", "")}})
             return reply(True, profiles=profiles, error=self.system_profiles_error or None)
         if self.system_profiles_error:
             return reply(False, error="read-only: " + self.system_profiles_error)
@@ -10777,12 +11084,19 @@ class VlessApp(tk.Tk):
                 system_profiles.pin(data, pid, int(rest[0]), [i.get_config() for i in self.instances])
             elif name == "SP_UNPIN":
                 system_profiles.unpin(data, pid)
+            elif name == "SP_SET_NAME":                      # the user's name; the service name stays (21)
+                system_profiles.set_name(data, pid, urllib.parse.unquote(rest[0]) if rest else "")
+            elif name == "SP_SET_ORDER":                     # drag order from the Пульт профилей (22)
+                order = [int(x) for x in rest[0].split(",")]
+                system_profiles.set_positions(data, {p: i for i, p in enumerate(order)})
             system_profiles.save(data)
         except (system_profiles.SystemProfileError, OSError, IndexError, ValueError) as err:
             return reply(False, error=getattr(err, "code", "") or str(err), detail=getattr(err, "detail", ""))
         self.system_profiles_data = data
         self._log(f"🧩 [SystemProfile] IPC {name} Profile-{pid}" + (f" :{rest[0]}" if name == "SP_PIN" and rest else ""))
         self._sp_refresh_views()
+        if pid is None:
+            return reply(True)
         return reply(True, profile=system_profiles.get(data, pid))
 
     def _on_power_resume(self):
@@ -11179,6 +11493,8 @@ def _release_instance_lock() -> None:
 def main():
     # Если запущен с аргументами командной строки (фоновый прокси от GUI или прямой запуск)
     argv = sys.argv[1:]
+    if "--profiles-console" in argv:                 # Пульт профилей: own process, own taskbar button (SPEC 20)
+        return profiles_console.main()
     if argv:
         try:
             unpack_bundled_bin()

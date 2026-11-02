@@ -105,7 +105,10 @@ class TestIpcServer(unittest.TestCase):
     def setUp(self):
         self.show_called = False
         self.restart_called = False
-        self.test_port = 10198  # Use dedicated port for testing
+        # a free port: 10198 is the Пульт профилей's own port (SPEC 20) and is taken while it runs
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.test_port = s.getsockname()[1]
         self.server = SingleInstanceIpcServer(
             port=self.test_port,
             on_show=self._on_show,

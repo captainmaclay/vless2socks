@@ -3,7 +3,7 @@
 > [!NOTE]
 > Данный материал и сопутствующие скрипты разработаны исключительно в исследовательских и образовательных целях для изучения архитектуры изоляции контейнеров/процессов в среде Linux (WSL2/WSLg), исследования криптографических подсистем Chromium OSCrypt/GNOME Keyring и сетевой маршрутизации сокетов.
 
-В данном руководстве подробно описан процесс создания, изоляции, сетевой маршрутизации и обслуживания независимых экземпляров **GUI-приложения Вендора C (Linux / WSLg)** и **CLI-утилиты Вендора C (Windows)** в тестовой инфраструктуре `vless2socks`.
+В данном руководстве подробно описан процесс создания, изоляции, сетевой маршрутизации и обслуживания независимых экземпляров **GUI-приложения Вендора C (Linux / WSLg)**, **CLI-утилиты Вендора C (Windows)** и **CLI-утилиты Вендора C в WSL** в тестовой инфраструктуре `vless2socks`; с 30.10.2026 они ставятся для SystemProfile{N} (раздел 5).
 
 ---
 
@@ -27,7 +27,7 @@ graph TD
 | [`VENDOR_C_WSL_GUI_ENVIRONMENTS.md`](file:///C:/MyFiles/vless2socks/VENDOR_C_WSL_GUI_ENVIRONMENTS.md) | Руководство по GUI-приложению Вендора C | Читать для детального изучения Linux-составляющей: переменные окружения, сокеты виртуальной машины помощника, шина DBus, Secret Service и флаги Chromium. |
 | [`VENDOR_C_CLI_ENVIRONMENTS.md`](file:///C:/MyFiles/vless2socks/VENDOR_C_CLI_ENVIRONMENTS.md) | Руководство по CLI-утилите Вендора C | Читать для изучения Windows-составляющей: переменная `CLAUDE_CONFIG_DIR`, диспетчер учетных данных Windows и автоматизация trust-диалогов. |
 | [`new_claude/README.md`](file:///C:/MyFiles/vless2socks/new_claude/README.md) | Инструкция к набору автоматических скриптов | Читать для получения быстрых команд запуска генераторов инстансов, описания параметров и соответствия цветовых схем портам. |
-| [`SYSTEM_PROFILE_SPEC.md`](file:///C:/MyFiles/vless2socks/SYSTEM_PROFILE_SPEC.md) | Сущность SystemProfile: служебный и логический номера, закрепление SystemProxy, имена `{L}Cli-Profile-N`, GUI, переход 1015-1019, блоки реализации | Читать перед любой работой с SystemProfile и наборами Vendor C после перехода на SystemProfile. |
+| [`SYSTEM_PROFILE_SPEC.md`](file:///C:/MyFiles/vless2socks/SYSTEM_PROFILE_SPEC.md) | Сущность SystemProfile: служебный и логический номера, закрепление SystemProxy, имена `{L}_CLI`, GUI, переход 1015-1019, блоки реализации | Читать перед любой работой с SystemProfile и наборами Vendor C после перехода на SystemProfile. |
 | [`SYSTEM_PROFILE_REPIN_SPEC.md`](file:///C:/MyFiles/vless2socks/SYSTEM_PROFILE_REPIN_SPEC.md) | Смена закреплённого SystemProxy у SystemProfile (только агентом) | Читать по промпту из модального окна "Смена SystemProxy" (`new_claude/prompts/system_profile_repin_prompt.md`). |
 | [`new_claude/howToCreate.md`](file:///C:/MyFiles/vless2socks/new_claude/howToCreate.md) | Данный документ | Полное пошаговое руководство по созданию тестовых инстансов, исследовательской архитектуре и реестру изменений. |
 
@@ -164,6 +164,26 @@ sequenceDiagram
 
 ---
 
+### 2.6. WSL CLI Claude N (Claude Code в WSL)
+
+```mermaid
+graph TD
+    U(["{L}_WSL_CLI.lnk"]) --> BAT["Vendor_C_WslCli_N.bat"]
+    BAT --> Check["verify_and_notify.py --port P --app 'Vendor C WSL CLI' --profile N"]
+    Check -->|IP валиден| WSL["wsl.exe -d Ubuntu-24.04 -u ubuntu -- bash -l /usr/local/bin/claude-cli-N"]
+    Check -->|IP не валиден| Stop["Запуск прерывается"]
+    WSL --> Env["HOME=/home/ubuntu/.claude-N; HTTP(S)_PROXY=127.0.0.1:P+10000; ALL_PROXY=socks5h://127.0.0.1:P"]
+    Env --> Guard["curl через прокси -> выходной IP; нет выхода - [BLOCKED]"]
+    Guard --> Claude["~/.local/bin/claude --dangerously-skip-permissions (cwd /home/ubuntu/WslCli-Profile-N)"]
+    Claude -->|/login| Browser["wsl-browser-open -> Chrome google-chrome-profile-N через 127.0.0.1:P"]
+```
+
+- Сеть WSL зеркальная: `127.0.0.1:P` внутри WSL - порт узла vless2socks в Windows; прямой выход из WSL закрыт изоляцией (`wsl-proxy-isolation`), поэтому без узла Claude Code просто не выходит в сеть, а лаунчер ещё и не запускает его.
+- HOME общий с WSL GUI Claude N: один Chrome-профиль входа, одна папка профиля; конфиг Claude Code - `~/.claude` внутри этого HOME (у Claude Desktop - `~/.config/Claude`), они не пересекаются.
+- Бинарник - в HOME профиля (`~/.local/bin/claude`, `~/.local/share/claude`): каждый профиль скачивает и обновляет его через свой узел.
+
+---
+
 ### 2.4. Интеграция с карточками SystemProxy во vless2socks GUI
 
 В режиме **«Обзор»** (`Overview`) интерфейса `vless2socks` карточки системных прокси сопоставляются с рабочими профилями:
@@ -213,29 +233,40 @@ sequenceDiagram
 
 ---
 
-## 5. Практическое руководство: Создание нового профиля за 1 команду
+## 5. Практическое руководство: установка SystemProfile{N}
 
-С опорой на скилл [`claude-wsl-gui-manager`](file:///C:/Users/79251/.gemini/config/skills/claude-wsl-gui-manager/SKILL.md) развертывание выполняется одной командой:
+Набор Vendor C ставится **для SystemProfile N** (служебный номер N, закреплённый SystemProxy на порту P, логический номер L - см. [`SYSTEM_PROFILE_SPEC.md`](../SYSTEM_PROFILE_SPEC.md) 5, 18). У каждого SystemProfile{N} три компонента, все ходят только через IP закреплённого SystemProxy и перед запуском проверяют IP со всплывающим окном в правом нижнем углу (`verify_and_notify.py --port P --profile N`):
 
-### Создание GUI инстанса (например, Инстанс 3, порт 1020, фиолетовый):
+| Компонент | Что это | Установка | Ярлык | Где живёт |
+|---|---|---|---|---|
+| **Claude Code CLI N** | Claude Code в Windows (консоль) | `add_vendor_c_cli_instance.py --profile N` | `{L}_CLI` | `%USERPROFILE%\.claude-N`, рабочая папка `Downloads\Cli-Profile-N`, батник `Vendor_C_Socket_P.bat` |
+| **WSL GUI Claude N** | Claude Desktop в WSLg | `add_vendor_c_gui_instance.py --profile N` | `{L}_GUI` | `/home/<wsl_user>/.claude-N`, лаунчер `/usr/local/bin/claude-gui-N`, `run_claude_gui_N.vbs` |
+| **WSL CLI Claude N** | Claude Code в WSL (консоль) | `add_vendor_c_wslcli_instance.py --profile N` | `{L}_WSL_CLI` | тот же `/home/<wsl_user>/.claude-N` (конфиг `~/.claude`, бинарник `~/.local/bin/claude`), лаунчер `/usr/local/bin/claude-cli-N`, рабочая папка `/home/<wsl_user>/WslCli-Profile-N`, батник `Vendor_C_WslCli_N.bat` |
+
+Порядок установки нового SystemProfile{N}:
+1. В GUI vless2socks: создать SystemProfile ("+ Профиль") и закрепить за ним узел с флагом System_Proxy (меню узла -> "Прикрепить к SystemProfile"). Без закрепления установщики отказываются работать (I2).
+2. Перед шагами с сетью - замер утечек: `python new_claude\leak_check.py --baseline` (вне песочницы).
+3. Компоненты (каждый отдельно, в любом наборе):
 ```cmd
-python C:\MyFiles\vless2socks\new_claude\add_vendor_c_gui_instance.py --id 3 --port 1020 --color purple
+python C:\MyFilesless2socks
+ew_claudedd_vendor_c_cli_instance.py    --profile N
+python C:\MyFilesless2socks
+ew_claudedd_vendor_c_gui_instance.py    --profile N
+python C:\MyFilesless2socks
+ew_claudedd_vendor_c_wslcli_instance.py --profile N
 ```
-**Результат:**
-1. На Рабочем столе появится ярлык `GUI_1020.lnk`.
-2. В WSL сгенерируется лаунчер `/usr/local/bin/claude-gui-3`.
-3. Брелок `login.keyring` подготовится в `/home/79251/.claude-3/.local/share/keyrings/`.
-4. При клике пройдет аудит IP с Mac UI тостом, откроется GUI, и сессия сохранится в связке ключей.
+4. Вход: CLI N - `/login` в консоли (браузер Windows); WSL GUI N и WSL CLI N - через Chrome в WSLg с профилем `google-chrome-profile-N` того же HOME (`BROWSER=/usr/local/bin/wsl-browser-open`), поэтому вход Google общий для GUI и CLI в WSL.
+5. Проверка: карточка профиля в Обзоре показывает `CLI ✓  GUI ✓  WSL-CLI ✓`; повторный замер утечек.
 
-### Создание CLI инстанса (тот же сокет 1020):
-```cmd
-python C:\MyFiles\vless2socks\new_claude\add_vendor_c_cli_instance.py --id 3 --port 1020 --color purple
-```
-**Результат:**
-1. На Рабочем столе появится ярлык `CLI_1020.lnk`.
-2. Создастся батник `C:\MyFiles\Proxy\Vendor_C_Socket_1020.bat` (и совместимый `Claude_Socket_1020.bat`).
-3. Создастся изолированный профиль `C:\Users\79251\.claude-3\`.
-4. Сессия привяжется к сокету 1020 с передачей статуса в GUI vless2socks.
+Ярлыки ставятся в три места (Рабочий стол, `C:\MyFiles\Proxy\ink`, `C:\projless2socks\proxys\ink`) и переименовываются вместе при смене логического номера.
+
+**Установщик WSL CLI** (`add_vendor_c_wslcli_instance.py --profile N [--skip-install] [--distro D]`):
+1. Лаунчер `/usr/local/bin/claude-cli-N` из `template_claude_wslcli.sh` (через `install` - новый inode, запущенная копия не ломается), HOME и рабочая папка.
+2. Claude Code (нативная сборка, без Node) ставится в HOME профиля скриптом `https://claude.ai/install.sh` **через узел самого профиля** (`https_proxy=http://127.0.0.1:P+10000`); уже установленный не переустанавливается. Обновляется сам, через тот же прокси. `--skip-install` - без установки (например, у узла нет выхода); поставить позже повторным запуском.
+3. Батник `C:\MyFiles\Proxy\Vendor_C_WslCli_N.bat` (копия в `proxys\`): проверка IP с тостом, затем `wsl.exe -d <distro> -u <user> -- bash -l /usr/local/bin/claude-cli-N` в консоли. Дистрибутив и пользователь - как у WSL GUI N (`run_claude_gui_N.vbs`), иначе `Ubuntu-24.04` / `ubuntu`.
+4. Ярлыки `{L}_WSL_CLI.lnk` (цель - батник, иконка цвета порта).
+
+Без SystemProfile (старый режим по порту) - `--id N --port P` у установщиков CLI и GUI, ярлыки `CLI_P` / `GUI_P`; для WSL CLI такого режима нет.
 
 ---
 
@@ -253,8 +284,8 @@ python C:\MyFiles\vless2socks\new_claude\remove_vendor_c_socket.py --port 1019 -
 | Часть | Что удаляется |
 |---|---|
 | CLI (Windows) | `Vendor_C_Socket_{PORT}.bat`, `Claude_Socket_{PORT}.bat` в `C:\MyFiles\Proxy` и `proxys`; ярлыки CLI на Рабочем столе, в `Proxy\ink`, `proxys\ink`; профиль `%USERPROFILE%\.claude-<id>` (токены `.credentials.json`, история, сессии, скиллы); ключ `Claude Code-credentials-<hash>` в Credential Manager, если есть; запись `~/.claude-<id>` в `claude_homes` репозитория скиллов (`sources.json`, опубликовать скиллом skills-push); запись порта в кэше `vendor_c_accounts.json` / `claude_accounts.json` |
-| GUI (Windows) | `run_claude_gui_<id>.vbs` в `C:\MyFiles\herdrCenter`; `Vendor_C_GUI_<id>.bat`, `Claude_GUI_<id>.bat`, `Claude_GUI_Socket_{PORT}.bat`; ярлыки GUI |
-| GUI (WSL) | процессы инстанса (лаунчер, Claude Desktop, crashpad, cowork-helper, Chrome этого профиля); `/usr/local/bin/claude-gui-<id>` (и копия `claude-gui` для id 1); `/home/<user>/.claude-<id>` целиком: профиль Claude, keyring и **все Chrome-профили инстанса** `.config/google-chrome-proxy-*`; `/run/user/<uid>/claude-<id>`; Chrome-профиль сокета вне инстанса `/home/<user>/.config/google-chrome-proxy-{PORT}`; маршруты SSO сокета в `/tmp/claude-sso-routes` |
+| GUI (Windows) | `run_claude_gui_<id>.vbs` в `C:\MyFiles\herdrCenter`; `Vendor_C_GUI_<id>.bat`, `Claude_GUI_<id>.bat`, `Claude_GUI_Socket_{PORT}.bat`; ярлыки GUI; **WSL CLI Claude N** (тот же HOME): `Vendor_C_WslCli_<id>.bat` и ярлыки `{L}_WSL_CLI` |
+| GUI (WSL) | процессы инстанса (лаунчер, Claude Desktop, crashpad, cowork-helper, Chrome этого профиля, Claude Code WSL CLI); `/usr/local/bin/claude-gui-<id>` (и копия `claude-gui` для id 1), `/usr/local/bin/claude-cli-<id>`; рабочая папка WSL CLI `/home/<user>/WslCli-Profile-<id>` (попадает в бэкап); `/home/<user>/.claude-<id>` целиком: профиль Claude, keyring и **все Chrome-профили инстанса** `.config/google-chrome-proxy-*`; `/run/user/<uid>/claude-<id>`; Chrome-профиль сокета вне инстанса `/home/<user>/.config/google-chrome-proxy-{PORT}`; маршруты SSO сокета в `/tmp/claude-sso-routes` |
 
 **Не удаляется:** общий контур (`wsl-browser-open`, обработчик `claude-desktop`, политика Chrome, иконки, `google-chrome-stable`), узел vless2socks этого сокета и сам сокет, Windows-Chrome `Chrome_Socket_{PORT}` и его профиль `Proxy{PORT}`, рабочая папка CLI `Downloads\Vendor_C_{PORT}` (только с `--purge-workdir`). SystemProfile сокета тоже не удаляется (это идентичность инстанса): после удаления профиля CLI `vendor_c_sync` переводит его почту в "не авторизован".
 
@@ -283,7 +314,7 @@ python C:\MyFiles\vless2socks\new_claude\reinstall_vendor_c_socket.py --port 102
 
 1. **Параметры** берутся до удаления из установленного: id, цвет иконок CLI и GUI (`claude_<цвет>.ico` в ярлыках, `claude.ico` у GUI = `terracotta`), нестандартные имена ярлыков. Явные флаги `--id`, `--color` / `--cli-color` / `--gui-color`, `--cli-name` / `--gui-name` важнее; иначе берутся значения по умолчанию мастеров (`PORT_THEMES`).
 2. **Удаление** по разделу 6 (с бэкапом). Если что-то осталось, установка не начинается.
-3. **Установка**: `add_vendor_c_cli_instance.py --id --port --color [--name]`, затем `add_vendor_c_gui_instance.py --id --port --color [--name]` - тот же путь, что при первой установке, включая подключение скиллов (`add_profile.py`) и общий контур WSL.
+3. **Установка**: `add_vendor_c_cli_instance.py --id --port --color [--name]`, затем `add_vendor_c_gui_instance.py --id --port --color [--name]` - тот же путь, что при первой установке, включая подключение скиллов (`add_profile.py`) и общий контур WSL. Для SystemProfile (режим `--profile N`) - с теми же `--profile N`, и если до удаления был WSL CLI Claude N, затем `add_vendor_c_wslcli_instance.py --profile N` (Claude Code в HOME ставится заново через узел профиля).
 4. **Проверки**: лаунчер `claude-gui-<id>` использует сокет {PORT}; домашний каталог `/home/<user>/.claude-<id>`; `wsl-browser-open` сопоставляет этот HOME с сокетом {PORT}, то есть Chrome для входа откроется с профилем `~/.claude-<id>/.config/google-chrome-proxy-{PORT}` (сам профиль создаётся при первом входе); ярлыки `GUI_{PORT}` и CLI; `Vendor_C_Socket_{PORT}.bat` и профиль CLI; выход в интернет через сокет {PORT} и IP отличается от прямого.
 5. Профили новые и пустые: войти заново в CLI_{PORT} (`/login`) и GUI_{PORT} (Google-вход откроет Chrome этого сокета).
 

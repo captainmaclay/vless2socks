@@ -1,4 +1,4 @@
 @echo off
 chcp 65001 >nul
-:: Google Chrome via SOCKS5 socket 127.0.0.1:1222
-start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" --proxy-server="socks5://127.0.0.1:1222" --user-data-dir="%LOCALAPPDATA%\Google\Chrome\Proxy1222" %*
+:: Google Chrome via SOCKS5 socket 127.0.0.1:1222 - IP check + toast first (chrome_launch.py)
+start "" pythonw "C:\MyFiles\vless2socks\chrome_launch.py" --port 1222 -- %*

@@ -20,7 +20,8 @@ _APP_DIR = os.path.normcase(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 _PROTECTED_NAMES = {"settings.json", "instances.json", "config.json", ".env", ".vless2socks.lock",
                     "claude_accounts.json", "ip_history.json", "ip_history.json.tmp", "system_profiles.json"}
 _PROTECTED_DIRS = [os.path.normcase(p) for p in (
-    r"C:\MyFiles\Proxy", os.path.join(os.path.expanduser("~"), "Documents", "VlessBackups"))]
+    r"C:\MyFiles\Proxy", os.path.join(os.path.expanduser("~"), "Documents", "VlessBackups"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "proxys"))]
 _WRITE_EVENTS = {"os.remove", "os.rename", "os.replace", "os.rmdir", "shutil.rmtree", "os.truncate",
                  "shutil.copyfile", "shutil.move"}
 
@@ -96,10 +97,20 @@ def _isolate_data_files() -> None:
     ip_history.STORE_FILE = tmp / "ip_history.json"
     import system_profiles
     system_profiles.STORE_FILE = tmp / "system_profiles.json"
+    import chrome_launch                  # Chrome instance files of new proxies (SPEC 19.3)
+    chrome_launch.BAT_DIRS = [tmp / "proxys", tmp / "MyFilesProxy"]
+    chrome_launch.INK_DIRS = [tmp / "proxys" / "ink", tmp / "MyFilesProxy" / "ink", tmp / "proxys"]
+    chrome_launch.INSTANCES = tmp / "instances.json"
+    import profiles_console               # a test never starts the real Пульт профилей process (SPEC 20)
+    profiles_console._real_open_console = profiles_console.open_console      # for its own tests
+    profiles_console.open_console = lambda popen=None, wait=None: "test"
     try:
         import gui
     except Exception:
         return
+    # new proxies in GUI tests: no background bat/shortcut/PowerShell work for their Chrome (SPEC 19.3);
+    # chrome_launch.ensure_instance itself is tested in tests/test_chrome_launch.py
+    gui.VlessApp._ensure_chrome_instances = lambda self, ports: None
     gui.SETTINGS_FILE = tmp / "settings.json"
     gui.INSTANCES_FILE = tmp / "instances.json"
     gui.CONFIG_FILE = tmp / "config.json"

@@ -145,7 +145,7 @@ _BORROWED = [
     "_rebuild_group_tabs", "open_group_tabs", "close_group_tab", "open_group_tab_picker",
     "_place_group_tabs", "_relayout", "_ui_scale", "current_layout", "_adaptive_rows", "_fit_notebook_tabs",
     "_count_variants", "_selected_variants", "_open_group_context_menu", "delete_proxies_flow",
-    "SP_CARD", "_sp_node", "_sp_installed", "_sp_card_model", "_sp_rows", "_sp_profile_of", "_sp_error",
+    "SP_CARD", "_sp_node", "_sp_installed", "_sp_card_model", "_sort_default", "_style_sort_default_btn", "toggle_sort_default", "_overview_ordered", "on_card_reorder", "show_service_names", "service_name_lines", "_copy_text", "_link_profile_sids", "_sp_open_component", "open_chrome_for", "open_chrome_for_profile", "_open_chrome", "_ensure_chrome_instances", "_sp_rows", "_sp_profile_of", "_sp_error",
     "_sp_change", "_sp_create", "_sp_prompt_rename", "_sp_prompt_logical", "_sp_set_logical", "_sp_set_email", "_sp_set_manual_ip",
     "_sp_delete", "_open_sp_context_menu", "_sp_title", "_sp_node_line", "_add_sp_node_menu", "_sp_pin",
     "_sp_unpin_flow", "_sp_lock_reason", "_sp_repin_candidates", "_sp_node_desc", "_open_repin_modal",
@@ -902,7 +902,8 @@ class TestOverviewViewBarOrder(_TempSettingsMixin, unittest.TestCase):
     def _order(self, app):
         bar = app.view_segmented.master
         names = {str(app.view_segmented): "SEGMENTED", str(app.view_divider): "DIVIDER",
-                 str(app._group_tabs_frame): "TABS", str(app.add_group_tab_btn): "+GROUP"}
+                 str(app._group_tabs_frame): "TABS", str(app.add_group_tab_btn): "+GROUP",
+                 str(app.sort_default_btn): "SORT"}
         return [names.get(str(w), str(w)) for w in bar.pack_slaves()]
 
     def test_tabs_come_after_a_divider_not_between_view_buttons(self):
@@ -910,7 +911,7 @@ class TestOverviewViewBarOrder(_TempSettingsMixin, unittest.TestCase):
         proxy_groups.open_group_tabs([a["id"]])
         app = self._build()
         try:
-            self.assertEqual(self._order(app), ["SEGMENTED", "DIVIDER", "TABS", "+GROUP"])
+            self.assertEqual(self._order(app), ["SEGMENTED", "SORT", "DIVIDER", "TABS", "+GROUP"])
             self.assertEqual([k for k, _ in app.view_segmented.segments],
                              [proxy_groups.VIEW_LIST, proxy_groups.VIEW_GROUPS])   # both views in one control
             chip = app._group_tab_widgets[a["id"]]
@@ -924,14 +925,14 @@ class TestOverviewViewBarOrder(_TempSettingsMixin, unittest.TestCase):
     def test_no_gap_when_no_tab_is_open(self):
         app = self._build()
         try:
-            self.assertEqual(self._order(app), ["SEGMENTED", "DIVIDER", "+GROUP"])   # empty strip not packed
+            self.assertEqual(self._order(app), ["SEGMENTED", "SORT", "DIVIDER", "+GROUP"])   # empty strip not packed
             a = proxy_groups.create_group("Alpha")
             app.open_group_tabs([a["id"]])
             app.update()
             app.close_group_tab(a["id"])
             app.update()
             # the bug: an emptied tab frame kept its size and left a hole
-            self.assertEqual(self._order(app), ["SEGMENTED", "DIVIDER", "+GROUP"])
+            self.assertEqual(self._order(app), ["SEGMENTED", "SORT", "DIVIDER", "+GROUP"])
             gap = app.add_group_tab_btn.winfo_rootx() - (app.view_divider.winfo_rootx() + app.view_divider.winfo_width())
             self.assertLessEqual(gap, 2)
         finally:

@@ -319,15 +319,15 @@ def main():
     for port, label, profile, theme, ico_file in core_proxies:
         bat_name = f"Chrome_Socket_{port}.bat"
         bat_path = os.path.join(target_dir, bat_name)
-        bat_content = f"""@echo off
-chcp 65001 >nul
-:: Google Chrome via SOCKS5 socket 127.0.0.1:{port}
-start "" "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --proxy-server="socks5://127.0.0.1:{port}" --user-data-dir="%LOCALAPPDATA%\\Google\\Chrome\\{profile}" %*
-"""
-        with open(bat_path, "w", encoding="utf-8") as f:
+        # One template for every Chrome bat: chrome_launch.py checks the exit IP (toast) before Chrome
+        # starts (SYSTEM_PROFILE_SPEC.md 19); profile dir Proxy<port> is chosen there
+        sys.path.insert(0, r"C:\proj\vless2socks")
+        import chrome_launch
+        bat_content = chrome_launch.bat_content(port)
+        with open(bat_path, "w", encoding="utf-8", newline="") as f:
             f.write(bat_content)
         # Also copy to MyFiles
-        with open(os.path.join(myfiles_dir, bat_name), "w", encoding="utf-8") as f:
+        with open(os.path.join(myfiles_dir, bat_name), "w", encoding="utf-8", newline="") as f:
             f.write(bat_content)
         print(f"Created batch file: {bat_name}")
 

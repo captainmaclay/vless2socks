@@ -120,9 +120,16 @@ def backup(pid, old_port, distro):
             for name in (f"Vendor_C_Socket_{old_port}.bat", f"Claude_Socket_{old_port}.bat", f"Claude_GUI_Socket_{old_port}.bat"):
                 files.append(os.path.join(base, name))
     files.append(str(sp.GUI_VBS_DIR / f"run_claude_gui_{pid}.vbs"))
+    files.append(str(sp.wslcli_bat(pid)))
+    try:
+        logical = sp.get(sp.load(), pid)["logical"]
+    except Exception:
+        logical = None
+    # its shortcuts: {L}_CLI / {L}_GUI / {L}_WSL_CLI, and old CLI_<port> / GUI_<port>
+    names = rf"^{logical}_(CLI|GUI|WSL_CLI)\.lnk$|" if logical is not None else ""
     for d in sp.SHORTCUT_DIRS:
         if d.is_dir():
-            files += [str(p) for p in d.iterdir() if re.search(rf"-Profile-{pid}\.lnk$|^(CLI|GUI)_{old_port}\.lnk$", p.name)]
+            files += [str(p) for p in d.iterdir() if re.search(rf"{names}^(CLI|GUI)_{old_port}\.lnk$", p.name)]
     saved = []
     for i, src in enumerate(files):
         if os.path.exists(src):
@@ -181,6 +188,7 @@ def main():
     print(f"[+] backup: {target}")
     cli_installed = bool(inv and inv["cli"] and inv["cli"]["files"]) or (sp.USER_HOME / f".claude-{pid}").is_dir()
     gui_installed = bool(inv and inv["gui"] and inv["gui"]["launchers"]) or (sp.GUI_VBS_DIR / f"run_claude_gui_{pid}.vbs").exists()
+    wslcli_installed = sp.wslcli_bat(pid).exists()          # WSL CLI Claude N (SYSTEM_PROFILE_SPEC.md 18)
     try:
         set_pin(pid, new_port, old_port, f["gui"])
         print(f"[+] Profile-{pid} pinned to :{new_port}")
@@ -192,6 +200,9 @@ def main():
             color = (inv["gui"]["color"] if inv and inv["gui"] else None) or "gold"
             subprocess.check_call([py, os.path.join(HERE, "add_vendor_c_gui_instance.py"), "--profile", str(pid),
                                    "--color", color, "--distro", a.distro])
+        if wslcli_installed:                                  # launcher and bat on the new port
+            subprocess.check_call([py, os.path.join(HERE, "add_vendor_c_wslcli_instance.py"), "--profile", str(pid),
+                                   "--distro", a.distro])
         if old_port is not None:
             for src, _ in saved:
                 if re.search(rf"_{old_port}\.(bat|lnk)$", src) and os.path.exists(src):

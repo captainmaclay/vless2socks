@@ -35,7 +35,7 @@ SHORTCUT_DIRS = (
     Path(r"C:\MyFiles\Proxy\ink"),
     APP_DIR / "proxys" / "ink",
 )
-SHORTCUT_RE = re.compile(r"^\{(\d+)\}(Cli|Gui)-Profile-(\d+)\.lnk$")
+SHORTCUT_RE = re.compile(r"^(\d+)_(CLI|GUI|WSL_CLI)\.lnk$")      # {L}_CLI / {L}_GUI / {L}_WSL_CLI
 # Windows side of an installed Vendor C set (add_vendor_c_cli_instance.py / add_vendor_c_gui_instance.py)
 CLI_BAT_DIR = Path(r"C:\MyFiles\Proxy")
 GUI_VBS_DIR = Path(r"C:\MyFiles\herdrCenter")
@@ -127,8 +127,49 @@ def get(data: dict[str, Any], pid: int) -> dict[str, Any]:
 
 
 def ordered(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """Profiles in GUI order (logical number)."""
+    """Profiles by logical number (the default order)."""
     return sorted(data["profiles"], key=lambda p: (p["logical"], p["id"]))
+
+
+def display_ordered(data: dict[str, Any], default: bool) -> list[dict[str, Any]]:
+    """Profiles in the order the cards are shown (SPEC 22): by {L} when "sort by default" is on, else by the
+    user's drag positions ("dnd_pos"); never-dragged profiles by {L}."""
+    import ordering
+    return sorted(data["profiles"], key=lambda p: ordering.sort_key(p.get("dnd_pos"), p["logical"], default, p["id"]))
+
+
+def set_positions(data: dict[str, Any], positions: dict[int, float]) -> None:
+    """Drag-and-drop order of the profile cards: {id: position} (SPEC 22)."""
+    for pid, pos in positions.items():
+        get(data, pid)["dnd_pos"] = float(pos)
+
+
+def link_node_sids(data: dict[str, Any], nodes: Iterable[dict[str, Any]]) -> bool:
+    """Pins made before service names (SPEC 21): record the sid of the node now on the pinned port.
+    Returns True when something was filled in."""
+    nodes = list(nodes)
+    changed = False
+    for p in data["profiles"]:
+        if p.get("pinned_port") is None or p.get("pinned_sid"):
+            continue
+        try:
+            sid = str(find_node(nodes, p["pinned_port"]).get("sid") or "")
+        except SystemProfileError:
+            continue
+        if sid:
+            p["pinned_sid"] = sid
+            changed = True
+    return changed
+
+
+def sid_mismatch(profile: dict[str, Any], node: dict[str, Any]) -> str:
+    """'' when the node on the pinned port is the one the profile was pinned to (by service name),
+    else a reason. Profiles without a recorded sid are not checked."""
+    want = str(profile.get("pinned_sid") or "")
+    have = str(node.get("sid") or "")
+    if want and have != want:
+        return f"на :{profile.get('pinned_port')} теперь {have or 'узел без служебного названия'}, а закреплён {want}"
+    return ""
 
 
 def profile_for_port(data: dict[str, Any], port: int) -> Optional[dict[str, Any]]:
@@ -136,6 +177,16 @@ def profile_for_port(data: dict[str, Any], port: int) -> Optional[dict[str, Any]
         if p.get("pinned_port") == int(port):
             return p
     return None
+
+
+def wslcli_bat(pid: int) -> Path:
+    """Windows launcher of WSL CLI Claude N (IP check + console with wsl.exe claude-cli-N), SPEC 18."""
+    return CLI_BAT_DIR / f"Vendor_C_WslCli_{int(pid)}.bat"
+
+
+def installed_wslcli(p: dict[str, Any]) -> bool:
+    """WSL CLI Claude N present on the Windows side (its launcher bat). Cheap file check."""
+    return wslcli_bat(p["id"]).exists()
 
 
 def installed(p: dict[str, Any]) -> tuple[bool, bool]:
@@ -194,6 +245,7 @@ def pin(data: dict[str, Any], pid: int, port: int, nodes: Iterable[dict[str, Any
     if other is not None:
         raise SystemProfileError("node_taken", str(other["id"]))
     p["pinned_port"] = int(port)
+    p["pinned_sid"] = str(node.get("sid") or "")          # the node's service name (SPEC 21): checked at launch
     _touch(p)
     return p
 
@@ -204,6 +256,7 @@ def unpin(data: dict[str, Any], pid: int) -> Optional[int]:
     p = get(data, pid)
     old = p.get("pinned_port")
     p["pinned_port"] = None
+    p["pinned_sid"] = ""
     _touch(p)
     return old
 
@@ -315,6 +368,7 @@ def set_params(pid: int, data: Optional[dict[str, Any]] = None) -> dict[str, Any
         "logical": logical,
         "cli_shortcut": shortcut_name("cli", logical, pid)[:-4],
         "gui_shortcut": shortcut_name("gui", logical, pid)[:-4],
+        "wslcli_shortcut": shortcut_name("wslcli", logical, pid)[:-4],
         "workdir": str(USER_HOME / "Downloads" / f"Cli-Profile-{pid}"),
     }
 
@@ -410,30 +464,46 @@ def render_repin_prompt(values: dict[str, str], template: Optional[str] = None) 
     return re.sub(r"\{\{([A-Z_]+)\}\}", sub, template).strip() + "\n"
 
 
-# ── shortcuts {L}Cli-Profile-N / {L}Gui-Profile-N ─────────────
+# ── shortcuts {L}_CLI / {L}_GUI / {L}_WSL_CLI (SYSTEM_PROFILE_SPEC.md 5, 18; user's naming 02.11.2026) ──
 
-def shortcut_name(kind: str, logical: int, pid: int) -> str:
-    """'cli' / 'gui' -> '{L}Cli-Profile-N.lnk' / '{L}Gui-Profile-N.lnk'."""
-    return f"{{{int(logical)}}}{'Cli' if kind == 'cli' else 'Gui'}-Profile-{int(pid)}.lnk"
+SHORTCUT_WORDS = {"cli": "CLI", "gui": "GUI", "wslcli": "WSL_CLI"}
+
+
+def find_shortcut(kind: str, logical: int, dirs=None) -> Optional[Path]:
+    """The {L}_CLI / {L}_GUI / {L}_WSL_CLI shortcut of a profile: the first of the shortcut folders that has it
+    (Desktop first) - what the CLI / GUI / WSL-CLI badges of the card start (SPEC 8, 19)."""
+    name = shortcut_name(kind, logical)
+    for d in dirs or SHORTCUT_DIRS:
+        p = Path(d) / name
+        if p.is_file():
+            return p
+    return None
+
+
+def shortcut_name(kind: str, logical: int, pid: int = 0) -> str:
+    """'cli' / 'gui' / 'wslcli' -> '{L}_CLI.lnk' / '{L}_GUI.lnk' / '{L}_WSL_CLI.lnk', L without braces
+    (Claude Code CLI N on Windows, WSL GUI Claude N, WSL CLI Claude N). The logical number L is unique, so the
+    name alone tells the profile; `pid` is kept for callers and is not part of the name."""
+    return f"{int(logical)}_{SHORTCUT_WORDS[kind.lower()]}.lnk"
 
 
 def rename_shortcuts(changes: dict[int, tuple[int, int]], dirs: Optional[Iterable[Path]] = None) -> list[tuple[Path, Path]]:
-    """Give the shortcuts of changed profiles their new {L} prefix in every shortcut folder.
+    """Give the shortcuts of changed profiles their new L prefix in every shortcut folder.
 
     Two phases (all to temporary names, then all to final names), so swapping 1 <-> 3 never collides.
     Any failure rolls every file back to its old name and raises SystemProfileError('shortcut_rename').
-    A profile's shortcuts are found by the 'Profile-N' part, whatever {L} they carry now.
+    A profile's shortcuts are found by their old L ('3_CLI.lnk' of a profile going from 3 to 1 -> '1_CLI.lnk').
     Returns [(old path, new path)]."""
     dirs = [Path(d) for d in (dirs if dirs is not None else SHORTCUT_DIRS)]
+    by_old = {int(old): int(new) for old, new in changes.values() if int(old) != int(new)}
     plan = []
     for d in dirs:
         if not d.is_dir():
             continue
         for f in d.iterdir():
             m = SHORTCUT_RE.match(f.name)
-            if m and int(m.group(3)) in changes:
-                pid = int(m.group(3))
-                target = d / shortcut_name(m.group(2).lower(), changes[pid][1], pid)
+            if m and int(m.group(1)) in by_old:
+                target = d / f"{by_old[int(m.group(1))]}_{m.group(2)}.lnk"
                 if target != f:
                     plan.append((f, target))
     done_tmp, done_final = [], []

@@ -1,4 +1,4 @@
-# Быстрая настройка изолированных сред Вендора C (Desktop GUI в WSL2 и Code CLI в Windows)
+# Быстрая настройка изолированных сред Вендора C (Desktop GUI и Code CLI в WSL2, Code CLI в Windows)
 
 > [!NOTE]
 > **Исследовательские цели:**
@@ -31,8 +31,9 @@ python C:\MyFiles\vless2socks\new_claude\add_vendor_c_cli_instance.py --id 3 --p
 ```cmd
 python C:\MyFiles\vless2socks\new_claude\add_vendor_c_cli_instance.py --profile 6 --color green
 python C:\MyFiles\vless2socks\new_claude\add_vendor_c_gui_instance.py --profile 6 --color green
+python C:\MyFiles\vless2socks\new_claude\add_vendor_c_wslcli_instance.py --profile 6
 ```
-Номер и порт берутся из SystemProfile 6 (он должен быть закреплён за SystemProxy), ярлыки - `{L}Cli-Profile-6` / `{L}Gui-Profile-6`, рабочая папка CLI - `Downloads\Cli-Profile-6`, проверка при запуске - с `--profile 6`.
+Три компонента SystemProfile 6: **Claude Code CLI 6** (Windows), **WSL GUI Claude 6**, **WSL CLI Claude 6** (Claude Code в WSL, тот же HOME `/home/<user>/.claude-6`, лаунчер `/usr/local/bin/claude-cli-6`, Claude Code ставится в этот HOME через узел профиля). Номер и порт берутся из SystemProfile 6 (он должен быть закреплён за SystemProxy), ярлыки - `{L}_CLI` / `{L}_GUI` / `{L}_WSL_CLI`, рабочие папки - `Downloads\Cli-Profile-6` и `/home/<user>/WslCli-Profile-6`, проверка IP с тостом при запуске - с `--profile 6` у всех трёх. Подробно: `howToCreate.md` 5, `SYSTEM_PROFILE_SPEC.md` 18.
 
 ### Смена SystemProxy у SystemProfile (только агентом, `SYSTEM_PROFILE_REPIN_SPEC.md`):
 ```cmd
@@ -81,7 +82,7 @@ python C:\MyFiles\vless2socks\new_claude\reinstall_vendor_c_socket.py --port 102
    - Генерирует бесшумный VBS-лаунчер `C:\MyFiles\herdrCenter\run_claude_gui_<id>.vbs` с интеграцией проверки `verify_and_notify.py` (без появления консоли cmd).
    - Создает `.bat` лаунчеры в папке прокси: `C:\MyFiles\Proxy\Vendor_C_Socket_<port>.bat` (и алиас `Claude_Socket_<port>.bat`).
    - Генерирует или подбирает цветную multi-res иконку `C:\MyFiles\Proxy\ico\claude_<color>.ico`.
-   - Создает ярлык на Рабочем столе Windows: `C:\Users\Admin\Desktop\GUI_<port>.lnk` (для GUI) или `CLI_<port>.lnk` (для CLI).
+   - Создает ярлык на Рабочем столе Windows: для SystemProfile (`--profile N`) - `{L}_GUI.lnk` / `{L}_CLI.lnk` / `{L}_WSL_CLI.lnk` (L - логический номер без скобок, например `1_GUI.lnk`); для сокета без SystemProfile - `GUI_<port>.lnk` / `CLI_<port>.lnk`.
    - Создает резервную копию ярлыка в каталоге `C:\MyFiles\Proxy\ink\`.
    - Обновляет кэш иконок Windows (`ie4uinit.exe -show`).
 
@@ -98,7 +99,8 @@ python C:\MyFiles\vless2socks\new_claude\reinstall_vendor_c_socket.py --port 102
 - `verify_and_notify.py` — проверка соответствия IP vless2socks и отрисовка Mac UI тоста (4s/5s fadeout).
 - `add_vendor_c_gui_instance.py` (алиас: `add_claude_gui_instance.py`) — мастер настройки GUI инстансов в WSL2/WSLg.
 - `add_vendor_c_cli_instance.py` (алиас: `add_claude_cli_instance.py`) — мастер настройки CLI инстансов на Windows.
-- `remove_vendor_c_socket.py` — чистое удаление CLI_<port>, GUI_<port> и Chrome-профилей сокета в WSL (с бэкапом и проверкой остатков).
+- `remove_vendor_c_socket.py` — чистое удаление набора сокета (CLI, GUI, WSL CLI) и Chrome-профилей в WSL (с бэкапом и проверкой остатков); ярлыки ищет по цели, имя не важно.
+- `rename_profile_shortcuts.py` — приводит ярлыки SystemProfile к именам `{L}_CLI` / `{L}_GUI` / `{L}_WSL_CLI` (без ключей - план, `--yes` - переименовать; лишние копии на ту же цель остаются со своими именами).
 - `reinstall_vendor_c_socket.py` — чистая переустановка сокета: удаление + оба мастера с прежними id/цветами/именами + проверки.
 - `create_desktop_shortcut.ps1` — PowerShell-утилита генерации ярлыков (UTF-8 BOM).
 - `template_claude_gui.sh` — шаблон лаунчера WSL.

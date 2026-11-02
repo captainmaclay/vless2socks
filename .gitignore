@@ -46,3 +46,6 @@ checkpoints/
 # Proxy IP history (local data, travels in .hbak backups)
 ip_history.json
 ip_history.json.tmp
+
+# Backups made by tools (chrome_launch.py --rewrite-bats, ...)
+backups/

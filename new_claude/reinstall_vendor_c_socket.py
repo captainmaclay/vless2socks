@@ -5,6 +5,7 @@ Clean reinstall of one socket: clean removal (remove_vendor_c_socket.py), then a
 CLI_<port> (add_vendor_c_cli_instance.py) and GUI_<port> (add_vendor_c_gui_instance.py) with the same
 instance id, icon colors and shortcut names, then checks that the set works through this socket only.
 The fresh profiles are empty: sign in again in CLI_<port> and GUI_<port> (GUI sign-in opens Chrome of this socket).
+A socket pinned to SystemProfile N is reinstalled with --profile N: shortcuts {L}_CLI / {L}_GUI / {L}_WSL_CLI.
 
 Usage:
     python reinstall_vendor_c_socket.py --port 1019 --dry-run
@@ -40,7 +41,7 @@ def install_params(inv, a):
         "gui_name": a.gui_name or gui.get("name"),
         "profile": None,
     }
-    # A SystemProfile pinned to the port: the set is installed for it (--profile N): its id, {L}...-Profile-N names
+    # A SystemProfile pinned to the port: the set is installed for it (--profile N): its id, {L}_CLI / {L}_GUI names
     try:
         profile = sp.profile_for_port(sp.load(), a.port)
     except (sp.SystemProfileError, OSError, ValueError) as e:
@@ -126,6 +127,7 @@ def main():
     if not a.yes and input(f"Reinstall socket {a.port} from scratch? [y/N] ").strip().lower() not in ("y", "yes", "д", "да"):
         raise SystemExit("cancelled")
 
+    had_wslcli = bool(p["profile"]) and str(p["id"]).isdigit() and sp.wslcli_bat(int(p["id"])).exists()
     if not rm.is_empty(inv):
         rm.remove_socket(inv, backup=not a.no_backup)
         left = rm.build_inventory(a.port, a.part, p["id"], inv["distro"])
@@ -144,12 +146,16 @@ def main():
         cmd = [py, os.path.join(HERE, "add_vendor_c_gui_instance.py"), *target,
                "--color", p["gui_color"], "--distro", inv["distro"]]
         subprocess.check_call(cmd + (["--name", p["gui_name"]] if p["gui_name"] else []))
+        if p["profile"] and had_wslcli:
+            # WSL CLI Claude N lives in the GUI's WSL home: it went with the GUI part, put it back (SPEC 18)
+            subprocess.check_call([py, os.path.join(HERE, "add_vendor_c_wslcli_instance.py"), "--profile", p["id"],
+                                   "--distro", inv["distro"]])
 
     print(f"=== Checks for socket {a.port} ===")
     if not verify(a.port, p, inv["distro"], a.part):
         raise SystemExit("[!] reinstall finished with failed checks, see above")
-    print(f"[SUCCESS] Socket {a.port} reinstalled. Sign in again: CLI_{a.port} (/login) and GUI_{a.port} "
-          f"(Google sign-in opens Chrome of socket {a.port}).")
+    print(f"[SUCCESS] Socket {a.port} reinstalled. Sign in again: {p['cli_name'] or f'CLI_{a.port}'} (/login) and "
+          f"{p['gui_name'] or f'GUI_{a.port}'} (Google sign-in opens Chrome of socket {a.port}).")
 
 
 if __name__ == "__main__":

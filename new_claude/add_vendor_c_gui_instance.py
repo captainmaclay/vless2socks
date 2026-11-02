@@ -311,7 +311,7 @@ def deploy_windows_launchers(distro, instance_id, socks_port, shortcut_name, ico
     # 3. Create Desktop & Proxy Shortcuts via PowerShell helper
     ps_helper = os.path.join(os.path.dirname(__file__), "create_desktop_shortcut.ps1")
     names_to_create = [shortcut_name]
-    if port_shortcut and shortcut_name != f"GUI_{socks_port}":   # no GUI_<port> for {L}Gui-Profile-N sets
+    if port_shortcut and shortcut_name != f"GUI_{socks_port}":   # no GUI_<port> for SystemProfile sets ({L}_GUI)
         names_to_create.append(f"GUI_{socks_port}")
 
     for s_name in names_to_create:
@@ -337,7 +337,7 @@ def main():
     parser.add_argument("--color", help="Icon color theme (terracotta/original, gold, purple, blue, cyan, green, red, orange, pink, black)")
     parser.add_argument("--distro", default=None, help="WSL distribution name (auto-detected if omitted)")
     parser.add_argument("--interactive", action="store_true", help="Prompt for parameters interactively")
-    parser.add_argument("--profile", type=int, help="SystemProfile N: id, pinned port and {L}Gui-Profile-N name from it")
+    parser.add_argument("--profile", type=int, help="SystemProfile N: id, pinned port and shortcut {L}_GUI from it")
 
     args = parser.parse_args()
     if args.profile is not None:

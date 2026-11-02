@@ -244,7 +244,7 @@ class _SubsTestApp(_GroupsTestApp):
 
 
 for _name in ("add_subscription_proxies", "_next_global_id", "_subscription_fallback_proxies",
-              "open_subscription_dialog", "suggest_group_name"):
+              "open_subscription_dialog", "suggest_group_name", "_ensure_chrome_instances"):
     setattr(_SubsTestApp, _name, getattr(gui.VlessApp, _name))
 
 

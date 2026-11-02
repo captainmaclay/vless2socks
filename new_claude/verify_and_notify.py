@@ -67,6 +67,9 @@ def system_profile_gate(port: int, profile_id=None) -> tuple:
         return False, f"instances.json не читается ({e})"
     if not system_profiles.is_system_proxy(node):
         return False, f"у узла на :{port} нет флага System_Proxy"
+    mismatch = system_profiles.sid_mismatch(profile, node)   # linked by the node's service name (SPEC 21)
+    if mismatch:
+        return False, mismatch
     return True, f"Profile-{profile['id']}"
 
 
@@ -339,10 +342,12 @@ def spawn_detached_toast(success: bool, app_label: str, detected_ip: str, expect
             pass
 
 
-def verify_and_notify(port: int, app_name: str, target_ip_override: str = None, profile_id=None) -> int:
-    """Performs the check, displays the Mac UI toast (non-blocking on success), and returns 0 or 1."""
+def verify_and_notify(port: int, app_name: str, target_ip_override: str = None, profile_id=None,
+                      profile_gate: bool = True) -> int:
+    """Performs the check, displays the Mac UI toast (non-blocking on success), and returns 0 or 1.
+    profile_gate=False: a plain proxy's app (Chrome of any proxy, chrome_launch.py) - IP check only."""
     # 0. SystemProfile gate: no pinned SystemProfile of this set on this port - no launch, no network probe
-    allowed, gate_text = system_profile_gate(port, profile_id)
+    allowed, gate_text = system_profile_gate(port, profile_id) if profile_gate else (True, "")
     if not allowed:
         print(f"[BLOCKED] SystemProfile: {gate_text}")
         show_mac_toast(success=False, app_label=f"{app_name} ({port})", detected_ip="-",
@@ -432,6 +437,8 @@ def main():
     parser.add_argument("--target-ip", default=None, help="Explicit target IP to check against")
     parser.add_argument("--profile", type=int, default=None,
                         help="SystemProfile id of the launching set (its launcher must go to that profile's pinned port)")
+    parser.add_argument("--no-profile-gate", action="store_true",
+                        help="plain proxy app (Chrome of a proxy): no SystemProfile gate, IP check and toast only")
 
     # Standalone detached toast mode
     parser.add_argument("--show-toast-only", action="store_true", help="Directly render toast window and exit")
@@ -454,7 +461,7 @@ def main():
         sys.exit(0)
 
     exit_code = verify_and_notify(port=args.port, app_name=args.app, target_ip_override=args.target_ip,
-                                  profile_id=args.profile)
+                                  profile_id=args.profile, profile_gate=not args.no_profile_gate)
     sys.exit(exit_code)
 
 

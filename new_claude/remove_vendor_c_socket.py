@@ -3,6 +3,7 @@
 """
 Clean removal of everything one socket owns: the Vendor C Code CLI instance on Windows (CLI_<port>)
 and the Vendor C Desktop GUI instance in WSL (GUI_<port>) together with its Google Chrome profile(s).
+(SystemProfile sets: {L}_CLI / {L}_GUI / {L}_WSL_CLI - shortcuts are found by target, names do not matter.)
 
 Removes only what add_vendor_c_cli_instance.py / add_vendor_c_gui_instance.py created for this socket.
 Never touches shared parts (wsl-browser-open, claude-desktop handler, Chrome policy, icons),
@@ -189,7 +190,9 @@ def build_inventory(port, part="both", id_hint=None, distro=None):
 
     # Windows files of each part
     cli_names = [f"Vendor_C_Socket_{port}.bat", f"Claude_Socket_{port}.bat"]
-    gui_names = [f"Claude_GUI_Socket_{port}.bat"] + ([f"Vendor_C_GUI_{iid}.bat", f"Claude_GUI_{iid}.bat"] if iid else [])
+    # WSL CLI Claude N (SYSTEM_PROFILE_SPEC.md 18) shares the WSL home of the GUI: it goes with the GUI part
+    gui_names = [f"Claude_GUI_Socket_{port}.bat"] + ([f"Vendor_C_GUI_{iid}.bat", f"Claude_GUI_{iid}.bat",
+                                                      f"Vendor_C_WslCli_{iid}.bat"] if iid else [])
     for key, names in (("cli", cli_names), ("gui", gui_names)):
         for n in names:
             for base in (PROXY_DIR, PROXYS_REPO):
@@ -203,7 +206,7 @@ def build_inventory(port, part="both", id_hint=None, distro=None):
 
     # Shortcuts: matched by what they start, not by their (possibly custom) names
     cli_re = re.compile(rf"\\(Vendor_C|Claude)_Socket_{port}\.bat", re.I)
-    gui_re = re.compile(rf"\\(run_claude_gui_{re.escape(iid)}\.vbs|(Vendor_C|Claude)_GUI_{re.escape(iid)}\.bat|Claude_GUI_Socket_{port}\.bat)" if iid
+    gui_re = re.compile(rf"\\(run_claude_gui_{re.escape(iid)}\.vbs|(Vendor_C|Claude)_GUI_{re.escape(iid)}\.bat|Vendor_C_WslCli_{re.escape(iid)}\.bat|Claude_GUI_Socket_{port}\.bat)" if iid
                         else rf"\\Claude_GUI_Socket_{port}\.bat", re.I)
     for s in scan_shortcuts():
         ref = f"{s.get('target') or ''} {s.get('args') or ''}"
@@ -342,6 +345,8 @@ def remove_socket(inv, backup=True, purge_workdir=False):
         run_wsl(distro, f"""
 H='{home}'; ID='{iid}'; P={port}; U={wsl_user}; UIDN=$(id -u $U)
 pkill -9 -f "/usr/local/bin/claude-gui-$ID( |$)"
+pkill -9 -f "/usr/local/bin/claude-cli-$ID( |$)"
+pkill -9 -f -- "$H/.local/share/claude/"
 pkill -9 -f -- "--user-data-dir=$H/"
 pkill -9 -f -- "--database=$H/"
 pkill -9 -f -- "-socket /run/user/$UIDN/claude-$ID/"
@@ -355,6 +360,10 @@ sleep 1; true
         if cli_trash:
             shutil.make_archive(os.path.join(backup_dir, f"windows_{os.path.basename(cli['profile'])}"), "zip", cli_trash)
         wsl_items = [x for x in (d.get("home_dir"), gui and gui["stray_chrome"]) if x]
+        if d.get("home_dir") and iid:                 # the WSL CLI work folder (SPEC 18), if any
+            _code, out = run_wsl(distro, f"[ -d /home/{wsl_user}/WslCli-Profile-{iid} ] && echo YES")
+            if "YES" in out:
+                wsl_items.append(f"/home/{wsl_user}/WslCli-Profile-{iid}")
         if wsl_items:
             mnt = subprocess.check_output(["wsl.exe", "-d", distro, "wslpath", "-u", backup_dir.replace("\\", "/")],
                                           text=True).strip()
@@ -392,8 +401,8 @@ cd /home/{wsl_user} && tar -czf '{mnt}/wsl_home.tar.gz' \\
             run_wsl(distro, f"""
 H='{home}'; ID='{iid}'; P={port}; U={wsl_user}; UIDN=$(id -u $U)
 {'rm -f /usr/local/bin/claude-gui' if d.get('alias') else ''}
-rm -f "/usr/local/bin/claude-gui-$ID"
-rm -rf "$H" "/run/user/$UIDN/claude-$ID" "/home/$U/.config/google-chrome-proxy-$P"
+rm -f "/usr/local/bin/claude-gui-$ID" "/usr/local/bin/claude-cli-$ID"
+rm -rf "$H" "/run/user/$UIDN/claude-$ID" "/home/$U/.config/google-chrome-proxy-$P" "/home/$U/WslCli-Profile-$ID"
 grep -lx "$P" /tmp/claude-sso-routes/nonce-* 2>/dev/null | xargs -r rm -f
 [ "$(cut -d' ' -f1 /tmp/claude-sso-routes/last 2>/dev/null)" = "$P" ] && rm -f /tmp/claude-sso-routes/last
 true

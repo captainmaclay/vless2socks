@@ -129,12 +129,13 @@ class SystemProfileGui(_Base):
         sp.save(d)
         self.app.system_profiles_data = sp.load()
         for folder in sp.SHORTCUT_DIRS:
-            (folder / "{3}Cli-Profile-5.lnk").write_text("x")
-            (folder / "{1}Gui-Profile-1.lnk").write_text("x")
+            (folder / "3_CLI.lnk").write_text("p5")              # profile 5 (L 3)
+            (folder / "1_GUI.lnk").write_text("p1")              # profile 1 (L 1)
         self.assertTrue(self.app._sp_set_logical(5, "1", False))
         self.assertEqual([(p["id"], p["logical"]) for p in sp.ordered(sp.load())], [(5, 1), (1, 3)])
         for folder in sp.SHORTCUT_DIRS:
-            self.assertEqual(sorted(f.name for f in folder.iterdir()), ["{1}Cli-Profile-5.lnk", "{3}Gui-Profile-1.lnk"])
+            self.assertEqual(sorted(f.name for f in folder.iterdir()), ["1_CLI.lnk", "3_GUI.lnk"])
+            self.assertEqual((folder / "1_CLI.lnk").read_text(), "p5")
 
     def test_bad_logical_number(self):
         sp.save(sp.empty())

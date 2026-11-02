@@ -284,14 +284,14 @@ class TestInstantLanguage(_Base):
         gui.VlessApp._apply_language(app)
         self.assertEqual(i18n.get_current_language(), "ru")
         self.assertEqual(settings_manager.get_setting("language"), "ru")
-        for opened in ("_build_overview_tab", "_build_options_tab", "_build_wsl_isolation_tab", "_build_localization_tab",
+        for opened in ("_build_overview_tab", "_build_profiles_tab", "_build_options_tab", "_build_wsl_isolation_tab", "_build_localization_tab",
                        "_build_update_tab"):
             getattr(app, opened).assert_called_once()
         app._build_proxies_tab.assert_not_called()
         app._build_backup_tab.assert_not_called()
         self.assertEqual(frames["ov"].winfo_children(), [])            # old widgets of opened tabs removed
         self.assertEqual(len(frames["px"].winfo_children()), 1)        # unopened tab untouched
-        self.assertEqual(app.nav_notebook.tab.call_count, 7)           # every tab title translated
+        self.assertEqual(app.nav_notebook.tab.call_count, 8)           # every tab title translated (incl. "Профили")
 
     def test_same_language_is_a_no_op(self):
         app = mock.MagicMock()

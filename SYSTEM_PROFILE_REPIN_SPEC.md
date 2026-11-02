@@ -14,7 +14,7 @@
 - закрепление в vless2socks: `pinned_port` Pa -> Pb;
 - порт в батниках CLI: `Vendor_C_Socket_Pa.bat` / `Claude_Socket_Pa.bat` -> `Vendor_C_Socket_Pb.bat` / `Claude_Socket_Pb.bat` (старые удаляются);
 - порт в лаунчере GUI `/usr/local/bin/claude-gui-N` (`ALL_PROXY`, `HTTP(S)_PROXY`, `--proxy-server`) и в `Claude_GUI_Socket_Pa.bat` -> `Claude_GUI_Socket_Pb.bat`;
-- цели ярлыков `{L}Cli-Profile-N` / `{L}Gui-Profile-N` (имена не меняются);
+- цели ярлыков `{L}_CLI` / `{L}_GUI` (имена не меняются);
 - маршруты SSO порта Pa в `/tmp/claude-sso-routes` удаляются.
 
 **Не меняется (сохраняется вход и данные):**
@@ -59,7 +59,7 @@
 ### Шаг 3. Остановка и бэкап
 - Остановить процессы набора N:
   - WSL: лаунчер `claude-gui-N`, процессы с `--user-data-dir=/home/<user>/.claude-N/`, `--database=/home/<user>/.claude-N/`, cowork-helper с сокетом `/run/user/<uid>/claude-N/`;
-  - Windows: CLI профиля N. Проверка, что CLI не запущен: переименование `.claude-N` во временное имя проходит (и сразу откатывается). Не проходит - попросить пользователя закрыть окно `{L}Cli-Profile-N` и повторить; процессы Windows не убивать.
+  - Windows: CLI профиля N. Проверка, что CLI не запущен: переименование `.claude-N` во временное имя проходит (и сразу откатывается). Не проходит - попросить пользователя закрыть окно `{L}_CLI` и повторить; процессы Windows не убивать.
 - Бэкап в `%USERPROFILE%\Documents\VlessBackups\repin\profile_N_<время>\`: батники CLI и GUI порта Pa, `/usr/local/bin/claude-gui-N`, `run_claude_gui_N.vbs`, ярлыки набора, `system_profiles.json`.
 
 ### Шаг 4. Закрепление в vless2socks
@@ -72,8 +72,8 @@
 Скрипт сам делает шаги 3-6 этой спеки (бэкап, закрепление через GUI или файл, мастера `--profile N`, удаление файлов Pa, переименование Chrome-профиля в `google-chrome-profile-N`, проверки, откат при сбое). Ручные шаги ниже - если скрипт недоступен.
 
 Пока скрипта нет - вручную, существующими мастерами (они не трогают профили и домашние каталоги):
-1. `python <PROJECT>\new_claude\add_vendor_c_cli_instance.py --id N --port <Pb> --name "{L}Cli-Profile-N"` - создаёт `Vendor_C_Socket_Pb.bat`, `Claude_Socket_Pb.bat` и ярлыки; профиль `.claude-N` не меняется.
-2. `python <PROJECT>\new_claude\add_vendor_c_gui_instance.py --id N --port <Pb> --name "{L}Gui-Profile-N"` - перерисовывает лаунчер `claude-gui-N` на Pb, `run_claude_gui_N.vbs`, батники GUI; домашний каталог и keyring сохраняются. Мастер дополнительно создаёт ярлык `GUI_Pb.lnk` - удалить его во всех трёх местах.
+1. `python <PROJECT>\new_claude\add_vendor_c_cli_instance.py --id N --port <Pb> --name "{L}_CLI"` - создаёт `Vendor_C_Socket_Pb.bat`, `Claude_Socket_Pb.bat` и ярлыки; профиль `.claude-N` не меняется.
+2. `python <PROJECT>\new_claude\add_vendor_c_gui_instance.py --id N --port <Pb> --name "{L}_GUI"` - перерисовывает лаунчер `claude-gui-N` на Pb, `run_claude_gui_N.vbs`, батники GUI; домашний каталог и keyring сохраняются. Мастер дополнительно создаёт ярлык `GUI_Pb.lnk` - удалить его во всех трёх местах.
 3. Удалить старые файлы порта Pa: `Vendor_C_Socket_Pa.bat`, `Claude_Socket_Pa.bat`, `Claude_GUI_Socket_Pa.bat` в `C:\MyFiles\Proxy` и `C:\proj\vless2socks\proxys`; ярлыки, которые всё ещё указывают на эти батники.
 4. Удалить маршруты SSO порта Pa: файлы `/tmp/claude-sso-routes/nonce-*` с содержимым Pa и `last`, если в нём Pa.
 5. Chrome-профиль: каталог должен называться `google-chrome-profile-N` (блок 7 основной спеки). Если в домашнем каталоге ещё `google-chrome-proxy-Pa` (блок 7 не сделан) - переименовать его в `google-chrome-profile-N` только если `wsl-browser-open` уже выбирает профиль по SystemProfile; иначе остановиться и сообщить: без блока 7 вход Google при смене узла потеряется.
@@ -81,13 +81,13 @@
 ### Шаг 6. Проверки (все обязательны)
 1. `grep` по `/usr/local/bin/claude-gui-N`: порт только Pb (`ALL_PROXY`, `HTTP(S)_PROXY`, `--proxy-server`), упоминаний Pa нет.
 2. `Vendor_C_Socket_Pb.bat`: `CLAUDE_CONFIG_DIR=...\.claude-N`, прокси Pb. Файлов `*_Socket_Pa.bat` нет.
-3. Ярлыки `{L}Cli-Profile-N` и `{L}Gui-Profile-N` есть во всех трёх местах и запускают батник Pb и `run_claude_gui_N.vbs`; ярлыков `GUI_Pb` / `CLI_Pb` нет.
+3. Ярлыки `{L}_CLI` и `{L}_GUI` есть во всех трёх местах и запускают батник Pb и `run_claude_gui_N.vbs`; ярлыков `GUI_Pb` / `CLI_Pb` нет.
 4. `wsl-browser-open` для `HOME=/home/<user>/.claude-N`: порт Pb, профиль `google-chrome-profile-N` (проверка функцией `port_by_home` из самого скрипта, без запуска Chrome).
 5. Выходной IP через Pb = IP узла B, не равен прямому.
 6. `verify_and_notify.py --port <Pb>` для набора N проходит; для Pa (если A ещё слушает) запуск набора N блокируется.
 7. vless2socks: SystemProfile N закреплён за B, A свободен, карточки показывают это.
 
-Только после всех семи - сообщить пользователю, что набор можно запускать ярлыками `{L}Cli-Profile-N` и `{L}Gui-Profile-N`.
+Только после всех семи - сообщить пользователю, что набор можно запускать ярлыками `{L}_CLI` и `{L}_GUI`.
 
 ## 4. Отчёт пользователю
 - N, L; было: A (Pa, IP), стало: B (Pb, IP);

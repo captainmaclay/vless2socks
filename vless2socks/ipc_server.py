@@ -17,7 +17,8 @@ from .logging_setup import get_logger
 log = get_logger("vless2socks.ipc")
 
 DEFAULT_IPC_PORT = 10199
-COMMANDS_WITH_ARGS = ("GET_SYSTEM_PROFILES", "SP_SET_EMAIL", "SP_PIN", "SP_UNPIN")
+# SP_SET_NAME <id> <percent-encoded name>, SP_SET_ORDER <id,id,...> - from the Пульт профилей (SPEC 21, 22)
+COMMANDS_WITH_ARGS = ("GET_SYSTEM_PROFILES", "SP_SET_EMAIL", "SP_PIN", "SP_UNPIN", "SP_SET_NAME", "SP_SET_ORDER")
 
 
 def send_ipc_command(cmd: str, port: int = DEFAULT_IPC_PORT, timeout: float = 1.5) -> Optional[str]:

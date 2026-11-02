@@ -372,6 +372,13 @@ One service decides which proxies are kept up (it replaces the former Zapret2 Wa
 - **Pinned to one SystemProxy** by port: one proxy per profile, a pinned proxy cannot change port, lose its System_Proxy flag or be deleted; launching a set without a pinned proxy is blocked. Changing the pinned proxy is done by an agent from a prompt built in the **Change SystemProxy** window. A new vless link on a pinned proxy asks first: the exit IP of the profile changes.
 - SystemProxy health is checked end to end (a reply must come back through the server); a proxy without egress turns the profile card red with **no egress**.
 
+### New in 1.4.0
+- **Пульт профилей** - a separate compact window (own taskbar button and tray icon): CLI / GUI / WSL-CLI / Chrome of every profile, sizes S / M / L, rename, drag and drop; opens from the **🧩 Profiles** tab and at start.
+- **Three components per profile**: Claude Code CLI (`{L}_CLI`), WSL GUI (`{L}_GUI`), Claude Code in WSL (`{L}_WSL_CLI`); the CLI / GUI / WSL-CLI badges on the card start them.
+- **◎ Chrome** on every proxy and profile: Chrome of the port the proxy holds now, with an IP check and a toast first (WorkProxy - without the check); Chrome launchers go through `chrome_launch.py`.
+- **Service names** `Proxy-n` / `Profile-N`: permanent, shown by the **…** button; a profile pin is linked by the proxy's service name and a launch is blocked when another proxy took the port. User names change freely.
+- **Drag and drop** of proxy and profile cards (inside their section) and the **⇅** toggle "sort by number" shared by the GUI and the Пульт; the order is kept in the backups.
+
 ### Bridge / On-Bridge
 - **🌉 Bridge** - flag of a proxy: other proxies may go through it (system group *Bridge*).
 - **↪ On-Bridge** - setting of a proxy: it reaches its own VLESS server through a bridge (xray `dialerProxy` to the bridge's local SOCKS5). The exit IP of the proxy stays the same.
@@ -384,6 +391,7 @@ One service decides which proxies are kept up (it replaces the former Zapret2 Wa
 
 ### Chrome per proxy
 `python setup_helpers\07_generate_chrome_instances.py --only-missing` creates a Chrome launcher (own profile, `--proxy-server=socks5://127.0.0.1:<port>`) and shortcuts only for proxies that do not have one yet.
+A proxy added in the GUI gets its Chrome instance at once. The "◎ Chrome" button on every proxy and SystemProfile card opens Chrome of the port the proxy holds now (a SystemProfile: its pinned SystemProxy) after an exit-IP check with a toast; the Chrome bats run the same check (`chrome_launch.py`, `SYSTEM_PROFILE_SPEC.md` 19).
 
 ## 🚀 Antigravity Agent Skills Suite
 

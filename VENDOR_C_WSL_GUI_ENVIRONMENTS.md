@@ -135,7 +135,8 @@ Chromium сетевой стек (`NetworkService`) направляет все 
    - Поддерживаются любые цвета через генератор `new_claude/add_vendor_c_gui_instance.py`.
 
 4. **Нейминг ярлыков Windows:**
-   - На Рабочем столе: `GUI_{port}.lnk` (например, `GUI_1015.lnk`, `GUI_1016.lnk`, `GUI_1020.lnk`).
+   - SystemProfile: `{L}_GUI.lnk` (L - логический номер без скобок: `1_GUI.lnk`, `2_GUI.lnk`), рядом `{L}_CLI.lnk` и `{L}_WSL_CLI.lnk` (SYSTEM_PROFILE_SPEC.md 5).
+   - Сокет без SystemProfile: `GUI_{port}.lnk` (например, `GUI_1020.lnk`).
    - В каталоге прокси: `C:\MyFiles\Proxy\ink\GUI_{port}.lnk`.
    - Объект: `C:\Windows\System32\wscript.exe "C:\MyFiles\herdrCenter\run_claude_gui_N.vbs"`.
 
@@ -171,7 +172,7 @@ python "C:\MyFiles\vless2socks\vendor_c_sync.py" --port 1016 --quiet
 cd /d "C:\Users\79251\Downloads\Claude_maclaren"
 "C:\Users\79251\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe" --dangerously-skip-permissions %*
 ```
-Ярлыки CLI именуются по формату `CLI_{port}.lnk` (например, `CLI_1015.lnk`, `CLI_1016.lnk`).
+Ярлыки CLI: для SystemProfile `{L}_CLI.lnk` (например, `1_CLI.lnk`), для сокета без SystemProfile `CLI_{port}.lnk`.
 
 ---
 
@@ -186,6 +187,10 @@ python C:\MyFiles\vless2socks\new_claude\add_vendor_c_gui_instance.py --id 3 --p
 - `--id`: номер или идентификатор инстанса (3, 4, 1020).
 - `--port`: SOCKS5 порт локального прокси (1020, 1030, 1081).
 - `--color`: цвет иконки (`gold`, `purple`, `cyan`, `blue`, `green`, `red`, `orange`, `pink`, `black`).
-- `--name`: опциональное имя ярлыка (по умолчанию создается `GUI_{port}`).
+- `--name`: опциональное имя ярлыка (по умолчанию `GUI_{port}`; с `--profile N` - `{L}_GUI`).
 
 Подробный путеводитель по созданию новых тестовых сред и карта скиллов: [`new_claude/howToCreate.md`](new_claude/howToCreate.md).
+
+## WSL CLI Claude N (Claude Code в WSL рядом с GUI)
+
+С 02.11.2026 у каждого SystemProfile{N} кроме WSL GUI Claude N есть **WSL CLI Claude N** - Claude Code в консоли WSL в **том же** изолированном HOME `/home/<user>/.claude-N`: лаунчер `/usr/local/bin/claude-cli-N`, прокси только на порт закреплённого SystemProxy, страж выхода, нативный Claude Code в `~/.local/bin/claude` (конфиг `~/.claude`, не пересекается с `~/.config/Claude` Desktop), вход через тот же Chrome `google-chrome-profile-N`. Установка: `new_claude/add_vendor_c_wslcli_instance.py --profile N`; подробно - `SYSTEM_PROFILE_SPEC.md` 18, `new_claude/howToCreate.md` 2.6 и 5.

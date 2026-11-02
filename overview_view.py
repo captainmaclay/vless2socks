@@ -73,6 +73,8 @@ class CardModel:
     globe: Optional[str] = None
     # click on the geo line (flag, country, IP...): copy the IP (SYSTEM_PROFILE_SPEC.md 16); None: not clickable
     on_geo_click: Optional[Callable[[], Any]] = None
+    # click on a badge: badge index -> action (SystemProfile CLI / GUI / WSL-CLI open their shortcuts)
+    badge_clicks: dict[int, Callable[[], Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -162,6 +164,16 @@ class OverviewView:
         self.on_header_context: Optional[Callable[[Hashable, int, int], Any]] = None
         canvas.bind("<Button-3>", self._on_context, add="+")
         canvas.bind("<Leave>", lambda _e: self._set_hover(None), add="+")
+        # Drag and drop of cards inside their section (SYSTEM_PROFILE_SPEC.md 22): press on a card (not on a
+        # button / badge / IP), move DRAG_THRESHOLD px, the card follows the pointer, a line shows where it lands;
+        # release -> on_card_reorder(keys of that section in the new order). None: drag and drop is off.
+        self.on_card_reorder: Optional[Callable[[list], Any]] = None
+        self._sections: list[list[tuple[Hashable, int, str]]] = []   # cards between headers: [(key, y, tag)]
+        self._card_section: dict[str, int] = {}                       # card tag -> its section index
+        self._drag: Optional[dict[str, Any]] = None
+        canvas.bind("<ButtonPress-1>", self._drag_press, add="+")
+        canvas.bind("<B1-Motion>", self._drag_motion, add="+")
+        canvas.bind("<ButtonRelease-1>", self._drag_release, add="+")
 
     # ── public ──────────────────────────────────────────────
     def render(self, rows: list[Any], reset_scroll: bool = False) -> None:
@@ -169,8 +181,8 @@ class OverviewView:
 
         While a group name is being edited, background redraws wait until the edit is
         over (they would wipe the entry); a view switch (reset_scroll) closes it."""
-        if self._editor is not None and not reset_scroll:
-            self._deferred = rows
+        if (self._editor is not None or self.dragging()) and not reset_scroll:
+            self._deferred = rows             # a drag waits as well: the redraw would drop the card
             return
         self._deferred = None
         self._close_editor()
@@ -190,6 +202,9 @@ class OverviewView:
         self.card_slots = {}
         self.header_slots = {}
         self.topology_slot = None
+        self._drag = None
+        self._sections = [[]]
+        self._card_section = {}
         width = self._current_width()
         y = 0
         for row in rows:
@@ -199,8 +214,16 @@ class OverviewView:
                 self._draw_card(row, y, width, tag)
                 self.card_slots.setdefault(row.key, []).append((y, tag))
                 self._card_owner[tag] = row.key
+                sec = self._sections[-1]
+                if sec and self._card_kind(sec[-1][0]) != self._card_kind(row.key):
+                    self._sections.append([])  # another kind of card (profiles, then proxies in the List view)
+                self._sections[-1].append((row.key, y, tag))
+                self._card_section[tag] = len(self._sections) - 1
                 y += self.CARD_H + self.CARD_GAP
-            elif isinstance(row, HeaderModel):
+                continue
+            if isinstance(row, (HeaderModel, TopologyModel)) and self._sections[-1]:
+                self._sections.append([])     # a header starts a new section: cards never move across it
+            if isinstance(row, HeaderModel):
                 y += self.FIRST_HEADER_GAP if row.first else self.HEADER_GAP
                 tag = self._new_tag("head")
                 self._draw_header(row, y, width, tag)
@@ -230,8 +253,12 @@ class OverviewView:
         if not slots:
             return
         width = None
+        held = False
         for y, tag in slots:
             if self._update_in_place(tag, model):
+                continue
+            if self.dragging() and self._drag["tag"] == tag:
+                held = True                         # the card is under the pointer: redrawn after the drop
                 continue
             if width is None:
                 width = self._current_width()
@@ -239,6 +266,8 @@ class OverviewView:
             self.canvas.delete(tag)
             self._draw_card(model, y, width, tag)
         self.rows = [model if isinstance(r, CardModel) and r.key == model.key else r for r in self.rows]
+        if held and self._deferred is None:
+            self._deferred = self.rows
 
     @staticmethod
     def _layout_key(m: CardModel) -> tuple:
@@ -247,7 +276,7 @@ class OverviewView:
         first = m.buttons[0] if m.buttons else None
         return (
             m.checked, m.order_text, m.name, m.ports, m.geo, m.geo_fg, m.globe, m.on_geo_click is None,
-            tuple(m.badges), m.on_rename is None,
+            tuple(m.badges), m.on_rename is None, tuple(sorted(m.badge_clicks)),
             tuple((b.name, b.label, b.bg, b.fg, b.enabled) for b in m.buttons[1:]),
             (first.name, tuple(first.width_labels), first.bold) if first else None,
             bool(first and first.width_labels),
@@ -516,6 +545,110 @@ class OverviewView:
     def _on_motion(self, event) -> None:
         self._set_hover(self._button_tag_at(event))
 
+    # ── drag and drop (SYSTEM_PROFILE_SPEC.md 22) ──────────
+    DRAG_THRESHOLD = 6      # design px the pointer moves before a press becomes a drag
+
+    @staticmethod
+    def _card_kind(key: Hashable) -> Hashable:
+        """Cards of one section are of one kind: ("system_profile", id) keys apart from proxies."""
+        return key[0] if isinstance(key, tuple) and key else "card"
+
+    def _card_tag_at(self, x: float, y: float) -> Optional[str]:
+        for item in reversed(self.canvas.find_overlapping(x, y, x, y)):
+            for tg in self.canvas.gettags(item):
+                if tg in self._card_owner:
+                    return tg
+        return None
+
+    def _on_active_part(self, x: float, y: float) -> bool:
+        """A button, a clickable badge or the IP under the pointer: a press there is a click, never a drag."""
+        for item in self.canvas.find_overlapping(x, y, x, y):
+            for tg in self.canvas.gettags(item):
+                if tg in self._commands or "badge" in tg or tg.endswith("geo"):
+                    return True
+        return False
+
+    def _drag_press(self, event) -> None:
+        self._drag = None
+        if self.on_card_reorder is None or self._editor is not None:
+            return
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        tag = self._card_tag_at(x, y)
+        if tag is None or self._on_active_part(x, y):
+            return
+        sec = self._sections[self._card_section[tag]]
+        if len(sec) < 2:
+            return                                    # nothing to reorder in this section
+        self._drag = {"tag": tag, "key": self._card_owner[tag], "section": self._card_section[tag],
+                      "y0": y, "last": y, "active": False, "index": None, "line": None}
+
+    def _drop_index(self, y: float) -> int:
+        """Place in the section (without the dragged card) the card would land at for pointer height y."""
+        d = self._drag
+        others = [(k, top, tg) for k, top, tg in self._sections[d["section"]] if tg != d["tag"]]
+        return sum(1 for _k, top, _tg in others if top + self.CARD_H / 2 < y)
+
+    def _drag_motion(self, event) -> None:
+        d = self._drag
+        if d is None:
+            return
+        cv = self.canvas
+        edge, h = self.px(16), cv.winfo_height()
+        if h > 4 * edge:                                 # near the edge: the list scrolls with the drag
+            if event.y < edge:
+                cv.yview_scroll(-1, "units")
+            elif event.y > h - edge:
+                cv.yview_scroll(1, "units")
+        y = cv.canvasy(event.y)
+        if not d["active"]:
+            if abs(y - d["y0"]) < self.px(self.DRAG_THRESHOLD):
+                return
+            d["active"] = True
+            self._set_hover(None)
+            cv.tag_raise(d["tag"])
+            cv.config(cursor="fleur")
+        cv.move(d["tag"], 0, y - d["last"])
+        d["last"] = y
+        d["index"] = self._drop_index(y)
+        self._draw_drop_line()
+
+    def _draw_drop_line(self) -> None:
+        d = self._drag
+        cv = self.canvas
+        if d["line"] is not None:
+            cv.delete(d["line"])
+        others = [top for _k, top, tg in self._sections[d["section"]] if tg != d["tag"]]
+        i = d["index"]
+        if i < len(others):
+            ly = others[i] - self.CARD_GAP
+        else:
+            ly = others[-1] + self.CARD_H + self.CARD_GAP
+        width = self._current_width()
+        d["line"] = cv.create_line(self.PAD_X, ly, width - self.PAD_X, ly, fill=self.C.get("blue", "#89b4fa"),
+                                   width=max(2, self.px(2.5)), tags=("dropline",))
+
+    def _drag_release(self, _event=None) -> None:
+        d, self._drag = self._drag, None
+        if d is None or not d["active"]:
+            return
+        cv = self.canvas
+        cv.config(cursor="")
+        if d["line"] is not None:
+            cv.delete(d["line"])
+        section = self._sections[d["section"]]
+        old = [k for k, _top, _tg in section]
+        keys = [k for k, _top, tg in section if tg != d["tag"]]
+        keys.insert(d["index"] if d["index"] is not None else len(keys), d["key"])
+        cv.move(d["tag"], 0, d["y0"] - d["last"])          # back in its slot until the app redraws
+        if keys != old and self.on_card_reorder is not None:
+            self.on_card_reorder(keys)
+        deferred = self._deferred
+        if deferred is not None and self._editor is None:
+            self.render(deferred)                           # a redraw that waited for the drop
+
+    def dragging(self) -> bool:
+        return self._drag is not None and self._drag["active"]
+
     def _icon_button(self, x_right: int, y: int, h: int, btn: Button, owner_tag: str, owner_key: Hashable) -> int:
         """Square button with a drawn play triangle / stop square centered in it."""
         w = h
@@ -679,6 +812,11 @@ class OverviewView:
                 cv.tag_bind(btag, "<Double-Button-1>",
                             lambda ev, e=edit, x0=bx, it=text_item: self._start_edit(e, x0, ty, it, self.f_badge,
                                                                                      opened_by=ev))
+            if i in m.badge_clicks:
+                act = m.badge_clicks[i]
+                cv.tag_bind(btag, "<Button-1>", lambda ev, f=act: f())
+                cv.tag_bind(btag, "<Enter>", lambda ev: cv.config(cursor="hand2"))
+                cv.tag_bind(btag, "<Leave>", lambda ev: cv.config(cursor=""))
             bx += w + px(6)
 
         # ports + geo, cut to the space left of the buttons

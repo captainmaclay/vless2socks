@@ -371,6 +371,39 @@ instances.json + config.json + settings.json + .env
 
 ---
 
+### `chrome_launch.py` — Chrome of a proxy / SystemProfile (SYSTEM_PROFILE_SPEC.md 19)
+
+- The port is read at launch from vless2socks (`instances.json`, or `pinned_port` of the SystemProfile); Chrome instance `%LOCALAPPDATA%\Google\Chrome\Proxy<port>` with `--proxy-server=socks5://127.0.0.1:<port>` and WebRTC limited to proxied UDP.
+- Before Chrome starts: `new_claude/verify_and_notify.py` (exit IP + toast; `--no-profile-gate` for plain proxies, `--profile N` for SystemProfiles). A failed check or a Chrome of the same instance already running with another port blocks the launch.
+- `ensure_instance(port)`: `Chrome_Socket_<port>.bat` + "Chrome Socket <port>.lnk" if missing - the GUI calls it for every new proxy and on each "◎ Chrome" click. `bat_content(port)` is the only Chrome bat template; `--rewrite-bats` moves old bats to it (backup in `backups/`).
+- GUI: button "◎ Chrome" on proxy and SystemProfile cards (`open_chrome_for`, `open_chrome_for_profile`, background thread).
+
+---
+
+### `profiles_console.py` — Пульт профилей (SYSTEM_PROFILE_SPEC.md 20)
+
+- Separate process (own AppUserModelID `vless2socks.ProfilesConsole`: own taskbar button; own tray icon; `v2s.ico`), single instance on `127.0.0.1:10198`. Started by the main GUI's "🧩 Профили" tab / tray item (`open_console`), or `gui.py --profiles-console` in the exe.
+- Compact vertical layouts S / M / L (`SIZES`), scrollable; settings `profiles_console_size`, `profiles_console_geometry`. The cross hides to the tray; "⌂ vless2socks" shows / starts the main window.
+- Data: IPC `GET_SYSTEM_PROFILES` (live node state), else `system_profiles.json`. Actions: `{L}_CLI` / `{L}_GUI` / `{L}_WSL_CLI` shortcuts and `chrome_launch` (IP check with the toast).
+- Header in two lines (title + link; S / M / L, ⇅, ⌂). Geometry saved in logical px (`to_logical` / `to_screen`), default M 410x768.
+- Rename (double click / ✎ -> `set_name` -> IPC `SP_SET_NAME`), "…" service names menu (`service_lines`), card drag and drop (`_drag_press/_motion/_release` -> `set_order` -> IPC `SP_SET_ORDER`), ⇅ (`toggle_sort_default`, `sorted_rows`, `REFRESH` to the GUI). Without the GUI, name and order are written to the file (SPEC 21, 22).
+
+### `service_names.py` — Service names Proxy-n / Profile-N (SYSTEM_PROFILE_SPEC.md 21)
+
+- `ensure_proxy_sids(cfgs)`: every proxy cfg gets a unique permanent `sid` (`Proxy-<n>`); called on load and in `save_all`. `profile_sid(p)` -> `Profile-<id>`; `shown_name(name, sid)` - the user's name or the service name.
+- Links: `system_profiles.pin` writes `pinned_sid`, `link_node_sids` (migration), `sid_mismatch` (launch gate in `verify_and_notify.system_profile_gate`).
+
+### `ordering.py` — Card order: drag and drop or default (SYSTEM_PROFILE_SPEC.md 22)
+
+- `SORT_DEFAULT_KEY = "sort_default"` (settings.json, shared by the GUI and the Пульт), `is_default(get_setting)`, `sort_key(dnd_pos, number, default, tie)`, `reorder(displayed, section_new)` -> `{key: position}`, `move(keys, src, dst)`.
+- Positions: proxies `cfg["dnd_pos"]` (instances.json), profiles `dnd_pos` (system_profiles.json, `display_ordered` / `set_positions`). Drag and drop in the Overview: `overview_view.OverviewView.on_card_reorder` -> `VlessApp.on_card_reorder`.
+
+### `tooltip.py` — Hover tooltip
+
+- `Tooltip(widget, text_or_callable)`: shown after 450 ms below the pointer, hidden on leave / click; the text may depend on state (the ⇅ toggle in the Overview and the Пульт).
+
+---
+
 ### `geo_ip.py` — Geo-IP & Country Detection
 
 **Purpose**: Determine proxy exit country — offline from URL parsing and live through SOCKS5 tunnel.
