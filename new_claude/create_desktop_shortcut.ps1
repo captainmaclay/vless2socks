@@ -13,7 +13,10 @@ param(
     [string]$VbsPath,
 
     [Parameter(Mandatory=$true)]
-    [string]$IconPath
+    [string]$IconPath,
+
+    # vless2socks option "Create Vendor instance shortcuts on the Desktop" is off: only the ink folders
+    [switch]$NoDesktop
 )
 
 $wsh = New-Object -ComObject WScript.Shell
@@ -32,10 +35,12 @@ if (!(Test-Path $projInkDir)) {
 }
 
 $targets = @(
-    (Join-Path $desktopDir "$ShortcutName.lnk"),
     (Join-Path $proxyInkDir "$ShortcutName.lnk"),
     (Join-Path $projInkDir "$ShortcutName.lnk")
 )
+if (-not $NoDesktop) {
+    $targets = @((Join-Path $desktopDir "$ShortcutName.lnk")) + $targets
+}
 
 foreach ($target in $targets) {
     $lnk = $wsh.CreateShortcut($target)

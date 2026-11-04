@@ -141,8 +141,12 @@ def get_expected_vless2socks_ip(port: int) -> tuple[str, str]:
     return expected_ip, country
 
 
-def fetch_live_proxy_ip(port: int, timeout: float = 2.0) -> str:
-    """Queries external IP through 127.0.0.1:port via HTTP CONNECT or SOCKS."""
+LIVE_IP_TIMEOUT_S = 9.0   # On-Bridge chains answer in 3-8 s: 2 s used to block healthy sets (04.11.2026)
+
+
+def fetch_live_proxy_ip(port: int, timeout: float = LIVE_IP_TIMEOUT_S) -> str:
+    """Queries external IP through 127.0.0.1:port via HTTP CONNECT or SOCKS. All endpoints at once, the
+    first answer wins (a slow route costs its own latency, not 3 x the timeout)."""
     if not is_port_listening("127.0.0.1", port):
         return ""
 
@@ -152,24 +156,34 @@ def fetch_live_proxy_ip(port: int, timeout: float = 2.0) -> str:
         "https": proxy_url
     })
     opener = urllib.request.build_opener(proxy_handler)
-    
-    # Fast HTTP plain endpoint first (no TLS handshake overhead)
+
     endpoints = [
         "http://api.ipify.org?format=json",
         "http://ip-api.com/json",
         "https://api.ipify.org?format=json"
     ]
-    
-    for url in endpoints:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "curl/7.88.1"})
-            with opener.open(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                ip = data.get("ip") or data.get("query")
-                if ip:
-                    return ip.strip()
-        except Exception:
-            continue
+
+    def ask(url: str) -> str:
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/7.88.1"})
+        with opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return str(data.get("ip") or data.get("query") or "").strip()
+
+    from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FutTimeout
+    pool = ThreadPoolExecutor(max_workers=len(endpoints))
+    try:
+        futures = [pool.submit(ask, u) for u in endpoints]
+        for fut in as_completed(futures, timeout=timeout + 1.0):
+            try:
+                ip = fut.result()
+            except Exception:
+                continue
+            if ip:
+                return ip
+    except FutTimeout:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     # Fallback to geo_ip module
     if fetch_geo_via_socks:

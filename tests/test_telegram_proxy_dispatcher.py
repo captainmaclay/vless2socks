@@ -288,6 +288,7 @@ class TestTelegramProxyUIIntegration(unittest.TestCase):
             app = MagicMock()
             app.root = root
             app.instances = []
+            app._sp_node_line = lambda inst: ("", False)    # a MagicMock would not unpack into (text, has_account)
 
             # Создаем экземпляр с флагом TelegramProxy
             cfg_data = {

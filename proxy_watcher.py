@@ -36,7 +36,7 @@ GROUP_PREFIX = "group:"
 ENABLED_KEY = "watcher_enabled"
 TARGETS_KEY = "watcher_targets"
 
-PROXY_SCHEMES = ("vless://", "socks5://", "socks://", "wireguard://", "wg://")
+PROXY_SCHEMES = ("vless://", "socks5://", "socks://", "wireguard://", "wg://", "amneziawg://", "awg://")
 
 
 def group_key(group_id: str) -> str:

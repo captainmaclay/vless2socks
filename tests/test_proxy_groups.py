@@ -141,25 +141,28 @@ _BORROWED = [
     "clear_proxy_selection", "toggle_group_selection", "_sync_selection_ui", "selected_proxies",
     "add_selected_to_group", "_open_bulk_group_menu", "add_selected_to_new_group", "suggest_group_name",
     "_flash_selection_info", "_flush_card_updates",
-    "_copy_tg_proxy_link", "_open_card_context_menu", "_report_telegram_health",
+    "_copy_tg_proxy_link", "_open_card_context_menu", "_app_tun_submenu", "_report_telegram_health",
     "_rebuild_group_tabs", "open_group_tabs", "close_group_tab", "open_group_tab_picker",
     "_place_group_tabs", "_relayout", "_ui_scale", "current_layout", "_adaptive_rows", "_fit_notebook_tabs",
     "_count_variants", "_selected_variants", "_open_group_context_menu", "delete_proxies_flow",
     "SP_CARD", "_sp_node", "_sp_installed", "_sp_card_model", "_sort_default", "_style_sort_default_btn", "toggle_sort_default", "_overview_ordered", "on_card_reorder", "show_service_names", "service_name_lines", "_copy_text", "_link_profile_sids", "_sp_open_component", "open_chrome_for", "open_chrome_for_profile", "_open_chrome", "_ensure_chrome_instances", "_sp_rows", "_sp_profile_of", "_sp_error",
     "_sp_change", "_sp_create", "_sp_prompt_rename", "_sp_prompt_logical", "_sp_set_logical", "_sp_set_email", "_sp_set_manual_ip",
     "_sp_delete", "_open_sp_context_menu", "_sp_title", "_sp_node_line", "_add_sp_node_menu", "_sp_pin",
-    "_sp_unpin_flow", "_sp_lock_reason", "_sp_repin_candidates", "_sp_node_desc", "_open_repin_modal",
-    "_ipc_on_refresh", "_sp_refresh_views", "_ipc_on_command", "_ipc_sp_apply",
+    "_sp_tails_check", "_sp_tails_done", "_sp_tails_recheck_all", "_build_advanced_options", "_refresh_tails_panel",
+    "_open_tails_log", "_copy_tails_prompt",
+    "_sp_unpin_flow", "_sp_lock_reason", "_sp_repin_candidates", "_sp_node_desc", "_sp_target_text", "_open_sp_picker", "_open_repin_modal",
+    "_ipc_on_refresh", "_sp_refresh_views", "_ipc_on_command", "_ipc_sp_apply", "_ipc_node_on_bridge", "_sp_stamp", "_sp_reload_from_disk", "manual_refresh_ui", "SP_WATCH_MS",
     "_bridge_ports", "_bridge_state", "_bridge_nodes", "_on_bridges_changed", "_set_on_bridge_many",
     "_set_bridge_many", "_migrate_bridge_ports", "_refresh_topology", "_topology_row",
-    "restart_proxies_throttled", "_geo_text", "_globe_color", "_check_ip_many", "_toggle_host_ip", "_group_actions", "start_group", "stop_group", "_on_bridge_down",
+    "restart_proxies_throttled", "_geo_text", "_globe_color", "_check_ip_many", "_toggle_host_ip", "_group_actions", "start_group", "stop_group", "_on_bridge_down", "_on_bridge_up", "BRIDGE_UP_RETRY_MS",
     "_ws_menu", "_ws_changed", "_ws_set_proxies", "_ws_set_group", "_ws_new", "_ws_submenu_for_proxies",
-    "_ws_submenu_for_group", "open_workspace_menu", "_ws_rename", "_ws_delete", "_on_sp_pin_top_toggled",
+    "_ws_submenu_for_group", "open_workspace_menu", "_ws_rename", "_ws_delete", "_on_sp_pin_top_toggled", "_on_vendor_desktop_toggled",
     "_scope_instances", "_ws_remove_flow", "_visible_instances", "select_by_updated_today", "_ip_updated_today",
     "_open_select_filter_menu", "refresh_all_geo", "_ws_badge_variants", "set_current_workspace",
     "_sync_workspace_badge", "open_workspace_create_dialog",
     "_restart_failing_telegram", "_check_network_route", "_bound_to_other_ip", "copy_proxy_ip",
     "_on_group_tabs_reordered", "_telegram_self_check",
+    "_ipc_ip_fields", "_bridge_instance", "open_bridge_setup",
 ]
 
 
@@ -835,11 +838,11 @@ class TestGroupTabsGui(_TempSettingsMixin, unittest.TestCase):
         menu = self.app._card_context_menu
         labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
                   if menu.type(i) != "separator"]
-        self.assertEqual(labels[2:5], [f"↪ {gui.t('ctx_on_bridge')}", f"🌐 {gui.t('ctx_check_ip')}",
-                                       gui.t("ctx_workspace")])
-        self.assertEqual(labels[5:10], [gui.t("pick_system_categories"), "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy",
+        self.assertEqual(labels[2:6], [f"↪ {gui.t('ctx_on_bridge')}", f"🌐 {gui.t('ctx_check_ip')}",
+                                       f"🔀 {gui.t('lbl_app_tun').rstrip(':')}", gui.t("ctx_workspace")])
+        self.assertEqual(labels[6:11], [gui.t("pick_system_categories"), "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy",
                                         "🌉 Bridge"])
-        self.assertEqual(labels[10:13], [gui.t("pick_user_groups"), "📁 Alpha", "📁 Beta"])
+        self.assertEqual(labels[11:14], [gui.t("pick_user_groups"), "📁 Alpha", "📁 Beta"])
         self.assertEqual(labels[-1], gui.t("ctx_delete_proxy"))
         with mock.patch.object(_GroupsTestApp, "delete_proxies_flow") as flow:
             menu.invoke(menu.index("end"))

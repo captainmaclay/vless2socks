@@ -35,26 +35,28 @@ import weakref
 from collections import deque
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 import autostart
 import backup_manager
 import geo_ip
 import proxy_groups
 import system_profiles
+import profile_tails
 import chrome_launch
 import ordering
 from tooltip import Tooltip
 import service_names
 import profiles_console
 import ip_history
+import wsl_gui_update
 import workspaces
 import tab_drag
 import settings_manager
 import subscriptions
 import proxy_watcher
 import updater
-from macui import MAC, MacButton, MacCheckRow, MacDivider, MacSegmented, MacTabChip, ui_font
+from macui import MAC, MacButton, MacCheckRow, MacDivider, MacSegmented, MacTabChip, refresh_icon, ui_font
 import re
 import responsive
 from responsive import Adaptive, AdaptiveRow, variants
@@ -213,6 +215,8 @@ def download_xray(emit) -> bool:
     return True
 
 PAGE_SIZE = 10
+#: Link schemes of AmneziaWG profiles (vless2socks.url.parse_amneziawg_url)
+AWG_SCHEMES = ("amneziawg://", "awg://")
 RESTART_PROXIES_TIMEOUT_SEC = 45
 #: How often the open RestartServices menu re-reads the TelegramProxy port / upstream
 RESTART_MENU_TG_REFRESH_MS = 1000
@@ -245,6 +249,9 @@ C = {
     "log_fg":   "#a6adc8",
     "orange":   "#ff7700",
 }
+
+#: Check / radio marks of every context menu: bright orange (user's choice 03.11.2026; the default was dim)
+MENU_CHECK_COLOR = C["orange"]
 
 
 # ── Port Utilities ─────────────────────────────────────────────
@@ -405,12 +412,16 @@ _LEAK_CHECK_SLOTS = threading.BoundedSemaphore(3)
 #: Proxies starting at the same time on "Start all" / autostart
 START_CONCURRENCY = 6
 START_SPACING_MS = 400
+SP_PICK_PAGE = 6                    # nodes per page of the "Pick a SystemProxy" window (SPEC 8.4)
 SP_PIN_TOP_KEY = "sp_pin_top"       # Options -> View: SystemProfiles pinned above the list / groups / WorkSpace views
 CONSOLE_AUTOSTART_KEY = "profiles_console_autostart"   # Options -> View: open the Пульт профилей with vless2socks
 HOST_IP_MASK = "***.***.***.***"   # host IP on the Overview until the eye is clicked
 TOPOLOGY_PERIOD_S = 120.0     # Main-Proxy-Bridge line: host / tunnel IPs re-measured this often
 BRIDGE_PROBE_INTERVAL_S = 10.0  # end-to-end probe period of an On-Bridge proxy (others: 20 s)
 BRIDGE_FALLBACK_THRESHOLD = 2  # failed end-to-end probes (20 s apart) before a bridged node goes direct
+SP_UPKEEP_PERIOD_S = 180.0      # SystemProfile nodes: fresh IP check + On-Bridge bridge measurement this often
+SP_BRIDGE_PROBE_TIMEOUT_S = 6.0  # one bridge -> node's server measurement
+SP_BRIDGE_ROTATE_COOLDOWN_S = 600.0  # a working but slower bridge is swapped at most this often (restart)
 #: How often the Watcher checks TelegramProxy end to end (a DC must answer through it)
 TELEGRAM_SELF_CHECK_S = 60.0
 TELEGRAM_SELF_CHECK_FAST_S = 5.0    # check period until Telegram answers (start, after a failure): quick pick
@@ -762,65 +773,10 @@ def restart_wsl() -> tuple[bool, str]:
 
 
 def _restart_wsl_unlocked() -> tuple[bool, str]:
-    """Execute clean WSL restart:
-    1. Query currently running distros.
-    2. Explicitly terminate running distros (forces GUI/X11 apps to terminate).
-    3. Shutdown entire WSL microVM and WSLg subsystem.
-    4. Wait until verified stopped.
-    5. Clean wake-up probe.
-    """
-    if sys.platform != "win32":
-        return False, "WSL restart is only available on Windows"
-    try:
-        kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW}
-
-        # Step 1: Query currently running distros
-        running_distros: list[str] = []
-        try:
-            res = subprocess.run(["wsl.exe", "--list", "--verbose"], capture_output=True, timeout=5, **kwargs)
-            out = res.stdout.decode("utf-16le", errors="replace")
-            for line in out.strip().splitlines()[1:]:
-                parts = line.split()
-                if len(parts) >= 2 and parts[1].strip() == "Running":
-                    name = parts[0].lstrip("*").strip()
-                    if name:
-                        running_distros.append(name)
-                elif len(parts) >= 3 and parts[0] == "*" and parts[2].strip() == "Running":
-                    name = parts[1].strip()
-                    if name:
-                        running_distros.append(name)
-        except Exception:
-            pass
-
-        # Step 2: Terminate active distros (drops GUI apps like Claude Desktop / Electron)
-        for distro in running_distros:
-            try:
-                subprocess.run(["wsl.exe", "--terminate", distro], capture_output=True, timeout=10, **kwargs)
-            except Exception:
-                pass
-
-        # Step 3: Shutdown entire WSL microVM and WSLg
-        subprocess.run(["wsl.exe", "--shutdown"], capture_output=True, timeout=15, **kwargs)
-
-        # Step 4: Wait until stopped (up to 5 seconds)
-        for _ in range(10):
-            time.sleep(0.5)
-            try:
-                chk = subprocess.run(["wsl.exe", "--list", "--verbose"], capture_output=True, timeout=3, **kwargs)
-                out = chk.stdout.decode("utf-16le", errors="replace")
-                if "Running" not in out:
-                    break
-            except Exception:
-                break
-
-        # Step 5: Clean wake-up probe
-        wake_cmd = ["wsl.exe", "-e", "/bin/true"]
-        if running_distros:
-            wake_cmd = ["wsl.exe", "-d", running_distros[0], "-e", "/bin/true"]
-        subprocess.run(wake_cmd, capture_output=True, timeout=15, **kwargs)
-        return True, "WSL successfully restarted"
-    except Exception as e:
-        return False, f"WSL restart failed: {e}"
+    """Clean WSL restart: terminate running distros -> shutdown (force on a timeout) -> wait -> wake-up.
+    One implementation with the profiles console's WSL-Restart button: vless2socks/wsl_restart.py."""
+    from vless2socks.wsl_restart import restart_wsl as _wsl_restart
+    return _wsl_restart()
 
 
 # ── Tray Icon ──────────────────────────────────────────────────
@@ -967,6 +923,12 @@ class ProxyInstance:
         self.socks_summary_lbl: Optional[tk.Label] = None
         self.wireguard_container: Optional[tk.Frame] = None
         self.wireguard_summary_lbl: Optional[tk.Label] = None
+        self.amneziawg_container: Optional[tk.Frame] = None
+        self.amneziawg_summary_lbl: Optional[tk.Label] = None
+        # TUN for applications (vless2socks/app_tun.py)
+        self.app_tun_entry: Optional[tk.Entry] = None
+        self.app_tun_btn: Optional[tk.Button] = None
+        self.app_tun_lbl: Optional[tk.Label] = None
         self.openvpn_container: Optional[tk.Frame] = None
         self.openvpn_summary_lbl: Optional[tk.Label] = None
 
@@ -996,6 +958,9 @@ class ProxyInstance:
         self._bridge_failed: set = set()
         self._bridge_port: Optional[int] = None
         self._bridge_direct = False
+        #: bridge IP (15.4): (bridge port, time) of the last bridge IP check that passed in this run
+        #: of the proxy; None: none yet - gray bridge icon
+        self._bridge_ip_confirmed: Optional[tuple] = None
         #: time of the last IP check that passed in this run of the proxy (0: none yet - gray globe)
         self._ip_confirmed_at = 0.0
         self._start_time = 0.0
@@ -1192,7 +1157,7 @@ class ProxyInstance:
         """
         if "fallbackProxy" in self.cfg:
             return
-        if not str(self.cfg.get("url", "")).startswith(("wireguard://", "wg://")):
+        if not str(self.cfg.get("url", "")).startswith(("wireguard://", "wg://", "amneziawg://", "awg://")):
             return
         if self.is_system_proxy():
             return
@@ -1648,11 +1613,41 @@ class ProxyInstance:
         self.group_menu = tk.Menu(
             self.group_menu_btn, tearoff=0, bg=C["surface"], fg=C["text"],
             activebackground=C["hover"], activeforeground=C["blue"], font=("Segoe UI", 9),
-            selectcolor=C["blue"],
+            selectcolor=MENU_CHECK_COLOR,
         )
         self.group_menu_btn.config(menu=self.group_menu)
         self.group_menu_btn.pack(side=tk.LEFT)
         self._sync_group_selector()
+
+        # 3.8. TUN for applications: these programs (TCP and UDP - e.g. Discord voice) go through this proxy
+        tun_frame = tk.Frame(self.frame, bg=bg)
+        tun_frame.pack(fill=tk.X, padx=px, pady=(2, 4))
+        tk.Label(
+            tun_frame, text=t("lbl_app_tun"), font=("Segoe UI", 9, "bold"),
+            fg=C["subtext"], bg=bg
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        self.app_tun_entry = tk.Entry(
+            tun_frame, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
+            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=26,
+        )
+        self.app_tun_entry.insert(0, str(self.cfg.get("appTun", "") or ""))
+        self.app_tun_entry.pack(side=tk.LEFT)
+        attach_clipboard_and_context_menu(self.app_tun_entry)
+        self.app_tun_btn = tk.Button(
+            tun_frame, text=t("btn_app_tun_on"), font=("Segoe UI", 9, "bold"),
+            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"],
+            relief=tk.FLAT, padx=10, pady=3, cursor="hand2", command=self.toggle_app_tun,
+        )
+        self.app_tun_btn.pack(side=tk.LEFT, padx=(6, 4))
+        tk.Button(
+            tun_frame, text="🔍", font=("Segoe UI", 9), bg=C["overlay"], fg=C["text"],
+            activebackground=C["hover"], relief=tk.FLAT, padx=6, pady=2, cursor="hand2",
+            command=self.show_app_tun_report,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        self.app_tun_lbl = tk.Label(tun_frame, text="", font=("Segoe UI", 8), fg=C["muted"], bg=bg,
+                                    anchor="w", justify=tk.LEFT, wraplength=420)
+        self.app_tun_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._refresh_app_tun_ui()
 
         # 4. Upstream Protocol & Server Configuration
         proto_frame = tk.Frame(self.frame, bg=bg)
@@ -1671,7 +1666,8 @@ class ProxyInstance:
         is_socks = current_url.startswith(("socks5://", "socks://"))
         is_wg = current_url.startswith(("wireguard://", "wg://")) or self.cfg.get("protocol") in ("wireguard", "wg")
         is_ovpn = current_url.startswith(("openvpn://", "ovpn://"))
-        initial_proto = "openvpn" if is_ovpn else ("wireguard" if is_wg else ("socks5" if is_socks else "vless"))
+        is_awg = current_url.startswith(AWG_SCHEMES)
+        initial_proto = "openvpn" if is_ovpn else ("amneziawg" if is_awg else ("wireguard" if is_wg else ("socks5" if is_socks else "vless")))
         self.proto_var = tk.StringVar(value=initial_proto)
 
         rb_vless = tk.Radiobutton(
@@ -1697,6 +1693,14 @@ class ProxyInstance:
             command=self._on_proto_changed,
         )
         rb_wg.pack(side=tk.LEFT, padx=(0, 14))
+
+        rb_awg = tk.Radiobutton(
+            proto_row, text=t("proto_amneziawg"), variable=self.proto_var, value="amneziawg",
+            font=("Segoe UI", 9, "bold"), fg=C["text"], bg=bg,
+            selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
+            command=self._on_proto_changed,
+        )
+        rb_awg.pack(side=tk.LEFT, padx=(0, 14))
 
         rb_ovpn = tk.Radiobutton(
             proto_row, text=t("proto_openvpn"), variable=self.proto_var, value="openvpn",
@@ -1812,6 +1816,34 @@ class ProxyInstance:
         )
         wg_copy_btn.pack(side=tk.LEFT)
 
+        # AmneziaWG Container: the WireGuard card, own summary and dialog with obfuscation params
+        self.amneziawg_container = tk.Frame(proto_frame, bg=bg)
+        awg_card = tk.Frame(self.amneziawg_container, bg=C["card"], relief=tk.FLAT, borderwidth=1)
+        awg_card.pack(fill=tk.X, pady=(2, 4))
+        awg_info = tk.Frame(awg_card, bg=C["card"])
+        awg_info.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=10, pady=8)
+        tk.Label(
+            awg_info, text=t("lbl_amneziawg_summary"), font=("Segoe UI", 9, "bold"),
+            fg=C["blue"], bg=C["card"]
+        ).pack(anchor="w")
+        self.amneziawg_summary_lbl = tk.Label(
+            awg_info, text=self._format_amneziawg_summary(), font=("Consolas", 9),
+            fg=C["text"], bg=C["card"], justify=tk.LEFT, wraplength=480
+        )
+        self.amneziawg_summary_lbl.pack(anchor="w", pady=(2, 0))
+        awg_btns = tk.Frame(awg_card, bg=C["card"])
+        awg_btns.pack(side=tk.RIGHT, padx=8, pady=8)
+        tk.Button(
+            awg_btns, text=t("btn_edit_amneziawg"), font=("Segoe UI", 9, "bold"),
+            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
+            relief=tk.FLAT, padx=10, pady=4, command=self.open_amneziawg_dialog,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(
+            awg_btns, text="📋", font=("Segoe UI", 10),
+            bg=C["overlay"], fg=fg, activebackground=C["hover"],
+            relief=tk.FLAT, padx=8, pady=3, command=self.copy_url,
+        ).pack(side=tk.LEFT)
+
         # OpenVPN Container
         self.openvpn_container = tk.Frame(proto_frame, bg=bg)
         ovpn_card = tk.Frame(self.openvpn_container, bg=C["card"], relief=tk.FLAT, borderwidth=1)
@@ -1838,6 +1870,8 @@ class ProxyInstance:
         # Show active container
         if initial_proto == "openvpn":
             self.openvpn_container.pack(fill=tk.X)
+        elif initial_proto == "amneziawg":
+            self.amneziawg_container.pack(fill=tk.X)
         elif initial_proto == "wireguard":
             self.wireguard_container.pack(fill=tk.X)
         elif initial_proto == "socks5":
@@ -2010,6 +2044,26 @@ class ProxyInstance:
         if self.wireguard_summary_lbl:
             self.wireguard_summary_lbl.config(text=self._format_wireguard_summary())
 
+    def _format_amneziawg_summary(self) -> str:
+        url = self.cfg.get("url", "").strip()
+        if not url.startswith(AWG_SCHEMES):
+            return t("amneziawg_not_configured")
+        try:
+            from vless2socks.url import parse_amneziawg_url
+            srv = parse_amneziawg_url(url)
+            name_part = f"[{srv.remark}] " if srv.remark else ""
+            ip_part = f" • IP: {','.join(srv.local_address)}" if srv.local_address else ""
+            obfs = f" • obfuscation: {len(srv.awg)} params" if srv.awg else " • no obfuscation"
+            al_count = len(srv.allowed_ips) if srv.allowed_ips else 0
+            al_part = f" • Allowed: {al_count} subnets" if al_count else ""
+            return f"{name_part}{srv.address}:{srv.port} (AmneziaWG{ip_part}{obfs}{al_part})"
+        except Exception:
+            return url
+
+    def _update_amneziawg_summary(self):
+        if self.amneziawg_summary_lbl:
+            self.amneziawg_summary_lbl.config(text=self._format_amneziawg_summary())
+
     def open_openvpn_dialog(self):
         open_openvpn_dialog(self.app, C, self.cfg, openvpn_profile_dir(ROOT_DIR, self.global_id),
                             self._apply_openvpn_server)
@@ -2029,47 +2083,195 @@ class ProxyInstance:
         self.app.refresh_overview()
         self._log(f"Configured OpenVPN: {srv.describe()}")
 
+    # ── TUN for applications ───────────────────────────────────
+    def _app_tun_port(self) -> int:
+        try:
+            return int(self.get_listen()[1])
+        except ValueError:
+            return 0
+
+    def _refresh_app_tun_ui(self, schedule: bool = True) -> None:
+        """Button and status of the app TUN for this proxy; re-checks every 2 s while the tab exists."""
+        btn, lbl = self.app_tun_btn, self.app_tun_lbl
+        try:
+            if not btn or not btn.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        from vless2socks.app_tun import manager
+        mgr = manager()
+        st = mgr.status()
+        port = self._app_tun_port()
+        mine = [r for r in mgr.rules if r.port == port]
+        apps = ", ".join(a for r in mine for a in r.apps)
+        if mine and st.state == "running":
+            btn.config(text=t("btn_app_tun_off"), state=tk.NORMAL)
+            lbl.config(text=t("app_tun_running").format(apps=apps, iface=mgr.egress or "auto"), fg=C["green"])
+        elif mine and st.state == "starting":
+            btn.config(text=t("btn_app_tun_off"), state=tk.DISABLED)
+            lbl.config(text=st.msg, fg=C["yellow"])
+        else:
+            btn.config(text=t("btn_app_tun_on"), state=tk.NORMAL)
+            if mine and st.msg and st.msg != "остановлен":
+                lbl.config(text=f"TUN: {st.msg}", fg=C["red"])
+            else:
+                lbl.config(text=t("app_tun_hint"), fg=C["muted"])
+        if schedule:
+            try:
+                btn.after(2000, self._refresh_app_tun_ui)
+            except tk.TclError:
+                pass
+
+    def _app_tun_entry_alive(self) -> bool:
+        try:
+            return bool(self.app_tun_entry) and bool(self.app_tun_entry.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def app_tun_apps(self) -> list[str]:
+        """Programs for the app TUN: the tab field if the tab is built, else the saved cfg."""
+        from vless2socks.app_tun import parse_apps
+        text = self.app_tun_entry.get() if self._app_tun_entry_alive() else self.cfg.get("appTun", "")
+        return parse_apps(text)
+
+    def set_app_tun_apps(self, text: str) -> list[str]:
+        """Save the program list (Overview context menu / tab field) and show it in the tab field."""
+        from vless2socks.app_tun import parse_apps
+        apps = parse_apps(text)
+        self.cfg["appTun"] = ", ".join(apps)
+        if self._app_tun_entry_alive():
+            self.app_tun_entry.delete(0, tk.END)
+            self.app_tun_entry.insert(0, self.cfg["appTun"])
+        self.app.save_all()
+        return apps
+
+    def app_tun_state(self) -> str:
+        """"running" / "starting" if the app TUN currently has a rule for this proxy, else "off"."""
+        from vless2socks.app_tun import manager
+        mgr = manager()
+        st = mgr.status()
+        if st.state in ("running", "starting") and any(r.port == self._app_tun_port() for r in mgr.rules):
+            return st.state
+        return "off"
+
+    def app_tun_report_text(self) -> str:
+        """What the app TUN sent into this proxy (from the mihomo log) - the answer to "does Discord go through it?"."""
+        from vless2socks.app_tun import manager
+        mgr = manager()
+        port = self._app_tun_port()
+        state = self.app_tun_state()
+        apps = ", ".join(self.app_tun_apps()) or t("ctx_app_tun_no_apps")
+        rep = mgr.traffic_report(port)
+        lines = [t("app_tun_report_head").format(apps=apps, port=port,
+                 state={"running": t("ctx_app_tun_on"), "starting": t("ctx_app_tun_starting")}.get(state, t("ctx_app_tun_off")))]
+        if state == "off":
+            lines.append(t("app_tun_report_off"))
+        lines.append(t("app_tun_report_counts").format(tcp=rep.tcp, udp=rep.udp))
+        if rep.other:
+            lines.append(t("app_tun_report_other").format(n=rep.other))
+        if state != "off" and not rep.total:
+            lines.append(t("app_tun_report_none"))
+        if rep.recent:
+            lines.append("")
+            lines.append(t("app_tun_report_recent"))
+            lines.extend("  " + r for r in rep.recent)
+        return "\n".join(lines)
+
+    def show_app_tun_report(self) -> None:
+        messagebox.showinfo(t("lbl_app_tun").rstrip(":"), self.app_tun_report_text())
+
+    def toggle_app_tun(self) -> None:
+        """Turn the app TUN on/off for this proxy (one UAC prompt; rules of other proxies are kept)."""
+        from vless2socks.app_tun import AppRule, AppTunError, manager
+        mgr = manager()
+        port = self._app_tun_port()
+        apps = self.set_app_tun_apps(", ".join(self.app_tun_apps()))
+
+        st = mgr.status()
+        active = st.state in ("running", "starting")
+        others = [r for r in mgr.rules if r.port != port] if active else []
+        mine_on = active and any(r.port == port for r in mgr.rules)
+        if mine_on:
+            rules = others
+        else:
+            if not apps:
+                messagebox.showwarning(t("lbl_app_tun"), t("msg_app_tun_no_apps"))
+                return
+            if not self.running and not messagebox.askyesno(t("lbl_app_tun"), t("msg_app_tun_proxy_stopped")):
+                return
+            rules = others + [AppRule(apps, port, label=str(self.cfg.get("name", "")))]
+
+        def worker():
+            err = ""
+            try:
+                if rules:
+                    mgr.start(rules)
+                    res = mgr.wait_started()
+                    if res.state != "running":
+                        err = res.msg
+                else:
+                    mgr.stop()
+            except AppTunError as exc:
+                err = str(exc)
+            except Exception as exc:  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"
+
+            def done():
+                if err:
+                    self._log(f"TUN для приложений: {err}")
+                    messagebox.showerror(t("lbl_app_tun"), err)
+                elif rules:
+                    self._log("TUN для приложений включён: " + "; ".join(
+                        f"{', '.join(r.apps)} -> {r.host}:{r.port}" for r in rules))
+                else:
+                    self._log("TUN для приложений выключен")
+                for inst in getattr(self.app, "instances", []) or [self]:
+                    if hasattr(inst, "_refresh_app_tun_ui"):
+                        inst._refresh_app_tun_ui(schedule=False)
+            self._dispatch_ui(done)
+
+        if self.app_tun_btn:
+            self.app_tun_btn.config(state=tk.DISABLED)
+        if self.app_tun_lbl:
+            self.app_tun_lbl.config(text=t("app_tun_uac"), fg=C["yellow"])
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_proto_container(self, val: str) -> None:
+        """Show only the upstream card of protocol `val`."""
+        boxes = {
+            "vless": self.vless_container, "socks5": self.socks_container,
+            "wireguard": self.wireguard_container, "amneziawg": self.amneziawg_container,
+            "openvpn": self.openvpn_container,
+        }
+        for name, box in boxes.items():
+            if box and name != val:
+                box.pack_forget()
+        box = boxes.get(val) or self.vless_container
+        if box:
+            box.pack(fill=tk.X)
+        if val == "wireguard":
+            self._update_wireguard_summary()
+        elif val == "amneziawg":
+            self._update_amneziawg_summary()
+        elif val == "socks5":
+            self._update_socks_summary()
+
     def _on_proto_changed(self):
         val = self.proto_var.get() if self.proto_var else "vless"
-        if self.openvpn_container:
-            self.openvpn_container.pack_forget()
+        self._show_proto_container(val)
+        curr_url = self.cfg.get("url", "").strip()
         if val == "openvpn":
-            for box in (self.vless_container, self.socks_container, self.wireguard_container):
-                if box:
-                    box.pack_forget()
-            if self.openvpn_container:
-                self.openvpn_container.pack(fill=tk.X)
-            if not self.cfg.get("url", "").strip().startswith(("openvpn://", "ovpn://")):
+            if not curr_url.startswith(("openvpn://", "ovpn://")):
                 self.open_openvpn_dialog()
         elif val == "wireguard":
-            if self.vless_container:
-                self.vless_container.pack_forget()
-            if self.socks_container:
-                self.socks_container.pack_forget()
-            if self.wireguard_container:
-                self.wireguard_container.pack(fill=tk.X)
-                self._update_wireguard_summary()
-            curr_url = self.cfg.get("url", "").strip()
             if not (curr_url.startswith(("wireguard://", "wg://")) or self.cfg.get("protocol") in ("wireguard", "wg")):
                 self.open_wireguard_dialog()
+        elif val == "amneziawg":
+            if not curr_url.startswith(AWG_SCHEMES):
+                self.open_amneziawg_dialog()
         elif val == "socks5":
-            if self.vless_container:
-                self.vless_container.pack_forget()
-            if self.wireguard_container:
-                self.wireguard_container.pack_forget()
-            if self.socks_container:
-                self.socks_container.pack(fill=tk.X)
-                self._update_socks_summary()
-            curr_url = self.cfg.get("url", "").strip()
             if not curr_url.startswith(("socks5://", "socks://")):
                 self.open_socks_dialog()
-        else:
-            if self.socks_container:
-                self.socks_container.pack_forget()
-            if self.wireguard_container:
-                self.wireguard_container.pack_forget()
-            if self.vless_container:
-                self.vless_container.pack(fill=tk.X)
 
     def _apply_socks_server(self, srv) -> None:
         """Use `srv` (vless2socks.url.SocksServer) as this proxy's SOCKS5 upstream."""
@@ -2383,10 +2585,20 @@ class ProxyInstance:
         dlg.bind("<Escape>", lambda e: dlg.destroy())
         addr_ent.focus_set()
 
-    def open_wireguard_dialog(self):
-        """Open WireGuard configuration editor and .conf importer dialog."""
-        from vless2socks.url import parse_wireguard_url, parse_wireguard_conf, WireGuardServer, server_from_mapping
+    def open_amneziawg_dialog(self, prefill=None):
+        """AmneziaWG editor: the WireGuard dialog plus the obfuscation parameters (Jc, S1, H1...)."""
+        self.open_wireguard_dialog(kind="amneziawg", prefill=prefill)
+
+    def open_wireguard_dialog(self, kind: str = "wireguard", prefill=None):
+        """Open WireGuard / AmneziaWG configuration editor and .conf importer dialog."""
+        from vless2socks.url import (
+            AmneziaWGServer, WireGuardServer, parse_awg_text, parse_proxy_url,
+            parse_wireguard_conf, parse_wireguard_url, server_from_mapping,
+        )
         import tkinter.filedialog as fd
+
+        is_awg = kind == "amneziawg"
+        dlg_name = "AmneziaWG" if is_awg else "WireGuard"
 
         url = self.cfg.get("url", "").strip()
         init_name = self.cfg.get("name", "")
@@ -2401,59 +2613,41 @@ class ProxyInstance:
         init_psk = ""
         init_mtu = "1420"
 
-        if url.startswith(("wireguard://", "wg://")):
+        init_awg = ""
+        srv = prefill
+        if srv is None:
             try:
-                srv = parse_wireguard_url(url)
-                init_name = srv.remark or init_name
-                init_addr = srv.address
-                init_port = str(srv.port or 51820)
-                init_priv = srv.secret_key
-                init_peer_pub = srv.peer_public_key
-                init_local_ip = ",".join(srv.local_address) if srv.local_address else "10.0.0.2/32"
-                init_allowed_ips = ",".join(srv.allowed_ips) if srv.allowed_ips else ""
-                init_keepalive = str(srv.keep_alive) if srv.keep_alive else ""
-                init_dns = ",".join(srv.dns) if srv.dns else ""
-                init_psk = srv.preshared_key
-                init_mtu = str(srv.mtu or 1420)
+                if url.startswith(("wireguard://", "wg://") + AWG_SCHEMES) or "[interface]" in url.lower():
+                    srv = parse_proxy_url(url, strict=False)
+                elif self.cfg.get("protocol") in ("wireguard", "wg"):
+                    srv = server_from_mapping(self.cfg)
             except Exception:
-                pass
-        elif "[interface]" in url.lower():
-            try:
-                srv = parse_wireguard_conf(url)
-                init_name = srv.remark or init_name
-                init_addr = srv.address
-                init_port = str(srv.port or 51820)
-                init_priv = srv.secret_key
-                init_peer_pub = srv.peer_public_key
-                init_local_ip = ",".join(srv.local_address) if srv.local_address else "10.0.0.2/32"
-                init_allowed_ips = ",".join(srv.allowed_ips) if srv.allowed_ips else ""
-                init_keepalive = str(srv.keep_alive) if srv.keep_alive else ""
-                init_dns = ",".join(srv.dns) if srv.dns else ""
-                init_psk = srv.preshared_key
-                init_mtu = str(srv.mtu or 1420)
-            except Exception:
-                pass
-        elif self.cfg.get("protocol") in ("wireguard", "wg"):
-            try:
-                srv = server_from_mapping(self.cfg)
-                if isinstance(srv, WireGuardServer):
-                    init_name = srv.remark or init_name
-                    init_addr = srv.address
-                    init_port = str(srv.port or 51820)
-                    init_priv = srv.secret_key
-                    init_peer_pub = srv.peer_public_key
-                    init_local_ip = ",".join(srv.local_address) if srv.local_address else "10.0.0.2/32"
-                    init_allowed_ips = ",".join(srv.allowed_ips) if getattr(srv, "allowed_ips", None) else ""
-                    init_keepalive = str(srv.keep_alive) if getattr(srv, "keep_alive", None) else ""
-                    init_dns = ",".join(srv.dns) if getattr(srv, "dns", None) else ""
-                    init_psk = srv.preshared_key
-                    init_mtu = str(srv.mtu or 1420)
-            except Exception:
-                pass
+                srv = None
+        # The other WireGuard flavour's keys and addresses are kept when switching the protocol.
+        if isinstance(srv, WireGuardServer):
+            init_name = srv.remark or init_name
+            init_addr = srv.address
+            init_port = str(srv.port or 51820)
+            init_priv = srv.secret_key
+            init_peer_pub = srv.peer_public_key
+            init_local_ip = ",".join(srv.local_address) if srv.local_address else "10.0.0.2/32"
+            init_allowed_ips = ",".join(srv.allowed_ips) if srv.allowed_ips else ""
+            init_keepalive = str(srv.keep_alive) if srv.keep_alive else ""
+            init_dns = ",".join(srv.dns) if srv.dns else ""
+            init_psk = srv.preshared_key
+            init_mtu = str(srv.mtu or 1420)
+            if isinstance(srv, AmneziaWGServer):
+                init_awg = srv.awg_text()
 
         dlg = tk.Toplevel(self.app)
-        dlg.title(t("dlg_wireguard_title"))
-        dlg.geometry("520x680")
+        dlg.title(t("dlg_amneziawg_title") if is_awg else t("dlg_wireguard_title"))
+        dlg_h = 680
+        if is_awg:
+            try:
+                dlg_h = min(780, max(680, dlg.winfo_screenheight() - 80))
+            except Exception:
+                dlg_h = 780
+        dlg.geometry(f"520x{dlg_h}")
         dlg.resizable(False, False)
         dlg.configure(bg=C["bg"])
         dlg.transient(self.app)
@@ -2461,7 +2655,7 @@ class ProxyInstance:
 
         try:
             x = self.app.winfo_x() + (self.app.winfo_width() - 520) // 2
-            y = self.app.winfo_y() + (self.app.winfo_height() - 680) // 2
+            y = self.app.winfo_y() + (self.app.winfo_height() - dlg_h) // 2
             dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
         except Exception:
             pass
@@ -2570,6 +2764,25 @@ class ProxyInstance:
         keepalive_ent.insert(0, init_keepalive)
         attach_clipboard_and_context_menu(keepalive_ent)
 
+        # ── Group: AmneziaWG obfuscation ──────────────────────────────
+        awg_txt = None
+        if is_awg:
+            grp_awg = tk.LabelFrame(
+                dlg, text=f" {t('grp_amneziawg_obfs')} ", font=("Segoe UI", 9, "bold"),
+                bg=C["bg"], fg=C["text"], bd=1, relief=tk.GROOVE
+            )
+            grp_awg.pack(fill=tk.X, padx=14, pady=4)
+            tk.Label(grp_awg, text=t("lbl_amneziawg_hint"), font=("Segoe UI", 8), fg=C["subtext"],
+                     bg=C["bg"], justify=tk.LEFT, wraplength=470).pack(anchor="w", padx=10, pady=(4, 2))
+            awg_txt = tk.Text(grp_awg, height=6, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
+                              insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=60, wrap=tk.NONE)
+            awg_txt.pack(fill=tk.X, padx=10, pady=(0, 6))
+            awg_txt.insert("1.0", init_awg)
+            try:
+                attach_clipboard_and_context_menu(awg_txt)
+            except Exception:
+                pass
+
         # ── Group: Common & Actions ────────────────────────────────────
         grp_cmn = tk.Frame(dlg, bg=C["bg"])
         grp_cmn.pack(fill=tk.X, padx=14, pady=(6, 2))
@@ -2581,7 +2794,27 @@ class ProxyInstance:
         name_ent.insert(0, init_name)
         attach_clipboard_and_context_menu(name_ent)
 
+        def make_srv(**kw) -> WireGuardServer:
+            if is_awg:
+                return AmneziaWGServer(awg=parse_awg_text(awg_txt.get("1.0", tk.END)), **kw)
+            return WireGuardServer(**kw)
+
+        def switch_to_awg(s) -> bool:
+            """An AmneziaWG .conf in the WireGuard dialog: reopen it as AmneziaWG (plain WG can't talk to it)."""
+            if is_awg or not isinstance(s, AmneziaWGServer):
+                return False
+            messagebox.showinfo(dlg_name, t("msg_awg_detected"), parent=dlg)
+            dlg.destroy()
+            if self.proto_var:
+                self.proto_var.set("amneziawg")
+            self._show_proto_container("amneziawg")
+            self.open_amneziawg_dialog(prefill=s)
+            return True
+
         def populate_from_srv(s: WireGuardServer):
+            if awg_txt is not None and isinstance(s, AmneziaWGServer) and s.awg:
+                awg_txt.delete("1.0", tk.END)
+                awg_txt.insert("1.0", s.awg_text())
             if s.secret_key:
                 priv_ent.delete(0, tk.END)
                 priv_ent.insert(0, s.secret_key)
@@ -2635,7 +2868,7 @@ class ProxyInstance:
             allowed_list = [a.strip() for a in allowed_ent.get().strip().split(",") if a.strip()]
             dns_list = [d.strip() for d in dns_val.split(",") if d.strip()]
 
-            return WireGuardServer(
+            return make_srv(
                 address=addr,
                 port=p_int,
                 secret_key=priv,
@@ -2651,42 +2884,46 @@ class ProxyInstance:
 
         def import_conf():
             file_path = fd.askopenfilename(
-                title="WireGuard .conf",
-                filetypes=[("WireGuard Config (*.conf)", "*.conf"), ("All files", "*.*")],
+                title=f"{dlg_name} .conf",
+                filetypes=[(f"{dlg_name} Config (*.conf)", "*.conf"), ("All files", "*.*")],
                 parent=dlg,
             )
             if not file_path:
                 return
             try:
                 s = parse_wireguard_conf(file_path, strict=False)
+                if switch_to_awg(s):
+                    return
                 populate_from_srv(s)
                 if not name_ent.get().strip():
                     name_ent.insert(0, Path(file_path).stem)
             except Exception as e:
-                messagebox.showerror("WireGuard", f"{t('msg_invalid_conf')}:\n{e}", parent=dlg)
+                messagebox.showerror(dlg_name, f"{t('msg_invalid_conf')}:\n{e}", parent=dlg)
 
         def paste_conf():
             try:
                 raw_text = dlg.clipboard_get().strip()
             except Exception:
-                messagebox.showwarning("WireGuard", "Буфер обмена пуст или недоступен", parent=dlg)
+                messagebox.showwarning(dlg_name, "Буфер обмена пуст или недоступен", parent=dlg)
                 return
             if not raw_text:
                 return
             try:
                 if "[interface]" in raw_text.lower():
                     s = parse_wireguard_conf(raw_text, strict=False)
-                elif raw_text.startswith(("wireguard://", "wg://")):
-                    s = parse_wireguard_url(raw_text, strict=False)
+                elif raw_text.startswith(("wireguard://", "wg://") + AWG_SCHEMES):
+                    s = parse_proxy_url(raw_text, strict=False)
                 else:
                     p = Path(raw_text.strip('"').strip("'"))
                     if p.exists() and p.is_file():
                         s = parse_wireguard_conf(p, strict=False)
                     else:
                         s = parse_wireguard_conf(raw_text, strict=False)
+                if switch_to_awg(s):
+                    return
                 populate_from_srv(s)
             except Exception as e:
-                messagebox.showerror("WireGuard", f"Не удалось разобрать конфигурацию:\n{e}", parent=dlg)
+                messagebox.showerror(dlg_name, f"Не удалось разобрать конфигурацию:\n{e}", parent=dlg)
 
         def export_conf():
             try:
@@ -2694,9 +2931,9 @@ class ProxyInstance:
                 conf_text = s.to_conf()
                 dlg.clipboard_clear()
                 dlg.clipboard_append(conf_text)
-                messagebox.showinfo("WireGuard", "Конфигурация в формате WireGuard .conf скопирована в буфер обмена!", parent=dlg)
+                messagebox.showinfo(dlg_name, f"Конфигурация в формате {dlg_name} .conf скопирована в буфер обмена!", parent=dlg)
             except Exception as e:
-                messagebox.showerror("WireGuard", f"Ошибка экспорта:\n{e}", parent=dlg)
+                messagebox.showerror(dlg_name, f"Ошибка экспорта:\n{e}", parent=dlg)
 
         # ── Toolbar: Import / Paste / Export ───────────────────────────
         toolbar = tk.Frame(dlg, bg=C["bg"])
@@ -2740,15 +2977,15 @@ class ProxyInstance:
             name_val = name_ent.get().strip()
 
             if not priv:
-                messagebox.showwarning("WireGuard", t("msg_private_key_required"), parent=dlg)
+                messagebox.showwarning(dlg_name, t("msg_private_key_required"), parent=dlg)
                 priv_ent.focus_set()
                 return
             if not pub:
-                messagebox.showwarning("WireGuard", t("msg_public_key_required"), parent=dlg)
+                messagebox.showwarning(dlg_name, t("msg_public_key_required"), parent=dlg)
                 pub_ent.focus_set()
                 return
             if not addr:
-                messagebox.showwarning("WireGuard", t("msg_addr_required"), parent=dlg)
+                messagebox.showwarning(dlg_name, t("msg_addr_required"), parent=dlg)
                 addr_ent.focus_set()
                 return
 
@@ -2757,7 +2994,7 @@ class ProxyInstance:
                 if not (1 <= p_int <= 65535):
                     raise ValueError()
             except ValueError:
-                messagebox.showwarning("WireGuard", t("msg_port_required"), parent=dlg)
+                messagebox.showwarning(dlg_name, t("msg_port_required"), parent=dlg)
                 port_ent.focus_set()
                 return
 
@@ -2767,7 +3004,7 @@ class ProxyInstance:
             allowed_list = [a.strip() for a in allowed_ent.get().strip().split(",") if a.strip()]
             dns_list = [d.strip() for d in dns_val.split(",") if d.strip()]
 
-            srv = WireGuardServer(
+            srv = make_srv(
                 address=addr,
                 port=p_int,
                 secret_key=priv,
@@ -2783,13 +3020,14 @@ class ProxyInstance:
             wg_url = srv.to_url()
             self.cfg["url"] = wg_url
             if self.proto_var:
-                self.proto_var.set("wireguard")
+                self.proto_var.set(kind)
             self._update_wireguard_summary()
+            self._update_amneziawg_summary()
             self._init_geo_from_url()
             self.app.save_all()
             self.app.refresh_current_page_tabs()
             self.app.refresh_overview()
-            self._log(f"Configured WireGuard upstream: {srv.describe()}")
+            self._log(f"Configured {dlg_name} upstream: {srv.describe()}")
             dlg.destroy()
 
         cancel_btn = tk.Button(
@@ -2835,8 +3073,13 @@ class ProxyInstance:
             self.app.clipboard_append(url)
             self._log(f"URL {t('copied_toast')}")
 
-    def check_geo_now(self):
-        """Perform live IP and Geo probe."""
+    def check_geo_now(self, with_bridge: Optional[bool] = None):
+        """Perform live IP and Geo probe. with_bridge (15.4): also check the IP of the bridge this On-Bridge
+        proxy rides now; None - only when it rides one (after a start, "Refresh all geo")."""
+        if with_bridge is None:
+            with_bridge = self._bridge_route_active() and bool(getattr(self, "_bridge_port", None))
+        if with_bridge and self.running:
+            self.check_bridge_ip_now()
         host, port_str = self.get_listen()
         try:
             port = int(port_str)
@@ -2846,6 +3089,7 @@ class ProxyInstance:
         def _mark_stopped():
             self.geo_info["verified"] = False
             self._ip_confirmed_at = 0.0          # this run has no confirmed IP yet (gray globe)
+            self._bridge_ip_confirmed = None     # nor a confirmed bridge IP (gray bridge icon)
             self._dispatch_ui(self.refresh_ip_labels)
             self.geo_info["ip"] = ""
             if self.frame and self.geo_card_label:
@@ -3028,7 +3272,7 @@ class ProxyInstance:
         if not url:
             messagebox.showwarning("vless2socks", t("msg_url_required"))
             return
-        if not (url.startswith("vless://") or url.startswith("socks5://") or url.startswith("socks://") or url.startswith("wireguard://") or url.startswith("wg://") or url.startswith(("openvpn://", "ovpn://"))):
+        if not (url.startswith("vless://") or url.startswith("socks5://") or url.startswith("socks://") or url.startswith("wireguard://") or url.startswith("wg://") or url.startswith(("openvpn://", "ovpn://", "amneziawg://", "awg://"))):
             messagebox.showwarning("vless2socks", t("msg_url_prefix_any"))
             return
 
@@ -3127,7 +3371,7 @@ class ProxyInstance:
         if not url:
             messagebox.showwarning("vless2socks", t("msg_url_required"))
             return
-        if not (url.startswith("vless://") or url.startswith("socks5://") or url.startswith("socks://") or url.startswith("wireguard://") or url.startswith("wg://") or url.startswith(("openvpn://", "ovpn://"))):
+        if not (url.startswith("vless://") or url.startswith("socks5://") or url.startswith("socks://") or url.startswith("wireguard://") or url.startswith("wg://") or url.startswith(("openvpn://", "ovpn://", "amneziawg://", "awg://"))):
             messagebox.showwarning("vless2socks", t("msg_url_prefix_any"))
             return
 
@@ -3300,6 +3544,7 @@ class ProxyInstance:
         geo_ip.invalidate_cache(h, port)
         self.geo_info["verified"] = False
         self._ip_confirmed_at = 0.0          # this run has no confirmed IP yet (gray globe)
+        self._bridge_ip_confirmed = None     # nor a confirmed bridge IP (gray bridge icon)
         self._dispatch_ui(self.refresh_ip_labels)
         self.geo_info["ip"] = ""
         if self.frame and self.geo_card_label:
@@ -3395,6 +3640,7 @@ class ProxyInstance:
         self._recovery_restart_count = 0
         self.geo_info["verified"] = False
         self._ip_confirmed_at = 0.0          # this run has no confirmed IP yet (gray globe)
+        self._bridge_ip_confirmed = None     # nor a confirmed bridge IP (gray bridge icon)
         self._dispatch_ui(self.refresh_ip_labels)
         self.geo_info["ip"] = ""
         if self.frame and self.geo_card_label:
@@ -3457,14 +3703,14 @@ class ProxyInstance:
             raw_url = self.url_entry.get().strip()
             if not self._confirm_pinned_url_change(raw_url):
                 raw_url = str(self.cfg.get("url", "")).strip()
-            if "[interface]" in raw_url.lower() or raw_url.startswith(("wireguard://", "wg://")) or (raw_url.lower().endswith(".conf") and "\n" not in raw_url):
+            if "[interface]" in raw_url.lower() or raw_url.startswith(("wireguard://", "wg://") + AWG_SCHEMES) or (raw_url.lower().endswith(".conf") and "\n" not in raw_url):
                 try:
-                    from vless2socks.url import parse_proxy_url, WireGuardServer
+                    from vless2socks.url import parse_proxy_url, AmneziaWGServer, WireGuardServer
                     srv = parse_proxy_url(raw_url)
                     if isinstance(srv, WireGuardServer):
                         self.cfg["url"] = srv.to_url()
                         if self.proto_var:
-                            self.proto_var.set("wireguard")
+                            self.proto_var.set("amneziawg" if isinstance(srv, AmneziaWGServer) else "wireguard")
                         self._on_proto_changed()
                     else:
                         self.cfg["url"] = raw_url
@@ -3534,6 +3780,7 @@ class ProxyInstance:
                     if "готов:" in line or "ready:" in line.lower():
                         self.healthy = True
                         self._reconnect_attempt = 0
+                        self.app.after(0, self._notify_bridge_up)
                         if self.frame:
                             self.app.after(0,lambda: self._set_state("running"))
         except Exception:
@@ -3641,6 +3888,7 @@ class ProxyInstance:
                     self._set_state("running")
                     self.app.update_overview_card(self)
                     changed = True
+                    self._notify_bridge_up()
             elif not alive:
                 has_live_process = bool(self.process and self.process.poll() is None)
                 if has_live_process:
@@ -3740,6 +3988,7 @@ class ProxyInstance:
                     self._set_state("running")
                     self.app.update_overview_card(self)
                     changed = True
+                    self._notify_bridge_up()
             else:
                 if self.healthy:
                     self.healthy = False
@@ -3933,6 +4182,7 @@ class ProxyInstance:
         self._bridge_failed = set()
         self._bridge_direct = False
         self.app.save_all()
+        self._record_bridge_event("on" if b else "off")        # history stays when switched off (15.4)
         self._log(f"↪ [On-Bridge] {'ON' if b else 'OFF'}" + (" - restarting to apply" if self.running else ""))
         if self.running and not self.is_transitioning:
             self.restart(blocking=False)
@@ -3941,6 +4191,140 @@ class ProxyInstance:
     def _bridge_route_active(self) -> bool:
         """On-Bridge, not a bridge itself, and not yet fallen back to direct."""
         return self.is_on_bridge() and not self.is_bridge_node() and not getattr(self, "_bridge_direct", False)
+
+    # ── bridge choice and bridge IP (SYSTEM_PROFILE_SPEC.md 15.4) ──
+    def bridge_choice(self) -> tuple:
+        """(port of the chosen bridge or None for auto, strict: only that bridge)."""
+        try:
+            pref = int(self.cfg["bridge_pref"]) if self.cfg.get("bridge_pref") not in (None, "") else None
+        except (TypeError, ValueError):
+            pref = None
+        return pref, bool(self.cfg.get("bridge_strict", False)) and pref is not None
+
+    def set_bridge_choice(self, pref: Optional[int], strict: bool = False) -> bool:
+        """"Bridge setup" modal: the bridge this On-Bridge proxy goes through (None: auto, the first working
+        one). Saved in instances.json; a running proxy restarts through it. False when nothing changed."""
+        pref = None if pref is None else int(pref)
+        strict = bool(strict) and pref is not None
+        if (pref, strict) == self.bridge_choice():
+            return False
+        if pref is None:
+            self.cfg.pop("bridge_pref", None)
+            self.cfg.pop("bridge_strict", None)
+        else:
+            self.cfg["bridge_pref"] = pref
+            self.cfg["bridge_strict"] = strict
+        self._bridge_failed = set()
+        self._bridge_direct = False
+        self.app.save_all()
+        self._record_bridge_event("choice", pref, strict)
+        what = "auto (first working bridge)" if pref is None else f":{pref}" + (" only" if strict else " first")
+        restart = self.running and not self.is_transitioning and self.is_on_bridge() and not self.is_bridge_node()
+        self._log(f"🌉 [Bridge] bridge choice: {what}" + (" - restarting to apply" if restart else ""))
+        if restart:
+            self.restart(blocking=False)
+        self.app.update_overview_card(self)
+        return True
+
+    def _notify_bridge_up(self) -> None:
+        """This node is up: as a bridge it takes back the On-Bridge nodes waiting for one (03.11.2026)."""
+        try:
+            if self.is_bridge_node() and hasattr(self.app, "_on_bridge_up"):
+                self.app._on_bridge_up(self)
+        except Exception as err:
+            self._safe_log(f"⚠️ [Bridge] bridge-up hook: {err}")
+
+    def _bridge_candidates(self) -> list:
+        from vless2socks import bridge
+        pref, strict = self.bridge_choice()
+        return bridge.preferred_ports(self.app._bridge_ports(), pref, strict)
+
+    def _record_bridge_event(self, event: str, port: Optional[int] = None, strict: bool = False) -> None:
+        try:
+            own = int(self.get_listen()[1])
+            ip_history.record_bridge_event(own, event, port, strict, name=self.get_display_name())
+        except Exception:
+            pass
+
+    def check_bridge_ip_now(self, done: Optional[Callable[[dict], Any]] = None) -> bool:
+        """IP of the bridge this On-Bridge proxy rides now: the exit IP of the bridge's own SOCKS5 - the
+        address the proxy's VLESS server sees. Fresh (no geo cache), in the background; the result goes to
+        the proxy's IP history (bridge part). False when the proxy rides no bridge now (stopped, direct)."""
+        via = getattr(self, "_bridge_port", None)
+        if not (self.running and via and self._bridge_route_active()):
+            self._log("🌉 [Bridge IP] not checked: the proxy does not go through a bridge now")
+            return False
+        via = int(via)
+        bridge_inst = self.app._bridge_instance(via) if hasattr(self.app, "_bridge_instance") else None
+        bridge_name = bridge_inst.get_display_name() if bridge_inst is not None else ""
+
+        def work():
+            try:
+                geo_ip.invalidate_cache("127.0.0.1", via)
+            except Exception:
+                pass
+            data = geo_ip.fetch_geo_via_socks("127.0.0.1", via)
+            ok = bool(data.get("verified") and data.get("ip"))
+            try:
+                ip_history.record_bridge(int(self.get_listen()[1]), ok, via, ip=data.get("ip", ""),
+                                         country=data.get("country", ""), flag=data.get("flag", ""),
+                                         error=data.get("error", ""), bridge_name=bridge_name,
+                                         name=self.get_display_name())
+            except Exception:
+                pass
+            if ok and getattr(self, "_bridge_port", None) == via and self.running:
+                self._bridge_ip_confirmed = (via, time.time())
+            self._safe_log(f"🌉 [Bridge IP] :{via} {bridge_name} -> "
+                           + (f"{data.get('flag', '')} {data.get('country', '')} ({data.get('ip')})" if ok
+                              else f"no IP ({data.get('error') or 'no answer'})"))
+            self._dispatch_ui(lambda: self.app.update_overview_card(self))
+            if done is not None:
+                try:
+                    done(data)
+                except Exception:
+                    pass
+
+        submit_background(work)
+        return True
+
+    def bridge_view(self) -> dict:
+        """What the GUI shows about the bridge of an On-Bridge proxy: the last confirmed bridge IP (from the
+        IP history, it survives restarts and switching On-Bridge off), when it was checked, the bridge it
+        went through, the bridge in use now, and whether this run confirmed it (green / gray icon)."""
+        try:
+            port = int(self.get_listen()[1])
+        except ValueError:
+            port = 0
+        last = ip_history.bridge_last(port) if port else {}
+        via = getattr(self, "_bridge_port", None) if self.running else None
+        conf = getattr(self, "_bridge_ip_confirmed", None)
+        return {
+            "ip": last.get("last_ip", ""), "flag": last.get("last_flag", ""), "country": last.get("last_country", ""),
+            "checked_at": last.get("last_ok_at", 0.0), "checked_port": last.get("port"),
+            "checked_name": last.get("name", ""), "via": via,
+            "direct": bool(self.running and getattr(self, "_bridge_direct", False)),
+            "confirmed": bool(self.running and conf and via and conf[0] == via),
+            "choice": self.bridge_choice(),
+        }
+
+    def bridge_summary(self) -> str:
+        """':1191 · 5.6.7.8 · 03.11.26 10:15' - the bridge part of the cards ('' when nothing to show)."""
+        v = self.bridge_view()
+        parts = []
+        if v["via"]:
+            parts.append(f":{v['via']}")
+        elif v["direct"]:
+            parts.append(t("topo_fallback_direct", n="").strip(": "))
+        if v["ip"]:
+            ip = v["ip"]
+            if v["checked_port"] and v["checked_port"] != v["via"]:
+                ip += f" (:{v['checked_port']})"         # checked through another bridge than the one in use
+            parts.append(ip)
+            if v["checked_at"]:
+                parts.append(time.strftime("%d.%m %H:%M", time.localtime(v["checked_at"])))
+        elif v["via"]:
+            parts.append(t("bridge_ip_never"))
+        return " · ".join(parts)
 
     def _repick_bridge(self, reason: str) -> None:
         """The bridge in use does not carry this On-Bridge proxy: mark it failed, quick-pick a bridge that
@@ -3967,11 +4351,12 @@ class ProxyInstance:
             except ValueError:
                 own = 0
             failed = set(getattr(self, "_bridge_failed", set()))
-            candidates = [p for p in self.app._bridge_ports()
+            candidates = [p for p in self._bridge_candidates()
                           if p != own and p not in failed and self.app._bridge_state(p) in ("up", "starting")]
-            info = bridge.server_of(str(self.cfg.get("url", "")))
+            url = str(self.cfg.get("url", ""))
+            info = bridge.server_of(url)
             if info and candidates:
-                results = bridge.quick_pick(candidates, *info)
+                results = bridge.quick_pick(candidates, *info, socks=bridge.socks_upstream(url))
                 failed |= {p for p, ok in results.items() if not ok}
                 good = [p for p in candidates if results.get(p)]
                 self._safe_log(f"🌉 [Bridge] quick pick: {', '.join(f':{p}' for p in good) or 'no bridge'} "
@@ -4001,12 +4386,23 @@ class ProxyInstance:
                 own = int(self.get_listen()[1])
             except ValueError:
                 own = 0
-            port = bridge.pick_port(self.app._bridge_ports(), own, getattr(self, "_bridge_failed", set()),
-                                    self.app._bridge_state)
+            failed = getattr(self, "_bridge_failed", set())
+            auto = getattr(self, "_bridge_auto_port", None)        # SystemProfile upkeep chose it (04.11.2026)
+            if (auto is not None and auto != own and auto not in failed and auto in self._bridge_candidates()
+                    and self.app._bridge_state(auto) == "up"):
+                port = auto
+            else:
+                self._bridge_auto_port = None
+                port = bridge.pick_port(self._bridge_candidates(), own, failed, self.app._bridge_state)
             if port is None:
                 self._bridge_direct = True
-                self._safe_log("🌉 [Bridge] no bridge left for this node - going direct")
+                # bridges are there but none is up yet (GUI start: this node came up before the bridges) -
+                # not a failure: the first bridge that comes up takes the node back (_on_bridge_up, 03.11.2026)
+                self._bridge_direct_wait = any(p != own and p not in failed for p in self._bridge_candidates())
+                self._safe_log("🌉 [Bridge] no bridge up yet - going direct, back to a bridge when one is up"
+                               if self._bridge_direct_wait else "🌉 [Bridge] no bridge left for this node - going direct")
             else:
+                self._bridge_direct_wait = False
                 self._bridge_port = port
                 cfg["bridgeVia"] = bridge.via_value(port)
                 self._safe_log(f"🌉 [Bridge] route through bridge :{port}")
@@ -4038,6 +4434,16 @@ def geo_text_of(inst: "ProxyInstance") -> str:
 def globe_color_of(inst: "ProxyInstance") -> str:
     """Green globe: an IP check passed in this run of the proxy; gray: not (yet) / stopped."""
     return C["green"] if inst.ip_view()["confirmed"] else C["muted"]
+
+
+def shows_bridge(inst: Optional["ProxyInstance"]) -> bool:
+    """On-Bridge proxies (not bridges themselves) show the bridge part on their cards (15.4)."""
+    return inst is not None and inst.is_on_bridge() and not inst.is_bridge_node()
+
+
+def bridge_color_of(inst: "ProxyInstance") -> str:
+    """Green bridge icon: the IP of the bridge in use was checked in this run of the proxy; gray: not."""
+    return C["green"] if inst.bridge_view()["confirmed"] else C["muted"]
 
 
 # ── New WorkSpace dialog (workspaces.py, SYSTEM_PROFILE_SPEC.md 17) ──
@@ -4184,6 +4590,130 @@ class WorkspaceCreateDialog(tk.Toplevel):
         return ws
 
 
+# ── Bridge setup dialog (vless2socks/bridge.py, SYSTEM_PROFILE_SPEC.md 15.4) ──
+class BridgeSetupDialog(tk.Toplevel):
+    """Right click on an On-Bridge proxy (or on a profile card whose pinned node is On-Bridge) ->
+    "Bridge setup": which bridge (a proxy with the 🌉 Bridge flag) this proxy goes through.
+
+    "Auto" - the first working bridge in Overview order (as before). A chosen bridge is tried first and,
+    when it does not carry the proxy, the others follow; "only this bridge" - no others (then direct).
+    Each row: state, name, port and the last IP of that bridge. "Save" applies (a running proxy restarts)."""
+
+    AUTO = "auto"
+
+    def __init__(self, app: "VlessApp", inst: "ProxyInstance", show: bool = True):
+        super().__init__(app)
+        self.app, self.inst = app, inst
+        bg = C["bg"]
+        self.title(t("bridge_setup_title", name=inst.get_display_name()))
+        self.configure(bg=bg)
+        self.resizable(False, False)
+        self.transient(app)
+        fam = ui_font(app).cget("family")
+        pref, strict = inst.bridge_choice()
+        try:
+            own = int(inst.get_listen()[1])
+        except ValueError:
+            own = 0
+        self.bridges = [b for b in app._bridge_nodes() if int(b.get_listen()[1]) != own]
+        ports = [int(b.get_listen()[1]) for b in self.bridges]
+
+        tk.Label(self, text=t("bridge_setup_head", name=inst.get_display_name(), port=own), font=(fam, 10, "bold"),
+                 fg=C["text"], bg=bg).pack(anchor="w", padx=12, pady=(10, 2))
+        v = inst.bridge_view()
+        now_text = (t("bridge_setup_now_via", port=v["via"]) if v["via"] else
+                    t("bridge_setup_now_direct") if v["direct"] else t("bridge_setup_now_stopped"))
+        if v["ip"]:
+            now_text += " · " + t("bridge_setup_last_ip", ip=v["ip"], when=time.strftime(
+                "%d.%m.%y %H:%M", time.localtime(v["checked_at"])) if v["checked_at"] else "")
+        self.now_label = tk.Label(self, text=now_text, font=(fam, 9), fg=C["subtext"], bg=bg)
+        self.now_label.pack(anchor="w", padx=12, pady=(0, 8))
+
+        self.choice_var = tk.StringVar(master=self, value=str(pref) if pref in ports else self.AUTO)
+        box = tk.Frame(self, bg=C["card"])
+        box.pack(fill=tk.X, padx=12)
+        self.radios = {}
+        self._radio(box, self.AUTO, t("bridge_setup_auto"), C["text"], fam)
+        for b, port in zip(self.bridges, ports):
+            state = app._bridge_state(port)
+            mark = {"up": ("●", C["green"]), "starting": ("●", C["yellow"])}.get(state, ("●", C["red"]))
+            last = ip_history.entry(port)
+            ip = last.get("last_ip", "")
+            label = f"{b.get_display_name()} :{port}" + (f" · {ip}" if ip else "")
+            self._radio(box, str(port), label, C["text"], fam, mark=mark)
+        if not self.bridges:
+            tk.Label(box, text=t("bridge_setup_none"), font=(fam, 9), fg=C["muted"], bg=C["card"],
+                     justify=tk.LEFT).pack(anchor="w", padx=10, pady=6)
+        if pref is not None and pref not in ports:
+            tk.Label(self, text=t("bridge_setup_pref_gone", port=pref), font=(fam, 8), fg=C["yellow"],
+                     bg=bg).pack(anchor="w", padx=12, pady=(4, 0))
+
+        self.strict_var = tk.BooleanVar(master=self, value=bool(strict and pref in ports))
+        self.strict_check = tk.Checkbutton(
+            self, text=t("bridge_setup_strict"), variable=self.strict_var, font=(fam, 9), fg=C["text"], bg=bg,
+            selectcolor=C["overlay"], activebackground=bg, activeforeground=C["text"], anchor="w")
+        self.strict_check.pack(anchor="w", padx=8, pady=(8, 0))
+        tk.Label(self, text=t("bridge_setup_hint"), font=(fam, 8), fg=C["subtext"], bg=bg, justify=tk.LEFT,
+                 wraplength=420).pack(anchor="w", padx=12, pady=(2, 8))
+        self.choice_var.trace_add("write", lambda *_: self._sync_strict())
+        self._sync_strict()
+
+        bar = tk.Frame(self, bg=bg)
+        bar.pack(fill=tk.X, padx=12, pady=(0, 10))
+        self.btn_check = tk.Button(bar, text=f"🌐🌉 {t('ctx_check_ip_bridge')}", font=(fam, 9), bg=C["overlay"],
+                                   fg=C["text"], relief=tk.FLAT, padx=10, pady=3,
+                                   command=lambda: app._check_ip_many([inst], with_bridge=True),
+                                   state=tk.NORMAL if inst.running else tk.DISABLED)
+        self.btn_check.pack(side=tk.LEFT)
+        tk.Button(bar, text=t("btn_cancel"), font=(fam, 9), bg=C["overlay"], fg=C["text"], relief=tk.FLAT,
+                  padx=12, pady=3, command=self.destroy).pack(side=tk.RIGHT)
+        tk.Button(bar, text=t("bridge_btn_save"), font=(fam, 9, "bold"), bg=C["blue"], fg=C["bg"], relief=tk.FLAT,
+                  padx=12, pady=3, command=self.save).pack(side=tk.RIGHT, padx=(0, 6))
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Return>", lambda e: self.save())
+        if show:
+            _center_over(self, app)
+            try:
+                self.grab_set()
+            except tk.TclError:
+                pass
+        else:
+            self.withdraw()
+
+    def _radio(self, parent, value: str, label: str, fg: str, fam: str, mark=None) -> None:
+        row = tk.Frame(parent, bg=C["card"])
+        row.pack(fill=tk.X, padx=6, pady=1)
+        if mark is not None:
+            tk.Label(row, text=mark[0], fg=mark[1], bg=C["card"], font=(fam, 9)).pack(side=tk.LEFT, padx=(4, 0))
+        rb = tk.Radiobutton(row, text=label, value=value, variable=self.choice_var, font=(fam, 9), fg=fg,
+                            bg=C["card"], selectcolor=C["overlay"], activebackground=C["card"],
+                            activeforeground=C["text"], anchor="w")
+        rb.pack(side=tk.LEFT, fill=tk.X)
+        self.radios[value] = rb
+
+    def _sync_strict(self) -> None:
+        auto = self.choice_var.get() == self.AUTO
+        if auto:
+            self.strict_var.set(False)
+        try:
+            self.strict_check.configure(state=tk.DISABLED if auto else tk.NORMAL)
+        except tk.TclError:
+            pass
+
+    def selected(self) -> tuple:
+        """(chosen bridge port or None for auto, strict)."""
+        value = self.choice_var.get()
+        if value == self.AUTO:
+            return None, False
+        return int(value), bool(self.strict_var.get())
+
+    def save(self) -> bool:
+        pref, strict = self.selected()
+        changed = self.inst.set_bridge_choice(pref, strict)
+        self.destroy()
+        return changed
+
+
 # ── IP history dialog (ip_history.py, SYSTEM_PROFILE_SPEC.md 16) ──
 class IpHistoryDialog(tk.Toplevel):
     """Proxy tab -> "Connection history": the IP checks of the last 60 days, newest first.
@@ -4219,11 +4749,27 @@ class IpHistoryDialog(tk.Toplevel):
         except ValueError:
             port = 0
         fmt = lambda ts: time.strftime("%d.%m.%y %H:%M", time.localtime(ts)) if ts else ""
-        for r in ip_history.history(port) if port else []:
-            ok = bool(r.get("ok"))
-            row = (fmt(r.get("from")), fmt(r.get("to")), str(r.get("n", 1)),
-                   "✓" if ok else "✗", r.get("ip", "") if ok else "",
-                   r.get("country", "") if ok else r.get("error", ""))
+        items = [("ip", r) for r in (ip_history.history(port) if port else [])]
+        # On-Bridge (15.4): bridge IP checks and On-Bridge on / off / choice events, kept after On-Bridge is off
+        items += [("bridge", r) for r in (ip_history.bridge_history(port) if port else [])]
+        items.sort(key=lambda kr: kr[1].get("to", 0), reverse=True)
+        for kind, r in items:
+            if kind == "bridge" and "event" in r:
+                text = t(f"ip_bridge_event_{r['event']}") if r["event"] in ("on", "off") else (
+                    t("ip_bridge_event_auto") if r.get("port") is None else
+                    t("ip_bridge_event_choice", port=r["port"]) + (f" ({t('bridge_strict_short')})" if r.get("strict") else ""))
+                row = (fmt(r.get("at")), "", "", "🌉", "", text)
+            elif kind == "bridge":
+                ok = bool(r.get("ok"))
+                where = f"🌉 :{r.get('port', '')} {r.get('name', '')}".rstrip()
+                row = (fmt(r.get("from")), fmt(r.get("to")), str(r.get("n", 1)),
+                       "🌉✓" if ok else "🌉✗", r.get("ip", "") if ok else "",
+                       f"{where} · " + (r.get("country", "") if ok else r.get("error", "")))
+            else:
+                ok = bool(r.get("ok"))
+                row = (fmt(r.get("from")), fmt(r.get("to")), str(r.get("n", 1)),
+                       "✓" if ok else "✗", r.get("ip", "") if ok else "",
+                       r.get("country", "") if ok else r.get("error", ""))
             self.rows.append(row)
             self.tree.insert("", tk.END, values=row)
         if not self.rows:
@@ -5133,6 +5679,7 @@ class VlessApp(tk.Tk):
 
     def __init__(self):
         super().__init__()
+        self.option_add("*Menu.selectColor", MENU_CHECK_COLOR)   # menus without their own selectcolor
 
         # Telegram port: the old default 1373 becomes 9910 (once; a custom port is kept)
         try:
@@ -5245,8 +5792,12 @@ class VlessApp(tk.Tk):
         if sids_added:
             self.save_all()
         self._load_system_profiles()
+        self.after(self.SP_WATCH_MS, self._sp_watch_file)
         self._link_profile_sids()
         self._migrate_bridge_ports()
+        if (getattr(self, "system_profiles_data", None) or {}).get("retired"):
+            # numbers locked by tails of deleted profiles (SPEC 23): checked again a bit after the start
+            self.after(4000, self._sp_tails_recheck_all)
 
     def _load_system_profiles(self):
         """SystemProfiles (system_profiles.json). A broken file is never reset: the GUI shows the error
@@ -5258,6 +5809,55 @@ class VlessApp(tk.Tk):
             self.system_profiles_data = system_profiles.empty()
             self.system_profiles_error = f"{system_profiles.STORE_FILE}: {err}"
             self._log(f"⚠️ [SystemProfile] {self.system_profiles_error} - profiles are read-only")
+        self._sp_file_stamp = self._sp_stamp()
+
+    # ── system_profiles.json written outside the GUI (agent, Пульт, scripts): picked up live (03.11.2026) ──
+    SP_WATCH_MS = 2000
+
+    def _sp_stamp(self):
+        try:
+            st = system_profiles.STORE_FILE.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _sp_reload_from_disk(self, force: bool = False) -> bool:
+        """Re-read system_profiles.json; True when the profiles changed (views redrawn). The GUI's own saves
+        leave the file equal to its data, so only outside changes count. A file caught mid-write or broken
+        is left for the next try; the data in memory stays."""
+        stamp = self._sp_stamp()
+        if not force and stamp == getattr(self, "_sp_file_stamp", None):
+            return False
+        try:
+            data = system_profiles.load()
+        except Exception:
+            return False
+        self._sp_file_stamp = stamp
+        was_error = bool(self.system_profiles_error)
+        self.system_profiles_error = ""
+        if data == self.system_profiles_data and not was_error:
+            return False
+        self.system_profiles_data = data
+        self._log("🧩 [SystemProfile] system_profiles.json changed outside the GUI - reloaded")
+        self._sp_refresh_views()
+        return True
+
+    def _sp_watch_file(self) -> None:
+        try:
+            self._sp_reload_from_disk()
+        except Exception as err:
+            self._log(f"⚠️ [SystemProfile] reload: {err}")
+        try:
+            self.after(self.SP_WATCH_MS, self._sp_watch_file)
+        except Exception:
+            pass
+
+    def manual_refresh_ui(self) -> None:
+        """⟳ in the header: re-read system_profiles.json and redraw the Overview, profile cards and locks."""
+        changed = self._sp_reload_from_disk(force=True)
+        if not changed:
+            self._sp_refresh_views()
+        self._log("⟳ [UI] refreshed" + (" - SystemProfiles re-read from disk" if changed else ""))
 
     def _link_profile_sids(self) -> None:
         """Pins made before service names get the sid of their node (SPEC 21); saved once."""
@@ -5315,6 +5915,19 @@ class VlessApp(tk.Tk):
             font=ui_font(self, 8, True), command=self.toggle_restart_services_menu,
         )
         self.btn_restart_arrow.pack(side=tk.LEFT, padx=(3, 0), fill=tk.Y)
+
+        # Manual UI refresh (03.11.2026): compact grey button left of RestartServices - re-reads
+        # system_profiles.json (pins made by an agent / the Пульт) and redraws; restarts nothing
+        # a drawn Material "refresh" icon (a ⟳ glyph came from a fallback font and sat off-centre); square,
+        # as tall as the neighbouring buttons, the icon exactly in the middle
+        icon_px = max(14, int(int(ui_font(self).metrics("linespace")) * 0.95))
+        self._refresh_ui_icon = refresh_icon(self, icon_px, MAC["label"])
+        self.btn_refresh_ui = MacButton(
+            self.top_bar, text="", image=self._refresh_ui_icon, variant="secondary", padx=0,
+            command=self.manual_refresh_ui,
+        )
+        self.btn_refresh_ui.pack(side=tk.RIGHT, padx=(0, 6), pady=8)
+        Tooltip(self.btn_refresh_ui, lambda: t("refresh_ui_tip"))
 
         # "Update version": left of RestartServices, shown only while a newer release is out
         self.btn_update_version = MacButton(
@@ -5575,7 +6188,8 @@ class VlessApp(tk.Tk):
 
         self._selection_mode = False
         self._selected: set[ProxyInstance] = set()
-        self.select_mode_btn = MacButton(actions_bar, text=t("btn_select_mode"), variant="secondary",
+        self._selected_sp: set[int] = set()          # SystemProfile ids (their cards get checkboxes too)
+        self.select_mode_btn = MacButton(actions_bar, text=t("btn_select_mode"), variant="violet",
                                          command=self.toggle_selection_mode)
         self.select_mode_btn.pack(side=tk.RIGHT, padx=(0, 6))
         self._style_select_mode_button()
@@ -5612,6 +6226,10 @@ class VlessApp(tk.Tk):
         self.bulk_delete_btn = MacButton(self.selection_bar, text=t("btn_delete_selected"), variant="danger",
                                          command=lambda: self.delete_proxies_flow(self.selected_proxies()))
         self.bulk_delete_btn.pack(side=tk.RIGHT, padx=(0, 6))
+        # SystemProfiles checked: Claude Desktop of their WSL GUI to the latest version (wsl_gui_update.py)
+        self.bulk_wsl_gui_btn = MacButton(self.selection_bar, text=t("btn_update_wsl_gui"), variant="violet",
+                                          command=lambda: self.update_wsl_gui(self.selected_profiles()))
+        self.bulk_wsl_gui_btn.pack(side=tk.RIGHT, padx=(0, 6))
 
         # Scrollable container for proxy rows
         canvas_frame = tk.Frame(self.overview_frame, bg=bg)
@@ -5740,6 +6358,9 @@ class VlessApp(tk.Tk):
         if not hasattr(self, "_selected"):
             self._selected = set()
         self._selected &= set(self.instances)  # forget removed proxies
+        if not hasattr(self, "_selected_sp"):
+            self._selected_sp = set()
+        self._sp_visible_ids = []                # filled by _sp_rows when the SystemProfile section is shown
 
         groups = proxy_groups.load_groups()
         known = {g["id"] for g in groups}
@@ -5937,6 +6558,9 @@ class VlessApp(tk.Tk):
             geo_fg=C["yellow"] if inst.ip_view()["country"] != "Unknown" else C["muted"],
             globe=globe_color_of(inst),
             on_geo_click=(lambda i=inst: self.copy_proxy_ip(i)) if inst.ip_view()["ip"] else None,
+            bridge=bridge_color_of(inst) if shows_bridge(inst) else None,
+            bridge_text=inst.bridge_summary() if shows_bridge(inst) else "",
+            on_bridge_click=(lambda i=inst: self.open_bridge_setup(i)) if shows_bridge(inst) else None,
             on_order=lambda i=inst: self.prompt_reorder_proxy(i),
             on_rename=lambda i=inst: self.prompt_rename_proxy(i),
             badges=badges,
@@ -6008,7 +6632,7 @@ class VlessApp(tk.Tk):
         wslcli = system_profiles.installed_wslcli(profile)          # WSL CLI Claude N (SPEC 18)
         # installed component: a click on its badge starts its shortcut {L}_CLI / {L}_GUI / {L}_WSL_CLI (SPEC 8.6)
         clicks = {}
-        for kind, label, ok in (("cli", "CLI", cli), ("gui", "GUI", gui), ("wslcli", "WSL-CLI", wslcli)):
+        for kind, label, ok in (("wslcli", "WSL-CLI", wslcli), ("cli", "CLI", cli), ("gui", "GUI", gui)):
             if ok:
                 clicks[len(badges)] = lambda k=kind, p=pid: self._sp_open_component(p, k)
             badges.append((f" {label} ✓ " if ok else f" {label} – ", C["green"] if ok else C["muted"]))
@@ -6035,11 +6659,18 @@ class VlessApp(tk.Tk):
             geo_fg=geo_fg,
             globe=globe_color_of(node) if node is not None else None,
             on_geo_click=(lambda n=node: self.copy_proxy_ip(n)) if node is not None and node.ip_view()["ip"] else None,
+            bridge=bridge_color_of(node) if shows_bridge(node) else None,
+            bridge_text=node.bridge_summary() if shows_bridge(node) else "",
+            on_bridge_click=(lambda n=node: self.open_bridge_setup(n)) if shows_bridge(node) else None,
             on_rename=lambda p=pid: self._sp_prompt_rename(p),
             badges=badges,
             badge_edits=edits,
             badge_clicks=clicks,
             buttons=buttons,
+            # "☑ Выделить": profiles are checked too (bulk "⬆ Обновить GUI_WSL")
+            checked=(pid in self._selected_sp) if getattr(self, "_selection_mode", False) else None,
+            on_check=((lambda value, p=pid: self._on_sp_selected(p, value))
+                      if getattr(self, "_selection_mode", False) else None),
         )
 
     def _sp_open_component(self, pid: int, kind: str) -> None:
@@ -6226,9 +6857,10 @@ class VlessApp(tk.Tk):
             self.watcher_refresh()
         self.refresh_overview()
 
-    def _check_ip_many(self, instances: list) -> int:
+    def _check_ip_many(self, instances: list, with_bridge: bool = False) -> int:
         """Overview right click -> "Check IP": a fresh IP check (no geo cache) of each proxy; the result
-        goes into the IP history (16). Stopped proxies are skipped. Returns how many were checked."""
+        goes into the IP history (16). with_bridge - "Check IP + Bridge" (15.4): also the IP of the bridge
+        each On-Bridge proxy rides. Stopped proxies are skipped. Returns how many were checked."""
         checked = 0
         for inst in instances:
             if inst not in self.instances or not inst.running:
@@ -6238,10 +6870,55 @@ class VlessApp(tk.Tk):
                 geo_ip.invalidate_cache(h, int(p))
             except (ValueError, Exception):
                 pass
-            inst.check_geo_now()
+            inst.check_geo_now(with_bridge=with_bridge and shows_bridge(inst))
             checked += 1
-        self._log(f"🌐 [IP] manual check: {checked} of {len(instances)} (stopped proxies skipped)")
+        self._log(f"🌐 [IP] manual check{' + bridge' if with_bridge else ''}: {checked} of {len(instances)} "
+                  f"(stopped proxies skipped)")
         return checked
+
+    def _bridge_instance(self, port: int) -> Optional["ProxyInstance"]:
+        """The bridge proxy listening on `port` (None when there is no such bridge)."""
+        for inst in self._bridge_nodes():
+            try:
+                if int(inst.get_listen()[1]) == int(port):
+                    return inst
+            except ValueError:
+                continue
+        return None
+
+    def open_bridge_setup(self, inst: "ProxyInstance", show: bool = True) -> Optional["BridgeSetupDialog"]:
+        """Right click -> "Bridge setup" (proxy card, or a profile card whose pinned node is On-Bridge)."""
+        if inst not in self.instances or not shows_bridge(inst):
+            return None
+        return BridgeSetupDialog(self, inst, show=show)
+
+    BRIDGE_UP_RETRY_MS = 5000
+
+    def _on_bridge_up(self, bridge_inst: "ProxyInstance") -> int:
+        """A bridge is up (healthy): On-Bridge nodes that went direct only because no bridge was up when they
+        started (_bridge_direct_wait - e.g. right after the GUI start) restart through a bridge. Nodes whose
+        bridges failed them stay direct (15, user's decision). A node still starting is tried again a bit
+        later. Returns how many were restarted."""
+        if bridge_inst not in self.instances or self._bridge_state(int(bridge_inst.get_listen()[1])) != "up":
+            return 0
+        port = int(bridge_inst.get_listen()[1])
+        waiting = [i for i in self.instances
+                   if i is not bridge_inst and i.is_on_bridge() and not i.is_bridge_node()
+                   and getattr(i, "_bridge_direct", False) and getattr(i, "_bridge_direct_wait", False)
+                   and port in i._bridge_candidates() and port not in getattr(i, "_bridge_failed", set())]
+        ready = [i for i in waiting if not i.is_transitioning]
+        for i in ready:
+            i._bridge_direct = False
+            i._bridge_direct_wait = False
+        running = [i for i in ready if i.running]
+        if running:
+            self._log(f"🌉 [Bridge] :{port} is up: {len(running)} On-Bridge proxies back from direct to a bridge")
+            self.restart_proxies_throttled(running)
+        if len(ready) < len(waiting):                         # still starting: once more when they are up
+            self.after(self.BRIDGE_UP_RETRY_MS, lambda b=bridge_inst: self._on_bridge_up(b))
+        if ready:
+            self.refresh_overview()
+        return len(running)
 
     def _on_bridge_down(self, bridge_inst: "ProxyInstance") -> int:
         """Auto-rotation: a bridge stopped answering - every running On-Bridge proxy riding it re-picks a
@@ -6430,6 +7107,8 @@ class VlessApp(tk.Tk):
             rows.append(HintModel(t("sp_store_error", error=self.system_profiles_error)))
         elif not profiles and standalone:
             rows.append(HintModel(t("sp_empty_hint")))
+        self._sp_visible_ids = [int(p["id"]) for p in profiles]
+        self._selected_sp &= {int(p["id"]) for p in (self.system_profiles_data or {}).get("profiles", [])}
         rows.extend(self._sp_card_model(p) for p in profiles)
         return rows
 
@@ -6478,9 +7157,75 @@ class VlessApp(tk.Tk):
         return result if result is not None else True
 
     def _sp_create(self) -> None:
-        profile = self._sp_change(lambda d: system_profiles.create(d))
+        """New SystemProfile with the smallest free number (SPEC 23): a number locked by tails of a deleted
+        profile is skipped; before a number is given out a quick disk check makes sure nothing of an older
+        Profile-N is there - if something is, N is locked (stuck, see the tails log) and the next one is taken."""
+        found: list = []
+
+        def change(d):
+            while True:
+                pid = system_profiles.free_id(d)
+                tails = profile_tails.quick_scan(pid)
+                if not tails:
+                    return system_profiles.create(d, pid=pid)
+                system_profiles.lock_id(d, pid, "stuck", [{**tl, "note": tl.get("note") or "найдено до выдачи номера"}
+                                                          for tl in tails])
+                found.append((pid, tails))
+
+        profile = self._sp_change(change)
+        for pid, tails in found:
+            profile_tails.log_result(pid, {"state": "stuck", "tails": tails, "checked_at": int(time.time())},
+                                     "найдено на диске при создании профиля - номер пропущен")
+            self._log(f"🧹 [SystemProfile] number {pid} skipped: {len(tails)} tail(s) of an older Profile-{pid} on disk "
+                      f"(Options -> Advanced)")
         if profile:
             self._log(f"🧩 [SystemProfile] created Profile-{profile['id']} (№ {profile['logical']})")
+        self._refresh_tails_panel()
+
+    # ── tails of deleted SystemProfiles (profile_tails.py, SPEC 23) ──
+    def _sp_tails_check(self, pid: int, clean: bool = True, reason: str = "") -> None:
+        """Off the Tk thread: backup + remove the tails of deleted Profile-N (clean) and scan again; the result
+        releases the number (nothing left) or keeps it locked with the tails written to the tails log."""
+        running = getattr(self, "_tails_running", None)
+        if running is None:
+            running = self._tails_running = set()
+        if pid in running:
+            return
+        running.add(pid)
+        ref = weakref.ref(self)
+
+        def work():
+            try:
+                res = profile_tails.run(pid, clean=clean)
+            except Exception as e:                       # a failed check never releases the number
+                res = {"state": "stuck", "tails": [{"kind": "error", "path": "profile_tails.run", "side": "windows",
+                                                     "note": f"{type(e).__name__}: {e}"}],
+                       "failed": [], "backup": "", "checked_at": int(time.time())}
+            try:
+                profile_tails.log_result(pid, res, reason)
+            except OSError:
+                pass
+            app = ref()
+            if app is not None:
+                app.after(0, lambda: app._sp_tails_done(pid, res))
+
+        threading.Thread(target=work, name=f"sp-tails-{pid}", daemon=True).start()
+
+    def _sp_tails_done(self, pid: int, res: dict) -> None:
+        getattr(self, "_tails_running", set()).discard(pid)
+        if self._sp_change(lambda d: system_profiles.tails_result(d, pid, res) or True) is None:
+            return
+        if res["state"] == "clean":
+            self._log(f"🧹 [SystemProfile] Profile-{pid}: no tails left" + (f" (backup {res['backup']})" if res.get("backup") else "")
+                      + f" - number {pid} is free again")
+        else:
+            self._log(f"🧹 [SystemProfile] Profile-{pid}: {len(res['tails'])} tail(s) left ({res['state']}) - number {pid} "
+                      f"stays locked; details and a cleanup prompt: Options -> Advanced")
+        self._refresh_tails_panel()
+
+    def _sp_tails_recheck_all(self) -> None:
+        for r in list((getattr(self, "system_profiles_data", None) or {}).get("retired") or []):
+            self._sp_tails_check(int(r["id"]), clean=True, reason="повторная проверка")
 
     def _sp_prompt_rename(self, pid: int) -> None:
         try:
@@ -6565,7 +7310,9 @@ class VlessApp(tk.Tk):
         return True
 
     def _sp_delete(self, pid: int) -> None:
-        """Only a profile with no pinned node and no installed Vendor C set (SYSTEM_PROFILE_SPEC.md 7.8)."""
+        """Only a profile with no pinned node (SYSTEM_PROFILE_SPEC.md 7.8) and with its set's processes stopped.
+        Its tails (CLI profile, work folders, launchers, shortcuts, WSL home...) are then backed up and removed
+        in the background; the number stays locked until a check finds nothing left (23)."""
         try:
             profile = system_profiles.get(self.system_profiles_data, pid)
         except system_profiles.SystemProfileError:
@@ -6573,13 +7320,26 @@ class VlessApp(tk.Tk):
         if profile.get("pinned_port") is not None:
             self._sp_error(system_profiles.SystemProfileError("pinned", str(profile["pinned_port"])))
             return
-        if any(self._sp_installed(profile)) or system_profiles.installed_wslcli(profile):
-            self._sp_error(system_profiles.SystemProfileError("installed", f"Profile-{pid}"))
+        if not messagebox.askyesno(t("sp_title"), t("sp_delete_confirm", id=pid, backup=profile_tails.BACKUP_ROOT),
+                                   parent=self):
             return
-        if not messagebox.askyesno(t("sp_title"), t("sp_delete_confirm", id=pid), parent=self):
-            return
-        if self._sp_change(lambda d: system_profiles.delete(d, pid)):
-            self._log(f"🧩 [SystemProfile] deleted Profile-{pid}")
+        self._log(f"🧩 [SystemProfile] Profile-{pid}: checking that its CLI / GUI are stopped...")
+
+        def check():
+            running = system_profiles.running_set_processes(pid)
+            self.after(0, lambda: finish(running))
+
+        def finish(running):
+            if running:
+                messagebox.showerror(t("sp_title"), t("sp_err_running_delete", id=pid) + "\n\n" + "\n".join(running[:12]),
+                                     parent=self)
+                return
+            if self._sp_change(lambda d: system_profiles.delete(d, pid)):
+                self._log(f"🧩 [SystemProfile] deleted Profile-{pid}; removing its tails in the background (number {pid} locked)")
+                self._refresh_tails_panel()
+                self._sp_tails_check(pid, clean=True, reason="удаление профиля")
+
+        threading.Thread(target=check, name=f"sp-delete-check-{pid}", daemon=True).start()
 
     def _open_sp_context_menu(self, pid: int, x_root: int, y_root: int) -> None:
         try:
@@ -6609,6 +7369,13 @@ class VlessApp(tk.Tk):
                                  command=lambda n=node, v=via_var: self._set_on_bridge_many([n], bool(v.get())))
             menu.add_command(label=f"🌐 {t('sp_ctx_check_ip', port=profile['pinned_port'])}",
                              command=lambda n=node: self._check_ip_many([n]))
+            if shows_bridge(node):
+                menu.add_command(label=f"🌐🌉 {t('ctx_check_ip_bridge')}",
+                                 command=lambda n=node: self._check_ip_many([n], with_bridge=True))
+                menu.add_command(label=f"🌉 {t('ctx_bridge_setup')}", command=lambda n=node: self.open_bridge_setup(n))
+        menu.add_separator()
+        menu.add_command(label=t("sp_ctx_update_wsl_gui"), command=lambda: self.update_wsl_gui([pid]),
+                         state=tk.NORMAL if wsl_gui_update.has_gui(profile) else tk.DISABLED)
         menu.add_separator()
         menu.add_command(label=t("sp_ctx_rename"), command=lambda: self._sp_prompt_rename(pid))
         menu.add_command(label=t("sp_ctx_delete"), foreground=C["red"], activeforeground=C["red"],
@@ -6707,7 +7474,8 @@ class VlessApp(tk.Tk):
     def _sp_node_desc(self, inst: ProxyInstance) -> str:
         ip, country = inst.geo_info.get("ip", ""), inst.geo_info.get("country", "")
         extra = " · ".join(x for x in (ip, country if country != "Unknown" else "") if x)
-        return f"{inst.get_display_name()} :{inst.get_listen()[1]}" + (f" · {extra}" if extra else "")
+        sid = inst.cfg.get("sid") or ""
+        return (f"{sid} · " if sid else "") + f"{inst.get_display_name()} :{inst.get_listen()[1]}" + (f" · {extra}" if extra else "")
 
     def _open_repin_modal(self, pid: int, show: bool = True) -> Optional[tk.Toplevel]:
         """"Change SystemProxy" window (SYSTEM_PROFILE_SPEC.md 8.4): it changes nothing itself (I6) - it builds
@@ -6720,8 +7488,10 @@ class VlessApp(tk.Tk):
         current = ""
         if profile.get("pinned_port") is not None:
             ip = node.geo_info.get("ip", "") if node is not None else ""
+            sid = (node.cfg.get("sid") if node is not None else "") or profile.get("pinned_sid") or ""
             name = node.get_display_name() if node is not None else t("sp_node_missing")
-            current = f"{name} (порт {profile['pinned_port']}" + (f", IP {ip})" if ip else ")")
+            # the service name first: the agent links by it, the user's name is only a label (SPEC 21.2)
+            current = (f"{sid} " if sid else "") + f"\"{name}\" (порт {profile['pinned_port']}" + (f", IP {ip})" if ip else ")")
         try:
             template = system_profiles.REPIN_TEMPLATE.read_text(encoding="utf-8")
         except OSError as err:
@@ -6747,19 +7517,65 @@ class VlessApp(tk.Tk):
         tk.Label(win, text=now_text, font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"], justify=tk.LEFT,
                  anchor="w").pack(fill=tk.X, **pad)
 
-        tk.Label(win, text=t("sp_repin_new"), font=("Segoe UI", 9, "bold"), fg=C["text"], bg=C["bg"],
-                 anchor="w").pack(fill=tk.X, **pad)
-        choices = {self._sp_node_desc(i): i for i in self._sp_repin_candidates()}
-        target_var = tk.StringVar(win)
-        combo = ttk.Combobox(win, textvariable=target_var, values=list(choices), width=70)
-        combo.pack(fill=tk.X, padx=14, pady=(4, 0))
-        win.sp_combo = combo
+        # New SystemProxy: picked in a list of the free SystemProxy nodes (not typed), so the prompt always
+        # carries the node's service name and parameters (SPEC 8.4, 21.5)
+        pick_row = tk.Frame(win, bg=C["bg"])
+        pick_row.pack(fill=tk.X, **pad)
+        tk.Label(pick_row, text=t("sp_repin_new"), font=("Segoe UI", 9, "bold"), fg=C["text"], bg=C["bg"],
+                 anchor="w").pack(side=tk.LEFT)
+        chosen: dict = {"inst": None}
+        choice_lbl = tk.Label(pick_row, text=t("sp_repin_none_picked"), font=("Segoe UI", 9), fg=C["subtext"],
+                              bg=C["bg"], anchor="w")
+        pick_btn = tk.Button(pick_row, text=t("sp_repin_pick"), bg=MAC["accent"], fg="#ffffff", relief=tk.FLAT,
+                             padx=12, pady=3, font=("Segoe UI", 9, "bold"), activebackground=MAC["accent"],
+                             cursor="hand2", command=lambda: self._open_sp_picker(win, set_target, show=show))
+        pick_btn.pack(side=tk.LEFT, padx=(10, 10))
+        choice_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        win.sp_pick_button = pick_btn
+        win.sp_choice_label = choice_lbl
 
-        text = scrolledtext.ScrolledText(win, height=22, width=104, wrap=tk.WORD, font=("Consolas", 9),
+        text = scrolledtext.ScrolledText(win, height=12, width=104, wrap=tk.WORD, font=("Consolas", 9),
                                          bg=C["surface"], fg=C["text"], relief=tk.FLAT, borderwidth=0)
         text.pack(fill=tk.BOTH, expand=True, padx=14, pady=(10, 0))
         text.tag_configure("todo", background=C["yellow"], foreground="#1d1d1f")
         win.sp_text = text
+
+        # Every prompt field has its own copy button right under it, named after what it copies (03.11.2026);
+        # an active one is blue, an inactive one grey with a hint why (a blue disabled button was unreadable)
+        def copy_button(parent, command) -> tk.Button:
+            return tk.Button(parent, command=command, relief=tk.FLAT, padx=12, pady=4, fg="#ffffff",
+                             font=("Segoe UI", 9, "bold"), activebackground=MAC["accent"],
+                             activeforeground="#ffffff", disabledforeground=C["subtext"], cursor="hand2")
+
+        def set_copy_state(btn: tk.Button, hint: tk.Label, enabled: bool, hint_text: str = "") -> None:
+            btn.config(state=tk.NORMAL if enabled else tk.DISABLED,
+                       bg=MAC["accent"] if enabled else MAC["control"], cursor="hand2" if enabled else "arrow")
+            hint.config(text="" if enabled else hint_text)
+
+        repin_row = tk.Frame(win, bg=C["bg"])
+        repin_row.pack(fill=tk.X, padx=14, pady=(6, 0))
+
+        # Second, compact prompt "Install the set" (SPEC 8.4): CLI / GUI / WSL CLI on the pinned node's port, also
+        # done by an agent (howToCreate.md 5-7); only for a pinned profile (I2)
+        pinned = profile.get("pinned_port") is not None
+        tk.Label(win, text=t("sp_install_head", port=profile["pinned_port"]) if pinned else t("sp_install_head_none"),
+                 font=("Segoe UI", 9, "bold"), fg=C["text"], bg=C["bg"], anchor="w").pack(fill=tk.X, padx=14,
+                                                                                         pady=(14, 0))
+        install_text = scrolledtext.ScrolledText(win, height=6, width=104, wrap=tk.WORD, font=("Consolas", 9),
+                                                 bg=C["surface"], fg=C["text"], relief=tk.FLAT, borderwidth=0)
+        install_text.pack(fill=tk.BOTH, expand=True, padx=14, pady=(6, 0))
+        win.sp_install_text = install_text
+        win.sp_install_prompt = ""
+        if pinned:
+            try:
+                win.sp_install_prompt = system_profiles.render_install_prompt(
+                    system_profiles.install_values(profile, current, now=opened))
+            except (OSError, system_profiles.SystemProfileError) as err:
+                self._log(f"⚠️ [SystemProfile] Profile-{pid}: install prompt not built ({err})")
+        install_text.insert("1.0", win.sp_install_prompt or t("sp_install_unpinned"))
+        install_text.config(state=tk.DISABLED)
+        install_row = tk.Frame(win, bg=C["bg"])
+        install_row.pack(fill=tk.X, padx=14, pady=(6, 0))
 
         tk.Label(win, text=t("sp_repin_warning", id=pid), font=("Segoe UI", 9), fg=C["peach"], bg=C["bg"],
                  justify=tk.LEFT, anchor="w", wraplength=760).pack(fill=tk.X, **pad)
@@ -6767,12 +7583,15 @@ class VlessApp(tk.Tk):
         bar.pack(fill=tk.X, padx=14, pady=12)
 
         def target() -> str:
-            raw = target_var.get().strip()
-            inst = choices.get(raw)
-            if inst is not None:          # a picked row: "<name> (порт P, IP X)" like the current node
-                ip = inst.geo_info.get("ip", "")
-                return f"{inst.get_display_name()} (порт {inst.get_listen()[1]}" + (f", IP {ip})" if ip else ")")
-            return raw
+            inst = chosen["inst"]
+            return self._sp_target_text(inst) if inst is not None else ""
+
+        def set_target(inst) -> None:
+            chosen["inst"] = inst
+            choice_lbl.config(text=self._sp_target_text(inst) if inst is not None else t("sp_repin_none_picked"),
+                              fg=C["text"] if inst is not None else C["subtext"])
+            copy_btn.config(text=t("sp_repin_copy"))
+            render()
 
         def render(*_):
             values = system_profiles.repin_values(profile, current, target(), now=opened)
@@ -6789,7 +7608,7 @@ class VlessApp(tk.Tk):
                 text.tag_add("todo", pos, end)
                 start = end
             text.config(state=tk.DISABLED)
-            copy_btn.config(state=tk.NORMAL if target() else tk.DISABLED)
+            set_copy_state(copy_btn, copy_hint, bool(target()), t("sp_repin_copy_hint"))
             win.sp_prompt = prompt
 
         def copy():
@@ -6799,15 +7618,33 @@ class VlessApp(tk.Tk):
             copy_btn.config(text=t("sp_repin_copied"))
             self._log(f"🧩 [SystemProfile] Profile-{pid}: repin prompt copied (new SystemProxy: {target()})")
 
-        copy_btn = tk.Button(bar, text=t("sp_repin_copy"), command=copy, state=tk.DISABLED,
-                             bg=MAC["accent"], fg="#ffffff", relief=tk.FLAT, padx=12, pady=4,
-                             font=("Segoe UI", 9, "bold"), activebackground=MAC["accent"])
-        copy_btn.pack(side=tk.RIGHT)
+        copy_btn = copy_button(repin_row, copy)
+        copy_btn.config(text=t("sp_repin_copy"))
+        copy_btn.pack(side=tk.LEFT)
+        copy_hint = tk.Label(repin_row, font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"], anchor="w")
+        copy_hint.pack(side=tk.LEFT, padx=(10, 0))
+
+        def copy_install():
+            self.clipboard_clear()
+            self.clipboard_append(win.sp_install_prompt)
+            install_btn.config(text=t("sp_install_copied"))
+            self._log(f"🧩 [SystemProfile] Profile-{pid}: install-set prompt copied (port {profile['pinned_port']})")
+
+        install_btn = copy_button(install_row, copy_install)
+        install_btn.config(text=t("sp_install_copy"))
+        install_btn.pack(side=tk.LEFT)
+        install_hint = tk.Label(install_row, font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"], anchor="w")
+        install_hint.pack(side=tk.LEFT, padx=(10, 0))
+        set_copy_state(install_btn, install_hint, bool(win.sp_install_prompt), t("sp_install_copy_hint"))
+
         tk.Button(bar, text=t("sp_repin_close"), command=win.destroy, bg=MAC["control"], fg=MAC["label"],
-                  relief=tk.FLAT, padx=12, pady=4, font=("Segoe UI", 9)).pack(side=tk.RIGHT, padx=(0, 8))
+                  relief=tk.FLAT, padx=12, pady=4, font=("Segoe UI", 9)).pack(side=tk.RIGHT)
+        win.sp_install_button = install_btn
+        win.sp_install_hint = install_hint
         win.sp_copy_button = copy_btn
+        win.sp_copy_hint = copy_hint
         win.sp_render = render
-        target_var.trace_add("write", render)
+        win.sp_set_target = set_target
         render()
         if show:
             win.update_idletasks()
@@ -6815,8 +7652,128 @@ class VlessApp(tk.Tk):
             y = self.winfo_rooty() + max(0, (self.winfo_height() - win.winfo_reqheight()) // 3)
             win.geometry(f"+{x}+{y}")
             win.grab_set()
-            combo.focus_set()
+            pick_btn.focus_set()
         return win
+
+    def _sp_target_text(self, inst: ProxyInstance) -> str:
+        """The new node in the repin prompt: service name first (the link key, SPEC 21.5), the user's name in
+        quotes as a label, then port, IP and country: 'Proxy-n "<name>" (порт P, IP X, Country)'."""
+        sid = inst.cfg.get("sid") or ""
+        ip, country = inst.geo_info.get("ip", ""), inst.geo_info.get("country", "")
+        parts = [f"IP {ip}" if ip else "", country if country not in ("", "Unknown") else ""]
+        extra = "".join(f", {x}" for x in parts if x)
+        return (f"{sid} " if sid else "") + f"\"{inst.get_display_name()}\" (порт {inst.get_listen()[1]}{extra})"
+
+    def _open_sp_picker(self, parent: tk.Misc, on_pick, show: bool = True) -> tk.Toplevel:
+        """"Pick a SystemProxy" window of the repin window, in the style of the subscription wizard (SPEC 8.4):
+        the free SystemProxy nodes (flag System_Proxy, not pinned to any SystemProfile) as radio toggles -
+        "Proxy-n · name" and a line ":port · state · IP · country". Running nodes first; a stopped one is shown
+        but cannot be picked (REPIN_SPEC: node B runs). Pages of SP_PICK_PAGE; the page switch and "Page x / y"
+        appear only when there is more than one page. "Pick" (or double click) calls on_pick(inst) and closes."""
+        bg = C["bg"]
+        dlg = tk.Toplevel(parent)
+        if not show:
+            dlg.withdraw()
+        dlg.title(t("sp_pick_title"))
+        dlg.configure(bg=bg)
+        dlg.resizable(False, False)
+        dlg.transient(parent)
+        cands = sorted(self._sp_repin_candidates(), key=lambda i: (not i.running, i.get_order()))
+        pages = max(1, (len(cands) + SP_PICK_PAGE - 1) // SP_PICK_PAGE)
+        state = {"page": 0}
+        by_key: dict = {f"n{k}": inst for k, inst in enumerate(cands)}
+        var = tk.StringVar(dlg, value="")
+
+        head = tk.Frame(dlg, bg=bg)
+        head.pack(fill=tk.X, padx=18, pady=(14, 4))
+        tk.Label(head, text=f"🧭 {t('sp_pick_title')}", font=("Segoe UI", 12, "bold"), fg=C["text"], bg=bg
+                 ).pack(side=tk.LEFT)
+        page_lbl = tk.Label(head, text="", font=("Segoe UI", 9), fg=C["subtext"], bg=bg)
+        page_lbl.pack(side=tk.RIGHT)
+        tk.Label(dlg, text=t("sp_pick_hint") if cands else t("sp_pick_empty"), font=("Segoe UI", 8),
+                 fg=C["subtext"], bg=bg, wraplength=480, justify=tk.LEFT, anchor="w"
+                 ).pack(fill=tk.X, padx=18, pady=(0, 6))
+        body = tk.Frame(dlg, bg=bg)
+        body.pack(fill=tk.BOTH, padx=18, pady=(4, 6))
+
+        footer = tk.Frame(dlg, bg=bg)
+        footer.pack(fill=tk.X, padx=18, pady=(8, 14))
+        btn = dict(font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=12, pady=3, cursor="hand2")
+        ok = tk.Button(footer, text=f"{t('sp_pick_ok')} ►", state=tk.DISABLED, bg=MAC["dark_btn"], fg=C["blue"],
+                       activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1,
+                       highlightbackground=C["blue"], highlightcolor=C["blue"], **btn)
+        ok.pack(side=tk.RIGHT)
+        tk.Button(footer, text=t("btn_cancel"), bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
+                  command=dlg.destroy, **btn).pack(side=tk.LEFT)
+        nav = tk.Frame(footer, bg=bg)
+        prev_btn = tk.Button(nav, text="◄", bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
+                             command=lambda: go(-1), **btn)
+        next_btn = tk.Button(nav, text="►", bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
+                             command=lambda: go(1), **btn)
+        prev_btn.pack(side=tk.LEFT, padx=(0, 4))
+        next_btn.pack(side=tk.LEFT)
+        if pages > 1:                       # page switch only when there is more than one page
+            nav.pack(side=tk.RIGHT, padx=(0, 12))
+
+        def selected():
+            return by_key.get(var.get())
+
+        def on_select(*_):
+            inst = selected()
+            ok.config(state=tk.NORMAL if (inst is not None and inst.running) else tk.DISABLED)
+
+        def choose(*_):
+            inst = selected()
+            if inst is None or not inst.running:
+                return
+            dlg.destroy()
+            on_pick(inst)
+
+        def draw():
+            for w in body.winfo_children():
+                w.destroy()
+            page = state["page"]
+            page_lbl.config(text=t("sp_pick_page", page=page + 1, pages=pages) if pages > 1 else "")
+            prev_btn.config(state=tk.NORMAL if page > 0 else tk.DISABLED)
+            next_btn.config(state=tk.NORMAL if page < pages - 1 else tk.DISABLED)
+            start = page * SP_PICK_PAGE
+            for k, inst in list(by_key.items())[start:start + SP_PICK_PAGE]:
+                sid = inst.cfg.get("sid") or ""
+                ip, country = inst.geo_info.get("ip", ""), inst.geo_info.get("country", "")
+                desc = " · ".join(x for x in (
+                    f":{inst.get_listen()[1]}", t("sp_pick_running") if inst.running else t("sp_pick_stopped"),
+                    ip, "" if country in ("", "Unknown") else country) if x)
+                rb = tk.Radiobutton(
+                    body, text=f" {sid} · {inst.get_display_name()}" if sid else f" {inst.get_display_name()}",
+                    variable=var, value=k, command=on_select, font=("Segoe UI", 10, "bold"),
+                    fg=C["text"], bg=bg, selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
+                    disabledforeground=C["subtext"], state=tk.NORMAL if inst.running else tk.DISABLED)
+                rb.pack(anchor="w")
+                lbl = tk.Label(body, text=desc, font=("Segoe UI", 8), fg=C["subtext"], bg=bg,
+                               wraplength=460, justify=tk.LEFT)
+                lbl.pack(anchor="w", padx=(26, 0), pady=(0, 4))
+                if inst.running:
+                    for w in (rb, lbl):
+                        w.bind("<Double-Button-1>", lambda e, key=k: (var.set(key), on_select(), choose()))
+            dlg.geometry("")
+
+        def go(step):
+            state["page"] = min(max(0, state["page"] + step), pages - 1)
+            draw()
+
+        ok.config(command=choose)
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.bind("<Return>", choose)
+        draw()
+        dlg.sp_var, dlg.sp_ok, dlg.sp_rows, dlg.sp_choose, dlg.sp_on_select = var, ok, by_key, choose, on_select
+        dlg.sp_go, dlg.sp_nav, dlg.sp_page_label, dlg.sp_body = go, nav, page_lbl, body
+        parent.sp_picker = dlg
+        if show:
+            _center_over(dlg, parent)
+            dlg.grab_set()
+            dlg.focus_force()
+        return dlg
 
     # ── Proxy Groups ──────────────────────────────────────────
     def _style_view_mode_buttons(self):
@@ -7269,7 +8226,7 @@ class VlessApp(tk.Tk):
                     Adaptive(self.btn_restart_services, variants(f"🔄 {t('btn_restart_services')}", t("short_restart"))),
                     Adaptive(self.add_proxy_btn, variants(t("btn_new_tab"), t("short_new_tab"), "＋")),
                 ],
-                fixed=[self.ws_add_btn, self.btn_restart_arrow, self.btn_update_version], gap=int(60 * s))
+                fixed=[self.ws_add_btn, self.btn_restart_arrow, self.btn_update_version, self.btn_refresh_ui], gap=int(60 * s))
         if hasattr(self, "start_all_btn"):
             rows["header"] = AdaptiveRow(
                 items=[
@@ -7295,13 +8252,16 @@ class VlessApp(tk.Tk):
             bulk_labels = variants(t("btn_move_to_group"), t("short_move_to_group"), "📁 ▾")
             sel_items = [Adaptive(w, v) for w, v in zip(
                 [c for c in self.selection_bar.winfo_children()
-                 if isinstance(c, MacButton) and c not in (self.bulk_group_btn, self.bulk_delete_btn)],
+                 if isinstance(c, MacButton) and c not in (self.bulk_group_btn, self.bulk_delete_btn,
+                                                           self.bulk_wsl_gui_btn)],
                 [variants(t("btn_select_all"), t("short_select_all"), "☑"),
                  variants(t("btn_clear_selection"), t("short_clear_selection"), "☐")])]
             sel_items = [a for a in sel_items if a.widget is not self.select_filter_btn]
             sel_items.append(Adaptive(self.select_filter_btn, variants(t("btn_select_filter"), "🔎 ▾", "🔎")))
             rows["selection"] = AdaptiveRow(
                 items=sel_items + [Adaptive(self.selection_count_lbl, self._selected_variants()),
+                                   Adaptive(self.bulk_wsl_gui_btn, variants(t("btn_update_wsl_gui"),
+                                                                            t("short_update_wsl_gui"), "⬆")),
                                    Adaptive(self.bulk_delete_btn, variants(t("btn_delete_selected"),
                                                                            t("short_delete_selected"), "🗑")),
                                    Adaptive(self.bulk_group_btn, bulk_labels)],
@@ -7323,7 +8283,7 @@ class VlessApp(tk.Tk):
         return [full, short, short]
 
     def _selected_variants(self):
-        count = len(getattr(self, "_selected", ()))
+        count = len(getattr(self, "_selected", ())) + len(getattr(self, "_selected_sp", ()))
         return [t("lbl_selected", count=count), t("lbl_selected", count=count), t("short_selected", count=count)]
 
     def _fit_notebook_tabs(self):
@@ -7646,6 +8606,7 @@ class VlessApp(tk.Tk):
         """Show/hide checkboxes on proxy cards together with the bulk actions bar."""
         self._selection_mode = not getattr(self, "_selection_mode", False)
         self._selected = set()
+        self._selected_sp = set()
         self._style_select_mode_button()
         bar = getattr(self, "selection_bar", None)
         if bar is not None:
@@ -7676,7 +8637,31 @@ class VlessApp(tk.Tk):
 
     def select_all_proxies(self):
         self._selected = set(self._visible_instances())
+        self._selected_sp = set(getattr(self, "_sp_visible_ids", []))
         self._sync_selection_ui()
+
+    def _on_sp_selected(self, pid: int, selected: bool):
+        if selected:
+            self._selected_sp.add(int(pid))
+        else:
+            self._selected_sp.discard(int(pid))
+        self._sync_selection_ui()
+
+    def selected_profiles(self) -> list[int]:
+        """Checked SystemProfile ids in display order."""
+        chosen = getattr(self, "_selected_sp", set())
+        order = getattr(self, "_sp_visible_ids", []) or sorted(chosen)
+        return [p for p in order if p in chosen] + sorted(chosen - set(order))
+
+    def update_wsl_gui(self, pids: list) -> None:
+        """⬆ Обновить GUI_WSL версию: Claude Desktop of the profiles' WSL GUI to the latest (wsl_gui_update.py)."""
+        if not pids:
+            messagebox.showinfo(wsl_gui_update.TITLE, t("update_wsl_gui_none"), parent=self)
+            return
+        colors = {"bg": C["bg"], "surface": C["surface"], "text": C["text"], "muted": C["muted"],
+                  "green": C["green"], "red": C["red"], "purple": "#b9a3ff"}
+        self._wsl_gui_update_win = wsl_gui_update.run_with_window(
+            self, pids, colors, on_done=lambda res: self.after(0, self._sp_refresh_views))
 
     def _ip_updated_today(self, inst) -> bool:
         """The proxy's IP was confirmed today (local date) - IP history (16)."""
@@ -7704,6 +8689,7 @@ class VlessApp(tk.Tk):
 
     def clear_proxy_selection(self):
         self._selected = set()
+        self._selected_sp = set()
         self._sync_selection_ui()
 
     def toggle_group_selection(self, members: list):
@@ -7734,6 +8720,9 @@ class VlessApp(tk.Tk):
             for btn in (getattr(self, "bulk_group_btn", None), getattr(self, "bulk_delete_btn", None)):
                 if btn is not None and btn.winfo_exists():
                     btn.config(state=tk.NORMAL if selected else tk.DISABLED)
+            btn = getattr(self, "bulk_wsl_gui_btn", None)
+            if btn is not None and btn.winfo_exists():
+                btn.config(state=tk.NORMAL if getattr(self, "_selected_sp", None) else tk.DISABLED)
         except Exception:
             pass
 
@@ -7811,6 +8800,9 @@ class VlessApp(tk.Tk):
         menu.add_separator()
         menu.add_command(label=f"🌐 {t('ctx_check_ip_many', n=len(chosen))}",
                          command=lambda c=list(chosen): self._check_ip_many(c))
+        if any(shows_bridge(i) for i in chosen):
+            menu.add_command(label=f"🌐🌉 {t('ctx_check_ip_bridge_many', n=len(chosen))}",
+                             command=lambda c=list(chosen): self._check_ip_many(c, with_bridge=True))
         menu.add_cascade(label=t("ctx_workspace_many", n=len(chosen)),
                          menu=self._ws_submenu_for_proxies(menu, list(chosen)))
         try:
@@ -7830,6 +8822,40 @@ class VlessApp(tk.Tk):
             self.add_selected_to_group(group["id"])
         return group
 
+    def _app_tun_submenu(self, parent: tk.Menu, inst: ProxyInstance) -> tk.Menu:
+        """Overview right click -> "Apps via TUN": status, on/off, edit the program list (same as the tab row)."""
+        sub = tk.Menu(parent, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
+                      activeforeground=C["blue"], font=("Segoe UI", 9))
+        apps = inst.app_tun_apps()
+        state = inst.app_tun_state()
+        apps_text = ", ".join(apps) or t("ctx_app_tun_no_apps")
+        status = {"running": t("ctx_app_tun_on"), "starting": t("ctx_app_tun_starting")}.get(state, t("ctx_app_tun_off"))
+        sub.add_command(label=f"{status}: {apps_text}", state=tk.DISABLED)
+        sub.add_separator()
+
+        def edit_apps() -> bool:
+            res = simpledialog.askstring(t("lbl_app_tun").rstrip(":"), t("ctx_app_tun_prompt"),
+                                         initialvalue=", ".join(inst.app_tun_apps()) or "Discord.exe", parent=self)
+            if res is None:
+                return False
+            inst.set_app_tun_apps(res)
+            inst._refresh_app_tun_ui(schedule=False)
+            return True
+
+        def turn_on():
+            if not inst.app_tun_apps() and not edit_apps():
+                return
+            inst.toggle_app_tun()
+
+        if state == "off":
+            sub.add_command(label=t("btn_app_tun_on"), command=turn_on)
+        else:
+            sub.add_command(label=t("btn_app_tun_off"), command=inst.toggle_app_tun,
+                            state=tk.NORMAL if state == "running" else tk.DISABLED)
+        sub.add_command(label=f"✎ {t('ctx_app_tun_edit')}", command=edit_apps)
+        sub.add_command(label=f"🔍 {t('ctx_app_tun_report')}", command=inst.show_app_tun_report)
+        return sub
+
     def _open_card_context_menu(self, inst: ProxyInstance, x_root: int, y_root: int):
         """Right click on a proxy card: Killswitch, the system categories (the proxy's flags),
         then — below a line — the user's groups, like the "+ Group" picker."""
@@ -7841,7 +8867,7 @@ class VlessApp(tk.Tk):
         menu = tk.Menu(
             self, tearoff=0, bg=C["surface"], fg=C["text"],
             activebackground=C["hover"], activeforeground=C["blue"], font=("Segoe UI", 9),
-            selectcolor=C["blue"],
+            selectcolor=MENU_CHECK_COLOR,
         )
         ks_var = tk.BooleanVar(value=bool(inst.cfg.get("killswitch", False)))
         menu._vars = [ks_var]  # keep them alive while the menu is open
@@ -7857,6 +8883,11 @@ class VlessApp(tk.Tk):
                              state=tk.DISABLED if inst.is_bridge_node() else tk.NORMAL,
                              command=lambda: self._set_on_bridge_many([inst], bool(on_bridge_var.get())))
         menu.add_command(label=f"🌐 {t('ctx_check_ip')}", command=lambda: self._check_ip_many([inst]))
+        menu.add_cascade(label=f"🔀 {t('lbl_app_tun').rstrip(':')}", menu=self._app_tun_submenu(menu, inst))
+        if shows_bridge(inst):
+            menu.add_command(label=f"🌐🌉 {t('ctx_check_ip_bridge')}",
+                             command=lambda: self._check_ip_many([inst], with_bridge=True))
+            menu.add_command(label=f"🌉 {t('ctx_bridge_setup')}", command=lambda: self.open_bridge_setup(inst))
         menu.add_cascade(label=t("ctx_workspace"), menu=self._ws_submenu_for_proxies(menu, [inst]))
 
         def after_flag_change():
@@ -7913,7 +8944,7 @@ class VlessApp(tk.Tk):
     # ── WorkSpace (workspaces.py, SYSTEM_PROFILE_SPEC.md 17) ──
     def _ws_menu(self, parent: tk.Menu) -> tk.Menu:
         return tk.Menu(parent, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
-                       activeforeground=C["blue"], font=("Segoe UI", 9), selectcolor=C["blue"])
+                       activeforeground=C["blue"], font=("Segoe UI", 9), selectcolor=MENU_CHECK_COLOR)
 
     def _ws_changed(self) -> None:
         self.save_all()
@@ -8305,7 +9336,7 @@ class VlessApp(tk.Tk):
         menu = tk.Menu(
             self, tearoff=0, bg=C["surface"], fg=C["text"],
             activebackground=C["hover"], activeforeground=C["blue"], font=("Segoe UI", 9),
-            selectcolor=C["blue"],
+            selectcolor=MENU_CHECK_COLOR,
         )
         menu._vars = []  # keep the BooleanVars alive while the menu is shown
         for g in groups:
@@ -8808,6 +9839,12 @@ class VlessApp(tk.Tk):
         self._log(f"🖼 [View] SystemProfile pinned on top: {'on' if on else 'off'}")
         self.refresh_overview()
 
+    def _on_vendor_desktop_toggled(self) -> None:
+        """Options -> View: Vendor C set installers also create {L}_CLI / {L}_GUI / {L}_WSL_CLI on the Desktop."""
+        on = bool(self.vendor_desktop_var.get())
+        settings_manager.set_setting(system_profiles.DESKTOP_SHORTCUTS_KEY, on)
+        self._log(f"🖼 [View] Vendor C shortcuts on the Desktop: {'on' if on else 'off'}")
+
     def _save_start_port(self) -> bool:
         """Options: persist the first port new proxies may take (part of settings.json, so of backups)."""
         try:
@@ -9013,7 +10050,17 @@ class VlessApp(tk.Tk):
                        command=lambda: settings_manager.set_setting(
                            CONSOLE_AUTOSTART_KEY, bool(self.console_autostart_var.get())),
                        wraplength=640, justify=tk.LEFT,
-                       ).pack(anchor="w", padx=32, pady=(0, 10))
+                       ).pack(anchor="w", padx=32, pady=(0, 2))
+        # Vendor C set installers put shortcuts on the Desktop too (SPEC 5); in settings.json -> in backups
+        self.vendor_desktop_var = tk.BooleanVar(
+            value=bool(settings_manager.get_setting(system_profiles.DESKTOP_SHORTCUTS_KEY, True)))
+        tk.Checkbutton(card_view, text=f"  {t('opt_vendor_desktop_shortcuts')}", variable=self.vendor_desktop_var,
+                       font=(family, 9), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
+                       activebackground=C["card"], activeforeground=C["blue"],
+                       command=self._on_vendor_desktop_toggled, wraplength=640, justify=tk.LEFT,
+                       ).pack(anchor="w", padx=32, pady=(0, 2))
+        tk.Label(card_view, text=t("opt_vendor_desktop_shortcuts_desc"), font=(family, 8), fg=C["subtext"],
+                 bg=C["card"], wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 10))
 
         # 0.5. Start port for new proxies (manual "Add" and subscriptions)
         card_port = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
@@ -9231,11 +10278,111 @@ class VlessApp(tk.Tk):
         )
         self.tg_link_options_button.pack(side=tk.LEFT)
 
+        self._build_advanced_options(opt_content)
+
         # Footer note
         tk.Label(
             opt_content, text=t("opt_saved_hint"), font=("Segoe UI", 9, "bold"),
             fg=C["green"], bg=bg,
         ).pack(anchor="w", pady=(14, 4), padx=4)
+
+    def _build_advanced_options(self, parent) -> None:
+        """Options -> "Расширенные / Advanced" (spoiler, closed by default): tails of deleted SystemProfiles
+        (SPEC 23.5) - locked numbers, the tails log, "Check again" and the prompt for a safe manual cleanup."""
+        family = "Segoe UI"
+        wrap = tk.Frame(parent, bg=C["bg"])
+        wrap.pack(fill=tk.X, pady=(10, 2), padx=2)
+        body = tk.Frame(wrap, bg=C["card"], relief=tk.FLAT, borderwidth=1)
+        toggle = tk.Button(wrap, text=f"▸ {t('opt_advanced')}", font=(family, 10, "bold"), fg=C["text"], bg=C["bg"],
+                           activebackground=C["bg"], activeforeground=C["blue"], relief=tk.FLAT, anchor="w",
+                           cursor="hand2", bd=0)
+        toggle.pack(fill=tk.X)
+
+        def flip():
+            if body.winfo_manager():
+                body.pack_forget()
+                toggle.config(text=f"▸ {t('opt_advanced')}")
+            else:
+                body.pack(fill=tk.X, pady=(4, 0))
+                toggle.config(text=f"▾ {t('opt_advanced')}")
+                self._refresh_tails_panel()
+
+        toggle.config(command=flip)
+        self.advanced_toggle, self.advanced_body = toggle, body
+
+        tk.Label(body, text=f"  🧹 {t('tails_title')}", font=(family, 10, "bold"), fg=C["text"], bg=C["card"]
+                 ).pack(anchor="w", padx=12, pady=(10, 2))
+        tk.Label(body, text=t("tails_desc"), font=(family, 8), fg=C["subtext"], bg=C["card"], wraplength=700,
+                 justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 6))
+        self.tails_status_lbl = tk.Label(body, text="", font=(family, 9), fg=C["text"], bg=C["card"], justify=tk.LEFT,
+                                         anchor="w")
+        self.tails_status_lbl.pack(fill=tk.X, padx=36)
+        row = tk.Frame(body, bg=C["card"])
+        row.pack(fill=tk.X, padx=36, pady=(6, 4))
+        btn = dict(font=(family, 9, "bold"), relief=tk.FLAT, padx=10, pady=3, cursor="hand2")
+        self.tails_check_btn = tk.Button(row, text=t("tails_check"), bg=MAC["dark_btn"], fg=C["blue"],
+                                         activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"],
+                                         highlightthickness=1, highlightbackground=C["blue"],
+                                         command=self._sp_tails_recheck_all, **btn)
+        self.tails_check_btn.pack(side=tk.LEFT)
+        tk.Button(row, text=t("tails_open_log"), bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
+                  command=self._open_tails_log, **btn).pack(side=tk.LEFT, padx=(6, 0))
+
+        tk.Label(body, text=t("tails_log_title", path=profile_tails.TAILS_LOG), font=(family, 8, "bold"),
+                 fg=C["subtext"], bg=C["card"], anchor="w").pack(fill=tk.X, padx=36, pady=(6, 2))
+        self.tails_log_text = scrolledtext.ScrolledText(body, height=8, wrap=tk.WORD, font=("Consolas", 8),
+                                                        bg=C["surface"], fg=C["text"], relief=tk.FLAT, borderwidth=0)
+        self.tails_log_text.pack(fill=tk.X, padx=36)
+        tk.Label(body, text=t("tails_prompt_title"), font=(family, 8, "bold"), fg=C["subtext"], bg=C["card"],
+                 anchor="w").pack(fill=tk.X, padx=36, pady=(8, 2))
+        self.tails_prompt_text = scrolledtext.ScrolledText(body, height=8, wrap=tk.WORD, font=("Consolas", 8),
+                                                           bg=C["surface"], fg=C["text"], relief=tk.FLAT, borderwidth=0)
+        self.tails_prompt_text.pack(fill=tk.X, padx=36)
+        prow = tk.Frame(body, bg=C["card"])
+        prow.pack(fill=tk.X, padx=36, pady=(6, 12))
+        self.tails_copy_btn = tk.Button(prow, text=t("tails_copy_prompt"), bg=MAC["accent"], fg="#ffffff",
+                                        activebackground=MAC["accent"], command=self._copy_tails_prompt, **btn)
+        self.tails_copy_btn.pack(side=tk.RIGHT)
+
+    def _refresh_tails_panel(self) -> None:
+        """Locked numbers, the tail of the log and the cleanup prompt in Options -> Advanced (if built)."""
+        lbl = getattr(self, "tails_status_lbl", None)
+        try:
+            if lbl is None or not lbl.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        retired = list((getattr(self, "system_profiles_data", None) or {}).get("retired") or [])
+        busy = getattr(self, "_tails_running", set())
+        lines = []
+        for r in retired:
+            state = t("tails_state_checking") if int(r["id"]) in busy else t(f"tails_state_{r.get('state', 'stuck')}")
+            lines.append(t("tails_line", id=r["id"], state=state, n=len(r.get("tails") or [])))
+        lbl.config(text="\n".join(lines) or t("tails_none"), fg=C["text"] if lines else C["green"])
+        for widget, text in ((self.tails_log_text, profile_tails.read_log() or t("tails_log_empty")),
+                             (self.tails_prompt_text, profile_tails.cleanup_prompt(retired))):
+            widget.config(state=tk.NORMAL)
+            widget.delete("1.0", tk.END)
+            widget.insert("1.0", text)
+            widget.config(state=tk.DISABLED)
+        self.tails_log_text.see(tk.END)
+
+    def _open_tails_log(self) -> None:
+        path = profile_tails.TAILS_LOG
+        if not path.exists():
+            messagebox.showinfo(t("tails_title"), t("tails_log_empty"), parent=self)
+            return
+        try:
+            os.startfile(str(path))
+        except OSError as e:
+            messagebox.showerror(t("tails_title"), str(e), parent=self)
+
+    def _copy_tails_prompt(self) -> None:
+        retired = list((getattr(self, "system_profiles_data", None) or {}).get("retired") or [])
+        self.clipboard_clear()
+        self.clipboard_append(profile_tails.cleanup_prompt(retired))
+        self.tails_copy_btn.config(text=t("tails_prompt_copied"))
+        self._log("🧹 [SystemProfile] tails cleanup prompt copied")
 
     # ── Backup & Security Tab ─────────────────────────────────
     def _build_backup_tab(self):
@@ -10099,7 +11246,7 @@ class VlessApp(tk.Tk):
         to_start = []
         for inst in self.instances:
             url = inst.cfg.get("url", "").strip()
-            if (url.startswith("vless://") or url.startswith("socks5://") or url.startswith("socks://") or url.startswith("wireguard://") or url.startswith("wg://") or url.startswith(("openvpn://", "ovpn://"))) and not inst.running:
+            if (url.startswith("vless://") or url.startswith("socks5://") or url.startswith("socks://") or url.startswith("wireguard://") or url.startswith("wg://") or url.startswith(("openvpn://", "ovpn://", "amneziawg://", "awg://"))) and not inst.running:
                 to_start.append(inst)
         # Non-blocking and throttled: a few at a time instead of every proxy in the same instant
         started_count = self.start_proxies_throttled(to_start)
@@ -10108,6 +11255,16 @@ class VlessApp(tk.Tk):
             self.update_tray_icon()
             self._update_header_stats()
         self._update_telegram_dispatcher_pool()
+
+    def _join_shown_workspace(self, cfgs) -> None:
+        """A proxy created while a WorkSpace is shown joins it by itself (SPEC 17.1). Otherwise the shown
+        WorkSpace narrows every Overview view, and the new proxy is in none of them (seen 03.11.2026: :1307
+        and :1308 missing from "Списком" and from their group PaidSocks)."""
+        ws = proxy_watcher.scope_ws()
+        if ws is None:
+            return
+        for cfg in cfgs:
+            workspaces.set_proxy(cfg, ws["id"], True)
 
     def add_new_instance(self):
         """Add a new proxy instance."""
@@ -10137,6 +11294,7 @@ class VlessApp(tk.Tk):
             base["name"] = "System Proxy"
             base["order"] = 0
 
+        self._join_shown_workspace([base])                  # SPEC 17.1: a new proxy joins the shown WorkSpace
         new_id = self._next_global_id()
         new_inst = ProxyInstance(self, base, new_id)
         self.instances.append(new_inst)
@@ -10205,6 +11363,7 @@ class VlessApp(tk.Tk):
         created: list[ProxyInstance] = []
         for offset, (link, port) in enumerate(zip(links, ports)):
             cfg = subscriptions.build_proxy_config(base, link, port, first_order + offset, gid, record["id"])
+            self._join_shown_workspace([cfg])               # SPEC 17.1: a new proxy joins the shown WorkSpace
             inst = ProxyInstance(self, cfg, self._next_global_id())
             self.instances.append(inst)
             created.append(inst)
@@ -11034,9 +12193,11 @@ class VlessApp(tk.Tk):
             return json.dumps({"ok": ok, **extra}, ensure_ascii=False)
 
         try:
-            pid = int(args[0]) if name not in ("GET_SYSTEM_PROFILES", "SP_SET_ORDER") else None
+            pid = int(args[0]) if name not in ("GET_SYSTEM_PROFILES", "SP_SET_ORDER", "NODE_SET_ON_BRIDGE") else None
             if name == "SP_SET_ORDER":
                 [int(x) for x in args[0].split(",")]
+            if name == "NODE_SET_ON_BRIDGE" and (len(args) != 2 or args[1] not in ("0", "1")):
+                raise ValueError(name)
         except (IndexError, ValueError):
             return reply(False, error="bad arguments")
         if name == "SP_UNPIN":
@@ -11060,6 +12221,37 @@ class VlessApp(tk.Tk):
             return reply(False, error="gui busy")
         return box["reply"]
 
+    def _ipc_ip_fields(self, node: "ProxyInstance") -> dict:
+        """IP part of a node for the Пульт (15.4, 16): the IP shown (checked now or last confirmed), when it was
+        confirmed, the globe state, and for On-Bridge nodes the bridge part with its own icon state."""
+        v = node.ip_view()
+        out = {"ip_shown": v["ip"], "ip_at": v["updated_at"], "ip_confirmed": v["confirmed"],
+               "on_bridge": shows_bridge(node)}
+        if shows_bridge(node):
+            b = node.bridge_view()
+            out["bridge"] = {"via": b["via"], "ip": b["ip"], "at": b["checked_at"], "port": b["checked_port"],
+                             "name": b["checked_name"], "confirmed": b["confirmed"], "direct": b["direct"],
+                             "summary": node.bridge_summary()}
+        return out
+
+    def _ipc_node_on_bridge(self, sid: str, on: bool) -> str:
+        """NODE_SET_ON_BRIDGE <Proxy-n> <0|1>: the same as "↪ On-Bridge" in the card menu (set_on_bridge: save,
+        history event, restart of a running node). The node is found only by its service name (21.5), exactly
+        one; a bridge itself cannot be On-Bridge (15). Reply: sid, port, on_bridge, running, restarting."""
+        def reply(ok: bool, **extra) -> str:
+            return json.dumps({"ok": ok, **extra}, ensure_ascii=False)
+
+        found = [i for i in self.instances if i.cfg.get("sid", "") == sid]
+        if len(found) != 1:
+            return reply(False, error="no such node" if not found else "sid is not unique", sid=sid)
+        node = found[0]
+        if on and node.is_bridge_node():
+            return reply(False, error="node is a bridge", sid=sid)
+        restarting = bool(on != node.is_on_bridge() and node.running and not node.is_transitioning)
+        node.set_on_bridge(on)
+        return reply(True, sid=sid, port=node.cfg.get("listen", ""), on_bridge=node.is_on_bridge(),
+                     running=bool(node.running), restarting=restarting)
+
     def _ipc_sp_apply(self, name: str, pid: Optional[int], rest: list) -> str:
         def reply(ok: bool, **extra) -> str:
             return json.dumps({"ok": ok, **extra}, ensure_ascii=False)
@@ -11072,8 +12264,21 @@ class VlessApp(tk.Tk):
                     "name": node.get_display_name(), "running": bool(node.running),
                     "healthy": bool(node.healthy), "ip": node.geo_info.get("ip", ""),
                     "country": node.geo_info.get("country", ""), "system_proxy": node.is_system_proxy(),
-                    "sid": node.cfg.get("sid", "")}})
+                    "sid": node.cfg.get("sid", ""), **self._ipc_ip_fields(node)}})
             return reply(True, profiles=profiles, error=self.system_profiles_error or None)
+        if name in ("SP_CHECK_IP", "SP_CHECK_IP_BRIDGE"):      # Пульт: IP (+ bridge IP) of the pinned node
+            node = self._sp_node(system_profiles.get(self.system_profiles_data, pid))
+            if node is None:
+                return reply(False, error="no pinned node")
+            if not node.running:
+                return reply(False, error="node stopped")
+            bridge = name == "SP_CHECK_IP_BRIDGE"
+            if bridge and not shows_bridge(node):
+                return reply(False, error="node is not On-Bridge")
+            self._check_ip_many([node], with_bridge=bridge)
+            return reply(True)
+        if name == "NODE_SET_ON_BRIDGE":                     # agent: On-Bridge by service name (REPIN_SPEC step 2)
+            return self._ipc_node_on_bridge(rest[0], rest[1] == "1")
         if self.system_profiles_error:
             return reply(False, error="read-only: " + self.system_profiles_error)
         data = json.loads(json.dumps(self.system_profiles_data))
@@ -11320,7 +12525,89 @@ class VlessApp(tk.Tk):
         if refresh_topology and time.monotonic() - getattr(self, "_topology_at", -1e9) >= TOPOLOGY_PERIOD_S:
             refresh_topology(self)
 
+        # SystemProfile nodes: fresh IP check + On-Bridge auto-rotation every SP_UPKEEP_PERIOD_S (04.11.2026)
+        sp_upkeep = getattr(type(self), "_sp_upkeep", None)
+        if sp_upkeep and time.monotonic() - getattr(self, "_sp_upkeep_at", -1e9) >= SP_UPKEEP_PERIOD_S:
+            sp_upkeep(self)
+
         self.after(4000, self._poll_loop)
+
+    def _sp_upkeep_nodes(self) -> list:
+        """Running nodes pinned to a SystemProfile (the ones the CLI / GUI / WSL-CLI / Chrome sets ride)."""
+        nodes = []
+        for p in system_profiles.ordered(getattr(self, "system_profiles_data", None) or {"profiles": []}):
+            if p.get("pinned_port") is None:
+                continue
+            node = self._sp_node(p)
+            if node is not None and node.running and not node.is_transitioning and node not in nodes:
+                nodes.append(node)
+        return nodes
+
+    def _sp_upkeep(self) -> None:
+        """Keeps every SystemProfile connection current (user's request 04.11.2026): a fresh IP check of each
+        pinned running node (green globe = confirmed in this run, the Пульт shows the real exit IP), and for
+        On-Bridge nodes a measurement of every bridge to the node's own server - a dead or much slower bridge
+        is swapped for the best one (bridge.best_bridge, hysteresis + cooldown, strict choice respected)."""
+        self._sp_upkeep_at = time.monotonic()
+        try:
+            nodes = self._sp_upkeep_nodes()
+        except Exception as err:
+            self._log(f"⚠️ [SP upkeep] {err}")
+            return
+        for node in nodes:
+            try:
+                h, p = node.get_listen()
+                geo_ip.invalidate_cache(h, int(p))
+                node.check_geo_now()                 # + the bridge IP when it rides a bridge
+            except Exception as err:
+                node._safe_log(f"⚠️ [SP upkeep] IP check: {err}")
+        riders = [n for n in nodes if n._bridge_route_active() and getattr(n, "_bridge_port", None)
+                  and not getattr(n, "_bridge_picking", False)]
+        if riders:
+            submit_background(lambda: self._sp_rotate_bridges(riders))
+
+    def _sp_rotate_bridges(self, riders: list) -> None:
+        """Worker: measure the bridges of each On-Bridge SystemProfile node against its server and move it
+        to a better one when the bridge in use fails or is much slower (restart through the new bridge)."""
+        from vless2socks import bridge
+        for node in riders:
+            try:
+                pref, strict = node.bridge_choice()
+                if strict:
+                    continue                              # the user allowed only that bridge
+                url = str(node.cfg.get("url", ""))
+                info = bridge.server_of(url)
+                if not info:
+                    continue
+                own = int(node.get_listen()[1])
+                failed = set(getattr(node, "_bridge_failed", set()))
+                current = getattr(node, "_bridge_port", None)
+                cands = [p for p in node._bridge_candidates()
+                         if p != own and p not in failed and self._bridge_state(p) == "up"]
+                if current is not None and current not in cands:
+                    cands.append(current)
+                lat = bridge.measure_all(cands, *info, timeout=SP_BRIDGE_PROBE_TIMEOUT_S,
+                                         socks=bridge.socks_upstream(url))
+                target = bridge.best_bridge(lat, current, pref)
+                shown = ", ".join(f":{p} {'-' if t is None else f'{t:.1f}s'}" for p, t in sorted(lat.items()))
+                if target is None or target == current:
+                    node._safe_log(f"🌉 [SP upkeep] bridges: {shown} - staying on :{current}")
+                    continue
+                current_ok = lat.get(current) is not None
+                if current_ok and time.time() - getattr(node, "_bridge_rotated_at", 0.0) < SP_BRIDGE_ROTATE_COOLDOWN_S:
+                    continue                              # works, only slower: not more often than the cooldown
+                node._bridge_auto_port = target
+                node._bridge_rotated_at = time.time()
+                node._record_bridge_event("auto", target)
+                node._safe_log(f"🌉 [SP upkeep] bridges: {shown} - :{current} "
+                               f"{'is slow' if current_ok else 'does not reach the server'}, moving to :{target}")
+
+                def restart(n=node):
+                    if n in self.instances and n.running and not n.is_transitioning:
+                        n.restart(blocking=False)
+                node._dispatch_ui(restart)
+            except Exception as err:
+                node._safe_log(f"⚠️ [SP upkeep] bridge rotation: {err}")
 
     def _apply_poll_results(self, statuses):
         self._poll_sweep_running = False

@@ -325,6 +325,10 @@ def deploy_windows_launchers(distro, instance_id, socks_port, shortcut_name, ico
             "-VbsPath", vbs_path,
             "-IconPath", icon_path
         ]
+        # Desktop only with the "shortcuts on the Desktop" option on (settings.json vendor_desktop_shortcuts)
+        if not system_profiles.desktop_shortcuts_enabled():
+            cmd.append("-NoDesktop")
+            print(f"[*] Desktop shortcut {s_name}.lnk skipped: option \"Create Vendor instance shortcuts on the Desktop\" is off")
         subprocess.check_call(cmd)
 
 

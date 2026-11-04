@@ -110,6 +110,21 @@ def check_parameters(config: AppConfig, backend: str = "") -> CheckResult:
             return CheckResult("Параметры ссылки", Status.FAIL, "OpenVPN не установлен", notes=notes)
         return CheckResult("Параметры ссылки", Status.OK, "OpenVPN профиль", notes=notes)
 
+    from .url import AmneziaWGServer
+    if isinstance(server, AmneziaWGServer):
+        from .amneziawg import find_mihomo
+        exe = find_mihomo()
+        notes = [
+            f"сервер:    {server.address}:{server.port}",
+            f"протокол:  amneziawg ({', '.join(server.awg) or 'без обфускации'})",
+            f"адрес:     {', '.join(server.local_address)}",
+            f"peer key:  {_mask_secret(server.peer_public_key)}",
+            f"mihomo:    {exe or 'нет - скачается при первом запуске (tools/get_mihomo.py)'}",
+        ]
+        if server.remark:
+            notes.insert(0, f"профиль:   {server.remark}")
+        return CheckResult("Параметры ссылки", Status.OK, "AmneziaWG сервер", notes=notes)
+
     if isinstance(server, WireGuardServer):
         notes = [
             f"сервер:    {server.address}:{server.port}",

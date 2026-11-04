@@ -305,7 +305,13 @@ class NoSystemChangesTest(unittest.TestCase):
     ROOTS = ("vless2socks", "tools")
     #: Служебные модули GUI: через WinAPI только читают состояние (события питания, объём свободной
     #: памяти) и режим ошибок собственного процесса. Сетевых и системных настроек не касаются.
-    WINAPI_READERS = {"power_watcher.py", "wsl_watchdog.py"}
+    #: tools/ui_shot.py - background screenshots of the program's own Tk windows (window styles,
+    #: DPI awareness of its own process, PrintWindow); no system or network settings.
+    WINAPI_READERS = {"power_watcher.py", "wsl_watchdog.py", "ui_shot.py"}
+    #: Единственное осознанное исключение: "TUN для приложений" (app_tun.py) создаёт адаптер и маршруты.
+    #: Только по кнопке пользователя, с запросом UAC, и откатывается сам при выходе из GUI.
+    #: Что он не запускается сам по себе, сторожит test_app_tun_only_on_user_action.
+    OPT_IN_SYSTEM = {"app_tun.py"}
 
     def test_no_system_wide_configuration_is_touched(self):
         root = Path(__file__).resolve().parent.parent
@@ -320,6 +326,8 @@ class NoSystemChangesTest(unittest.TestCase):
                     match = self.FORBIDDEN.search(line)
                     if match and match.group(0) == "ctypes.windll" and path.name in self.WINAPI_READERS:
                         continue
+                    if match and path.name in self.OPT_IN_SYSTEM:
+                        continue
                     if match:
                         offenders.append(f"{path.name}:{number}: {match.group(0)}")
         self.assertEqual(
@@ -327,6 +335,29 @@ class NoSystemChangesTest(unittest.TestCase):
             "появился код, меняющий настройки системы — "
             "прокси обязан оставаться изолированным:\n" + "\n".join(offenders),
         )
+
+    def test_app_tun_only_on_user_action(self):
+        """TUN включается только из обработчика кнопки на вкладке прокси, нигде больше."""
+        root = Path(__file__).resolve().parent.parent
+        callers = []
+        for path in [root / "gui.py", root / "main.py", *(root / "vless2socks").rglob("*.py")]:
+            if path.name == "app_tun.py":
+                continue
+            text = path.read_text(encoding="utf-8")
+            if "app_tun" not in text:
+                continue
+            current = ""
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("def "):
+                    current = stripped.split("(")[0][4:]
+                if "mgr.start(" in line or "manager().start(" in line:
+                    callers.append(f"{path.name}:{current}")
+        self.assertEqual(callers, ["gui.py:worker"], "TUN для приложений запускается не только по кнопке")
+        gui_text = (root / "gui.py").read_text(encoding="utf-8")
+        toggle = gui_text[gui_text.index("    def toggle_app_tun(self)"):]
+        toggle = toggle[:toggle.index("\n    def ", 10)]
+        self.assertIn("mgr.start(rules)", toggle)
 
     def test_main_does_not_touch_system_either(self):
         root = Path(__file__).resolve().parent.parent

@@ -79,6 +79,28 @@ class GuiCommands(_Base):
             worker.join(0.01)
         return json.loads(box["r"])
 
+    def test_outside_write_is_picked_up_without_restart(self):
+        """03.11.2026: a pin written into system_profiles.json by an agent / the Пульт (not over IPC) shows
+        up live: the file watcher and the ⟳ button re-read it; the GUI's own saves cause no reload."""
+        self.app._sp_file_stamp = self.app._sp_stamp()
+        self.assertFalse(self.app._sp_reload_from_disk())              # nothing changed
+        d = sp.load()
+        sp.set_email(d, 6, "six@example.com")
+        sp.save(d)                                                      # written outside the GUI
+        with mock.patch.object(self.app, "_sp_refresh_views") as redraw:
+            self.assertTrue(self.app._sp_reload_from_disk())
+            redraw.assert_called_once()
+        self.assertEqual(sp.get(self.app.system_profiles_data, 6)["email"], "six@example.com")
+        self.assertTrue(self.command("SP_SET_EMAIL", "5", "five@example.com")["ok"])   # the GUI's own save
+        with mock.patch.object(self.app, "_sp_refresh_views") as redraw:
+            self.assertFalse(self.app._sp_reload_from_disk())
+            redraw.assert_not_called()
+            self.app.manual_refresh_ui()                                # ⟳ always redraws
+            redraw.assert_called_once()
+        gui.system_profiles.STORE_FILE.write_text("{broken", encoding="utf-8")   # caught mid-write
+        self.assertFalse(self.app._sp_reload_from_disk())
+        self.assertEqual(sp.get(self.app.system_profiles_data, 6)["email"], "six@example.com")
+
     def test_get_system_profiles(self):
         self.node.geo_info["ip"] = "185.13.159.159"
         r = self.command("GET_SYSTEM_PROFILES")

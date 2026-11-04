@@ -33,7 +33,7 @@ class Numbers(unittest.TestCase):
         d = sp.empty()
         p = sp.create(d, pid=5, logical=5)
         self.assertEqual((p["id"], p["logical"], d["next_id"]), (5, 5, 6))
-        self.assertEqual(sp.create(d)["id"], 6)
+        self.assertEqual(sp.create(d)["id"], 1)      # the smallest free number (SPEC 23), not next_id
         with self.assertRaises(SystemProfileError) as e:
             sp.create(d, pid=5)
         self.assertEqual(e.exception.code, "id_taken")

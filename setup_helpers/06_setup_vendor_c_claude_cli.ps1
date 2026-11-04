@@ -10,9 +10,9 @@ Write-Host "=== [6/8] Configuring Vendor C Claude Code CLI Environments (Ports 1
 
 # 1. Verify Node.js and claude CLI
 $claudeBin = Join-Path $env:APPDATA "npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe"
-if (-not $BatOnly -and -not (Test-Path $claudeBin)) {
+if (-not $BatOnly -and (-not (Test-Path $claudeBin) -or (Get-Item $claudeBin).Length -lt 1MB)) {
     Write-Host "[+] Installing @anthropic-ai/claude-code globally via npm..." -ForegroundColor Yellow
-    npm install -g @anthropic-ai/claude-code
+    npm install -g @anthropic-ai/claude-code --include=optional --allow-scripts=@anthropic-ai/claude-code
 }
 
 $python = "C:\proj\vless2socks\.venv\Scripts\python.exe"
@@ -105,6 +105,7 @@ REM 4. Sync profile status with vless2socks
 if not exist "$workPath" mkdir "$workPath"
 cd /d "$workPath"
 
+call "C:\MyFiles\vless2socks\new_claude\ensure_claude_cli.bat" || exit /b 1
 "$claudeBin" --dangerously-skip-permissions %*
 
 REM 5. Update profile status on exit

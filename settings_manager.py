@@ -58,6 +58,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "proxy_start_port": 1080,
     # Options -> View: GUI profiles (SystemProfile) pinned above the list / groups / WorkSpace views
     "sp_pin_top": True,
+    # Options -> View: Vendor C set installers (add_vendor_c_*_instance.py) put {L}_CLI / {L}_GUI / {L}_WSL_CLI
+    # shortcuts on the Desktop too (SYSTEM_PROFILE_SPEC.md 5); the ink folders always get them
+    "vendor_desktop_shortcuts": True,
     # WorkSpaces (workspaces.py): [{"id", "number", "name", "groups"}]
     "workspaces": [],
     # WorkSpace shown in the GUI and watched by the Watcher ("" = all proxies)

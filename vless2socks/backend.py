@@ -45,7 +45,7 @@ def resolve_backend(config: AppConfig) -> BackendChoice:
             f"backend={requested!r} — допустимо: {', '.join(VALID)}"
         )
 
-    from .url import OpenVPNServer, SocksServer, WireGuardServer
+    from .url import AmneziaWGServer, OpenVPNServer, SocksServer, WireGuardServer
 
     if isinstance(config.server, SocksServer):
         if requested == PYTHON:
@@ -55,6 +55,15 @@ def resolve_backend(config: AppConfig) -> BackendChoice:
             )
         path, version = _locate_xray(config, required=True)
         return BackendChoice(XRAY, "SOCKS5 upstream через xray", path, version)
+
+    if isinstance(config.server, AmneziaWGServer):
+        if requested == PYTHON:
+            raise ConfigError(
+                "backend=python не поддерживает AmneziaWG. "
+                "Используйте backend=xray или auto."
+            )
+        path, version = _locate_xray(config, required=True)
+        return BackendChoice(XRAY, "AmneziaWG через mihomo, SOCKS5 через xray", path, version)
 
     if isinstance(config.server, WireGuardServer):
         if requested == PYTHON:

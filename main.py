@@ -23,6 +23,7 @@ from vless2socks.backend import XRAY, resolve_backend
 from vless2socks.config import DEFAULT_CONFIG, AppConfig, load_config
 from vless2socks.doctor import format_report, run_diagnostics
 from vless2socks.logging_setup import configure_console, get_logger, setup_logging
+from vless2socks.amneziawg import AmneziaWGError
 from vless2socks.openvpn import OpenVPNError
 from vless2socks.selftest import check_tunnel
 from vless2socks.socks5 import Socks5Server
@@ -156,17 +157,31 @@ async def run_server(config: AppConfig) -> int:
         try:
             async with openvpn_tunnel(config) as tunnel:
                 return await _run_with_xray(config, choice, tunnel)
-        except OpenVPNError as exc:
-            log.error("OpenVPN: %s", exc)
+        except (OpenVPNError, AmneziaWGError) as exc:
+            log.error("%s: %s", _tunnel_label(exc), exc)
             return 2
     return await _run_with_python(config)
 
 
 @contextlib.asynccontextmanager
 async def openvpn_tunnel(config: AppConfig):
-    """Для OpenVPN-профиля поднять туннель до xray (xray привязывается к его адаптеру), иначе ничего."""
-    from vless2socks.url import OpenVPNServer
+    """Поднять туннель до xray, если он нужен, иначе ничего.
 
+    OpenVPN: xray привязывается к адаптеру туннеля. AmneziaWG: xray ходит в SOCKS5
+    mihomo на 127.0.0.1 (xray этот протокол не знает, см. amneziawg.py).
+    """
+    from vless2socks.url import AmneziaWGServer, OpenVPNServer
+
+    if isinstance(config.server, AmneziaWGServer):
+        from vless2socks.amneziawg import AmneziaWGTunnel
+
+        awg = AmneziaWGTunnel(config.server)
+        await awg.start()
+        try:
+            yield awg
+        finally:
+            await awg.stop()
+        return
     if not isinstance(config.server, OpenVPNServer):
         yield None
         return
@@ -183,6 +198,10 @@ async def openvpn_tunnel(config: AppConfig):
         yield tunnel
     finally:
         await tunnel.stop()
+
+
+def _tunnel_label(exc: BaseException) -> str:
+    return "AmneziaWG" if isinstance(exc, AmneziaWGError) else "OpenVPN"
 
 
 async def _run_with_python(config: AppConfig) -> int:
@@ -245,7 +264,8 @@ async def _run_with_xray(config: AppConfig, choice, tunnel=None) -> int:
     try:
         while not stop.is_set() and not supervisor.done():
             if tunnel is not None and tunnel.done():
-                log.error("OpenVPN: туннель оборвался (%s)", (tunnel.log_tail() or ["—"])[-1])
+                label = "AmneziaWG" if type(tunnel).__name__ == "AmneziaWGTunnel" else "OpenVPN"
+                log.error("%s: туннель оборвался (%s)", label, (tunnel.log_tail() or ["—"])[-1])
                 return 2
             await asyncio.sleep(0.5)
     except (KeyboardInterrupt, asyncio.CancelledError):
@@ -274,8 +294,8 @@ async def run_test(config: AppConfig, probe: str | None) -> int:
         try:
             async with openvpn_tunnel(config):
                 ok, message = await _test_via_xray(config, choice, host, port, path)
-        except OpenVPNError as exc:
-            ok, message = False, f"OpenVPN: {exc}"
+        except (OpenVPNError, AmneziaWGError) as exc:
+            ok, message = False, f"{_tunnel_label(exc)}: {exc}"
     else:
         ok, message = await check_tunnel(config, host, port, path)
 

@@ -21,7 +21,9 @@ _PROTECTED_NAMES = {"settings.json", "instances.json", "config.json", ".env", ".
                     "claude_accounts.json", "ip_history.json", "ip_history.json.tmp", "system_profiles.json"}
 _PROTECTED_DIRS = [os.path.normcase(p) for p in (
     r"C:\MyFiles\Proxy", os.path.join(os.path.expanduser("~"), "Documents", "VlessBackups"),
-    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "proxys"))]
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "proxys"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs"),
+    r"C:\MyFiles\herdrCenter")]
 _WRITE_EVENTS = {"os.remove", "os.rename", "os.replace", "os.rmdir", "shutil.rmtree", "os.truncate",
                  "shutil.copyfile", "shutil.move"}
 
@@ -97,6 +99,16 @@ def _isolate_data_files() -> None:
     ip_history.STORE_FILE = tmp / "ip_history.json"
     import system_profiles
     system_profiles.STORE_FILE = tmp / "system_profiles.json"
+    system_profiles.USER_HOME = tmp / "home"          # .claude-N, Downloads\Cli-Profile-N of tests
+    backup_manager.TAILS_LOG_FILE = tmp / "logs" / "profile_tails.log"
+    import profile_tails                  # tails of deleted SystemProfiles (SPEC 23): nothing real is scanned
+    profile_tails.TAILS_LOG = tmp / "logs" / "profile_tails.log"
+    profile_tails.BACKUP_ROOT = tmp / "VlessBackups" / "profiles"
+    profile_tails.PROXY_DIRS = (tmp / "MyFilesProxy", tmp / "proxys")
+    profile_tails.SKILLS_SOURCES = tmp / "sources.json"
+    profile_tails.WSL_ENABLED = False
+    profile_tails._scan_shortcuts = lambda: []
+    profile_tails._credentials = lambda profile: []
     import chrome_launch                  # Chrome instance files of new proxies (SPEC 19.3)
     chrome_launch.BAT_DIRS = [tmp / "proxys", tmp / "MyFilesProxy"]
     chrome_launch.INK_DIRS = [tmp / "proxys" / "ink", tmp / "MyFilesProxy" / "ink", tmp / "proxys"]

@@ -138,6 +138,7 @@ REM 3. Synchronize Vendor C profile metadata with vless2socks
 python "C:\\MyFiles\\vless2socks\\vendor_c_sync.py" --port {socks_port} --quiet
 
 cd /d "{work_dir}"
+call "C:\\MyFiles\\vless2socks\\new_claude\\ensure_claude_cli.bat" || exit /b 1
 "{cli_exe}" --dangerously-skip-permissions %*
 
 REM 4. Update status on exit in case session state changed
@@ -192,17 +193,13 @@ def setup_profile_skills(config_dir_path):
 
 def create_cli_shortcut(shortcut_name, bat_path, icon_path):
     """Creates Desktop, Proxy/ink, and proxys/ink shortcuts for Vendor C CLI."""
-    desktop_dir = os.path.join(os.environ["USERPROFILE"], "Desktop")
-    proxy_ink_dir = r"C:\MyFiles\Proxy\ink"
-    proj_ink_dir = r"C:\proj\vless2socks\proxys\ink"
     work_dir = os.path.dirname(bat_path)
     cmd_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
 
-    targets = [
-        os.path.join(desktop_dir, f"{shortcut_name}.lnk"),
-        os.path.join(proxy_ink_dir, f"{shortcut_name}.lnk"),
-        os.path.join(proj_ink_dir, f"{shortcut_name}.lnk")
-    ]
+    # Desktop only with the "shortcuts on the Desktop" option on (settings.json vendor_desktop_shortcuts)
+    targets = [os.path.join(str(d), f"{shortcut_name}.lnk") for d in system_profiles.create_shortcut_dirs()]
+    if not system_profiles.desktop_shortcuts_enabled():
+        print("[*] Desktop shortcut skipped: option \"Create Vendor instance shortcuts on the Desktop\" is off")
 
     targets_items = "\n".join(f"    '{t}'," for t in targets).rstrip(",")
     ps_code = f"""

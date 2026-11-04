@@ -33,6 +33,7 @@ REM 4. Sync profile status with vless2socks
 if not exist "C:\Users\Admin\Downloads\Vendor_C_1016" mkdir "C:\Users\Admin\Downloads\Vendor_C_1016"
 cd /d "C:\Users\Admin\Downloads\Vendor_C_1016"
 
+call "C:\MyFiles\vless2socks\new_claude\ensure_claude_cli.bat" || exit /b 1
 "C:\Users\Admin\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe" --dangerously-skip-permissions %*
 
 REM 5. Update profile status on exit

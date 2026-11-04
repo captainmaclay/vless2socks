@@ -248,17 +248,14 @@ graph TD
 2. Перед шагами с сетью - замер утечек: `python new_claude\leak_check.py --baseline` (вне песочницы).
 3. Компоненты (каждый отдельно, в любом наборе):
 ```cmd
-python C:\MyFilesless2socks
-ew_claudedd_vendor_c_cli_instance.py    --profile N
-python C:\MyFilesless2socks
-ew_claudedd_vendor_c_gui_instance.py    --profile N
-python C:\MyFilesless2socks
-ew_claudedd_vendor_c_wslcli_instance.py --profile N
+python C:\proj\vless2socks\new_claude\add_vendor_c_cli_instance.py    --profile N
+python C:\proj\vless2socks\new_claude\add_vendor_c_gui_instance.py    --profile N
+python C:\proj\vless2socks\new_claude\add_vendor_c_wslcli_instance.py --profile N
 ```
 4. Вход: CLI N - `/login` в консоли (браузер Windows); WSL GUI N и WSL CLI N - через Chrome в WSLg с профилем `google-chrome-profile-N` того же HOME (`BROWSER=/usr/local/bin/wsl-browser-open`), поэтому вход Google общий для GUI и CLI в WSL.
 5. Проверка: карточка профиля в Обзоре показывает `CLI ✓  GUI ✓  WSL-CLI ✓`; повторный замер утечек.
 
-Ярлыки ставятся в три места (Рабочий стол, `C:\MyFiles\Proxy\ink`, `C:\projless2socks\proxys\ink`) и переименовываются вместе при смене логического номера.
+Ярлыки ставятся в три места (Рабочий стол, `C:\MyFiles\Proxy\ink`, `C:\proj\vless2socks\proxys\ink`) и переименовываются вместе при смене логического номера.
 
 **Установщик WSL CLI** (`add_vendor_c_wslcli_instance.py --profile N [--skip-install] [--distro D]`):
 1. Лаунчер `/usr/local/bin/claude-cli-N` из `template_claude_wslcli.sh` (через `install` - новый inode, запущенная копия не ломается), HOME и рабочая папка.

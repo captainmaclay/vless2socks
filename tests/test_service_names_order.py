@@ -342,8 +342,11 @@ class ConsoleWindow(unittest.TestCase):
         self.assertIs(self.app.btn_sort.master, line2)
         self.assertIs(self.app.btn_main.master, line2)
         self.assertIs(self.app.lbl_title.master, line1)
-        narrow = pc.px(min(s["width"] for s in pc.SIZES.values()))
-        self.assertLessEqual(max(line1.winfo_reqwidth(), line2.winfo_reqwidth()), narrow)
+        for key, spec in pc.SIZES.items():              # each size against its own window width
+            with self.subTest(size=key):
+                self.app.set_size(key)
+                self.app.root.update_idletasks()
+                self.assertLessEqual(max(line1.winfo_reqwidth(), line2.winfo_reqwidth()), pc.px(spec["width"]))
 
     def test_sort_toggle_is_shared_and_has_a_tooltip_by_state(self):
         self.assertFalse(self.app.sort_default)
@@ -418,3 +421,52 @@ class ConsoleWindow(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NameIsOnlyALabel(_Base):
+    """03.11.2026 (SPEC 21.5, 21.6): SystemProfile and SystemProxy are linked by the service name only; the
+    user's name is a label - renaming never breaks a link; double LMB on a card name renames."""
+
+    def setUp(self):
+        super().setUp()
+        self.paid = self.add_proxy(1308, "SystemProxy_PaidGermany")
+        self.other = self.add_proxy(1309, "Twin")
+        self.twin = self.add_proxy(1310, "Twin")
+        service_names.ensure_proxy_sids(self.nodes())
+
+    def test_rename_keeps_the_sid_and_the_pin(self):
+        d = sp.empty()
+        sp.create(d, pid=7, logical=7)
+        sp.pin(d, 7, 1308, self.nodes())
+        sid = self.paid.cfg["sid"]
+        self.assertEqual(d["profiles"][0]["pinned_sid"], sid)
+        self.paid.cfg["name"] = "Germany paid (renamed)"            # what ProxyInstance.set_name changes
+        self.assertEqual(self.paid.cfg["sid"], sid)
+        node = sp.find_node(self.nodes(), 1308)
+        self.assertEqual(sp.sid_mismatch(d["profiles"][0], node), "")  # the link still holds
+
+    def test_set_name_touches_only_the_name(self):
+        sid = self.paid.cfg["sid"]
+        with mock.patch.object(self.app, "save_all", create=True), \
+                mock.patch.object(self.app, "update_overview_card", create=True), \
+                mock.patch.object(self.app, "refresh_current_page_tabs", create=True):
+            self.paid.set_name("New label")
+        self.assertEqual((self.paid.cfg["name"], self.paid.cfg["sid"]), ("New label", sid))
+
+    def test_repin_script_takes_the_service_name(self):
+        sys.path.insert(0, str(ROOT / "new_claude"))
+        import repin_system_profile as rp
+        nodes = self.nodes()
+        self.assertEqual(rp.resolve_node(self.paid.cfg["sid"], nodes), (1308, self.paid.cfg["sid"]))
+        self.assertEqual(rp.resolve_node("1308", nodes), (1308, self.paid.cfg["sid"]))
+        with self.assertRaises(SystemExit):
+            rp.resolve_node("SystemProxy_PaidGermany", nodes)        # the user's name is never a key
+
+    def test_double_click_on_the_card_name_renames(self):
+        self.app.refresh_overview()
+        self.app.update_idletasks()
+        cv = self.app.overview_view.canvas
+        tags = [tg for i in cv.find_all() if cv.type(i) == "text" and cv.itemcget(i, "text") == "SystemProxy_PaidGermany"
+                for tg in cv.gettags(i) if tg.endswith("name")]
+        self.assertTrue(tags, "card name not drawn with its name tag")
+        self.assertIn("<Double-Button-1>", cv.tag_bind(tags[0]))

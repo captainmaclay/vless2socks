@@ -46,6 +46,7 @@ class Button:
 
 
 GLOBE = "🌐"
+BRIDGE_ICON = "🌉"
 EYE_SHUT = "👁"          # host IP hidden: click shows it
 EYE_OPEN = "🙈"          # host IP shown: click hides it
 
@@ -75,6 +76,12 @@ class CardModel:
     on_geo_click: Optional[Callable[[], Any]] = None
     # click on a badge: badge index -> action (SystemProfile CLI / GUI / WSL-CLI open their shortcuts)
     badge_clicks: dict[int, Callable[[], Any]] = field(default_factory=dict)
+    # On-Bridge (SYSTEM_PROFILE_SPEC.md 15.4): bridge icon after the geo text - green when this run of the
+    # proxy confirmed the bridge IP, gray when not; None: not On-Bridge, no bridge part. bridge_text: the
+    # bridge in use, the last bridge IP and when it was checked
+    bridge: Optional[str] = None
+    bridge_text: str = ""
+    on_bridge_click: Optional[Callable[[], Any]] = None
 
 
 @dataclass
@@ -276,6 +283,7 @@ class OverviewView:
         first = m.buttons[0] if m.buttons else None
         return (
             m.checked, m.order_text, m.name, m.ports, m.geo, m.geo_fg, m.globe, m.on_geo_click is None,
+            m.bridge, m.bridge_text, m.on_bridge_click is None,
             tuple(m.badges), m.on_rename is None, tuple(sorted(m.badge_clicks)),
             tuple((b.name, b.label, b.bg, b.fg, b.enabled) for b in m.buttons[1:]),
             (first.name, tuple(first.width_labels), first.bold) if first else None,
@@ -794,9 +802,11 @@ class OverviewView:
         ty = y + self.CARD_PAD + self.NAME_H / 2
         rename_w = (self._w(self.f_small, "✎") + px(6)) if m.on_rename else 0
         name = self._fit(self.f_name, m.name, limit - x - rename_w)
-        cv.create_text(x, ty, text=name, font=self.f_name, fill=C["text"], anchor="w", tags=(tag,))
+        cv.create_text(x, ty, text=name, font=self.f_name, fill=C["text"], anchor="w", tags=(tag, f"{tag}name"))
         bx = x + self._w(self.f_name, name) + px(6)
         if m.on_rename:
+            # double LMB on the name renames, like ✎ (SPEC 21.4): only the user's name changes, never the sid
+            cv.tag_bind(f"{tag}name", "<Double-Button-1>", lambda ev, f=m.on_rename: f())
             bx = self._text_button(bx, ty, "✎", self.f_small, C["subtext"], m.on_rename, tag, m.key, "rename") + px(6)
         bh = (self.NAME_H - px(2)) / 2
         for i, (text, color) in enumerate(m.badges):
@@ -828,7 +838,17 @@ class OverviewView:
         if m.globe and gx + globe_w <= limit:          # narrow card: no room, no globe (never clipped)
             cv.create_text(gx, dy, text=GLOBE, font=self.f_small_b, fill=m.globe, anchor="w", tags=(tag, f"{tag}globe"))
             gx += globe_w
-        geo = self._fit(self.f_small_b, m.geo, limit - gx)
+        # On-Bridge: the bridge part after the geo text; when both do not fit, the geo text keeps at least half
+        gap = px(12)
+        icon_w = self._w(self.f_small_b, BRIDGE_ICON) + px(4)
+        bridge_w = (icon_w + self._w(self.f_small, m.bridge_text)) if m.bridge else 0
+        room = limit - gx
+        geo_room = room
+        if m.bridge:
+            # the geo text keeps at least its flag, country and IP; the bridge part gets the rest
+            head = " · ".join(m.geo.split(" · ")[:2])
+            geo_room = max(min(self._w(self.f_small_b, head) + px(14), room - icon_w - gap), room - bridge_w - gap)
+        geo = self._fit(self.f_small_b, m.geo, geo_room)
         if geo:
             geo_tag = f"{tag}geo"
             cv.create_text(gx, dy, text=geo, font=self.f_small_b, fill=m.geo_fg, anchor="w", tags=(tag, geo_tag))
@@ -837,6 +857,21 @@ class OverviewView:
                 cv.tag_bind(geo_tag, "<Button-1>", lambda ev, f=on_click: f())
                 cv.tag_bind(geo_tag, "<Enter>", lambda ev: cv.config(cursor="hand2"))
                 cv.tag_bind(geo_tag, "<Leave>", lambda ev: cv.config(cursor=""))
+            gx += self._w(self.f_small_b, geo) + gap
+        if m.bridge and gx + icon_w <= limit:          # no room: no bridge part (never clipped)
+            br_tag = f"{tag}bridge"
+            cv.create_text(gx, dy, text=BRIDGE_ICON, font=self.f_small_b, fill=m.bridge, anchor="w",
+                           tags=(tag, br_tag, f"{tag}bridgeicon"))
+            gx += icon_w
+            text = self._fit(self.f_small, m.bridge_text, limit - gx)
+            if text:
+                cv.create_text(gx, dy, text=text, font=self.f_small, fill=C["subtext"], anchor="w",
+                               tags=(tag, br_tag, f"{tag}bridgetext"))
+            if m.on_bridge_click is not None:
+                on_br = m.on_bridge_click
+                cv.tag_bind(br_tag, "<Button-1>", lambda ev, f=on_br: f())
+                cv.tag_bind(br_tag, "<Enter>", lambda ev: cv.config(cursor="hand2"))
+                cv.tag_bind(br_tag, "<Leave>", lambda ev: cv.config(cursor=""))
 
     def _draw_header(self, m: HeaderModel, y: int, width: int, tag: str) -> None:
         cv, C, px = self.canvas, self.C, self.px

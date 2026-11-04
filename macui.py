@@ -275,6 +275,9 @@ class MacButton(tk.Canvas):
         if self._selected and self._variant in ("secondary", "ghost", "tinted"):
             fill = "#2f4560"            # calm selected state (no bright accent fill)
             fg = "#cfe3ff"
+        elif self._selected and self._variant == "violet":
+            fill = "#3a2f5e"            # "Выделить" switched on: a violet tint, the outline stays
+            fg = "#e2d8ff"
         if self._state == tk.DISABLED:
             return (mix(fill, self["bg"], 0.45) if fill else ""), MAC["label_3"]
         if self._pressed:
@@ -658,3 +661,34 @@ class MacCheckRow(tk.Frame):
         if bool(value) != self.checked:
             self.checked = bool(value)
             self._draw()
+
+
+# ── Material "refresh" icon (header ⟳ button, 03.11.2026) ─────────
+# A text glyph (⟳) comes from a fallback font and sits off-centre; a drawn image is centred exactly by
+# MacButton and looks the same on every machine.
+def refresh_icon_image(size: int, color: str, supersample: int = 8):
+    """PIL RGBA image of the Material "refresh" icon: an open circular arrow (gap top right, arrow head
+    pointing clockwise), drawn large and scaled down for clean anti-aliasing."""
+    import math
+    from PIL import Image, ImageDraw
+
+    s = max(8, int(size)) * supersample
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    rgb = tuple(int(color.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
+    c, r, w = s / 2, s * 0.31, max(2, int(s * 0.095))
+    d.arc((c - r, c - r, c + r, c + r), start=25, end=305, fill=rgb + (255,), width=w)
+    th = math.radians(305)                          # end of the arc (PIL: clockwise from 3 o'clock)
+    ex, ey = c + (r - w / 2) * math.cos(th), c + (r - w / 2) * math.sin(th)
+    tx, ty = -math.sin(th), math.cos(th)            # clockwise tangent
+    nx, ny = math.cos(th), math.sin(th)             # outward normal
+    head, half = s * 0.25, s * 0.21
+    tip = (ex + tx * head, ey + ty * head)
+    d.polygon([tip, (ex + nx * half, ey + ny * half), (ex - nx * half, ey - ny * half)], fill=rgb + (255,))
+    return img.resize((int(size), int(size)), Image.LANCZOS)
+
+
+def refresh_icon(root: tk.Misc, size: int, color: str):
+    """Tk image of refresh_icon_image (keep a reference to it)."""
+    from PIL import ImageTk
+    return ImageTk.PhotoImage(refresh_icon_image(size, color), master=root)

@@ -131,7 +131,9 @@ def create_shortcuts(name: str, bat: str, icon: str) -> list:
     """{L}_WSL_CLI.lnk in the three shortcut folders (Desktop, C:\\MyFiles\\Proxy\\ink, proxys\\ink)."""
     made = []
     ps = ["$wsh = New-Object -ComObject WScript.Shell"]
-    for d in system_profiles.SHORTCUT_DIRS:
+    if not system_profiles.desktop_shortcuts_enabled():
+        print(f"[*] Desktop shortcut {name}.lnk skipped: option \"Create Vendor instance shortcuts on the Desktop\" is off")
+    for d in system_profiles.create_shortcut_dirs():   # Desktop only with the option on (vendor_desktop_shortcuts)
         os.makedirs(d, exist_ok=True)
         path = os.path.join(str(d), f"{name}.lnk")
         made.append(path)

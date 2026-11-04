@@ -372,6 +372,13 @@ One service decides which proxies are kept up (it replaces the former Zapret2 Wa
 - **Pinned to one SystemProxy** by port: one proxy per profile, a pinned proxy cannot change port, lose its System_Proxy flag or be deleted; launching a set without a pinned proxy is blocked. Changing the pinned proxy is done by an agent from a prompt built in the **Change SystemProxy** window. A new vless link on a pinned proxy asks first: the exit IP of the profile changes.
 - SystemProxy health is checked end to end (a reply must come back through the server); a proxy without egress turns the profile card red with **no egress**.
 
+### New in 1.5.0
+- **AmneziaWG** as a proxy source (`amneziawg://`): the tunnel is held by mihomo in userspace, no driver and no admin rights; it is served as a local SOCKS5 with UDP.
+- **App TUN** - traffic of chosen programs (TCP and UDP, e.g. Discord voice) goes into a chosen proxy through the `v2s-apps` TUN adapter (mihomo, `PROCESS-NAME` rules); everything else goes direct through the interface that was the main one before.
+- **WSL-Restart** on the Пульт профилей (grey button left of **☑**): the same clean restart as Restart Services in the GUI - terminate running distros, `wsl --shutdown` (`--force` when it hangs), wait, wake up. Fixes a hung WSLg when GUI profiles do not open. One implementation for both: `vless2socks/wsl_restart.py`.
+- **☑** (select) on the Пульт is compact in every size; **⬆ GUI_WSL** updates Claude Desktop in WSL of the checked profiles.
+- **Profile tails**: everything left on disk by a deleted SystemProfile is found, backed up, removed and checked, so its number can be reused.
+
 ### New in 1.4.0
 - **Пульт профилей** - a separate compact window (own taskbar button and tray icon): CLI / GUI / WSL-CLI / Chrome of every profile, sizes S / M / L, rename, drag and drop; opens from the **🧩 Profiles** tab and at start.
 - **Three components per profile**: Claude Code CLI (`{L}_CLI`), WSL GUI (`{L}_GUI`), Claude Code in WSL (`{L}_WSL_CLI`); the CLI / GUI / WSL-CLI badges on the card start them.
@@ -384,6 +391,8 @@ One service decides which proxies are kept up (it replaces the former Zapret2 Wa
 - **↪ On-Bridge** - setting of a proxy: it reaches its own VLESS server through a bridge (xray `dialerProxy` to the bridge's local SOCKS5). The exit IP of the proxy stays the same.
 - Set both from the Overview (right click on a proxy card, on a profile card, or on a selection) or on the proxy tab. The first working bridge (Overview order) is used; on failure the next one, then direct.
 - A line above the cards shows the chain: `host -> 🌉 Bridge -> vless2socks -> Vendor C`.
+- **🌉 Bridge setup…** (right click on an On-Bridge proxy, or on a profile whose pinned node is On-Bridge): pick the bridge - Auto or a specific bridge (tried first, then the others), optionally *only this bridge*.
+- **Check IP + Bridge** checks the exit IP and the IP of the bridge in use. Cards (and the Пульт) show the bridge after the IP: 🌉 green when checked in this run, gray otherwise, with the last bridge IP and its date. Bridge checks and On-Bridge on/off are kept in the 60-day IP history (also after On-Bridge is switched off) and travel in `.hbak` backups.
 
 ### IP history
 - Every proxy keeps 60 days of IP checks (`ip_history.json`, included in `.hbak` backups). The Overview and the proxy tab always show the last confirmed IP, when it was last confirmed and how many days it has been confirmed unchanged; the globe is green when the IP was confirmed in the current run of the proxy, gray otherwise.

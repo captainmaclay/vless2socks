@@ -153,10 +153,16 @@ class TestRestartServices(unittest.TestCase):
 
     def test_restart_wsl_execution(self):
         """restart_wsl terminates active distros, executes wsl --shutdown, and returns clean status."""
-        with patch("subprocess.run") as mock_run:
-            mock_res = MagicMock(returncode=0)
-            mock_res.stdout.decode.return_value = "NAME STATE VERSION\nUbuntu Running 2"
-            mock_run.return_value = mock_res
+        state = {"s": "Running"}                       # WSL stops after --shutdown, as the real one does
+
+        def fake_run(cmd, *a, **kw):
+            if "--shutdown" in cmd:
+                state["s"] = "Stopped"
+            res = MagicMock(returncode=0)
+            res.stdout.decode.return_value = f"NAME STATE VERSION\nUbuntu {state['s']} 2"
+            return res
+
+        with patch("subprocess.run", side_effect=fake_run) as mock_run:
             ok, msg = gui.restart_wsl()
             if sys.platform == "win32":
                 self.assertTrue(ok)

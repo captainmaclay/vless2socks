@@ -40,6 +40,10 @@ CONFIG_FILE = ROOT_DIR / "config.json"
 IP_HISTORY_FILE = ROOT_DIR / "ip_history.json"
 # GUI profiles (SystemProfile): numbers, pins, e-mails - the backup is encrypted (MODULES.md rule)
 SYSTEM_PROFILES_FILE = ROOT_DIR / "system_profiles.json"
+# Tails log of deleted SystemProfiles (profile_tails.py, SYSTEM_PROFILE_SPEC.md 23); the locked numbers
+# themselves are in system_profiles.json -> retired
+TAILS_LOG_FILE = ROOT_DIR / "logs" / "profile_tails.log"
+TAILS_LOG_ARC = "logs/profile_tails.log"
 
 DEFAULT_BACKUP_DIR = Path.home() / "Documents" / "VlessBackups"
 
@@ -163,8 +167,8 @@ def derive_key(password: str, salt: bytes) -> bytes:
 
 
 def create_backup_archive() -> bytes:
-    """Pack instances.json, config.json, settings.json, .env, ip_history.json and system_profiles.json
-    into in-memory zip bytes (every setting travels with backups - MODULES.md, Configuration Files)."""
+    """Pack instances.json, config.json, settings.json, .env, ip_history.json, system_profiles.json and the
+    tails log logs/profile_tails.log into in-memory zip bytes (every setting travels with backups - MODULES.md, Configuration Files)."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         if INSTANCES_FILE.exists():
@@ -179,6 +183,8 @@ def create_backup_archive() -> bytes:
             zf.write(IP_HISTORY_FILE, arcname="ip_history.json")
         if SYSTEM_PROFILES_FILE.exists():
             zf.write(SYSTEM_PROFILES_FILE, arcname="system_profiles.json")
+        if TAILS_LOG_FILE.exists():
+            zf.write(TAILS_LOG_FILE, arcname=TAILS_LOG_ARC)
 
         manifest = {
             "version": "1.0",
@@ -278,6 +284,9 @@ def restore_encrypted_backup(hbak_file: Path | str, password: str) -> int:
             zf.extract("settings.json", path=ROOT_DIR)
         if "system_profiles.json" in namelist:
             zf.extract("system_profiles.json", path=ROOT_DIR)
+        if TAILS_LOG_ARC in namelist:
+            TAILS_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            TAILS_LOG_FILE.write_bytes(zf.read(TAILS_LOG_ARC))
         if "ip_history.json" in namelist:
             zf.extract("ip_history.json", path=ROOT_DIR)
             try:

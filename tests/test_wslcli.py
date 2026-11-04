@@ -80,6 +80,16 @@ class CardTest(_Base):
         texts = [b[0] for b in self.app._sp_card_model(d["profiles"][0]).badges]
         self.assertIn(" WSL-CLI ✓ ", texts)
 
+    def test_wsl_cli_badge_comes_first(self):
+        self.add_proxy(1018, "SystemProxy4")
+        d = sp.empty()
+        sp.create(d, pid=4, logical=2)
+        sp.pin(d, 4, 1018, self.nodes())
+        self.app.system_profiles_data = d
+        texts = [b[0].strip().split(" ")[0] for b in self.app._sp_card_model(d["profiles"][0]).badges]
+        comps = [x for x in texts if x in ("WSL-CLI", "CLI", "GUI")]
+        self.assertEqual(comps, ["WSL-CLI", "CLI", "GUI"])
+
     def test_installed_badges_open_their_shortcuts(self):
         self.add_proxy(1018, "SystemProxy4")
         d = sp.empty()

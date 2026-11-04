@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -34,6 +35,7 @@ import chrome_launch  # noqa: E402
 import settings_manager  # noqa: E402
 import ordering  # noqa: E402
 import service_names  # noqa: E402
+import wsl_gui_update  # noqa: E402
 from vless2socks.ipc_server import DEFAULT_IPC_PORT, request_show_running_instance, send_ipc_request  # noqa: E402
 
 APP_ID = "vless2socks.ProfilesConsole"          # its own taskbar group (the main window has none of its own)
@@ -66,8 +68,40 @@ def px(v):
 
 
 # component -> (button text, short text, accent)
-COMPONENTS = (("cli", "CLI", "CLI", C["blue"]), ("gui", "GUI", "GUI", C["purple"]),
-              ("wslcli", "WSL-CLI", "WSL", C["teal"]), ("chrome", "◎ Chrome", "◎", C["peach"]))
+COMPONENTS = (("wslcli", "WSL-CLI", "WSL", C["teal"]), ("cli", "CLI", "CLI", C["blue"]),
+              ("gui", "GUI", "GUI", C["purple"]), ("chrome", "◎ Chrome", "◎", C["peach"]))
+
+# WSL-CLI / CLI / GUI can be dragged into any order (one order for every card); Chrome stays after them.
+# settings.json, so the order travels in .hbak backups and comes back on restore.
+BUTTONS_ORDER_KEY = "profiles_console_buttons"
+REORDERABLE = ("wslcli", "cli", "gui")
+
+
+def normalize_order(order) -> list:
+    """Saved order -> the 3 reorderable kinds, each once (unknown dropped, missing appended in default order)."""
+    out = []
+    for k in order if isinstance(order, (list, tuple)) else ():
+        if k in REORDERABLE and k not in out:
+            out.append(k)
+    return out + [k for k in REORDERABLE if k not in out]
+
+
+def button_order(get=None) -> list:
+    return normalize_order((get or settings_manager.get_setting)(BUTTONS_ORDER_KEY, list(REORDERABLE)))
+
+
+def components(order=None) -> tuple:
+    """COMPONENTS in the order shown: the reorderable ones as saved, then the rest (Chrome)."""
+    order = normalize_order(order if order is not None else button_order())
+    by_kind = {c[0]: c for c in COMPONENTS}
+    return tuple(by_kind[k] for k in order) + tuple(c for c in COMPONENTS if c[0] not in REORDERABLE)
+
+
+def moved(order: list, kind: str, index: int) -> list:
+    """order with kind put at index (index counted among the others)."""
+    rest = [k for k in normalize_order(order) if k != kind]
+    index = max(0, min(int(index), len(rest)))
+    return rest[:index] + [kind] + rest[index:]
 
 
 # ── data (no Tk: tested in tests/test_profiles_console.py) ──
@@ -113,12 +147,40 @@ def row_of(p: dict, live: bool) -> dict:
         "email": system_profiles.shown_email(p),
         "port": p.get("pinned_port"),
         "node": (node or {}).get("name", ""),
-        "ip": (node or {}).get("ip", "") or p.get("manual_ip", ""),
+        "ip": (node or {}).get("ip", "") or (node or {}).get("ip_shown", "") or p.get("manual_ip", ""),
         "country": (node or {}).get("country", ""),
         "dot": dot,
+        # IP globe like on the Overview cards (16): green - confirmed in this run of the node; date of that IP
+        "ip_confirmed": bool((node or {}).get("ip_confirmed")),
+        "ip_at": (node or {}).get("ip_at") or 0,
+        "running": bool((node or {}).get("running")),
+        # On-Bridge node (15.4): the bridge part - its own icon state and the last bridge IP with its date
+        "on_bridge": bool((node or {}).get("on_bridge")),
+        "bridge": (node or {}).get("bridge") if (node or {}).get("on_bridge") else None,
         "installed": {"cli": cli, "gui": gui, "wslcli": system_profiles.installed_wslcli(p),
                       "chrome": p.get("pinned_port") is not None},
     }
+
+
+def check_ip(pid: int, with_bridge: bool = False, ipc=None) -> str:
+    """"Check IP" / "Check IP + Bridge" of the profile's pinned node, done by the GUI (it records the result in
+    the IP history; the card shows it on the next refresh). Returns '' or the error."""
+    cmd = f"{'SP_CHECK_IP_BRIDGE' if with_bridge else 'SP_CHECK_IP'} {int(pid)}"
+    data = _gui_reply(ipc or _default_ipc, cmd)
+    if data is None:
+        return "vless2socks не запущен"
+    return "" if data.get("ok") else str(data.get("error") or "ошибка")
+
+
+def ip_date(ts) -> str:
+    import time
+    return time.strftime("%d.%m.%y %H:%M", time.localtime(ts)) if ts else ""
+
+
+def bridge_line(row: dict) -> str:
+    """Text after the bridge icon: the GUI's summary (bridge in use, last bridge IP, its date)."""
+    b = row.get("bridge") or {}
+    return b.get("summary") or ("IP моста не проверен" if b.get("via") else "")
 
 
 def sorted_rows(rows: list, default: bool) -> list:
@@ -227,6 +289,20 @@ def open_chrome(pid: int) -> str:
     return chrome_launch.launch(port, pid, label=f"Chrome Profile-{pid}")
 
 
+WSL_RESTART_TEXT = "WSL-Restart"
+WSL_RESTART_SHORT = "WSL ⟳"                      # size S
+
+
+def restart_wsl(run=None, sleep=None) -> tuple[bool, str]:
+    """The main GUI's WSL restart (vless2socks/wsl_restart.py): terminate distros -> shutdown
+    (--force on a timeout) -> wait -> wake-up; the message in Russian for the console."""
+    from vless2socks.wsl_restart import restart_wsl as _wsl_restart
+    ok, msg = _wsl_restart(run=run, sleep=sleep)
+    if ok:
+        return True, f"WSL перезапущен {time.strftime('%H:%M:%S')}"
+    return False, "WSL не перезапущен: " + msg.replace("WSL restart failed: ", "")
+
+
 def main_gui_command() -> list:
     """How to start the main vless2socks window when it is not running."""
     if getattr(sys, "frozen", False):
@@ -333,12 +409,16 @@ class ProfilesConsole:
         self.cards: dict = {}
         self.sort_default = ordering.is_default(settings_manager.get_setting)
         self._drag: Optional[dict] = None
+        self.btn_order = button_order()
+        self._btn_drag: Optional[dict] = None       # a WSL-CLI / CLI / GUI button being dragged
         self._editing: Optional[int] = None         # profile id whose name is being edited
         self.editor = None
         self.live = False
         self.error = ""
         self._sig = None
         self._tray = None
+        self.selecting = False                      # "☑ Выделить": checkboxes on the cards
+        self.selected: set = set()                  # checked profile ids
         self._build_chrome()
         # saved in logical px (the size looks the same at 100-200 %); default M 410x768
         self.root.geometry(to_screen(settings_manager.get_setting(GEOMETRY_KEY, ""), SCALE, self.size))
@@ -379,6 +459,32 @@ class ProfilesConsole:
         self.sort_tip = Tooltip(self.btn_sort, self.sort_tip_text)
         self.btn_main = self._button(line2, "⌂ vless2socks", C["blue"], self.go_main, font=9, pad=8)
         self.btn_main.pack(side=tk.RIGHT, padx=px((4, 10)), pady=px((2, 6)))
+        # "☑" Выделить (as in the main window, compact - icon only, 04.11.2026): violet outline;
+        # on - checkboxes and the bulk actions bar
+        self.btn_select = self._button(line2, self._select_label(), C["purple"], self.toggle_selecting, font=9, pad=8)
+        self.btn_select.configure(highlightthickness=px(1), highlightbackground=C["purple"], highlightcolor=C["purple"])
+        self.btn_select.pack(side=tk.RIGHT, padx=px(4), pady=px((2, 6)))
+        self.select_tip = Tooltip(self.btn_select, lambda: "Выделить профили (массовые действия)")
+        # WSL-Restart: grey on purpose - a rare, heavy action (closes every WSL window and session)
+        self.btn_wsl = self._button(line2, self._wsl_label(), C["muted"], self.restart_wsl, font=9, pad=8)
+        self.btn_wsl.pack(side=tk.RIGHT, padx=px(4), pady=px((2, 6)))
+        self.wsl_tip = Tooltip(self.btn_wsl, lambda: "Перезапустить WSL (wsl --shutdown): чинит зависший WSLg, "
+                                                     "когда GUI-профили не открываются. Закроет все WSL-окна и WSL-CLI")
+        self.wsl_busy = False
+        self._fit_head_buttons()
+        self.sel_bar = tk.Frame(self.root, bg=C["surface"])
+        self._button(self.sel_bar, "☑ Все", C["subtext"], self.select_all, font=9, pad=6).pack(
+            side=tk.LEFT, padx=px((8, 2)), pady=px(4))
+        self._button(self.sel_bar, "☐ Снять", C["subtext"], self.clear_selection, font=9, pad=6).pack(
+            side=tk.LEFT, padx=px(2), pady=px(4))
+        self.btn_bulk_update = self._button(self.sel_bar, "⬆ GUI_WSL", C["purple"],
+                                            lambda: self.update_wsl_gui(self.selected_ids()), font=9, pad=6)
+        self.btn_bulk_update.configure(highlightthickness=px(1), highlightbackground=C["purple"])
+        self.btn_bulk_update.pack(side=tk.RIGHT, padx=px((2, 8)), pady=px(4))
+        from tooltip import Tooltip as _Tip
+        self.bulk_tip = _Tip(self.btn_bulk_update, lambda: "Обновить GUI_WSL версию (Claude Desktop в WSL) у отмеченных профилей")
+        self.lbl_sel = tk.Label(self.sel_bar, text="", bg=C["surface"], fg=C["subtext"], font=("Segoe UI", 9, "bold"))
+        self.lbl_sel.pack(side=tk.LEFT, padx=px(4))
         self._mark_size()
         self._mark_sort()
         self.lbl_status = tk.Label(self.root, text="", bg=C["bg"], fg=C["muted"], font=("Segoe UI", 8), anchor="w")
@@ -438,10 +544,61 @@ class ProfilesConsole:
             b.configure(fg=C["text"] if key == self.size else C["muted"],
                         bg=C["hover"] if key == self.size else C["control"])
 
+    def _select_label(self) -> str:
+        return "☑"                                    # compact in every size; the text is in the tooltip
+
+    def _wsl_label(self) -> str:
+        return WSL_RESTART_SHORT if self.size == "mini" else WSL_RESTART_TEXT   # S: the full text does not fit
+
+    def _fit_head_buttons(self) -> None:
+        """S (330 px): narrower paddings of ☑ and WSL ⟳, so the second header line fits the window."""
+        pad = px(4 if self.size == "mini" else 8)
+        for b in (self.btn_select, self.btn_wsl):
+            b.configure(padx=pad)
+            b.pack_configure(padx=px(2 if self.size == "mini" else 4))
+
+    def restart_wsl(self, ask=None, restart=None) -> None:
+        """WSL-Restart: confirm, then wsl --shutdown + wake-up in the background; the button shows progress."""
+        if self.wsl_busy:
+            return
+        if ask is None:
+            from tkinter import messagebox
+            ask = lambda: messagebox.askyesno(
+                "Пульт профилей", "Перезапустить WSL?\n\nЗакроются все WSL-окна (GUI-профили) и сессии WSL-CLI.",
+                parent=self.root)
+        if not ask():
+            return
+        restart = restart or restart_wsl
+        self.wsl_busy = True
+        self.btn_wsl.configure(text=self._wsl_label() + "…", cursor="watch")
+
+        def done(ok: bool, msg: str) -> None:
+            self.wsl_busy = False
+            self.btn_wsl.configure(text=self._wsl_label(), cursor="hand2")
+            self.lbl_status.configure(text=msg)
+            if not ok:
+                from tkinter import messagebox
+                messagebox.showwarning("Пульт профилей", msg, parent=self.root)
+
+        def work():
+            try:
+                ok, msg = restart()
+            except Exception as e:                    # never leave the button stuck in "busy"
+                ok, msg = False, f"WSL не перезапущен: {e}"
+            try:
+                self.root.after(0, lambda: done(ok, msg))
+            except RuntimeError:                      # the window is already closed
+                pass
+        threading.Thread(target=work, daemon=True, name="console-wsl-restart").start()
+
     def set_size(self, key: str) -> None:
         if key not in SIZES or key == self.size:
             return
         self.size = key
+        self.btn_select.configure(text=self._select_label())
+        if not self.wsl_busy:
+            self.btn_wsl.configure(text=self._wsl_label())
+        self._fit_head_buttons()
         settings_manager.set_setting(SIZE_KEY, key)
         self._mark_size()
         h = max(self.root.winfo_height(), px(220))
@@ -477,6 +634,10 @@ class ProfilesConsole:
         if default != self.sort_default:
             self.sort_default = default
             self._mark_sort()
+        order = button_order()                                        # a restore may have brought another
+        if order != self.btn_order:
+            self.btn_order = order
+            self._sig = None
         rows = sorted_rows(rows, self.sort_default)
         changed = rows != self.rows
         self.rows, self.live, self.error = rows, live, err
@@ -492,10 +653,11 @@ class ProfilesConsole:
 
     # cards
     def render(self) -> None:
-        if self._drag is not None or self._editing is not None:
-            return                                     # a redraw would drop the dragged card / the editor
+        if self._drag is not None or self._editing is not None or self._btn_drag is not None:
+            return                                     # a redraw would drop the dragged card / button / editor
         self.rows = sorted_rows(self.rows, self.sort_default)
-        sig = (self.size, self.sort_default, json.dumps(self.rows, sort_keys=True))
+        sig = (self.size, self.sort_default, tuple(self.btn_order), json.dumps(self.rows, sort_keys=True),
+               self.selecting, tuple(sorted(self.selected)))
         if sig == self._sig:
             return
         self._sig = sig
@@ -518,6 +680,14 @@ class ProfilesConsole:
         self.cards[row["id"]] = card
         top = tk.Frame(card, bg=C["card"])
         top.pack(fill=tk.X, padx=px(8), pady=px((6, 2 if spec["lines"] > 1 else 6)))
+        if self.selecting:
+            on = row["id"] in self.selected
+            box = self._button(top, "☑" if on else "☐", C["purple"] if on else C["subtext"],
+                               lambda r=row: self.toggle_selected(r["id"]), font=f + 1, pad=3)
+            box.rest_bg = C["card"]
+            box.configure(bg=C["card"])
+            box.pack(side=tk.LEFT, padx=px((0, 4)))
+            card.check_btn = box
         tk.Label(top, text="●", bg=C["card"], fg=row["dot"], font=("Segoe UI", f)).pack(side=tk.LEFT)
         tk.Label(top, text=f"{{{row['logical']}}}", bg=C["card"], fg=C["subtext"], font=("Consolas", f)).pack(side=tk.LEFT, padx=px((4, 6)))
         name = tk.Label(top, text=row["name"], bg=C["card"], fg=C["text"], font=("Segoe UI", f, "bold"))
@@ -544,13 +714,29 @@ class ProfilesConsole:
             node = f"SystemProxy: {row['node']} {node}"
             tk.Label(card, text=node, bg=C["card"], fg=C["subtext"], font=("Consolas", f - 2), anchor="w").pack(fill=tk.X, padx=px(10))
             node = ""
-        geo = " · ".join(x for x in (node, row["country"], row["ip"]) if x)
+        geo = " · ".join(x for x in (node, row["country"], row["ip"], ip_date(row.get("ip_at"))) if x)
         if geo:
-            tk.Label(card, text=geo, bg=C["card"], fg=C["yellow"] if row["ip"] else C["muted"],
-                     font=("Segoe UI", f - 2, "bold"), anchor="w").pack(fill=tk.X, padx=px(10))
+            line = tk.Frame(card, bg=C["card"])
+            line.pack(fill=tk.X, padx=px(10))
+            if row["ip"]:
+                tk.Label(line, text="🌐", bg=C["card"], fg=C["green"] if row.get("ip_confirmed") else C["muted"],
+                         font=("Segoe UI", f - 2, "bold")).pack(side=tk.LEFT)
+            tk.Label(line, text=geo, bg=C["card"], fg=C["yellow"] if row["ip"] else C["muted"],
+                     font=("Segoe UI", f - 2, "bold"), anchor="w").pack(side=tk.LEFT)
+        if row.get("on_bridge"):
+            b = row.get("bridge") or {}
+            line = tk.Frame(card, bg=C["card"])
+            line.pack(fill=tk.X, padx=px(10))
+            icon = tk.Label(line, text="🌉", bg=C["card"], fg=C["green"] if b.get("confirmed") else C["muted"],
+                            font=("Segoe UI", f - 2, "bold"))
+            icon.pack(side=tk.LEFT)
+            card.bridge_icon = icon
+            tk.Label(line, text=bridge_line(row) or "On-Bridge", bg=C["card"], fg=C["subtext"],
+                     font=("Segoe UI", f - 2), anchor="w").pack(side=tk.LEFT)
         bar = tk.Frame(card, bg=C["card"])
         bar.pack(fill=tk.X, padx=px(8), pady=px((4, 8)))
         self._buttons(bar, row, spec, side=tk.LEFT)
+        self._ip_buttons(bar, row, spec)
         self._bind_drag_tree(card)
 
     # rename: the user's name (shown instead of Profile-N; the service name stays, SPEC 21)
@@ -610,7 +796,8 @@ class ProfilesConsole:
     # "…": service names (a click on a line copies it)
     def show_service_names(self, row: dict, popup: bool = True):
         tk = self.tk
-        menu = tk.Menu(self.root, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"])
+        menu = tk.Menu(self.root, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
+                       selectcolor="#ff7700")   # bright orange marks, as in the main GUI (03.11.2026)
         for label, value in service_lines(row):
             menu.add_command(label=f"{label}: {value}", command=lambda v=value: self.copy(v))
         menu.add_separator()
@@ -629,12 +816,83 @@ class ProfilesConsole:
         self.root.clipboard_append(text)
         self.lbl_status.configure(text=f"Скопировано: {text}")
 
+    # "☑ Выделить": several profiles at once (bulk "⬆ Обновить GUI_WSL")
+    def toggle_selecting(self) -> None:
+        self.selecting = not self.selecting
+        self.selected = set()
+        self.btn_select.rest_bg = C["hover"] if self.selecting else C["control"]
+        self.btn_select.configure(bg=self.btn_select.rest_bg)
+        if self.selecting:
+            self.sel_bar.pack(fill=self.tk.X, after=self.head_lines[0].master)
+        else:
+            self.sel_bar.pack_forget()
+        self._sync_sel()
+
+    def toggle_selected(self, pid: int) -> None:
+        self.selected ^= {int(pid)}
+        self._sync_sel()
+
+    def select_all(self) -> None:
+        self.selected = {r["id"] for r in self.rows}
+        self._sync_sel()
+
+    def clear_selection(self) -> None:
+        self.selected = set()
+        self._sync_sel()
+
+    def selected_ids(self) -> list:
+        """Checked profile ids in the order shown."""
+        return [r["id"] for r in self.rows if r["id"] in self.selected]
+
+    def _sync_sel(self) -> None:
+        self.selected &= {r["id"] for r in self.rows}
+        with_gui = sum(1 for r in self.rows if r["id"] in self.selected and r["installed"]["gui"])
+        self.lbl_sel.configure(text=f"✓ {len(self.selected)}" + (f" · GUI {with_gui}" if self.selected else ""))
+        self.btn_bulk_update.configure(fg=C["purple"] if with_gui else C["muted"])
+        self._sig = None
+        self.render()
+
+    def show_card_menu(self, pid: int, x: int, y: int):
+        """Right click on a card: ⬆ Обновить GUI_WSL версию (and the "…" lines)."""
+        row = next((r for r in self.rows if r["id"] == pid), None)
+        if row is None:
+            return None
+        tk = self.tk
+        menu = tk.Menu(self.root, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
+                       activeforeground=C["purple"])
+        menu.add_command(label=f"🧩 {{{row['logical']}}} · {row['name']}", state="disabled")
+        menu.add_separator()
+        menu.add_command(label="⬆ Обновить GUI_WSL версию", command=lambda: self.update_wsl_gui([pid]),
+                         state="normal" if row["installed"]["gui"] else "disabled")
+        if self.selecting and len(self.selected) > 1:
+            menu.add_command(label=f"⬆ Обновить GUI_WSL у выбранных ({len(self.selected)})",
+                             command=lambda: self.update_wsl_gui(self.selected_ids()))
+        menu.add_separator()
+        menu.add_command(label="☑ Выделить" if not self.selecting else "☐ Выйти из выделения",
+                         command=self.toggle_selecting)
+        self._card_menu = menu
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+        return menu
+
+    def update_wsl_gui(self, pids: list) -> None:
+        if not pids:
+            from tkinter import messagebox
+            messagebox.showinfo(wsl_gui_update.TITLE, "Отметьте галочками профили с установленным WSL GUI.",
+                                parent=self.root)
+            return
+        self._update_win = wsl_gui_update.run_with_window(self.root, pids, C,
+                                                          on_done=lambda res: self.refresh_once())
+
     # drag and drop of the cards (SPEC 22): press on a card (not a button), 6 px, the card follows the pointer,
     # a line shows where it lands; the drop saves the order (SP_SET_ORDER) and turns ⇅ off
     DRAG_THRESHOLD = 6
 
     def _bind_drag_tree(self, card) -> None:
         def bind(w):
+            w.bind("<Button-3>", lambda e, c=card: self.show_card_menu(c.pid, e.x_root, e.y_root), add="+")
             w.bind("<ButtonPress-1>", lambda e, c=card: self._drag_press(e, c), add="+")
             w.bind("<B1-Motion>", self._drag_motion, add="+")
             w.bind("<ButtonRelease-1>", self._drag_release, add="+")
@@ -718,13 +976,129 @@ class ProfilesConsole:
         return ""
 
     def _buttons(self, parent, row, spec, side) -> None:
-        items = COMPONENTS if side == self.tk.LEFT else tuple(reversed(COMPONENTS))
+        shown = components(self.btn_order)
+        items = shown if side == self.tk.LEFT else tuple(reversed(shown))
         for kind, text, short, accent in items:
             ok = row["installed"][kind]
             label = text if spec["texts"] else short
             b = self._button(parent, label, accent, lambda k=kind, r=row: self.run(r, k), font=spec["btn_font"],
                              pad=spec["btn_pad"], enabled=ok)
             b.pack(side=side, padx=px(2))
+            if kind in REORDERABLE:
+                self._bind_button_drag(b, kind, row if ok else None)
+
+    # drag and drop of WSL-CLI / CLI / GUI inside a card: a click still starts the shortcut; moving the
+    # pointer 6 px drags the button, a line shows where it lands, the drop changes the order for all cards
+    def _bind_button_drag(self, b, kind: str, row: Optional[dict]) -> None:
+        b.kind = kind
+        b.unbind("<Button-1>")
+        b.bind("<ButtonPress-1>", lambda e: self._btn_press(e, b, row))
+        b.bind("<B1-Motion>", self._btn_motion)
+        b.bind("<ButtonRelease-1>", self._btn_release)
+
+    def _btn_press(self, e, b, row) -> None:
+        self._btn_drag = {"btn": b, "row": row, "x0": e.x_root, "active": False, "index": None, "line": None}
+
+    def _btn_siblings(self, b) -> list:
+        return sorted((w for w in b.master.pack_slaves() if getattr(w, "kind", None) in REORDERABLE and w is not b),
+                      key=lambda w: w.winfo_rootx())
+
+    def _btn_motion(self, e) -> None:
+        d = self._btn_drag
+        if d is None:
+            return
+        b = d["btn"]
+        if not d["active"]:
+            if abs(e.x_root - d["x0"]) < px(self.DRAG_THRESHOLD):
+                return
+            d["active"] = True
+            b.configure(bg=C["hover"])
+            self.root.configure(cursor="sb_h_double_arrow")
+        others = self._btn_siblings(b)
+        i = sum(1 for w in others if w.winfo_rootx() + w.winfo_width() / 2 < e.x_root)
+        d["index"] = i
+        parent = b.master
+        if i < len(others):
+            lx = others[i].winfo_rootx() - parent.winfo_rootx() - px(3)
+        elif others:
+            last = others[-1]
+            lx = last.winfo_rootx() - parent.winfo_rootx() + last.winfo_width() + px(1)
+        else:
+            lx = 0
+        if d["line"] is None:
+            d["line"] = self.tk.Frame(parent, bg=C["blue"], width=px(3))
+        d["line"].place(in_=parent, x=max(0, lx), y=b.winfo_y(), width=px(3), height=b.winfo_height())
+        d["line"].lift()
+
+    def _btn_release(self, _e=None, saver=None) -> None:
+        d, self._btn_drag = self._btn_drag, None
+        if d is None:
+            return
+        if not d["active"]:                            # a plain click: the button's own action
+            if d["row"] is not None:
+                self.run(d["row"], d["btn"].kind)
+            return
+        self.root.configure(cursor="")
+        if d["line"] is not None:
+            d["line"].destroy()
+        others = [w.kind for w in self._btn_siblings(d["btn"])]
+        self.set_button_order(moved(others, d["btn"].kind, d["index"] if d["index"] is not None else len(others)),
+                              saver)
+
+    def set_button_order(self, order: list, saver=None) -> None:
+        """New order of WSL-CLI / CLI / GUI for every card (settings.json -> backups / restore)."""
+        order = normalize_order(order)
+        if order != self.btn_order:
+            self.btn_order = order
+            (saver or settings_manager.set_setting)(BUTTONS_ORDER_KEY, list(order))
+            if self._tray is not None:
+                try:
+                    self._tray.update_menu()
+                except Exception:
+                    pass
+        self._sig = None
+        self.render()
+
+    def _ip_buttons(self, parent, row, spec) -> None:
+        """"Check IP" and, for an On-Bridge node, "Check IP + Bridge" (15.4) - on the right of the bar."""
+        if row.get("port") is None:
+            return
+        ok = bool(self.live and row.get("running"))
+        if row.get("on_bridge"):
+            b = self._button(parent, "Check IP + 🌉" if spec["lines"] >= 3 else "IP+🌉", C["green"],
+                             lambda r=row: self.check_ip(r, True), font=spec["btn_font"], pad=spec["btn_pad"],
+                             enabled=ok)
+            b.pack(side=self.tk.RIGHT, padx=px(2))
+        b = self._button(parent, "Check IP" if spec["lines"] >= 3 else "IP", C["yellow"],
+                         lambda r=row: self.check_ip(r, False), font=spec["btn_font"], pad=spec["btn_pad"], enabled=ok)
+        b.pack(side=self.tk.RIGHT, padx=px(2))
+
+    def check_ip(self, row: dict, with_bridge: bool, checker=None) -> None:
+        checker = checker or check_ip
+
+        def work():
+            err = checker(row["id"], with_bridge)
+            if err:
+                try:
+                    self.root.after(0, lambda: self.lbl_status.configure(text=f"Check IP: {err}"))
+                except RuntimeError:
+                    pass
+            else:
+                for delay in (3000, 9000):             # the check takes a few seconds; show it when done
+                    try:
+                        self.root.after(delay, self.refresh_once)
+                    except RuntimeError:
+                        pass
+        threading.Thread(target=work, daemon=True, name="console-check-ip").start()
+
+    def refresh_once(self) -> None:
+        def work():
+            rows, live, err = fetch_rows()
+            try:
+                self.root.after(0, lambda: self._apply(rows, live, err))
+            except RuntimeError:
+                pass
+        threading.Thread(target=work, daemon=True, name="console-refresh-once").start()
 
     def run(self, row: dict, kind: str) -> None:
         if kind == "chrome":
@@ -817,7 +1191,7 @@ class ProfilesConsole:
             items = []
             for row in self.rows:
                 sub = [pystray.MenuItem(text, later(lambda r=row, k=kind: self.run(r, k)),
-                                        enabled=row["installed"][kind]) for kind, text, _, _ in COMPONENTS]
+                                        enabled=row["installed"][kind]) for kind, text, _, _ in components(self.btn_order)]
                 items.append(pystray.MenuItem(f"{{{row['logical']}}} {row['name']}", pystray.Menu(*sub)))
             return items
 

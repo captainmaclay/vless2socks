@@ -15,12 +15,16 @@ __all__ = [
     "VlessServer",
     "SocksServer",
     "WireGuardServer",
+    "AmneziaWGServer",
+    "AWG_KEYS",
     "OpenVPNServer",
     "parse_openvpn_url",
     "parse_vless_url",
     "parse_socks_url",
     "parse_wireguard_url",
     "parse_wireguard_conf",
+    "parse_amneziawg_url",
+    "parse_awg_text",
     "parse_proxy_url",
     "server_from_mapping",
     "ConfigError",
@@ -571,6 +575,89 @@ class WireGuardServer:
         return "\n".join(lines) + "\n"
 
 
+#: Параметры обфускации AmneziaWG (секция [Interface]) в каноничном написании, как в awg-quick.
+#: 1.0: Jc..H4; 2.0: S3, S4, I1-I5; 3.0/3.1: остальное. Значения храним строками как есть:
+#: H1-H4 и тайминги бывают диапазонами ("15-25"), I1-I5 - последовательностями тегов.
+AWG_KEYS = (
+    "Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4",
+    "I1", "I2", "I3", "I4", "I5",
+    "HeaderProtectionKey", "ContentPaddingAddition", "RekeyAfterTime", "RekeyTimeout",
+    "RejectAfterTime", "KeepaliveTimeout", "MaxHandshakeAttempts", "RandomTrailers", "DisableCookies",
+)
+_AWG_CANON = {k.lower(): k for k in AWG_KEYS}
+
+
+def awg_params_from(items: Any) -> dict[str, str]:
+    """Отобрать из пар (ключ, значение) параметры AmneziaWG, ключи - в каноничном написании."""
+    pairs = items.items() if hasattr(items, "items") else items
+    out: dict[str, str] = {}
+    for key, value in pairs:
+        canon = _AWG_CANON.get(str(key).strip().lower())
+        val = str(value if value is not None else "").strip()
+        if canon and val:
+            out[canon] = val
+    # Порядок как в AWG_KEYS: ссылка и .conf выглядят одинаково при каждом сохранении.
+    return {k: out[k] for k in AWG_KEYS if k in out}
+
+
+def parse_awg_text(text: str) -> dict[str, str]:
+    """Параметры AmneziaWG из текста "Jc = 4" по строке (комментарии # и ; пропускаются)."""
+    pairs = []
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", ";", "[")):
+            continue
+        key, sep, value = line.partition("=")
+        if sep:
+            pairs.append((key, value))
+    return awg_params_from(pairs)
+
+
+@dataclass
+class AmneziaWGServer(WireGuardServer):
+    """WireGuard с обфускацией AmneziaWG. xray его не знает: туннель держит mihomo.
+
+    Наследник WireGuardServer: ключи, адреса и AllowedIPs общие; отличаются схема
+    ссылки, .conf с параметрами обфускации и движок (vless2socks/amneziawg.py).
+    """
+
+    awg: dict[str, str] = field(default_factory=dict)
+    #: Порт локального SOCKS5 mihomo; выставляет туннель при старте (amneziawg.py).
+    local_socks_port: int = 0
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.awg = awg_params_from(self.awg or {})
+
+    def describe(self) -> str:
+        tag = f" ({self.remark})" if self.remark else ""
+        return f"amneziawg://{self.address}:{self.port}{tag}"
+
+    def to_url(self) -> str:
+        """Ссылка amneziawg://host:port/?pk=...&peer_pk=...&Jc=...: как wireguard:// плюс обфускация."""
+        from urllib.parse import quote
+        base = super().to_url()
+        base = "amneziawg://" + base[len("wireguard://"):]
+        body, hash_, frag = base.partition("#")
+        extra = "&".join(f"{k}={quote(v, safe='')}" for k, v in self.awg.items())
+        if extra:
+            body = f"{body}&{extra}"
+        return body + hash_ + frag
+
+    def to_conf(self) -> str:
+        """Текст .conf как у awg-quick / клиента Amnezia: параметры обфускации в [Interface]."""
+        text = super().to_conf()
+        if not self.awg:
+            return text
+        head, sep, tail = text.partition("\n\n[Peer]")
+        awg_lines = "".join(f"\n{k} = {v}" for k, v in self.awg.items())
+        return head + awg_lines + sep + tail
+
+    def awg_text(self) -> str:
+        """Параметры обфускации по строке "Ключ = значение" - для поля в диалоге GUI."""
+        return "\n".join(f"{k} = {v}" for k, v in self.awg.items())
+
+
 def parse_wireguard_url(url: str, *, strict: bool = True) -> WireGuardServer:
     """Разбор ссылки wireguard:// или wg://."""
     url = str(url).strip()
@@ -644,6 +731,39 @@ def parse_wireguard_url(url: str, *, strict: bool = True) -> WireGuardServer:
         reserved=reserved,
         remark=remark,
         strict=strict,
+    )
+
+
+def parse_amneziawg_url(url: str, *, strict: bool = True) -> AmneziaWGServer:
+    """Разбор ссылки amneziawg:// или awg:// (поля как у wireguard:// плюс параметры обфускации)."""
+    url = str(url).strip()
+    lower = url.lower()
+    for scheme in ("amneziawg://", "awg://"):
+        if lower.startswith(scheme):
+            break
+    else:
+        raise ConfigError("ссылка должна начинаться с amneziawg:// или awg://")
+    wg = parse_wireguard_url("wireguard://" + url[len(scheme):], strict=strict)
+    awg = awg_params_from(parse_qsl(urlsplit(url).query, keep_blank_values=True))
+    return _as_amneziawg(wg, awg)
+
+
+def _as_amneziawg(wg: WireGuardServer, awg: dict[str, str]) -> AmneziaWGServer:
+    return AmneziaWGServer(
+        address=wg.address,
+        port=wg.port,
+        secret_key=wg.secret_key,
+        peer_public_key=wg.peer_public_key,
+        local_address=list(wg.local_address),
+        allowed_ips=list(wg.allowed_ips),
+        preshared_key=wg.preshared_key,
+        mtu=wg.mtu,
+        reserved=list(wg.reserved),
+        keep_alive=wg.keep_alive,
+        dns=list(wg.dns),
+        remark=wg.remark,
+        strict=wg.strict,
+        awg=awg,
     )
 
 
@@ -744,7 +864,7 @@ def parse_wireguard_conf(
     except (ValueError, TypeError):
         keepalive = 0
 
-    return WireGuardServer(
+    wg = WireGuardServer(
         address=address,
         port=port,
         secret_key=secret_key,
@@ -758,6 +878,11 @@ def parse_wireguard_conf(
         remark=suggested_remark,
         strict=strict,
     )
+    # Конфиг из клиента Amnezia - тот же .conf, но с Jc/S1/H1... в [Interface] (configparser
+    # отдаёт их в нижнем регистре, канон восстановит awg_params_from). Это AmneziaWG:
+    # обычным WireGuard такой сервер не ответит.
+    awg = awg_params_from(iface.items())
+    return _as_amneziawg(wg, awg) if awg else wg
 
 
 @dataclass
@@ -846,7 +971,7 @@ def parse_openvpn_url(url: str, *, strict: bool = True) -> OpenVPNServer:
 
 
 def parse_proxy_url(url: str, *, strict: bool = True) -> VlessServer | SocksServer | WireGuardServer | OpenVPNServer:
-    """Универсальный парсер: определяет vless://, socks5://, wireguard://, сырой raw .conf текст или путь к .conf файлу."""
+    """Универсальный парсер: vless://, socks5://, wireguard://, amneziawg://, openvpn://, сырой .conf или путь к нему."""
     url = str(url).strip()
     lower = url.lower()
     if "[interface]" in lower:
@@ -862,9 +987,11 @@ def parse_proxy_url(url: str, *, strict: bool = True) -> VlessServer | SocksServ
         return parse_socks_url(url, strict=strict)
     if lower.startswith(("wireguard://", "wg://")):
         return parse_wireguard_url(url, strict=strict)
+    if lower.startswith(("amneziawg://", "awg://")):
+        return parse_amneziawg_url(url, strict=strict)
     if lower.startswith(("openvpn://", "ovpn://")):
         return parse_openvpn_url(url, strict=strict)
-    raise ConfigError("неподдерживаемый протокол: ожидается vless://, socks5://, wireguard://, openvpn:// или .conf")
+    raise ConfigError("неподдерживаемый протокол: ожидается vless://, socks5://, wireguard://, amneziawg://, openvpn:// или .conf")
 
 
 def server_from_mapping(data: dict[str, Any], *, strict: bool = True) -> VlessServer | SocksServer | WireGuardServer | OpenVPNServer:
@@ -881,8 +1008,8 @@ def server_from_mapping(data: dict[str, Any], *, strict: bool = True) -> VlessSe
                 server.remark = str(data["remark"])
             return server
 
-        if url_str.lower().startswith(("wireguard://", "wg://")):
-            server = parse_wireguard_url(url_str, strict=strict)
+        if url_str.lower().startswith(("wireguard://", "wg://", "amneziawg://", "awg://")):
+            server = parse_proxy_url(url_str, strict=strict)
             if data.get("allowed_ips") or data.get("allowedIPs"):
                 raw_al = data.get("allowed_ips") or data.get("allowedIPs")
                 if isinstance(raw_al, str):

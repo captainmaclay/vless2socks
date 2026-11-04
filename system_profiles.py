@@ -36,6 +36,21 @@ SHORTCUT_DIRS = (
     APP_DIR / "proxys" / "ink",
 )
 SHORTCUT_RE = re.compile(r"^(\d+)_(CLI|GUI|WSL_CLI)\.lnk$")      # {L}_CLI / {L}_GUI / {L}_WSL_CLI
+# settings.json flag (so it is in backups and restores): new set shortcuts also go to the Desktop (the first of
+# SHORTCUT_DIRS). Off: only the ink folders; shortcuts already on the Desktop are left as they are.
+DESKTOP_SHORTCUTS_KEY = "vendor_desktop_shortcuts"
+
+
+def desktop_shortcuts_enabled() -> bool:
+    import settings_manager                      # lazy: installers import this module before settings exist
+    return bool(settings_manager.get_setting(DESKTOP_SHORTCUTS_KEY, True))
+
+
+def create_shortcut_dirs() -> list[Path]:
+    """Folders a Vendor C set installer creates its shortcuts in: SHORTCUT_DIRS, without the Desktop when the
+    "Create Vendor instance shortcuts on the Desktop" option is off. Search / rename still look in all of them."""
+    desktop_on = desktop_shortcuts_enabled()
+    return [Path(d) for i, d in enumerate(SHORTCUT_DIRS) if i > 0 or desktop_on]
 # Windows side of an installed Vendor C set (add_vendor_c_cli_instance.py / add_vendor_c_gui_instance.py)
 CLI_BAT_DIR = Path(r"C:\MyFiles\Proxy")
 GUI_VBS_DIR = Path(r"C:\MyFiles\herdrCenter")
@@ -44,7 +59,10 @@ USER_HOME = Path(os.environ.get("USERPROFILE") or Path.home())
 REPIN_SPEC = APP_DIR / "SYSTEM_PROFILE_REPIN_SPEC.md"
 REPIN_TEMPLATE = APP_DIR / "new_claude" / "prompts" / "system_profile_repin_prompt.md"
 REPIN_TEMPLATE_CUT = "---8<---"
-TARGET_PLACEHOLDER = "<<ВПИШИТЕ номер или название SystemProxy>>"
+# Installing the Vendor C set: also by an agent only (new_claude/howToCreate.md 5-7), the same window gives a 2nd prompt
+INSTALL_GUIDE = APP_DIR / "new_claude" / "howToCreate.md"
+INSTALL_TEMPLATE = APP_DIR / "new_claude" / "prompts" / "system_profile_install_prompt.md"
+TARGET_PLACEHOLDER = "<<ВЫБЕРИТЕ SystemProxy кнопкой \"Выбрать прокси\">>"
 
 
 class SystemProfileError(ValueError):
@@ -59,7 +77,7 @@ class SystemProfileError(ValueError):
 # ── storage ───────────────────────────────────────────────────
 
 def empty() -> dict[str, Any]:
-    return {"version": VERSION, "next_id": 1, "profiles": []}
+    return {"version": VERSION, "next_id": 1, "profiles": [], "retired": []}
 
 
 def load(path: Optional[Path] = None) -> dict[str, Any]:
@@ -73,7 +91,56 @@ def load(path: Optional[Path] = None) -> dict[str, Any]:
         raise SystemProfileError("bad_store", str(path))
     data.setdefault("version", VERSION)
     data.setdefault("next_id", max((p["id"] for p in data["profiles"]), default=0) + 1)
+    data.setdefault("retired", [])
     return data
+
+
+# ── numbers of deleted profiles: locked until their tails are gone (SYSTEM_PROFILE_SPEC.md 23) ──
+
+RETIRED_STATES = ("cleaning", "busy", "stuck")
+
+
+def locked_ids(data: dict[str, Any]) -> set[int]:
+    """Numbers of deleted SystemProfiles whose tails are not confirmed gone: never given out."""
+    return {int(r["id"]) for r in data.get("retired") or []}
+
+
+def free_id(data: dict[str, Any]) -> int:
+    """The smallest number not used by a SystemProfile and not locked by tails of a deleted one."""
+    taken = {int(p["id"]) for p in data["profiles"]} | locked_ids(data)
+    n = 1
+    while n in taken:
+        n += 1
+    return n
+
+
+def retired_entry(data: dict[str, Any], pid: int) -> Optional[dict[str, Any]]:
+    return next((r for r in data.get("retired") or [] if int(r["id"]) == int(pid)), None)
+
+
+def lock_id(data: dict[str, Any], pid: int, state: str, tails: Optional[list] = None, backup: str = "") -> dict[str, Any]:
+    """Lock number N (a deleted profile, or tails found on disk before N was given out)."""
+    if state not in RETIRED_STATES:
+        raise SystemProfileError("bad_state", state)
+    r = retired_entry(data, pid)
+    if r is None:
+        r = {"id": int(pid), "deleted_at": int(time.time())}
+        data.setdefault("retired", []).append(r)
+    r.update(state=state, tails=list(tails or []), checked_at=int(time.time()))
+    if backup:
+        r["backup"] = backup
+    return r
+
+
+def tails_result(data: dict[str, Any], pid: int, result: dict[str, Any]) -> bool:
+    """Apply a profile_tails.run result: clean -> the number is free again (True), else it stays locked."""
+    r = retired_entry(data, pid)
+    if result["state"] == "clean":
+        if r is not None:
+            data["retired"].remove(r)
+        return True
+    lock_id(data, pid, result["state"], result["tails"], result.get("backup", ""))
+    return False
 
 
 def save(data: dict[str, Any], path: Optional[Path] = None) -> None:
@@ -211,12 +278,14 @@ def create(data: dict[str, Any], name: str = "", pid: Optional[int] = None,
            logical: Optional[int] = None) -> dict[str, Any]:
     """New SystemProfile, not pinned. ``pid`` only for taking over existing ~/.claude-<N> sets (migration)."""
     if pid is None:
-        pid = data["next_id"]
+        pid = free_id(data)          # numbers are reused once the tails of a deleted profile are gone (23)
     pid = int(pid)
     if pid < 1:
         raise SystemProfileError("bad_id", str(pid))
     if any(p["id"] == pid for p in data["profiles"]):
         raise SystemProfileError("id_taken", str(pid))
+    if pid in locked_ids(data):
+        raise SystemProfileError("id_locked", str(pid))
     if logical is None:
         logical = max((p["logical"] for p in data["profiles"]), default=0) + 1
     logical = int(logical)
@@ -228,7 +297,7 @@ def create(data: dict[str, Any], name: str = "", pid: Optional[int] = None,
     p = {"id": pid, "logical": logical, "name": name.strip(), "pinned_port": None, "email": "",
          "email_manual": "", "manual_ip": "", "created_at": now, "updated_at": now}
     data["profiles"].append(p)
-    data["next_id"] = max(int(data["next_id"]), pid + 1)   # ids are never reused
+    data["next_id"] = max(int(data["next_id"]), pid + 1)   # max + 1, kept for older readers
     return p
 
 
@@ -316,12 +385,13 @@ def set_manual_ip(data: dict[str, Any], pid: int, ip: str) -> None:
 
 
 def delete(data: dict[str, Any], pid: int) -> None:
-    """Remove a profile that has no pinned node. Its id stays used (next_id is not lowered).
-    The installed Vendor C set is checked by the caller (remove it with remove_vendor_c_socket.py first)."""
+    """Remove a profile that has no pinned node. Its number is locked (retired, state "cleaning") until
+    profile_tails confirms nothing of it is left on disk (SYSTEM_PROFILE_SPEC.md 23)."""
     p = get(data, pid)
     if p.get("pinned_port") is not None:
         raise SystemProfileError("pinned", str(p["pinned_port"]))
     data["profiles"].remove(p)
+    lock_id(data, pid, "cleaning")
 
 
 def validate(data: dict[str, Any], nodes: Optional[Iterable[dict[str, Any]]] = None) -> list[str]:
@@ -336,6 +406,9 @@ def validate(data: dict[str, Any], nodes: Optional[Iterable[dict[str, Any]]] = N
             problems.append(f"duplicate_{name}: {dup}")
     if ids and int(data["next_id"]) <= max(ids):
         problems.append(f"next_id_too_low: {data['next_id']} <= {max(ids)}")
+    both = sorted(set(ids) & locked_ids(data))
+    if both:
+        problems.append(f"locked_id_in_use: {both}")
     if nodes is not None:
         nodes = list(nodes)
         for p in data["profiles"]:
@@ -462,6 +535,30 @@ def render_repin_prompt(values: dict[str, str], template: Optional[str] = None) 
         return values[m.group(1)]
 
     return re.sub(r"\{\{([A-Z_]+)\}\}", sub, template).strip() + "\n"
+
+
+def install_values(p: dict[str, Any], current_node: str, now: Optional[str] = None) -> dict[str, str]:
+    """Placeholder values of the "install the set" prompt (SPEC 8.4): the repin values plus what is installed,
+    the set's shortcuts and folders. Only for a pinned profile (I2)."""
+    v = repin_values(p, current_node, now=now)
+    params = set_params(int(p["id"]), {"profiles": [p]})
+    cli, gui = installed(p)
+    marks = (("CLI", cli), ("GUI", gui), ("WSL-CLI", installed_wslcli(p)))
+    v.update({
+        "INSTALLED": ", ".join(f"{n} {'✓' if ok else '-'}" for n, ok in marks),
+        "CLI_WORKDIR": params["workdir"],
+        "SHORTCUTS": ", ".join(f"{params[k]}.lnk" for k in ("cli_shortcut", "gui_shortcut", "wslcli_shortcut")),
+        "HOWTO_PATH": str(INSTALL_GUIDE),
+        "NEW_CLAUDE_DIR": str(APP_DIR / "new_claude"),
+    })
+    return v
+
+
+def render_install_prompt(values: dict[str, str], template: Optional[str] = None) -> str:
+    """The "install the set" prompt: INSTALL_TEMPLATE rendered like the repin one."""
+    if template is None:
+        template = INSTALL_TEMPLATE.read_text(encoding="utf-8")
+    return render_repin_prompt(values, template)
 
 
 # ── shortcuts {L}_CLI / {L}_GUI / {L}_WSL_CLI (SYSTEM_PROFILE_SPEC.md 5, 18; user's naming 02.11.2026) ──

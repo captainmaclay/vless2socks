@@ -18,7 +18,10 @@ log = get_logger("vless2socks.ipc")
 
 DEFAULT_IPC_PORT = 10199
 # SP_SET_NAME <id> <percent-encoded name>, SP_SET_ORDER <id,id,...> - from the Пульт профилей (SPEC 21, 22)
-COMMANDS_WITH_ARGS = ("GET_SYSTEM_PROFILES", "SP_SET_EMAIL", "SP_PIN", "SP_UNPIN", "SP_SET_NAME", "SP_SET_ORDER")
+# SP_CHECK_IP <id>, SP_CHECK_IP_BRIDGE <id> - IP check of the pinned node (with its bridge IP) from the Пульт (SPEC 15.4)
+# NODE_SET_ON_BRIDGE <Proxy-n> <0|1> - On-Bridge of a node by its service name (REPIN_SPEC step 2, SPEC 15)
+COMMANDS_WITH_ARGS = ("GET_SYSTEM_PROFILES", "SP_SET_EMAIL", "SP_PIN", "SP_UNPIN", "SP_SET_NAME", "SP_SET_ORDER",
+                      "SP_CHECK_IP", "SP_CHECK_IP_BRIDGE", "NODE_SET_ON_BRIDGE")
 
 
 def send_ipc_command(cmd: str, port: int = DEFAULT_IPC_PORT, timeout: float = 1.5) -> Optional[str]:

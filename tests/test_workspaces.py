@@ -156,6 +156,25 @@ class WorkSpaceScopeTest(_WsBase):
             ip_history.reload()
 
 
+    def test_new_proxy_joins_the_shown_workspace(self):
+        """03.11.2026: proxies made by "+ Новая вкладка" (:1307, :1308) while WorkSpace1 was shown were in
+        no Overview view (neither "Списком" nor their group). A new proxy now joins the shown WorkSpace."""
+        join = gui.VlessApp._join_shown_workspace
+        new = self.add_proxy(1308, "SystemProxy_PaidGermany", system=True)
+        self.assertNotIn(new, workspaces.members(workspaces.get(self.ws["id"]), self.app.instances))
+        join(self.app, [new.cfg])
+        self.assertIn(new, workspaces.members(workspaces.get(self.ws["id"]), self.app.instances))
+        self.assertEqual(workspaces.ids_of(new.cfg), [self.ws["id"]])
+        self.app.set_current_workspace("")                              # all proxies: nothing added
+        other = self.add_proxy(1309, "Proxy 233", system=False)
+        join(self.app, [other.cfg])
+        self.assertEqual(workspaces.ids_of(other.cfg), [])
+        # both ways of making proxies go through it
+        import inspect
+        for name in ("add_new_instance", "add_subscription_proxies"):
+            self.assertIn("_join_shown_workspace", inspect.getsource(getattr(gui.VlessApp, name)))
+
+
 class MenuTest(_WsBase):
     def test_proxy_card_menu_sends_a_proxy_and_creates_a_workspace(self):
         ws = workspaces.create()

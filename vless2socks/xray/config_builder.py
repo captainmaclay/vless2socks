@@ -12,7 +12,7 @@ import copy
 from typing import Any
 
 from ..config import AppConfig
-from ..url import OpenVPNServer, SocksServer, VlessServer, WireGuardServer
+from ..url import AmneziaWGServer, OpenVPNServer, SocksServer, VlessServer, WireGuardServer
 
 __all__ = ["build_xray_config", "describe_config", "redact_config"]
 
@@ -72,6 +72,9 @@ def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[
     """
     if isinstance(config.server, SocksServer):
         primary_outbound = _socks_outbound(config.server)
+    elif isinstance(config.server, AmneziaWGServer):
+        # До WireGuardServer: это его наследник, но протокол xray не знает (amneziawg.py)
+        primary_outbound = _amneziawg_outbound(config.server)
     elif isinstance(config.server, WireGuardServer):
         primary_outbound = _wireguard_outbound(config.server)
     elif isinstance(config.server, OpenVPNServer):
@@ -83,6 +86,8 @@ def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[
     bridge_via = getattr(config, "bridge_via", "") if isinstance(config.server, (VlessServer, SocksServer)) else ""
     if isinstance(config.server, OpenVPNServer):
         pass  # выход задаёт привязка к адаптеру туннеля, физический IP её бы сломал
+    elif isinstance(config.server, AmneziaWGServer):
+        pass  # outbound идёт в 127.0.0.1 (mihomo): с физического IP туда не подключиться
     elif bridge_via:
         # Bridge: к серверу узла идём через локальный SOCKS5 узла-моста (bridge.py); свой сокет
         # outbound не открывает, привязка к адаптеру не нужна - её делает сам мост
@@ -351,6 +356,16 @@ def _wireguard_outbound(server: WireGuardServer) -> dict[str, Any]:
         "tag": "proxy",
         "protocol": "wireguard",
         "settings": wg_settings,
+    }
+
+
+def _amneziawg_outbound(server: AmneziaWGServer) -> dict[str, Any]:
+    if not server.local_socks_port:
+        raise ValueError("AmneziaWG: туннель ещё не поднят (нет порта mihomo)")
+    return {
+        "tag": "proxy",
+        "protocol": "socks",
+        "settings": {"servers": [{"address": "127.0.0.1", "port": int(server.local_socks_port)}]},
     }
 
 

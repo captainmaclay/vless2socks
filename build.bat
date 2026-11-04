@@ -73,6 +73,7 @@ if exist "bin\xray.exe" (
     copy /y "bin\xray.exe" "dist\bin\" >nul
     if exist "bin\geoip.dat"   copy /y "bin\geoip.dat"   "dist\bin\" >nul
     if exist "bin\geosite.dat" copy /y "bin\geosite.dat" "dist\bin\" >nul
+    if exist "bin\mihomo.exe" copy /y "bin\mihomo.exe" "dist\bin\" >nul
     echo       Skopirovan v dist\bin
 ) else (
     echo       bin\xray.exe net - programma skachaet ego sama pri pervom zapuske

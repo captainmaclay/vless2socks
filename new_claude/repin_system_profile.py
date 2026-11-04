@@ -59,7 +59,25 @@ def egress(port=None):
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def preflight(pid, new_port):
+def resolve_node(spec, nodes):
+    """(port, sid) of the node meant by --node: its service name Proxy-n (SPEC 21, the only link key), or its
+    port. The user's name is never a key: it changes in the GUI and may repeat."""
+    spec = (spec or "").strip()
+    by_sid = [n for n in nodes if str(n.get("sid") or "").lower() == spec.lower()]
+    if len(by_sid) == 1:
+        node = by_sid[0]
+    elif spec.isdigit():
+        try:
+            node = sp.find_node(nodes, int(spec))
+        except sp.SystemProfileError as e:
+            raise SystemExit(f"[STOP] node :{spec}: {e.code}")
+    else:
+        raise SystemExit(f"[STOP] no node with service name '{spec}' (give Proxy-n or a port)")
+    port = int(str(node.get("listen", "")).rsplit(":", 1)[-1])
+    return port, str(node.get("sid") or "")
+
+
+def preflight(pid, new_port, want_sid=""):
     """Everything known before a change: profile, old/new node, set inventory; STOP on any broken rule."""
     reply = gui_call("GET_SYSTEM_PROFILES")
     data = {"profiles": reply["profiles"]} if reply and reply.get("ok") else sp.load()
@@ -76,6 +94,9 @@ def preflight(pid, new_port):
         node = sp.find_node(nodes, new_port)
     except sp.SystemProfileError as e:
         raise SystemExit(f"[STOP] new port :{new_port}: {e.code}")
+    if want_sid and str(node.get("sid") or "") != want_sid:
+        raise SystemExit(f"[STOP] on :{new_port} is now {node.get('sid') or 'a proxy without a service name'}, "
+                         f"not {want_sid}")
     if not sp.is_system_proxy(node):
         raise SystemExit(f"[STOP] node '{node.get('name')}' on :{new_port} has no System_Proxy flag")
     other = sp.profile_for_port(data, new_port)
@@ -100,7 +121,7 @@ def preflight(pid, new_port):
 def print_plan(pid, new_port, f):
     inv, old = f["inv"], f["old_port"]
     print(f"=== Profile-{pid} ({{{f['profile']['logical']}}}): SystemProxy :{old if old is not None else '-'} -> "
-          f"{f['node'].get('name')} :{new_port}")
+          f"{f['node'].get('sid') or '?'} \"{f['node'].get('name')}\" :{new_port}")
     print(f"  egress IP of the account: {'old node' if old else '-'} -> {f['via']} (direct {f['direct']})")
     print(f"  pin through: {'running GUI (IPC)' if f['gui'] else 'system_profiles.json (GUI not running)'}")
     if inv:
@@ -146,8 +167,19 @@ def backup(pid, old_port, distro):
     return target, saved
 
 
-def set_pin(pid, port, old_port, use_gui):
-    """Unpin old, pin new; via the GUI when it runs (it owns the file), else in the file."""
+def set_pin(pid, port, old_port, use_gui, want_sid=""):
+    """Unpin old, pin new; via the GUI when it runs (it owns the file), else in the file. The pin is by port
+    (SP_PIN), so afterwards the recorded pinned_sid must be the node's service name (SPEC 21.2)."""
+    _set_pin(pid, port, old_port, use_gui)
+    if want_sid:
+        reply = gui_call("GET_SYSTEM_PROFILES") if use_gui else None
+        data = {"profiles": reply["profiles"]} if reply and reply.get("ok") else sp.load()
+        got = str(sp.get(data, pid).get("pinned_sid") or "")
+        if got != want_sid:
+            raise RuntimeError(f"pinned_sid is '{got}', expected {want_sid}")
+
+
+def _set_pin(pid, port, old_port, use_gui):
     if use_gui:
         if old_port is not None:
             r = gui_call(f"SP_UNPIN {pid}")
@@ -168,14 +200,18 @@ def set_pin(pid, port, old_port, use_gui):
 def main():
     ap = argparse.ArgumentParser(description="Change the pinned SystemProxy of a SystemProfile (SYSTEM_PROFILE_REPIN_SPEC.md).")
     ap.add_argument("--profile", type=int, required=True)
-    ap.add_argument("--port", type=int, required=True, help="port of the new SystemProxy node")
+    target = ap.add_mutually_exclusive_group(required=True)
+    target.add_argument("--node", help="service name Proxy-n of the new SystemProxy node (or its port)")
+    target.add_argument("--port", type=int, help="port of the new SystemProxy node")
     ap.add_argument("--distro", default="Ubuntu-24.04")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
     a = ap.parse_args()
-    pid, new_port = a.profile, a.port
+    pid = a.profile
+    with open(INSTANCES_FILE, encoding="utf-8") as fh:
+        new_port, want_sid = resolve_node(a.node if a.node else str(a.port), json.load(fh))
 
-    f = preflight(pid, new_port)
+    f = preflight(pid, new_port, want_sid)
     print_plan(pid, new_port, f)
     if a.dry_run:
         print("[dry-run] nothing changed")
@@ -190,7 +226,7 @@ def main():
     gui_installed = bool(inv and inv["gui"] and inv["gui"]["launchers"]) or (sp.GUI_VBS_DIR / f"run_claude_gui_{pid}.vbs").exists()
     wslcli_installed = sp.wslcli_bat(pid).exists()          # WSL CLI Claude N (SYSTEM_PROFILE_SPEC.md 18)
     try:
-        set_pin(pid, new_port, old_port, f["gui"])
+        set_pin(pid, new_port, old_port, f["gui"], want_sid)
         print(f"[+] Profile-{pid} pinned to :{new_port}")
         py = sys.executable
         if cli_installed:

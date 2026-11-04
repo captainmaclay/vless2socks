@@ -49,6 +49,8 @@ def run():
             "tests.test_stop_and_indication",
             "tests.test_socks_support",
             "tests.test_wireguard_support",
+            "tests.test_amneziawg_support",
+            "tests.test_app_tun",
             "tests.test_features",
             "tests.test_config",
             "tests.test_url",

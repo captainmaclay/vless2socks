@@ -62,6 +62,16 @@ def pick_port(ports: list[int], own_port: int, failed: Iterable[int], state) -> 
     return None
 
 
+def preferred_ports(ports: list[int], preferred: Optional[int], strict: bool = False) -> list[int]:
+    """The bridge choice of an On-Bridge proxy (SYSTEM_PROFILE_SPEC.md 15.4): the chosen bridge first, then
+    the others in Overview order; strict - only the chosen one (when it fails the proxy goes direct).
+    No choice, or the chosen proxy is no longer a bridge -> the list as it is (auto)."""
+    if preferred is None or int(preferred) not in ports:
+        return list(ports)
+    preferred = int(preferred)
+    return [preferred] if strict else [preferred] + [p for p in ports if p != preferred]
+
+
 def via_value(port: int) -> str:
     return f"127.0.0.1:{port}"
 
@@ -130,17 +140,27 @@ def fetch_host_ip(timeout: float = 10.0) -> str:
 
 # ── quick pick: which bridge reaches the On-Bridge proxy's server (SYSTEM_PROFILE_SPEC.md 15) ──
 def reaches_server(bridge_port: int, host: str, port: int, sni: str = "", tls: bool = True,
-                   timeout: float = 4.0, bridge_host: str = "127.0.0.1") -> bool:
+                   timeout: float = 4.0, bridge_host: str = "127.0.0.1", socks: bool = False) -> bool:
     """Through the bridge's local SOCKS5: CONNECT to the server, then (TLS / Reality) a TLS handshake
-    with the server's SNI. xray answers CONNECT before it reaches the upstream, so only the handshake
-    proves the bridge carries traffic to this server. Without TLS the CONNECT reply has to do."""
+    with the server's SNI, or (socks upstream) a SOCKS5 greeting the server has to answer. xray answers
+    CONNECT before it reaches the upstream, so only an answer of the server itself proves the bridge
+    carries traffic to it (04.11.2026: socks upstreams used to pass on the CONNECT reply alone, so a dead
+    bridge looked fine). Plain VLESS without TLS: the CONNECT reply has to do."""
+    return measure_server(bridge_port, host, port, sni, tls, timeout, bridge_host, socks) is not None
+
+
+def measure_server(bridge_port: int, host: str, port: int, sni: str = "", tls: bool = True,
+                   timeout: float = 4.0, bridge_host: str = "127.0.0.1", socks: bool = False) -> Optional[float]:
+    """reaches_server with the time it took (seconds), None when the bridge does not reach the server."""
     import socket
     import ssl
+    import time
 
+    started = time.monotonic()
     try:
         s = socket.create_connection((bridge_host, bridge_port), timeout=timeout)
     except OSError:
-        return False
+        return None
     try:
         s.settimeout(timeout)
         s.sendall(b"\x05\x01\x00")
@@ -150,17 +170,23 @@ def reaches_server(bridge_port: int, host: str, port: int, sni: str = "", tls: b
         s.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + int(port).to_bytes(2, "big"))
         reply = s.recv(10)
         if len(reply) < 2 or reply[1] != 0:
-            return False
+            return None
+        if socks:
+            # the upstream SOCKS5 server must answer a greeting (no auth / user-pass): version byte 5
+            s.sendall(b"\x05\x02\x00\x02")
+            if s.recv(2)[:1] != b"\x05":
+                return None
+            return time.monotonic() - started
         if not tls:
-            return True
+            return time.monotonic() - started
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         with ctx.wrap_socket(s, server_hostname=sni or host, do_handshake_on_connect=False) as t:
             t.do_handshake()
-        return True
+        return time.monotonic() - started
     except (OSError, ssl.SSLError, ValueError):
-        return False
+        return None
     finally:
         try:
             s.close()
@@ -169,15 +195,43 @@ def reaches_server(bridge_port: int, host: str, port: int, sni: str = "", tls: b
 
 
 def quick_pick(bridge_ports: list, host: str, port: int, sni: str = "", tls: bool = True,
-               timeout: float = 4.0) -> dict:
+               timeout: float = 4.0, socks: bool = False) -> dict:
     """All bridges at once (a few seconds in total): {bridge_port: reaches the server}."""
+    return {p: t is not None for p, t in measure_all(bridge_ports, host, port, sni, tls, timeout, socks).items()}
+
+
+def measure_all(bridge_ports: list, host: str, port: int, sni: str = "", tls: bool = True,
+                timeout: float = 4.0, socks: bool = False) -> dict:
+    """All bridges at once: {bridge_port: seconds to reach the server, None - does not reach it}."""
     from concurrent.futures import ThreadPoolExecutor
 
     if not bridge_ports:
         return {}
     with ThreadPoolExecutor(max_workers=min(8, len(bridge_ports)), thread_name_prefix="bridge-pick") as pool:
-        results = list(pool.map(lambda p: reaches_server(p, host, port, sni, tls, timeout), bridge_ports))
+        results = list(pool.map(lambda p: measure_server(p, host, port, sni, tls, timeout, socks=socks),
+                                bridge_ports))
     return dict(zip(bridge_ports, results))
+
+
+def best_bridge(latencies: dict, current: Optional[int], preferred: Optional[int] = None,
+                slower: float = 1.8, margin: float = 0.7) -> Optional[int]:
+    """Auto-rotation of an On-Bridge node (04.11.2026): the bridge it should ride, given measured latencies
+    {port: seconds | None}. Keeps the current bridge while it works and is not much slower than the best
+    (hysteresis: `slower` times AND `margin` seconds slower), so a node is not restarted for noise. The
+    user's preferred bridge wins while it works within the same tolerance. None: no bridge works."""
+    good = {p: t for p, t in latencies.items() if t is not None}
+    if not good:
+        return None
+    best = min(good, key=lambda p: good[p])
+
+    def fine(p) -> bool:
+        return p in good and not (good[p] > good[best] * slower and good[p] - good[best] > margin)
+
+    if preferred is not None and fine(preferred):
+        return preferred
+    if current is not None and fine(current):
+        return current
+    return best
 
 
 def server_of(url: str):
@@ -193,3 +247,12 @@ def server_of(url: str):
     if isinstance(srv, SocksServer):
         return srv.address, int(srv.port), "", False
     return None
+
+
+def socks_upstream(url: str) -> bool:
+    """The node's server is a SOCKS5 proxy (its probe through a bridge speaks SOCKS5 to it)."""
+    try:
+        from .url import SocksServer, parse_proxy_url
+        return isinstance(parse_proxy_url(url, strict=False), SocksServer)
+    except Exception:
+        return False

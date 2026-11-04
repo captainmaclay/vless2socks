@@ -170,11 +170,18 @@ class SystemProfileGui(_Base):
         sp.pin(d, 1, 1019, self.nodes())
         sp.save(d)
         self.app.system_profiles_data = sp.load()
-        with mock.patch.object(gui.messagebox, "askyesno", return_value=True):
-            self.app._sp_delete(1)                       # pinned: refused
+        with mock.patch.object(gui.messagebox, "askyesno", return_value=True), \
+                mock.patch.object(sp, "running_set_processes", return_value=[]), \
+                mock.patch.object(gui.threading, "Thread") as thread, \
+                mock.patch.object(self.app, "_sp_tails_check") as tails:
+            self.app._sp_delete(1)                       # pinned: refused before any check
+            thread.assert_not_called()
             self.app._sp_delete(2)
+            thread.call_args.kwargs["target"]()          # the process check (off the Tk thread)
+            self.app.update()
         self.assertEqual([p["id"] for p in sp.load()["profiles"]], [1])
-        self.assertEqual(sp.load()["next_id"], 3)
+        self.assertEqual(sp.locked_ids(sp.load()), {2})  # locked until its tails are gone (SPEC 23)
+        tails.assert_called_once_with(2, clean=True, reason="удаление профиля")
 
     def test_installed_set_blocks_delete_and_shows_on_card(self):
         d = sp.empty()
@@ -187,9 +194,7 @@ class SystemProfileGui(_Base):
         texts = _texts(self.app)
         self.assertIn(" GUI ✓ ", texts)
         self.assertIn(" CLI – ", texts)
-        with mock.patch.object(gui.messagebox, "askyesno", return_value=True):
-            self.app._sp_delete(1)
-        self.assertEqual([p["id"] for p in sp.load()["profiles"]], [1])
+        # 03.11.2026 (SPEC 23): an installed set no longer blocks delete - its tails are removed in the background
 
     def test_right_click_on_profile_card_opens_profile_menu(self):
         d = sp.empty()
@@ -271,7 +276,7 @@ class SystemProxyNodes(_Base):
     def test_create_and_pin_from_node_menu(self):
         sub = self.card_menu(self.n22)._sp_submenu
         sub.invoke(sub.index("end"))
-        self.assertEqual(sp.get(sp.load(), 7)["pinned_port"], 1022)
+        self.assertEqual(sp.get(sp.load(), 1)["pinned_port"], 1022)    # the smallest free number (SPEC 23)
 
     def test_pinned_node_keeps_flag_port_and_is_not_deleted(self):
         self.n19.set_system_proxy(False)
@@ -316,25 +321,103 @@ class SystemProxyNodes(_Base):
 
     def _check_window(self, win):
         self.assertFalse(win.winfo_ismapped())
-        values = list(win.sp_combo.cget("values"))
-        self.assertEqual(len(values), 1)                                 # only the free SystemProxy6
-        self.assertTrue(values[0].startswith("SystemProxy6 :1022"))
         prompt = win.sp_prompt
-        for part in ("SystemProfile 1 · Profile-5 (служебный номер 5)", "SystemProxy5 (порт 1019, IP 185.13.159.159)",
+        for part in ("SystemProfile 1 · Profile-5 (служебный номер 5)", "\"SystemProxy5\" (порт 1019, IP 185.13.159.159)",
                      str(sp.REPIN_SPEC), sp.TARGET_PLACEHOLDER, str(sp.USER_HOME / ".claude-5")):
             self.assertIn(part, prompt)
         self.assertNotIn("{{", prompt)
         self.assertTrue(win.sp_text.tag_ranges("todo"))
         self.assertEqual(str(win.sp_copy_button.cget("state")), "disabled")
+        self.assertEqual(int(win.sp_text.cget("height")), 12)            # smaller text, scrolls (03.11.2026)
 
-        win.sp_combo.set(values[0])
-        self.assertIn("Новый SystemProxy: SystemProxy6 (порт 1022)", win.sp_prompt)
+        # second prompt "Install the set" (03.11.2026): pinned profile -> built, copied by its own button
+        inst = win.sp_install_prompt
+        self.assertTrue(inst.startswith("Установи набор Vendor C"))
+        for part in ("SystemProfile 1 · Profile-5 (служебный номер 5)", "через порт 1019", "--profile 5",
+                     str(sp.INSTALL_GUIDE), "1_CLI.lnk, 1_GUI.lnk, 1_WSL_CLI.lnk", str(sp.USER_HOME / ".claude-5")):
+            self.assertIn(part, inst)
+        self.assertNotIn("{{", inst)
+        self.assertEqual(int(win.sp_install_text.cget("height")), 6)
+        self.assertEqual(win.sp_install_text.get("1.0", "end-1c").strip(), inst.strip())
+        self.assertEqual(str(win.sp_install_button.cget("state")), "normal")
+        self.assertEqual(win.sp_install_hint.cget("text"), "")
+        # each copy button sits right under its own prompt and says what it copies (03.11.2026)
+        order = win.pack_slaves()
+        self.assertEqual(order.index(win.sp_copy_button.master), order.index(win.sp_text.frame) + 1)
+        self.assertEqual(order.index(win.sp_install_button.master), order.index(win.sp_install_text.frame) + 1)
+        self.assertIn("SystemProxy", win.sp_copy_button.cget("text"))
+        self.assertIn(gui.t("sp_install_copy"), win.sp_install_button.cget("text"))
+        self.assertEqual(win.sp_copy_hint.cget("text"), gui.t("sp_repin_copy_hint"))   # nothing picked yet
+        win.sp_install_button.invoke()
+        self.assertEqual(self.app.clipboard_get(), inst)
+        self.assertEqual(win.sp_install_button.cget("text"), gui.t("sp_install_copied"))
+
+        # "Выбрать прокси" -> the picker lists only the free SystemProxy6; a stopped node cannot be picked
+        self.n22.cfg["sid"] = "Proxy-22"
+        self.n22.geo_info.update(ip="5.83.150.97", country="Germany")
+        win.sp_pick_button.invoke()
+        dlg = win.sp_picker
+        try:
+            self.assertFalse(dlg.winfo_ismapped())
+            rows = dlg.sp_rows
+            self.assertEqual([r.get_display_name() for r in rows.values()], ["SystemProxy6"])
+            self.assertEqual(dlg.sp_nav.winfo_manager(), "")             # one page: no page switch
+            self.assertEqual(dlg.sp_page_label.cget("text"), "")
+            texts = [w.cget("text") for w in dlg.sp_body.winfo_children()]
+            self.assertIn(" Proxy-22 · SystemProxy6", texts)
+            self.assertTrue(any(":1022" in x and "5.83.150.97" in x and "Germany" in x for x in texts))
+            key = next(iter(rows))
+            self.n22.running = False
+            dlg.sp_var.set(key)
+            dlg.sp_on_select()
+            self.assertEqual(str(dlg.sp_ok.cget("state")), "disabled")
+            dlg.sp_choose()
+            self.assertIn(sp.TARGET_PLACEHOLDER, win.sp_prompt)          # nothing picked
+            self.n22.running = True
+            dlg.sp_on_select()
+            self.assertEqual(str(dlg.sp_ok.cget("state")), "normal")
+            dlg.sp_choose()                                              # what "Выбрать" / double click do
+        finally:
+            if dlg.winfo_exists():
+                dlg.destroy()
+        want = 'Новый SystemProxy: Proxy-22 "SystemProxy6" (порт 1022, IP 5.83.150.97, Germany)'
+        self.assertIn(want, win.sp_prompt)
+        self.assertIn("Proxy-22", win.sp_choice_label.cget("text"))
         self.assertNotIn(sp.TARGET_PLACEHOLDER, win.sp_prompt)
         self.assertEqual(str(win.sp_copy_button.cget("state")), "normal")
+        self.assertEqual(win.sp_copy_hint.cget("text"), "")
         win.sp_copy_button.invoke()
         self.assertEqual(self.app.clipboard_get(), win.sp_prompt)
-        win.sp_combo.set("1093 какой-то узел")                            # typed by hand: used as is
-        self.assertIn("Новый SystemProxy: 1093 какой-то узел", win.sp_prompt)
+        self.assertEqual(win.sp_copy_button.cget("text"), gui.t("sp_repin_copied"))
+
+
+    def test_install_prompt_needs_a_pinned_node(self):
+        win = self.app._open_repin_modal(6, show=False)                 # Profile-6 is not pinned (I2)
+        try:
+            self.assertEqual(win.sp_install_prompt, "")
+            self.assertEqual(str(win.sp_install_button.cget("state")), "disabled")
+            self.assertEqual(win.sp_install_hint.cget("text"), gui.t("sp_install_copy_hint"))
+            self.assertEqual(win.sp_install_text.get("1.0", "end-1c"), gui.t("sp_install_unpinned"))
+        finally:
+            win.destroy()
+
+    def test_picker_pages_only_when_more_than_one(self):
+        extra = [self.add_proxy(1100 + k, f"Free{k}") for k in range(gui.SP_PICK_PAGE + 1)]
+        for inst in extra:
+            inst.running = True
+        win = self.app._open_repin_modal(5, show=False)
+        try:
+            dlg = self.app._open_sp_picker(win, lambda inst: None, show=False)
+            self.assertEqual(dlg.sp_nav.winfo_manager(), "pack")         # 8 free nodes: two pages
+            self.assertIn("1 / 2", dlg.sp_page_label.cget("text"))
+            radios = lambda: [w for w in dlg.sp_body.winfo_children() if isinstance(w, gui.tk.Radiobutton)]
+            self.assertEqual(len(radios()), gui.SP_PICK_PAGE)
+            dlg.sp_go(1)
+            self.assertIn("2 / 2", dlg.sp_page_label.cget("text"))
+            self.assertEqual(len(radios()), len(extra) + 1 - gui.SP_PICK_PAGE)
+            dlg.destroy()
+        finally:
+            win.destroy()
 
 
 class RepinPrompt(unittest.TestCase):
@@ -344,6 +427,20 @@ class RepinPrompt(unittest.TestCase):
         self.assertNotIn("{{", text)
         self.assertNotIn("<!--", text)                                   # the template's comment stays out
         self.assertTrue(text.startswith("Смени закреплённый SystemProxy"))
+
+    def test_every_placeholder_of_the_install_template_is_filled(self):
+        p = {"id": 5, "logical": 1, "name": "", "pinned_port": 1019, "email": "", "email_manual": "", "manual_ip": ""}
+        text = sp.render_install_prompt(sp.install_values(p, 'Proxy-19 "SystemProxy5" (порт 1019)'))
+        self.assertNotIn("{{", text)
+        self.assertNotIn("<!--", text)
+        self.assertTrue(text.startswith("Установи набор Vendor C"))
+        self.assertIn("Закреплённый SystemProxy: Proxy-19", text)
+        self.assertLess(len(text.splitlines()), 25)                      # compact
+
+    def test_install_values_need_a_pinned_profile(self):
+        p = {"id": 6, "logical": 2, "name": "", "pinned_port": None, "email": "", "email_manual": "", "manual_ip": ""}
+        with self.assertRaises(sp.SystemProfileError):
+            sp.install_values(p, "")
 
     def test_unknown_placeholder_is_an_error(self):
         with self.assertRaises(sp.SystemProfileError):
