@@ -357,8 +357,19 @@ def main() -> None:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--scan", type=int, metavar="N", help="list the tails of Profile-N, change nothing")
     g.add_argument("--clean", type=int, metavar="N", help="backup + remove + scan again")
+    g.add_argument("--inventory", type=int, metavar="N",
+                   help="parts of an EXISTING Profile-N that its deletion removes (SPEC 7.10), change nothing")
     ap.add_argument("--yes", action="store_true")
     a = ap.parse_args()
+    if a.inventory is not None:
+        pid = a.inventory
+        if pid not in {p["id"] for p in sp.load()["profiles"]}:
+            raise SystemExit(f"[STOP] Profile-{pid} does not exist - use --scan {pid} for its tails")
+        parts = scan(pid)
+        for tl in parts:
+            print(f"[{tl['kind']}] {tl['path']}" + (f" - {tl['note']}" if tl["note"] else ""))
+        print(f"[=] Profile-{pid} (exists): {len(parts)} part(s) to remove on delete, backup to {BACKUP_ROOT}")
+        return
     pid = a.scan if a.scan is not None else a.clean
     live = {p["id"] for p in sp.load()["profiles"]}
     if pid in live:

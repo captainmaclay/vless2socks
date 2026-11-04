@@ -217,7 +217,7 @@ class TestOpenVPNDialog(unittest.TestCase):
         from tkinter import ttk
         app = self.root
         app.instances = []
-        app.save_all = app.refresh_current_page_tabs = app.refresh_overview = app.update_tray_icon = lambda: None
+        app.save_all = app.refresh_current_page_tabs = app.refresh_overview = app.update_tray_icon = lambda *a, **k: None
         url = OpenVPNServer(address="vpn.example.com", port=443, proto="tcp", profile="x.ovpn",
                             remark="Office").to_url()
         inst = gui.ProxyInstance(app, {"url": url, "listen": "127.0.0.1:1301"}, 0)

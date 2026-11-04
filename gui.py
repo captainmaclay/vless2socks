@@ -50,6 +50,7 @@ import service_names
 import profiles_console
 import ip_history
 import wsl_gui_update
+import profile_delete
 import workspaces
 import tab_drag
 import settings_manager
@@ -1207,11 +1208,13 @@ class ProxyInstance:
 
     def set_order(self, new_order: float | int) -> None:
         val = max(0.0, float(new_order))
+        was_open = getattr(self.app, "_open_tab_instance", lambda: None)() is self
         self.cfg["order"] = int(val) if val.is_integer() else val
         self.app.sort_instances()
         self.app.save_all()
         self.app.refresh_overview()
-        self.app.refresh_current_page_tabs()
+        # a new # can move the proxy to another page: its open tab follows it there
+        self.app.refresh_current_page_tabs(follow=self if was_open else None)
 
     def get_display_name(self) -> str:
         """Return configured custom name or fallback to server remark / host."""
@@ -6230,6 +6233,11 @@ class VlessApp(tk.Tk):
         self.bulk_wsl_gui_btn = MacButton(self.selection_bar, text=t("btn_update_wsl_gui"), variant="violet",
                                           command=lambda: self.update_wsl_gui(self.selected_profiles()))
         self.bulk_wsl_gui_btn.pack(side=tk.RIGHT, padx=(0, 6))
+        # 🗑 more than one SystemProfile checked: delete them with all their sets (window with the prompt, 7.10);
+        # shown only then (_sync_selection_bar)
+        self.bulk_sp_delete_btn = MacButton(self.selection_bar, text="🗑", variant="danger", padx=10,
+                                            command=lambda: self.open_profile_delete(self.selected_profiles()))
+        self.bulk_sp_delete_tip = Tooltip(self.bulk_sp_delete_btn, lambda: t("sp_bulk_delete_tip"))
 
         # Scrollable container for proxy rows
         canvas_frame = tk.Frame(self.overview_frame, bg=bg)
@@ -7378,8 +7386,9 @@ class VlessApp(tk.Tk):
                          state=tk.NORMAL if wsl_gui_update.has_gui(profile) else tk.DISABLED)
         menu.add_separator()
         menu.add_command(label=t("sp_ctx_rename"), command=lambda: self._sp_prompt_rename(pid))
-        menu.add_command(label=t("sp_ctx_delete"), foreground=C["red"], activeforeground=C["red"],
-                         command=lambda: self._sp_delete(pid))
+        # the whole profile with its CLI / GUI / WSL-CLI sets: a window with the prompt for an agent (7.10)
+        menu.add_command(label=t("sp_ctx_delete_full"), foreground=C["red"], activeforeground=C["red"],
+                         command=lambda: self.open_profile_delete([pid]))
         self._sp_context_menu = menu
         try:
             menu.tk_popup(x_root, y_root)
@@ -8653,6 +8662,26 @@ class VlessApp(tk.Tk):
         order = getattr(self, "_sp_visible_ids", []) or sorted(chosen)
         return [p for p in order if p in chosen] + sorted(chosen - set(order))
 
+    def _sp_node_text(self, profile: dict) -> str:
+        """The pinned node for the delete prompt: 'Proxy-n "name" (порт P, IP X)' - service name first (21.5)."""
+        node = self._sp_node(profile)
+        if node is None:
+            return ""
+        sid = node.cfg.get("sid") or profile.get("pinned_sid") or ""
+        ip = node.geo_info.get("ip", "")
+        return (f"{sid} " if sid else "") + f"\"{node.get_display_name()}\" (порт {profile['pinned_port']}" + \
+            (f", IP {ip})" if ip else ")")
+
+    def open_profile_delete(self, pids: list, show: bool = True):
+        """🗑 Удалить профиль (one from the card menu, several from the 🗑 of the selection bar): the window with
+        the prompt for an agent - profile_delete.py, the same window as in the Пульт (SYSTEM_PROFILE_SPEC.md 7.10)."""
+        colors = {"bg": C["bg"], "surface": C["surface"], "text": C["text"], "subtext": C["subtext"],
+                  "muted": C["muted"], "red": C["red"], "peach": C["peach"], "blue": C["blue"], "control": C["hover"]}
+        self._profile_delete_win = profile_delete.open_window(
+            self, pids, colors, data=self.system_profiles_data, node_text=self._sp_node_text, show=show,
+            log=self._log)
+        return self._profile_delete_win
+
     def update_wsl_gui(self, pids: list) -> None:
         """⬆ Обновить GUI_WSL версию: Claude Desktop of the profiles' WSL GUI to the latest (wsl_gui_update.py)."""
         if not pids:
@@ -8723,6 +8752,13 @@ class VlessApp(tk.Tk):
             btn = getattr(self, "bulk_wsl_gui_btn", None)
             if btn is not None and btn.winfo_exists():
                 btn.config(state=tk.NORMAL if getattr(self, "_selected_sp", None) else tk.DISABLED)
+            trash = getattr(self, "bulk_sp_delete_btn", None)
+            if trash is not None and trash.winfo_exists():
+                if len(getattr(self, "_selected_sp", None) or ()) > 1:
+                    if not trash.winfo_manager():           # right next to ⬆ GUI_WSL, on its left
+                        trash.pack(side=tk.RIGHT, padx=(0, 6), after=btn)
+                else:
+                    trash.pack_forget()
         except Exception:
             pass
 
@@ -9921,11 +9957,28 @@ class VlessApp(tk.Tk):
             self.current_page += 1
             self.refresh_current_page_tabs()
 
-    def refresh_current_page_tabs(self):
-        """Render the 10 instance tabs for the current page."""
+    def _open_tab_instance(self) -> Optional["ProxyInstance"]:
+        """The proxy whose tab is open on the Proxies page now (None: no tab / not built)."""
+        shown = getattr(self, "_page_tab_instances", None) or []
+        try:
+            idx = self.sub_notebook.index("current")
+        except (AttributeError, tk.TclError):
+            return None
+        return shown[idx] if 0 <= idx < len(shown) else None
+
+    def refresh_current_page_tabs(self, follow: Optional["ProxyInstance"] = None):
+        """Render the 10 instance tabs for the current page.
+
+        The tabs are rebuilt (forget + add), after which ttk.Notebook would select the first one: every save of a
+        proxy's settings threw the user back to tab 1 (04.11.2026). The open proxy stays open: `follow` (or the
+        proxy open before the rebuild, when it is still on this page) is selected again. `follow` also brings
+        its page up - a proxy whose order # moved it to another page is followed there."""
         if not hasattr(self, "sub_notebook"):
             # Not built yet: it renders its tabs itself when first opened
             return
+        keep = follow or self._open_tab_instance()
+        if follow is not None and follow in self.instances:
+            self.current_page = self.instances.index(follow) // PAGE_SIZE
         for tab_id in self.sub_notebook.tabs():
             self.sub_notebook.forget(tab_id)
 
@@ -9936,6 +9989,7 @@ class VlessApp(tk.Tk):
 
         start_idx = self.current_page * PAGE_SIZE
         end_idx = min(start_idx + PAGE_SIZE, total_inst)
+        self._page_tab_instances = list(self.instances[start_idx:end_idx])
 
         self.page_info_label.config(
             text=t("pagination_info", page=self.current_page + 1, pages=total_pages, start=start_idx + 1 if total_inst else 0, end=end_idx, total=total_inst)
@@ -9952,6 +10006,8 @@ class VlessApp(tk.Tk):
             flag = inst.geo_info.get("flag", "🌐")
             tab_label = f" {flag} #{order_str} {name[:12]}:{port} "
             self.sub_notebook.add(frame, text=tab_label)
+        if keep in self._page_tab_instances:
+            self.sub_notebook.select(self._page_tab_instances.index(keep))
 
     # ── Options Tab (NEW) ─────────────────────────────────────
     def _build_options_tab(self):
@@ -12200,7 +12256,7 @@ class VlessApp(tk.Tk):
                 raise ValueError(name)
         except (IndexError, ValueError):
             return reply(False, error="bad arguments")
-        if name == "SP_UNPIN":
+        if name in ("SP_UNPIN", "SP_DELETE"):
             running = system_profiles.running_set_processes(pid)       # slow (WSL): here, not on the GUI thread
             if running:
                 return reply(False, error="set is running", processes=running)
@@ -12294,12 +12350,18 @@ class VlessApp(tk.Tk):
             elif name == "SP_SET_ORDER":                     # drag order from the Пульт профилей (22)
                 order = [int(x) for x in rest[0].split(",")]
                 system_profiles.set_positions(data, {p: i for i, p in enumerate(order)})
+            elif name == "SP_DELETE":                        # agent of the "Delete profile" prompt (7.10)
+                system_profiles.delete(data, pid)            # refuses a pinned profile: SP_UNPIN first
             system_profiles.save(data)
         except (system_profiles.SystemProfileError, OSError, IndexError, ValueError) as err:
             return reply(False, error=getattr(err, "code", "") or str(err), detail=getattr(err, "detail", ""))
         self.system_profiles_data = data
         self._log(f"🧩 [SystemProfile] IPC {name} Profile-{pid}" + (f" :{rest[0]}" if name == "SP_PIN" and rest else ""))
         self._sp_refresh_views()
+        if name == "SP_DELETE":                              # same as the GUI's delete: number locked, tails cleaned
+            self._refresh_tails_panel()
+            self._sp_tails_check(pid, clean=True, reason="удаление профиля (промпт)")
+            return reply(True, id=pid, state="cleaning", backup_root=str(profile_tails.BACKUP_ROOT))
         if pid is None:
             return reply(True)
         return reply(True, profile=system_profiles.get(data, pid))

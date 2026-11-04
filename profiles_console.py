@@ -36,6 +36,7 @@ import settings_manager  # noqa: E402
 import ordering  # noqa: E402
 import service_names  # noqa: E402
 import wsl_gui_update  # noqa: E402
+import profile_delete  # noqa: E402
 from vless2socks.ipc_server import DEFAULT_IPC_PORT, request_show_running_instance, send_ipc_request  # noqa: E402
 
 APP_ID = "vless2socks.ProfilesConsole"          # its own taskbar group (the main window has none of its own)
@@ -483,6 +484,12 @@ class ProfilesConsole:
         self.btn_bulk_update.pack(side=tk.RIGHT, padx=px((2, 8)), pady=px(4))
         from tooltip import Tooltip as _Tip
         self.bulk_tip = _Tip(self.btn_bulk_update, lambda: "Обновить GUI_WSL версию (Claude Desktop в WSL) у отмеченных профилей")
+        # 🗑 shown only when more than one profile is checked (_sync_sel): delete them with all their sets
+        self.btn_bulk_delete = self._button(self.sel_bar, "🗑", C["red"],
+                                            lambda: self.delete_profiles(self.selected_ids()), font=9, pad=6)
+        self.btn_bulk_delete.configure(highlightthickness=px(1), highlightbackground=C["red"])
+        self.bulk_delete_tip = _Tip(self.btn_bulk_delete,
+                                    lambda: "Удалить отмеченные профили со всеми наборами CLI / GUI / WSL-CLI (окно с промптом)")
         self.lbl_sel = tk.Label(self.sel_bar, text="", bg=C["surface"], fg=C["subtext"], font=("Segoe UI", 9, "bold"))
         self.lbl_sel.pack(side=tk.LEFT, padx=px(4))
         self._mark_size()
@@ -849,6 +856,11 @@ class ProfilesConsole:
         with_gui = sum(1 for r in self.rows if r["id"] in self.selected and r["installed"]["gui"])
         self.lbl_sel.configure(text=f"✓ {len(self.selected)}" + (f" · GUI {with_gui}" if self.selected else ""))
         self.btn_bulk_update.configure(fg=C["purple"] if with_gui else C["muted"])
+        if len(self.selected) > 1:
+            if not self.btn_bulk_delete.winfo_manager():    # left of ⬆ GUI_WSL
+                self.btn_bulk_delete.pack(side=self.tk.RIGHT, padx=px(2), pady=px(4), after=self.btn_bulk_update)
+        else:
+            self.btn_bulk_delete.pack_forget()
         self._sig = None
         self.render()
 
@@ -870,12 +882,25 @@ class ProfilesConsole:
         menu.add_separator()
         menu.add_command(label="☑ Выделить" if not self.selecting else "☐ Выйти из выделения",
                          command=self.toggle_selecting)
+        menu.add_separator()
+        menu.add_command(label="🗑 Удалить профиль…", foreground=C["red"], activeforeground=C["red"],
+                         command=lambda: self.delete_profiles([pid]))
+        if self.selecting and len(self.selected) > 1:
+            menu.add_command(label=f"🗑 Удалить выбранные ({len(self.selected)})…", foreground=C["red"],
+                             activeforeground=C["red"], command=lambda: self.delete_profiles(self.selected_ids()))
         self._card_menu = menu
         try:
             menu.tk_popup(x, y)
         finally:
             menu.grab_release()
         return menu
+
+    def delete_profiles(self, pids: list, show: bool = True):
+        """🗑 Удалить профиль: the same window with the prompt as in the GUI (profile_delete.py, SPEC 7.10)."""
+        colors = {"bg": C["bg"], "surface": C["surface"], "text": C["text"], "subtext": C["subtext"],
+                  "muted": C["muted"], "red": C["red"], "peach": C["peach"], "blue": C["blue"], "control": C["control"]}
+        self._delete_win = profile_delete.open_window(self.root, pids, colors, show=show)
+        return self._delete_win
 
     def update_wsl_gui(self, pids: list) -> None:
         if not pids:

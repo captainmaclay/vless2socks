@@ -24,7 +24,7 @@ class MockApp:
     def refresh_overview(self):
         pass
 
-    def refresh_current_page_tabs(self):
+    def refresh_current_page_tabs(self, follow=None):
         pass
 
     def sort_instances(self):

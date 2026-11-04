@@ -54,7 +54,7 @@ class SocksChoiceWindowTest(unittest.TestCase):
         app = self.root
         app.instances = []
         app.save_all = mock.Mock()
-        app.refresh_current_page_tabs = lambda: None
+        app.refresh_current_page_tabs = lambda *a, **k: None
         app.refresh_overview = lambda: None
         app.update_tray_icon = lambda: None
         self.inst = gui.ProxyInstance(app, {"url": "", "listen": "127.0.0.1:1081"}, 0)

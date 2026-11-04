@@ -37,7 +37,7 @@ class MockApp:
         # a status/flag/name change redraws just that proxy's card
         self.overview_refreshed = True
 
-    def refresh_current_page_tabs(self):
+    def refresh_current_page_tabs(self, follow=None):
         self.tabs_refreshed = True
 
     def sort_instances(self):

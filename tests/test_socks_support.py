@@ -186,7 +186,7 @@ class GuiSocksIntegrationTest(unittest.TestCase):
         app = self.root
         app.instances = []
         app.save_all = lambda: None
-        app.refresh_current_page_tabs = lambda: None
+        app.refresh_current_page_tabs = lambda *a, **k: None
         app.refresh_overview = lambda: None
         app.update_tray_icon = lambda: None
 
