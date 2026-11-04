@@ -12778,6 +12778,10 @@ def _release_instance_lock() -> None:
 
 
 def main():
+    # Started from inside a Claude Code session: its markers must not reach the CLI instances we start
+    # (else "Transcript saving is off - inherited CLAUDE_CODE_CHILD_SESSION marker"), vless2socks/session_env.py
+    from vless2socks.session_env import scrub_session_env
+    scrub_session_env()
     # Если запущен с аргументами командной строки (фоновый прокси от GUI или прямой запуск)
     argv = sys.argv[1:]
     if "--profiles-console" in argv:                 # Пульт профилей: own process, own taskbar button (SPEC 20)

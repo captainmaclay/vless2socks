@@ -106,6 +106,7 @@ if not exist "$workPath" mkdir "$workPath"
 cd /d "$workPath"
 
 call "C:\MyFiles\vless2socks\new_claude\ensure_claude_cli.bat" || exit /b 1
+call "C:\MyFiles\vless2socks\new_claude\fresh_claude_session.bat"
 "$claudeBin" --dangerously-skip-permissions %*
 
 REM 5. Update profile status on exit

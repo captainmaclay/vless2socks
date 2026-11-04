@@ -139,6 +139,7 @@ python "C:\\MyFiles\\vless2socks\\vendor_c_sync.py" --port {socks_port} --quiet
 
 cd /d "{work_dir}"
 call "C:\\MyFiles\\vless2socks\\new_claude\\ensure_claude_cli.bat" || exit /b 1
+call "C:\\MyFiles\\vless2socks\\new_claude\\fresh_claude_session.bat"
 "{cli_exe}" --dangerously-skip-permissions %*
 
 REM 4. Update status on exit in case session state changed

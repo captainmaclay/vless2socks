@@ -1264,6 +1264,10 @@ def _set_app_id() -> None:
 def main() -> int:
     if send_console("SHOW") == "OK":                 # already running: bring it up
         return 0
+    # The console starts CLI / GUI / WSL-CLI: no Claude Code session markers in their environment,
+    # even when the console itself was started from a Claude terminal (vless2socks/session_env.py)
+    from vless2socks.session_env import scrub_session_env
+    scrub_session_env()
     try:
         app = ProfilesConsole()
     except OSError:                                  # port taken by a console starting right now
