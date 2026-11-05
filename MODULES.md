@@ -398,6 +398,11 @@ instances.json + config.json + settings.json + .env
 - `SORT_DEFAULT_KEY = "sort_default"` (settings.json, shared by the GUI and the Пульт), `is_default(get_setting)`, `sort_key(dnd_pos, number, default, tie)`, `reorder(displayed, section_new)` -> `{key: position}`, `move(keys, src, dst)`.
 - Positions: proxies `cfg["dnd_pos"]` (instances.json), profiles `dnd_pos` (system_profiles.json, `display_ordered` / `set_positions`). Drag and drop in the Overview: `overview_view.OverviewView.on_card_reorder` -> `VlessApp.on_card_reorder`.
 
+### `vendor_c_active.py` - Registry of active Vendor C profiles (SYSTEM_PROFILE_SPEC.md 24) - to be implemented
+
+- Spec only, the module does not exist yet. Writes `vendor_c_active.json` next to `system_profiles.json`: profiles with at least one installed set component (CLI, GUI, WSL-CLI), with email, port, components and Claude Code config folders.
+- Refreshed on GUI start, set install / removal, repin, profile delete, end of tails cleanup, manual refresh and IPC `SP_ACTIVE`. Read by `mainSkill-claude` (`tools/freshest.py`) to pick the profiles that get skills.
+
 ### `tooltip.py` — Hover tooltip
 
 - `Tooltip(widget, text_or_callable)`: shown after 450 ms below the pointer, hidden on leave / click; the text may depend on state (the ⇅ toggle in the Overview and the Пульт).

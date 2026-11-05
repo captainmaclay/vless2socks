@@ -110,6 +110,8 @@ graph TD
    - Информационная строка портов: `SOCKS5: 127.0.0.1:{port} | Vendor C [{N}]: {status}`.
 3. **Синхронизация в реальном времени:**
    - При старте CLI скрипт [`vendor_c_sync.py`](file:///C:/MyFiles/vless2socks/vendor_c_sync.py) считывает метаданные, кэширует в [`vendor_c_accounts.json`](file:///C:/MyFiles/vless2socks/vendor_c_accounts.json) и по IPC обновляет бейджи в окне vless2socks на лету.
+4. **Реестр активных профилей (05.11.2026, спецификация, код к реализации):**
+   - `vendor_c_active.json` - какие профили Vendor C активны (есть хотя бы один компонент набора), с почтой и путями Claude Code; актуализируется в том числе при удалении SystemProfile. По нему `mainSkill-claude` раскладывает скиллы. Подробно - `SYSTEM_PROFILE_SPEC.md`, раздел 24.
 
 ---
 
