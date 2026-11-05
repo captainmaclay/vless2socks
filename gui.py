@@ -49,6 +49,7 @@ from tooltip import Tooltip
 import service_names
 from vless2socks import __version__ as APP_VERSION
 import mod_host                       # mods: separate processes, known by manifest only (MODS_CONTRACT.md)
+import mod_cards                      # overview cards pushed by mods (MODS_CONTRACT.md Stage 3)
 import ip_history
 import wsl_gui_update
 import profile_delete
@@ -6444,8 +6445,7 @@ class VlessApp(tk.Tk):
         if view is None:
             return
         if inst not in view.card_slots:
-            profile = self._sp_profile_of(inst) if hasattr(self, "system_profiles_data") else None
-            if profile is None or (self.SP_CARD, profile["id"]) not in view.card_slots:
+            if not any(k in view.card_slots for k in self._sp_card_keys_for(inst)):
                 return      # neither the proxy nor its SystemProfile is on screen: nothing to draw
         dirty = self.__dict__.setdefault("_dirty_cards", set())
         dirty.add(inst)
@@ -6475,14 +6475,14 @@ class VlessApp(tk.Tk):
                 view.update_card(self._card_model(inst, index[inst], badge))
             except tk.TclError:
                 pass
-        # a pinned node's state is also its SystemProfile card's dot
+        # a pinned node's state is also its SystemProfile card's dot (the mod's card when its cards are live)
         for inst in dirty:
-            profile = self._sp_profile_of(inst)
-            if profile is not None and (self.SP_CARD, profile["id"]) in view.card_slots:
-                try:
-                    view.update_card(self._sp_card_model(profile))
-                except tk.TclError:
-                    pass
+            for model in self._sp_card_models_for(inst):
+                if model.key in view.card_slots:
+                    try:
+                        view.update_card(model)
+                    except tk.TclError:
+                        pass
 
     def refresh_overview(self):
         """Ask for a redraw of the Overview list. Calls are coalesced into one redraw on the
@@ -6736,7 +6736,10 @@ class VlessApp(tk.Tk):
 
     def _sp_node(self, profile: dict) -> Optional[ProxyInstance]:
         """The proxy listening on the profile's pinned port (the port is the node's identity)."""
-        port = profile.get("pinned_port")
+        return self._node_by_port(profile.get("pinned_port"))
+
+    def _node_by_port(self, port) -> Optional[ProxyInstance]:
+        """The proxy listening on ``port`` (None for no port / no such proxy)."""
         if port is None:
             return None
         for inst in self.instances:
@@ -6750,13 +6753,18 @@ class VlessApp(tk.Tk):
     def _sp_installed(self, profile: dict) -> tuple[bool, bool]:
         return system_profiles.installed(profile)
 
-    def _sp_card_model(self, profile: dict) -> CardModel:
-        pid, logical = profile["id"], profile["logical"]
-        node = self._sp_node(profile)
-        port = profile.get("pinned_port")
+    def _node_card_part(self, port, label: str = "SystemProxy", no_node_text: Optional[str] = None) -> dict:
+        """The node part of a profile card, filled live from the node on ``port`` at every redraw - the same
+        for the built-in SystemProfile cards and the cards a mod pushes (MODS_CONTRACT.md Stage 3): status dot,
+        node line "<label>: <node> :<port> ...", geo, globe, bridge. CardModel keyword arguments.
+        ``no_node_text``: the node line when there is no port or no such node (None: the built-in texts)."""
+        node = self._node_by_port(port)
         if node is None:
             dot = C["red"]
-            node_text = f"{t('sp_not_pinned')}" if port is None else f"{t('sp_node_missing')} :{port}"
+            if no_node_text is not None:
+                node_text = no_node_text
+            else:
+                node_text = f"{t('sp_not_pinned')}" if port is None else f"{t('sp_node_missing')} :{port}"
             geo, geo_fg = "", C["muted"]
         else:
             no_egress = (node.running and not node.is_transitioning
@@ -6779,6 +6787,21 @@ class VlessApp(tk.Tk):
                 node_text += f" · {t('sp_no_egress')}"
             geo = geo_text_of(node)
             geo_fg = C["yellow"] if node.ip_view()["country"] != "Unknown" else C["muted"]
+        return dict(
+            dot=dot,
+            ports=f"{label}: {node_text}",
+            geo=geo,
+            geo_fg=geo_fg,
+            globe=globe_color_of(node) if node is not None else None,
+            on_geo_click=(lambda n=node: self.copy_proxy_ip(n)) if node is not None and node.ip_view()["ip"] else None,
+            bridge=bridge_color_of(node) if shows_bridge(node) else None,
+            bridge_text=node.bridge_summary() if shows_bridge(node) else "",
+            on_bridge_click=(lambda n=node: self.open_bridge_setup(n)) if shows_bridge(node) else None,
+        )
+
+    def _sp_card_model(self, profile: dict) -> CardModel:
+        pid, logical = profile["id"], profile["logical"]
+        port = profile.get("pinned_port")
 
         badges, edits = [], {}
         # The logical number is shown once, as {L} on the left; clicking it edits it (no "№ L" badge)
@@ -6810,18 +6833,10 @@ class VlessApp(tk.Tk):
         )]
         return CardModel(
             key=(self.SP_CARD, pid),
-            dot=dot,
             order_text=f"{{{logical}}}",
             on_order=lambda p=pid: self._sp_prompt_logical(p),
             name=service_names.shown_name(profile.get("name") or "", service_names.profile_sid(profile)),
-            ports=f"SystemProxy: {node_text}",
-            geo=geo,
-            geo_fg=geo_fg,
-            globe=globe_color_of(node) if node is not None else None,
-            on_geo_click=(lambda n=node: self.copy_proxy_ip(n)) if node is not None and node.ip_view()["ip"] else None,
-            bridge=bridge_color_of(node) if shows_bridge(node) else None,
-            bridge_text=node.bridge_summary() if shows_bridge(node) else "",
-            on_bridge_click=(lambda n=node: self.open_bridge_setup(n)) if shows_bridge(node) else None,
+            **self._node_card_part(port),
             on_rename=lambda p=pid: self._sp_prompt_rename(p),
             badges=badges,
             badge_edits=edits,
@@ -7254,7 +7269,18 @@ class VlessApp(tk.Tk):
         return len(order)
 
     def _sp_rows(self, first: bool, standalone: bool) -> list:
-        """The SystemProfile section: header with "+ SystemProfile", then the cards by logical number."""
+        """The SystemProfile section: header with "+ SystemProfile", then the cards by logical number.
+        While the profiles mod's pushed cards are live (MODS_CONTRACT.md Stage 3) they are drawn instead;
+        the built-in rows below are the fallback."""
+        live = self._mod_cards_live(self.PROFILES_MOD)
+        self._mod_cards_shown = live is not None
+        if live is not None:
+            try:
+                return self._mod_sp_rows(self.PROFILES_MOD, live, first, standalone)
+            except Exception as err:          # a bad push must never break the Overview: built-in rows
+                self._log(f"⚠️ [mods] {self.PROFILES_MOD}: cards not drawn ({err}) - built-in rows")
+                self._mod_cards_shown = False
+        self._mod_card_index = {}
         cat = proxy_groups.system_category(proxy_groups.PROFILE_CATEGORY_ID)
         profiles = system_profiles.display_ordered(self.system_profiles_data, self._sort_default())
         rows: list = [HeaderModel(
@@ -7271,6 +7297,260 @@ class VlessApp(tk.Tk):
         self._selected_sp &= {int(p["id"]) for p in (self.system_profiles_data or {}).get("profiles", [])}
         rows.extend(self._sp_card_model(p) for p in profiles)
         return rows
+
+    # ── cards pushed by mods (MODS_CONTRACT.md Stage 3 - MOD_CARDS) ─────────────
+    PROFILES_MOD = "profiles"
+    MOD_REFRESH_DEBOUNCE_MS = 300
+    MOD_CARDS_WATCH_MS = 5000
+
+    def _mod_cards_store(self) -> "mod_cards.CardsStore":
+        store = self.__dict__.get("_mod_cards")
+        if store is None:
+            store = self.__dict__.setdefault("_mod_cards", mod_cards.CardsStore())
+        return store
+
+    def _mod_cards_live(self, mod_id: str) -> Optional[dict]:
+        """The mod's last MOD_CARDS push while it is fresh, else None (then the built-in rows are drawn)."""
+        try:
+            return self._mod_cards_store().live(mod_id)
+        except Exception:
+            return None
+
+    def _ipc_mod_cards(self, args: list) -> str:
+        """``MOD_CARDS <mod_id> <json>`` from the IPC thread: validated and stored here (not on the GUI thread);
+        a changed push redraws the Overview on the GUI thread."""
+        def reply(ok: bool, **extra) -> str:
+            return json.dumps({"ok": ok, **extra}, ensure_ascii=False)
+
+        if len(args) != 2:
+            return reply(False, error="bad arguments")
+        mod_id, raw = args
+        try:
+            data = mod_cards.parse(raw, mod_id)
+        except mod_cards.CardsError as err:
+            return reply(False, error=str(err))
+        changed = self._mod_cards_store().put(mod_id, data)
+        if changed:
+            self.refresh_overview()                   # thread-safe: queued to the GUI thread
+        if not getattr(self, "_mod_cards_watch_pending", False):
+            self._mod_cards_watch_pending = True
+            self.after(self.MOD_CARDS_WATCH_MS, self._mod_cards_watch)
+        return reply(True)
+
+    def _mod_cards_watch(self) -> None:
+        """GUI thread, every few seconds while a mod's cards are live: when they go stale (no push for
+        LIVE_SECONDS) the Overview is redrawn once with the built-in rows, then the watch stops."""
+        live = self._mod_cards_live(self.PROFILES_MOD) is not None
+        if live != bool(getattr(self, "_mod_cards_shown", False)):
+            self.refresh_overview()
+        if live:
+            try:
+                self.after(self.MOD_CARDS_WATCH_MS, self._mod_cards_watch)
+                return
+            except Exception:
+                pass
+        self._mod_cards_watch_pending = False
+
+    def _mod_card_key(self, mod_id: str, key: str):
+        """Overview key of a mod card: the profiles mod's cards keep the built-in keys (SP_CARD, id), so
+        selection, per-card updates, the context menu and drag order work as before."""
+        if mod_id == self.PROFILES_MOD and str(key).isdigit():
+            return (self.SP_CARD, int(key))
+        return ("mod", mod_id, key)
+
+    def _mod_palette(self) -> dict:
+        """Semantic badge colors of the mods -> this app's palette (C)."""
+        return {name: C.get(name, C["text"]) for name in mod_cards.COLORS}
+
+    def _mod_button(self, mod_id: str, card_key, b: dict) -> OverviewButton:
+        accent = b["style"] == "accent"
+        act = b["action"]
+        return OverviewButton(
+            b["text"], (lambda a=act: self._mod_card_action(mod_id, card_key, a)) if act else None,
+            bg=MAC["control"], fg="#64a8ff" if accent else MAC["label"], bold=accent, name=b["name"],
+            short=b["short"] or "", enabled=bool(b["enabled"] and act),
+        )
+
+    def _mod_card_model(self, mod_id: str, card: dict) -> CardModel:
+        """A mod card -> CardModel: the profile part from the mod, the node part live from ``node_port``
+        (the same _node_card_part as the built-in cards)."""
+        ck = card["key"]
+        palette = self._mod_palette()
+        badges, edits, clicks = [], {}, {}
+        for i, b in enumerate(card["badges"]):
+            badges.append((b["text"], mod_cards.color(b["color"], palette)))
+            if b["edit"]:
+                edits[i] = (b["edit"]["value"], lambda text, blur, a=b["edit"]["action"]:
+                            self._mod_card_action(mod_id, ck, a, text, from_blur=blur))
+            if b["action"]:
+                clicks[i] = lambda a=b["action"]: self._mod_card_action(mod_id, ck, a)
+        checked = on_check = None
+        select = card["select"]
+        if (mod_id == self.PROFILES_MOD and select is not None and select.isdigit()
+                and getattr(self, "_selection_mode", False)):
+            checked = int(select) in self._selected_sp
+            on_check = lambda value, p=int(select): self._on_sp_selected(p, value)
+        order, rename = card["order_action"], card["rename_action"]
+        return CardModel(
+            key=self._mod_card_key(mod_id, ck),
+            order_text=card["order_text"],
+            on_order=(lambda a=order: self._mod_card_action(mod_id, ck, a)) if order else None,
+            name=card["name"],
+            on_rename=(lambda a=rename: self._mod_card_action(mod_id, ck, a)) if rename else None,
+            **self._node_card_part(card["node_port"], card["node_label"], card["no_node_text"]),
+            badges=badges,
+            badge_edits=edits,
+            badge_clicks=clicks,
+            buttons=[self._mod_button(mod_id, ck, b) for b in card["buttons"]],
+            checked=checked,
+            on_check=on_check,
+        )
+
+    def _mod_sp_rows(self, mod_id: str, data: dict, first: bool, standalone: bool = False) -> list:
+        """The profiles section from the mod's live push: its header (button, hint) and cards in its order."""
+        sec = data["section"]
+        head = sec["button"]
+        rows: list = [HeaderModel(
+            key=sec["key"], icon=sec["icon"], name=sec["name"], count_text=sec["count_text"], first=first,
+            select_button=self._mod_button(mod_id, None, head) if head else None,
+        )]
+        # as the built-in rows: the empty-list hint only on the profiles' own tab, a store error always
+        if sec["hint"] and (standalone or sec["cards"] or getattr(self, "system_profiles_error", "")):
+            rows.append(HintModel(sec["hint"]))
+        index: dict = {}
+        cards = []
+        for card in sec["cards"]:
+            model = self._mod_card_model(mod_id, card)
+            index[model.key] = (mod_id, card)
+            cards.append(model)
+        self._mod_card_index = index
+        self._sp_visible_ids = [int(c["select"]) for c in sec["cards"] if (c["select"] or "").isdigit()]
+        self._selected_sp &= {int(p["id"]) for p in (self.system_profiles_data or {}).get("profiles", [])}
+        rows.extend(cards)
+        return rows
+
+    def _sp_card_keys_for(self, inst: ProxyInstance) -> list:
+        """Overview keys of the profile cards that draw this node (the mod's cards while they are shown)."""
+        live = self._mod_cards_live(self.PROFILES_MOD) if getattr(self, "_mod_cards_shown", False) else None
+        if live is not None:
+            port = self._inst_port(inst)
+            return [self._mod_card_key(self.PROFILES_MOD, c["key"]) for c in live["section"]["cards"]
+                    if port is not None and c["node_port"] == port]
+        profile = self._sp_profile_of(inst) if hasattr(self, "system_profiles_data") else None
+        return [] if profile is None else [(self.SP_CARD, profile["id"])]
+
+    def _sp_card_models_for(self, inst: ProxyInstance) -> list:
+        """Fresh models of the profile cards that draw this node (its state is their dot / node line)."""
+        live = self._mod_cards_live(self.PROFILES_MOD) if getattr(self, "_mod_cards_shown", False) else None
+        if live is not None:
+            port = self._inst_port(inst)
+            return [self._mod_card_model(self.PROFILES_MOD, c) for c in live["section"]["cards"]
+                    if port is not None and c["node_port"] == port]
+        profile = self._sp_profile_of(inst) if hasattr(self, "system_profiles_data") else None
+        return [] if profile is None else [self._sp_card_model(profile)]
+
+    @staticmethod
+    def _inst_port(inst) -> Optional[int]:
+        try:
+            return int(inst.get_listen()[1])
+        except (ValueError, AttributeError, TypeError, IndexError):
+            return None
+
+    def _mod_control(self, mod_id: str, cmd: str) -> Optional[str]:
+        """One line to the mod's control port (any thread; blocks up to ~1 s); None when not reachable."""
+        m = next((m for m in getattr(self, "_mods", None) or [] if m.id == mod_id), None)
+        if m is None:
+            m = mod_host.find(mod_id)
+        if m is None:
+            return None
+        return mod_host.send_control(m, cmd)
+
+    def _mod_control_async(self, mod_id: str, cmd: str) -> None:
+        verb = cmd.split(" ", 1)[0]
+
+        def run():
+            try:
+                if self._mod_control(mod_id, cmd) is None:
+                    self._log(f"⚠️ [mods] {mod_id}: {verb} not delivered (mod not answering)")
+            except Exception as err:
+                self._log(f"⚠️ [mods] {mod_id}: {verb}: {err}")
+        threading.Thread(target=run, name=f"ModControl-{mod_id}", daemon=True).start()
+
+    def _mod_notify_refresh(self) -> None:
+        """The host changed SystemProfiles: tell the profiles mod (REFRESH) so it re-reads and pushes its cards.
+        Only while its cards are live (a mod that does not push has nothing to redraw); calls within
+        MOD_REFRESH_DEBOUNCE_MS are sent once; failures are ignored."""
+        if self._mod_cards_live(self.PROFILES_MOD) is None:
+            return
+        if getattr(self, "_mod_refresh_pending", False):
+            return
+        self._mod_refresh_pending = True
+
+        def fire():
+            self._mod_refresh_pending = False
+            self._mod_control_async(self.PROFILES_MOD, "REFRESH")
+        try:
+            self.after(self.MOD_REFRESH_DEBOUNCE_MS, fire)
+        except Exception:
+            self._mod_refresh_pending = False
+
+    def _mod_card_action(self, mod_id: str, card_key, action: Optional[dict], extra_text: Optional[str] = None,
+                         event=None, from_blur: bool = False):
+        """A click / inline edit / right click on a mod card. kind "host": a whitelisted host method
+        (mod_cards.HOST_COMMANDS); kind "mod": ``ACTION <json>`` to the mod's control port in the background.
+        ``extra_text``: the text of an inline badge edit (appended to args). Returns the HeaderModel on_rename
+        result for edits (True: the edit is over). Errors are logged, never raised into Tk."""
+        try:
+            kind, name, args = mod_cards.check_action(action)
+            if extra_text is not None:
+                args = args + [extra_text]
+            if kind == "mod":
+                line = json.dumps({"card": card_key, "id": name, "args": args}, ensure_ascii=False)
+                self._mod_control_async(mod_id, f"ACTION {line}")
+                return True
+            return self._mod_host_action(name, args, event, from_blur)
+        except Exception as err:
+            self._log(f"⚠️ [mods] {mod_id}: card {card_key} action refused: {err}")
+            return True
+
+    def _mod_host_action(self, cmd: str, args: list, event=None, from_blur: bool = False):
+        """kind "host" of a mod card: the whitelisted command -> the host method the built-in cards use."""
+        if cmd == "sp.create":
+            return self._sp_create()
+        if cmd in ("node.copy_ip", "node.bridge_setup"):
+            node = self._node_by_port(int(args[0]))
+            if node is None:
+                raise ValueError(f"no node on port {args[0]}")
+            return self.copy_proxy_ip(node) if cmd == "node.copy_ip" else self.open_bridge_setup(node)
+        pid = int(args[0])
+        if cmd == "sp.logical":
+            return self._sp_prompt_logical(pid)
+        if cmd == "sp.rename":
+            return self._sp_prompt_rename(pid)
+        if cmd in ("sp.set_email", "sp.set_manual_ip"):
+            if len(args) != 2 or not isinstance(args[1], str):
+                raise ValueError(f"{cmd}: needs [pid, text]")
+            setter = self._sp_set_email if cmd == "sp.set_email" else self._sp_set_manual_ip
+            return setter(pid, args[1], from_blur)
+        if cmd == "sp.open_component":
+            if args[1] not in ("cli", "gui", "wslcli"):
+                raise ValueError(f"unknown component {args[1]!r}")
+            return self._sp_open_component(pid, args[1])
+        if cmd == "sp.service_names":
+            return self.show_service_names(None, pid)
+        if cmd == "sp.chrome":
+            return self.open_chrome_for_profile(pid)
+        if cmd == "sp.repin":
+            return self._open_repin_modal(pid)
+        if cmd == "sp.context_menu":
+            if isinstance(event, tuple):
+                x, y = event
+            elif event is not None:
+                x, y = event.x_root, event.y_root
+            else:
+                x, y = self.winfo_pointerxy()
+            return self._open_sp_context_menu(pid, x, y)
+        raise ValueError(f"unknown host command {cmd!r}")
 
     def _sp_profile_of(self, inst: ProxyInstance) -> Optional[dict]:
         try:
@@ -7314,6 +7594,7 @@ class VlessApp(tk.Tk):
             return None
         self.system_profiles_data = data
         self.refresh_overview()
+        self._mod_notify_refresh()
         return result if result is not None else True
 
     def _sp_create(self) -> None:
@@ -7445,6 +7726,7 @@ class VlessApp(tk.Tk):
         self.system_profiles_data = data
         self._log("🧩 [SystemProfile] № " + ", ".join(f"Profile-{p}: {o} -> {n}" for p, (o, n) in changes.items()))
         self.refresh_overview()
+        self._mod_notify_refresh()
         return True
 
     def _sp_set_email(self, pid: int, text: str, from_blur: bool) -> bool:
@@ -9047,8 +9329,16 @@ class VlessApp(tk.Tk):
     def _open_card_context_menu(self, inst: ProxyInstance, x_root: int, y_root: int):
         """Right click on a proxy card: Killswitch, the system categories (the proxy's flags),
         then — below a line — the user's groups, like the "+ Group" picker."""
-        if isinstance(inst, tuple) and inst[:1] == (self.SP_CARD,):
-            self._open_sp_context_menu(inst[1], x_root, y_root)
+        if isinstance(inst, tuple) and inst[:1] in ((self.SP_CARD,), ("mod",)):
+            found = ((getattr(self, "_mod_card_index", None) or {}).get(inst)
+                     if getattr(self, "_mod_cards_shown", False) else None)
+            if found is not None:                   # a mod's card: its own context action (none: no menu)
+                mod_id, card = found
+                if card["context_action"]:
+                    self._mod_card_action(mod_id, card["key"], card["context_action"], event=(x_root, y_root))
+                return
+            if inst[:1] == (self.SP_CARD,):
+                self._open_sp_context_menu(inst[1], x_root, y_root)
             return
         if inst not in self.instances:
             return
@@ -12392,6 +12682,7 @@ class VlessApp(tk.Tk):
     def _sp_refresh_views(self):
         self._style_sort_default_btn()           # the Пульт профилей may have switched ⇅ (shared setting, 22)
         self.refresh_overview()
+        self._mod_notify_refresh()               # the profiles mod re-reads and pushes its cards
         for inst in self.instances:
             if inst.is_system_proxy():
                 inst.refresh_sp_lock()
@@ -12404,6 +12695,8 @@ class VlessApp(tk.Tk):
 
         if name in ("MOD_HELLO", "MOD_LIST"):            # read manifests/settings only: not via the GUI thread
             return mod_host.ipc_reply(name, args, app_version=APP_VERSION)
+        if name == "MOD_CARDS":                          # parsed and stored here; only the redraw is on the GUI thread
+            return self._ipc_mod_cards(args)
         try:
             pid = int(args[0]) if name not in ("GET_SYSTEM_PROFILES", "SP_SET_ORDER", "NODE_SET_ON_BRIDGE") else None
             if name == "SP_SET_ORDER":

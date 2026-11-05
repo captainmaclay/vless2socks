@@ -222,6 +222,7 @@ class WindowTest(unittest.TestCase):
         patches = [mock.patch.object(pc.ProfilesConsole, "_start_server"),
                    mock.patch.object(pc.ProfilesConsole, "_start_tray"),
                    mock.patch.object(pc.ProfilesConsole, "refresh"),
+                   mock.patch.object(pc.CardsPusher, "start"),          # no MOD_CARDS to the live host
                    mock.patch.object(pc, "_set_app_id")]
         for p in patches:
             p.start()

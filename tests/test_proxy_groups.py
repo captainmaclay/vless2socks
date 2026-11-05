@@ -164,6 +164,11 @@ _BORROWED = [
     "_restart_failing_telegram", "_check_network_route", "_bound_to_other_ip", "copy_proxy_ip",
     "_on_group_tabs_reordered", "_telegram_self_check",
     "_ipc_ip_fields", "_bridge_instance", "open_bridge_setup",
+    # cards pushed by mods (MODS_CONTRACT.md Stage 3)
+    "_node_by_port", "_node_card_part", "PROFILES_MOD", "MOD_REFRESH_DEBOUNCE_MS", "MOD_CARDS_WATCH_MS",
+    "_mod_cards_store", "_mod_cards_live", "_ipc_mod_cards", "_mod_cards_watch", "_mod_card_key", "_mod_palette",
+    "_mod_button", "_mod_card_model", "_mod_sp_rows", "_sp_card_keys_for", "_sp_card_models_for", "_inst_port",
+    "_mod_control", "_mod_control_async", "_mod_notify_refresh", "_mod_card_action", "_mod_host_action",
 ]
 
 

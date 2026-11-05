@@ -22,9 +22,15 @@ DEFAULT_IPC_PORT = 10199
 # NODE_SET_ON_BRIDGE <Proxy-n> <0|1> - On-Bridge of a node by its service name (REPIN_SPEC step 2, SPEC 15)
 # SP_DELETE <id> - delete an unpinned SystemProfile with its set stopped; its tails are removed with a backup (SPEC 7.10)
 # MOD_HELLO <id> <api>, MOD_LIST - mods ask the host's API / app version and the installed mods (MODS_CONTRACT.md)
+# MOD_CARDS <id> <json> - a mod pushes its overview cards (MODS_CONTRACT.md Stage 3); the JSON has spaces:
+# args = [id, the whole rest of the line]
 COMMANDS_WITH_ARGS = ("GET_SYSTEM_PROFILES", "SP_SET_EMAIL", "SP_PIN", "SP_UNPIN", "SP_SET_NAME", "SP_SET_ORDER",
                       "SP_CHECK_IP", "SP_CHECK_IP_BRIDGE", "NODE_SET_ON_BRIDGE", "SP_DELETE",
-                      "MOD_HELLO", "MOD_LIST")
+                      "MOD_HELLO", "MOD_LIST", "MOD_CARDS")
+# commands whose last argument is the rest of the line (spaces kept): name -> number of args
+REST_OF_LINE = {"MOD_CARDS": 2}
+# longest request line read (MOD_CARDS JSON <= 256 KB plus the command and the mod id)
+MAX_LINE_BYTES = 256 * 1024 + 1024
 
 
 def send_ipc_command(cmd: str, port: int = DEFAULT_IPC_PORT, timeout: float = 1.5) -> Optional[str]:
@@ -120,19 +126,37 @@ class SingleInstanceIpcServer:
 
             threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
 
+    @staticmethod
+    def _read_line(conn: socket.socket) -> str:
+        """One request line (up to MAX_LINE_BYTES): reads until the newline, the peer's close or the limit;
+        a line over the limit is cut there (its JSON then fails to parse and is refused)."""
+        buf = b""
+        while b"\n" not in buf and len(buf) <= MAX_LINE_BYTES:
+            try:
+                chunk = conn.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        return buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+
     def _handle_client(self, conn: socket.socket) -> None:
         try:
             with conn:
                 conn.settimeout(2.0)
-                data = conn.recv(1024).decode("utf-8", errors="replace").strip()
+                data = self._read_line(conn)
                 if not data:
                     return
 
                 cmd = data.upper()
                 name, *args = data.split()
                 name = name.upper()
+                if name in REST_OF_LINE:
+                    args = data.split(None, REST_OF_LINE[name])[1:]
                 if name in COMMANDS_WITH_ARGS:
-                    log.info(f"Received IPC command: {name}")
+                    if name != "MOD_CARDS":                      # pushed every 15 s: not worth a log line
+                        log.info(f"Received IPC command: {name}")
                     reply = '{"ok": false, "error": "not supported"}'
                     if self.on_command:
                         try:

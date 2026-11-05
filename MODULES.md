@@ -805,7 +805,7 @@ check_geo_now() → fetch_geo_async(host, port, callback)
 
 ## Моды (mods)
 
-> Контракт: `MODS_CONTRACT.md` (v1, этапы 1-2). Мод - **отдельный процесс со своим окном**; хост (`gui.py`) знает мод только по манифесту и IPC и никогда не импортирует код мода.
+> Контракт: `MODS_CONTRACT.md` (v1, этапы 1-2 и дополнение "Stage 3 — MOD_CARDS"). Мод - **отдельный процесс со своим окном**; хост (`gui.py`) знает мод только по манифесту и IPC и никогда не импортирует код мода.
 
 ### Раскладка `mods/<id>/`
 
@@ -867,10 +867,69 @@ check_geo_now() → fetch_geo_async(host, port, callback)
 
 `mods/profiles/` = манифест (`control_port` 10198, `autostart_setting` `profiles_console_autostart`) + `main.py` + `profiles_console.py` (перенесён `git mv`). Пульт пока пользуется модулями хоста (`system_profiles`, `settings_manager`, ...) через `APP_DIR` в `sys.path`; его `HERE` (`.venv`, `v2s.ico`, `gui.py`) указывает на `APP_DIR`, а не на папку мода.
 
+### Этап 3: карточки от мода (MOD_CARDS)
+
+> Контракт: `MODS_CONTRACT.md`, раздел "Stage 3 — MOD_CARDS" (дополнение к v1).
+
+**Кто чем владеет.** Мод владеет **профильной частью** карточки: шапка секции (иконка, имя, счётчик, кнопка "+ Профиль", подсказка), порядок карточек, номер `{L}`, имя, бейджи, кнопки, галочка выбора, контекстное меню. Хост владеет **частью узла** и заполняет её **вживую** при каждой перерисовке по `node_port` карточки: индикатор состояния, строка `SystemProxy: <узел> :<порт> ...`, гео, глобус, Bridge. Поэтому смена состояния узла видна сразу (как раньше), а мод пушит только при изменении данных профилей. Часть узла считает тот же код, что и у встроенных карточек (общий помощник, вынесенный из `_sp_card_model`), - оба пути рисуют её одинаково.
+
+**Push и heartbeat.** Мод шлёт на IPC хоста (порт 10199) одну строку `MOD_CARDS <mod_id> <json>` -> `{"ok": true}` / `{"ok": false, "error": "..."}`:
+- при каждом изменении своих данных и **не реже раза в 15 с** (heartbeat, тот же JSON допустим);
+- хост считает карточки мода **живыми**, пока последний push моложе **45 с** (`LIVE_SECONDS`);
+- иначе (мод не запущен, завис, прислал битый JSON) хост рисует **прежние встроенные** карточки SystemProfile (`_sp_rows`) - запасной путь, остаётся до этапа 4.
+
+**Хост -> мод** (порт управления мода, строка на строку):
+- `REFRESH` -> `OK`: хост изменил данные, которые показывает мод (любая команда `SP_*`, перепривязка, переименование...); мод перечитывает `GET_SYSTEM_PROFILES` и присылает `MOD_CARDS` быстро (< 1 с).
+- `ACTION <json>` -> `OK`: нажато действие вида `"mod"`: `{"card": key, "id": action_id, "args": [...]}`.
+
+**JSON (UTF-8, одна строка, <= 256 КБ, `MAX_BYTES`)** - кратко:
+
+| Объект | Поля |
+|--------|------|
+| корень | `api` (<= `MOD_API_VERSION`), `mod` (= id мода из команды), `rev`, `lang`, `section` |
+| `section` | `key` (у "profiles" - `proxy_groups.PROFILE_CATEGORY_ID`), `icon`, `name`, `count_text`, `button` (BUTTON или `null`), `hint` (текст или `null`), `cards` (список CARD в порядке показа) |
+| CARD | `key` (уникален в секции; у "profiles" - id профиля строкой), `order_text`, `order_action`, `name`, `rename_action`, `node_port` (int или `null`), `node_label` (`"SystemProxy"`), `no_node_text`, `badges` (список BADGE), `buttons` (список BUTTON), `select` (id для режима выбора или `null`), `context_action` |
+| BADGE | `text`, `color`, `action` (клик) или `null`, `edit` (`{"value", "action"}` - двойной клик, введённый текст добавляется в `args`) или `null` |
+| BUTTON | `text`, `short` (короткий текст или `null`), `name`, `enabled`, `style` (`control` / `accent`), `action` |
+| ACTION | `{"kind": "host", "cmd": <из белого списка>, "args": [...]}` или `{"kind": "mod", "id": <своё id действия>, "args": [...]}` |
+
+Цвета - семантические имена `peach | muted | text | green | yellow | red | blue`; хост переводит их в свою палитру, неизвестное -> `text`.
+
+**Белый список команд хоста** (`kind: "host"`, `HOST_COMMANDS`):
+
+| cmd | args | метод хоста |
+|-----|------|-------------|
+| `sp.create` | `[]` | `_sp_create` |
+| `sp.logical` | `[pid]` | `_sp_prompt_logical` |
+| `sp.rename` | `[pid]` | `_sp_prompt_rename` |
+| `sp.set_email` | `[pid, text]` (blur - хост) | `_sp_set_email` |
+| `sp.set_manual_ip` | `[pid, text]` | `_sp_set_manual_ip` |
+| `sp.open_component` | `[pid, "cli"/"gui"/"wslcli"]` | `_sp_open_component` |
+| `sp.service_names` | `[pid]` | `show_service_names(None, pid)` |
+| `sp.chrome` | `[pid]` | `open_chrome_for_profile` |
+| `sp.repin` | `[pid]` | `_open_repin_modal` |
+| `sp.context_menu` | `[pid]` (+ позиция указателя - хост) | `_open_sp_context_menu` |
+| `node.copy_ip` | `[port]` | `copy_proxy_ip(node)` |
+| `node.bridge_setup` | `[port]` | `open_bridge_setup(node)` |
+
+Неизвестная команда / неверные аргументы - пропуск со строкой в лог, исключение в Tk не уходит. Галочка выбора (`select`) мода "profiles" ведёт в прежние `_selected_sp` / `_on_sp_selected(int(id))`.
+
+**`mod_cards.py` (хост, без tkinter, чистый модуль):**
+- `MAX_BYTES = 256 * 1024`, `LIVE_SECONDS = 45`, `CardsError(ValueError)`.
+- `parse(raw, mod_id) -> dict` - проверка схемы и нормализованный dict; иначе `CardsError`.
+- `CardsStore(clock=time.monotonic)` - потокобезопасное хранилище: `put(mod_id, data) -> bool` (`True`, если изменились `rev` или JSON, а также первый push после того, как карточки устарели - хост перерисует), `forget(mod_id)`, `live(mod_id) -> dict | None` (`None`, если push не было или он старше `LIVE_SECONDS`).
+- `HOST_COMMANDS: dict[str, tuple[int, ...]]` - команда -> допустимые числа аргументов (до текста, который добавляет хост).
+- `check_action(action) -> ("host"|"mod", cmd_или_id, args)`; иначе `CardsError`.
+- `color(name, palette) -> hex`, неизвестное -> `palette["text"]`.
+- `gui.py` превращает живую секцию в `HeaderModel` / `CardModel` (`overview_view.py`) и привязывает действия.
+- Тесты: `tests/test_mod_cards.py`.
+
+**`mods/profiles/cards.py` (мод, чистый модуль без tkinter и без импорта `gui` / `mod_cards`):** `build_cards(data, lang, rev, ...)` превращает ответ `GET_SYSTEM_PROFILES` в JSON контракта для секции "🧩 Профили (SystemProfile)": карточка на профиль с тем же содержимым, что у `_sp_rows` / `_sp_card_model` (только профильная часть), действия - команды `sp.*` / `node.*` из белого списка (`host(cmd, *args)`); `card_of(p, lang)` - одна карточка. Пока пользуется модулями хоста (`system_profiles`, `service_names`, `ordering`, `settings_manager`, `proxy_groups`, `i18n`; этап 4 их перенесёт). Отправляет Пульт (`profiles_console.py`): `MOD_CARDS` при изменении данных, по `REFRESH` и heartbeat раз в 15 с.
+
 ### План
 
-- **Этап 3 - `MOD_CARDS`**: мод присылает хосту строки карточек для Обзора, хост рисует их общим шаблоном карточки (мод не рисует в окне хоста).
-- **Этап 4**: `system_profiles` и связанные модули переезжают в мод "profiles"; хост даёт моду хуки - бэкап (данные мода в бэкапах), watcher (перечитывание при внешней записи), WSL.
+- **Этап 3 - `MOD_CARDS`** - сделан (06.11.2026), см. выше.
+- **Этап 4**: `system_profiles` и команды хоста `SP_*` переезжают в мод "profiles"; хост даёт моду хуки - бэкап (данные мода в бэкапах), watcher (перечитывание при внешней записи), WSL; встроенные карточки `_sp_rows` (запасной путь этапа 3) удаляются.
 
 ---
 

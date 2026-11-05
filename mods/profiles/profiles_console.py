@@ -51,6 +51,7 @@ from vless2socks.ipc_server import DEFAULT_IPC_PORT, request_show_running_instan
 
 APP_ID = "vless2socks.ProfilesConsole"          # its own taskbar group (the main window has none of its own)
 CONSOLE_PORT = 10198                            # single instance + SHOW for the console
+CONTROL_MAX = 64 * 1024                         # longest control line read (ACTION <json>)
 SIZE_KEY = "profiles_console_size"              # settings.json, travels in .hbak backups like every setting
 GEOMETRY_KEY = "profiles_console_geometry"
 REFRESH_MS = 3000
@@ -197,6 +198,156 @@ def bridge_line(row: dict) -> str:
 def sorted_rows(rows: list, default: bool) -> list:
     """Cards in the order shown (SPEC 22): by {L} when ⇅ is on, else the drag order (shared with the GUI)."""
     return sorted(rows, key=lambda r: ordering.sort_key(r.get("dnd_pos"), r["logical"], default, r["id"]))
+
+
+# ── MOD_CARDS (MODS_CONTRACT.md Stage 3): the Overview cards of the SystemProfile section, drawn by the host ──
+MOD_ID = "profiles"
+CARDS_HEARTBEAT = 15.0       # push at least this often (the host drops cards older than 45 s)
+CARDS_TICK = 1.0             # pusher thread wake-up (heartbeat check)
+CARDS_RETRY = 5.0            # after a failed push (host not running / refused) try again this much later
+LOG: list = []               # last lines of the console's own log (no log file of its own)
+
+
+def log(msg: str) -> None:
+    line = f"{time.strftime('%H:%M:%S')} {msg}"
+    LOG.append(line)
+    del LOG[:-200]
+    if sys.stderr is not None:                       # pythonw: no stderr
+        try:
+            print(line, file=sys.stderr)
+        except (OSError, ValueError):
+            pass
+
+
+def send_cards(line: str) -> bool:
+    """MOD_CARDS profiles <json> to the host IPC; True when the host answered {"ok": true}."""
+    reply = send_ipc_request(f"MOD_CARDS {MOD_ID} {line}", port=DEFAULT_IPC_PORT, timeout=4)
+    if not reply:
+        return False
+    try:
+        data = json.loads(reply)
+    except ValueError:
+        return False
+    if not data.get("ok"):
+        log(f"MOD_CARDS refused: {data.get('error')}")
+    return bool(data.get("ok"))
+
+
+class CardsPusher:
+    """Background pusher of the cards (never on the Tk thread). feed() gets every GET_SYSTEM_PROFILES reply
+    the console fetched; step() builds the cards and sends them when they changed (rev + 1) or the last push
+    is CARDS_HEARTBEAT old. send / clock / lang / build are injectable (tests never touch the real ports)."""
+
+    def __init__(self, send: Callable[[str], bool] = None, clock: Callable[[], float] = time.monotonic,
+                 lang: Callable[[], str] = None, build=None, heartbeat: float = CARDS_HEARTBEAT) -> None:
+        import cards
+        self.send = send or send_cards
+        self.clock = clock
+        self.lang = lang or cards.settings_language     # the console itself is ru-only: the app's language
+        self.build = build or cards.build_cards
+        self.heartbeat = heartbeat
+        self.rev = 0
+        self._lock = threading.Lock()
+        self._data: Optional[dict] = None              # last good GET_SYSTEM_PROFILES reply
+        self._dirty = False                            # new data not yet built
+        self._body: Optional[str] = None               # last built cards JSON with rev 0 (change check)
+        self._line: Optional[str] = None               # JSON line to push (with rev)
+        self._pending = False                          # _line not delivered yet
+        self._sent_at: Optional[float] = None
+        self._retry_at: Optional[float] = None         # after a failed send: not before this
+        self._wake = threading.Event()
+        self._stop = False
+        self._thread: Optional[threading.Thread] = None
+
+    def feed(self, reply) -> bool:
+        """A GET_SYSTEM_PROFILES reply (JSON text or dict); False (ignored) when the GUI did not answer ok."""
+        if isinstance(reply, str):
+            try:
+                reply = json.loads(reply)
+            except ValueError:
+                return False
+        if not isinstance(reply, dict) or not reply.get("ok"):
+            return False
+        with self._lock:
+            self._data, self._dirty = reply, True
+        self._wake.set()
+        return True
+
+    def step(self) -> bool:
+        """Build (when new data came) and push (when changed or the heartbeat is due). True when sent."""
+        with self._lock:
+            data, dirty = self._data, self._dirty
+            self._dirty = False
+        if data is None:
+            return False
+        if dirty:
+            lang = self.lang()
+            doc = self.build(data, lang, 0)
+            body = json.dumps(doc, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+            if body != self._body:
+                self._body = body
+                self.rev += 1
+                doc["rev"] = self.rev
+                self._line = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+                self._pending, self._retry_at = True, None
+        if self._line is None:
+            return False
+        now = self.clock()
+        if self._pending:
+            due = self._retry_at is None or now >= self._retry_at
+        else:
+            due = self._sent_at is None or now - self._sent_at >= self.heartbeat
+        if not due:
+            return False
+        try:
+            ok = bool(self.send(self._line))
+        except Exception as e:                       # never let a send kill the thread
+            log(f"MOD_CARDS send failed: {e}")
+            ok = False
+        if ok:
+            self._sent_at, self._pending, self._retry_at = now, False, None
+        else:                                        # host not there / refused: try again a bit later
+            self._pending, self._retry_at = True, now + CARDS_RETRY
+        return ok
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def _loop(self) -> None:
+        while not self._stop:
+            self._wake.wait(CARDS_TICK)
+            self._wake.clear()
+            if self._stop:
+                return
+            try:
+                self.step()
+            except Exception as e:
+                log(f"MOD_CARDS: {e}")
+
+    def start(self) -> "CardsPusher":
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="console-cards")
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop = True
+        self._wake.set()
+
+
+def fetch_and_feed(pusher: Optional[CardsPusher], ipc: Callable[[str], Optional[str]] = None,
+                   load: Callable[[], dict] = None) -> tuple[list, bool, str]:
+    """fetch_rows for the window + the same GET_SYSTEM_PROFILES reply to the cards pusher (one IPC call)."""
+    ipc = ipc or (lambda cmd: send_ipc_request(cmd, port=DEFAULT_IPC_PORT, timeout=4))
+    raw: dict = {}
+
+    def capture(cmd: str) -> Optional[str]:
+        raw[cmd] = ipc(cmd)
+        return raw[cmd]
+
+    result = fetch_rows(ipc=capture, load=load)
+    if pusher is not None:
+        pusher.feed(raw.get("GET_SYSTEM_PROFILES"))
+    return result
 
 
 def _default_ipc(cmd: str) -> Optional[str]:
@@ -399,6 +550,7 @@ class ProfilesConsole:
         import tkinter as tk
         self.tk = tk
         self._quitting = False
+        self.pusher = CardsPusher()                  # MOD_CARDS to the host (own thread, started below)
         self._start_server()                         # first: a taken port (second console) fails before any window
         _set_app_id()
         _set_dpi_aware()                             # sharp window and a full-size taskbar icon at 150-200 %
@@ -440,6 +592,7 @@ class ProfilesConsole:
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         self.root.bind("<Configure>", self._on_configure, add="+")
         self._start_tray()
+        self.pusher.start()
         self.refresh()
 
     # header in two lines (one did not fit at L): title + link state; S/M/L, ⇅, back to the main window
@@ -639,7 +792,7 @@ class ProfilesConsole:
     # data
     def refresh(self) -> None:
         def work():
-            rows, live, err = fetch_rows()
+            rows, live, err = fetch_and_feed(getattr(self, "pusher", None))
             try:
                 self.root.after(0, lambda: self._apply(rows, live, err))
             except RuntimeError:
@@ -1129,7 +1282,7 @@ class ProfilesConsole:
 
     def refresh_once(self) -> None:
         def work():
-            rows, live, err = fetch_rows()
+            rows, live, err = fetch_and_feed(getattr(self, "pusher", None))
             try:
                 self.root.after(0, lambda: self._apply(rows, live, err))
             except RuntimeError:
@@ -1175,6 +1328,8 @@ class ProfilesConsole:
 
     def quit(self) -> None:
         self._quitting = True
+        if getattr(self, "pusher", None) is not None:
+            self.pusher.stop()
         try:
             if self._tray is not None:
                 self._tray.stop()
@@ -1195,18 +1350,48 @@ class ProfilesConsole:
                     return
                 with conn:
                     try:
-                        cmd = conn.recv(64).decode(errors="replace").strip().upper()
-                        if cmd == "VERSION":                 # code stamp this console runs (stale check)
-                            conn.sendall(f"{CODE_STAMP}\n".encode())
-                            continue
-                        if cmd == "SHOW" and getattr(self, "root", None) is not None:
-                            self.root.after(0, self.show)
-                        if cmd == "QUIT" and getattr(self, "root", None) is not None:
-                            self.root.after(0, self.quit)
-                        conn.sendall(b"OK\n" if cmd in ("SHOW", "PING", "QUIT") else b"UNKNOWN\n")
+                        conn.settimeout(2.0)
+                        buf = b""
+                        while b"\n" not in buf and len(buf) < CONTROL_MAX:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                        conn.sendall(f"{self.control_reply(buf.decode('utf-8', errors='replace'))}\n".encode())
                     except OSError:
                         pass
         threading.Thread(target=serve, daemon=True, name="console-ipc").start()
+
+    def control_reply(self, line: str) -> str:
+        """One line of the control port -> the answer (MODS_CONTRACT.md: PING SHOW VERSION QUIT; stage 3:
+        REFRESH, ACTION <json>). Never blocks: the work goes to Tk (after) or to background threads."""
+        verb, _, rest = line.strip().partition(" ")
+        verb = verb.upper()
+        root = getattr(self, "root", None)
+        if verb == "VERSION":                            # code stamp this console runs (stale check)
+            return CODE_STAMP
+        if verb == "PING":
+            return "OK"
+        if verb == "SHOW":
+            if root is not None:
+                root.after(0, self.show)
+            return "OK"
+        if verb == "QUIT":
+            if root is not None:
+                root.after(0, self.quit)
+            return "OK"
+        if verb == "REFRESH":                            # the host changed profile data: fetch + push now
+            if root is not None:
+                self.refresh_once()                      # fetch in its own thread, it feeds the pusher
+            return "OK"
+        if verb == "ACTION":                             # a card action of kind "mod" (none defined yet)
+            try:
+                action = json.loads(rest)
+            except ValueError:
+                action = rest
+            log(f"MOD_CARDS ACTION (no mod actions yet): {json.dumps(action, ensure_ascii=False)}")
+            return "OK"
+        return "UNKNOWN"
 
     def _start_tray(self) -> None:
         try:
