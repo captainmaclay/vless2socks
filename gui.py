@@ -47,7 +47,8 @@ import chrome_launch
 import ordering
 from tooltip import Tooltip
 import service_names
-import profiles_console
+from vless2socks import __version__ as APP_VERSION
+import mod_host                       # mods: separate processes, known by manifest only (MODS_CONTRACT.md)
 import ip_history
 import wsl_gui_update
 import profile_delete
@@ -113,6 +114,8 @@ ROOT_DIR = APP_DIR
 CONFIG_FILE = ROOT_DIR / "config.json"
 INSTANCES_FILE = ROOT_DIR / "instances.json"
 SETTINGS_FILE = ROOT_DIR / "settings.json"
+NAV_TAB_ORDER_KEY = "nav_tab_order"      # settings.json: order of the main tabs (drag and drop)
+MODS_TAB_ORDER_KEY = "mods_tab_order"    # settings.json: order of the tabs in the Моды row
 MAIN_SCRIPT = ROOT_DIR / "main.py"
 
 VENV_PYTHON = ROOT_DIR / ".venv" / "Scripts" / "python.exe"
@@ -5738,9 +5741,11 @@ class VlessApp(tk.Tk):
         self._update_telegram_dispatcher_pool()
         self._setup_tray()
         self._poll_loop()
-        # Пульт профилей opens with the program (SPEC 20.5); IPC answers before it asks for the profiles
-        if settings_manager.get_setting(CONSOLE_AUTOSTART_KEY, True):
-            self.after(1500, self.open_profiles_console)
+        # Mods with an autostart setting open with the program (Пульт профилей: SPEC 20.5, its setting is
+        # CONSOLE_AUTOSTART_KEY); IPC answers before the mod asks for its data
+        for m in self._mods:
+            if m.autostart_setting and settings_manager.get_setting(m.autostart_setting, True):
+                self.after(1500, lambda mod_id=m.id: self.open_mod(mod_id))
 
         # Single-Instance IPC & Wake-from-sleep Auto-Recovery
         self._power_watcher = PowerBroadcastWatcher(on_resume=self._on_power_resume)
@@ -5962,10 +5967,14 @@ class VlessApp(tk.Tk):
         self.nav_notebook.add(self.overview_frame, text=t("nav_overview"))
         self._build_overview_tab()
 
-        # Tab "Профили": opens the separate Пульт профилей window (profiles_console.py, SPEC 20)
-        self.profiles_frame = tk.Frame(self.nav_notebook, bg=C["bg"])
-        self.nav_notebook.add(self.profiles_frame, text=t("nav_profiles"))
-        self._build_profiles_tab()
+        # Tab "Моды": its page is a second row of tabs that slides down when the tab is opened.
+        # One tab per installed and enabled mod (mods/<id>/manifest.json, MODS_CONTRACT.md); a click opens
+        # the mod's own window (a separate process). Mod "profiles" = the Пульт профилей (SPEC 20).
+        self.mods_frame = tk.Frame(self.nav_notebook, bg=C["bg"])
+        self.nav_notebook.add(self.mods_frame, text=t("nav_mods"))
+        self.mods_notebook = ttk.Notebook(self.mods_frame)
+        self.mods_notebook.place(x=0, y=0, relwidth=1, relheight=1)
+        self._create_mods_row()
 
         # Tabs 2-6 get their (empty) pages right away so the tab strip is complete, but their
         # contents are built one per event-loop turn after the window is already on screen.
@@ -6015,7 +6024,106 @@ class VlessApp(tk.Tk):
         # Opening a tab that is not built yet builds everything that is still pending
         self.nav_notebook.bind("<<NotebookTabChanged>>", self._on_nav_tab_changed, add="+")
 
+        # Every tab (both rows) can be dragged to another place; the order is kept in settings.json
+        self._nav_tab_keys = {
+            "overview": self.overview_frame, "mods": self.mods_frame, "proxies": self.proxies_frame,
+            "options": self.options_frame, "backup": self.backup_frame, "wsl": self.wsl_iso_frame,
+            "localization": self.loc_frame, "update": self.update_frame,
+        }
+        self._restore_tab_order(self.nav_notebook, self._nav_tab_keys, NAV_TAB_ORDER_KEY)
+        restore_keys = dict(self._mods_tab_keys)
+        if self.profiles_frame is not None:
+            restore_keys.setdefault("profile", self.profiles_frame)   # order saved before the mods (old key)
+        self._restore_tab_order(self.mods_notebook, restore_keys, MODS_TAB_ORDER_KEY)
+        self._nav_reorder = tab_drag.NotebookReorder(
+            self.nav_notebook,
+            on_reorder=lambda order: self._save_tab_order(order, self._nav_tab_keys, NAV_TAB_ORDER_KEY))
+        self._mods_reorder = tab_drag.NotebookReorder(
+            self.mods_notebook,
+            on_reorder=lambda order: self._save_tab_order(order, self._mods_tab_keys, MODS_TAB_ORDER_KEY),
+            on_click=self._on_mods_tab_click)
+
         self._update_header_stats()
+
+    def _restore_tab_order(self, nb, keys: dict, setting: str) -> None:
+        """Put the tabs in the order saved in settings.json; tabs it does not name stay after them."""
+        saved = settings_manager.get_setting(setting) or []
+        if not isinstance(saved, list):
+            return
+        pos = 0
+        for key in saved:
+            frame = keys.get(key)
+            if frame is None:
+                continue
+            try:
+                nb.insert(pos, frame)
+                pos += 1
+            except tk.TclError:
+                pass
+
+    def _save_tab_order(self, order: list, keys: dict, setting: str) -> None:
+        by_path = {str(f): k for k, f in keys.items()}
+        names = [by_path[str(p)] for p in order if str(p) in by_path]
+        settings_manager.set_setting(setting, names)
+        self._log("🗂 [GUI] tab order: " + ", ".join(names))
+        self.after_idle(self._relayout)
+
+    def _on_mods_tab_click(self, tab_id) -> None:
+        """A click (not a drag) on a tab of the Моды row: open that mod."""
+        for mod_id, frame in getattr(self, "_mod_frames", {}).items():
+            if str(tab_id) == str(frame):
+                self.open_mod(mod_id)
+                return
+
+    def _create_mods_row(self) -> None:
+        """Find the mods and give every enabled one a tab in the Моды row (keys "mod:<id>" for the saved
+        order); no mods -> one placeholder page. ``self.profiles_frame`` = the tab of mod "profiles" or None."""
+        self._mods = [m for m in mod_host.discover(log=self._log) if mod_host.is_enabled(m)]
+        self._mod_frames = {}
+        self._mods_tab_keys = {}
+        self._mods_placeholder = None
+        for m in self._mods:
+            frame = tk.Frame(self.mods_notebook, bg=C["bg"])
+            self.mods_notebook.add(frame, text=self._mod_tab_text(m))
+            self._mod_frames[m.id] = frame
+            self._mods_tab_keys[f"mod:{m.id}"] = frame
+        if not self._mods:
+            self._mods_placeholder = tk.Frame(self.mods_notebook, bg=C["bg"])
+            self.mods_notebook.add(self._mods_placeholder, text=t("mods_none_tab"))
+        self.profiles_frame = self._mod_frames.get("profiles")
+        if self._mods:
+            self._log("🎛 [Mods] " + ", ".join(f"{m.id} {m.version}" for m in self._mods))
+        self._build_profiles_tab()
+
+    @staticmethod
+    def _mod_tab_text(m) -> str:
+        return f"{m.icon} {m.title(get_current_language())}"
+
+    def _mod(self, mod_id: str):
+        """The manifest of an installed, enabled mod, or None."""
+        return next((m for m in getattr(self, "_mods", None) or [] if m.id == mod_id), None)
+
+    def _slide_down_mods(self) -> None:
+        """Моды opened: its row of tabs slides down from under the main tab strip."""
+        job = getattr(self, "_mods_slide_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+        height = max(24, int(36 * self._ui_scale()))
+        state = {"y": -height}
+
+        def step():
+            y = state["y"]
+            self.mods_notebook.place_configure(y=y)
+            if y >= 0:
+                self._mods_slide_job = None
+                return
+            state["y"] = min(0, y + max(2, int(-y * 0.35)))
+            self._mods_slide_job = self.after(15, step)
+
+        step()
 
     def _build_next_deferred_tab(self):
         """Build one pending tab, then yield to the event loop before the next one."""
@@ -6042,21 +6150,56 @@ class VlessApp(tk.Tk):
             selected = self.nav_notebook.select()
         except Exception:
             return
-        if selected == str(getattr(self, "profiles_frame", "")):
-            self.open_profiles_console()                 # the tab is the way to the console (SPEC 20)
+        if selected == str(getattr(self, "mods_frame", "")):
+            self._slide_down_mods()                      # second row; "Профиль" in it opens the console
             return
         if selected != str(self.overview_frame):
             self._ensure_tab_built(selected)
 
     def _build_profiles_tab(self) -> None:
-        f = self.profiles_frame
-        box = tk.Frame(f, bg=C["bg"])
+        """(Re)build every page of the Моды row in the current language and retitle its tabs.
+        The name is kept from the time the row had only "Профиль" (_apply_language and tests call it)."""
+        lang = get_current_language()
+        for m in getattr(self, "_mods", None) or []:
+            frame = self._mod_frames.get(m.id)
+            if frame is None:
+                continue
+            for widget in frame.winfo_children():
+                widget.destroy()
+            self._build_mod_page(frame, m, lang)
+            try:
+                self.mods_notebook.tab(frame, text=self._mod_tab_text(m))
+            except tk.TclError:
+                pass
+        ph = getattr(self, "_mods_placeholder", None)
+        if ph is not None:
+            for widget in ph.winfo_children():
+                widget.destroy()
+            box = tk.Frame(ph, bg=C["bg"])
+            box.place(relx=0.5, rely=0.4, anchor="center")
+            tk.Label(box, text=f"🎛 {t('mods_none')}", bg=C["bg"], fg=C["text"],
+                     font=(self._font_family(), 14, "bold")).pack(pady=(0, 8))
+            tk.Label(box, text=t("mods_none_hint", folder=str(mod_host.mods_dirs()[0])), bg=C["bg"],
+                     fg=C["subtext"], justify="center", wraplength=520,
+                     font=(self._font_family(), 10)).pack()
+            try:
+                self.mods_notebook.tab(ph, text=t("mods_none_tab"))
+            except tk.TclError:
+                pass
+
+    def _build_mod_page(self, frame, m, lang: str) -> None:
+        """Generic page of a mod: icon, title, description, version, "Open"."""
+        box = tk.Frame(frame, bg=C["bg"])
         box.place(relx=0.5, rely=0.4, anchor="center")
-        tk.Label(box, text=f"🧩 {t('profiles_console_title')}", bg=C["bg"], fg=C["text"],
+        tk.Label(box, text=f"{m.icon} {m.title(lang)}", bg=C["bg"], fg=C["text"],
                  font=(self._font_family(), 16, "bold")).pack(pady=(0, 8))
-        tk.Label(box, text=t("profiles_console_hint"), bg=C["bg"], fg=C["subtext"], justify="center",
-                 wraplength=520, font=(self._font_family(), 10)).pack(pady=(0, 14))
-        MacButton(box, text=t("profiles_console_open"), command=self.open_profiles_console,
+        about = m.about(lang)
+        if about:
+            tk.Label(box, text=about, bg=C["bg"], fg=C["subtext"], justify="center",
+                     wraplength=520, font=(self._font_family(), 10)).pack(pady=(0, 6))
+        tk.Label(box, text=t("mod_version", version=m.version), bg=C["bg"], fg=C["subtext"],
+                 font=(self._font_family(), 9)).pack(pady=(0, 14))
+        MacButton(box, text=t("mod_open"), command=lambda mod_id=m.id: self.open_mod(mod_id),
                   variant="secondary").pack()
 
     def _font_family(self) -> str:
@@ -6065,14 +6208,23 @@ class VlessApp(tk.Tk):
         except Exception:
             return "Segoe UI"
 
-    def open_profiles_console(self, icon=None, item=None) -> None:
-        """Bring the Пульт профилей up, start its process when it is not running (off the Tk thread)."""
+    def open_mod(self, mod_id: str) -> None:
+        """Bring a mod's window up, start its process when it is not running (off the Tk thread)."""
+        m = self._mod(mod_id)
+        if m is None:
+            self._log(f"🎛 [Mods] {mod_id}: {t('mod_not_installed')}")
+            return
+
         def work(say):
             try:
-                say(f"🧩 [Пульт профилей] {profiles_console.open_console()}")
+                say(f"{m.icon} [{m.id}] {mod_host.open_mod(m)}")
             except Exception as e:
-                say(f"🧩 [Пульт профилей] {e}")
-        self._run_bg("profiles-console", work)
+                say(f"{m.icon} [{m.id}] {e}")
+        self._run_bg(f"mod-{mod_id}", work)
+
+    def open_profiles_console(self, icon=None, item=None) -> None:
+        """Tray / autostart: the Пульт профилей = mod "profiles" (nothing but a log line when not installed)."""
+        self.open_mod("profiles")
 
     def _ensure_tab_built(self, frame) -> None:
         """Build one tab now if it has not been built yet (frame widget or its path)."""
@@ -11270,7 +11422,7 @@ class VlessApp(tk.Tk):
         self.title(t("app_title"))
         frames = [
             ("nav_overview", self.overview_frame, self._build_overview_tab),
-            ("nav_profiles", self.profiles_frame, self._build_profiles_tab),
+            ("nav_mods", self.mods_frame, None),
             ("nav_proxies", self.proxies_frame, self._build_proxies_tab),
             ("nav_options", self.options_frame, self._build_options_tab),
             ("nav_backup", self.backup_frame, self._build_backup_tab),
@@ -11281,11 +11433,12 @@ class VlessApp(tk.Tk):
         pending = getattr(self, "_pending_tab_builders", [])
         for key, frame, builder in frames:
             self.nav_notebook.tab(frame, text=t(key))
-            if builder in pending:
+            if builder is None or builder in pending:
                 continue                      # not built yet: it will be, in the new language
             for widget in frame.winfo_children():
                 widget.destroy()
             self._run_tab_builder(builder)
+        self._build_profiles_tab()           # the Моды row: tab titles and pages of the mods
 
         self._update_header_stats()
         if hasattr(self, "btn_restart_services") and self.btn_restart_services and self.btn_restart_services.winfo_exists():
@@ -12019,7 +12172,8 @@ class VlessApp(tk.Tk):
         """Build tray context menu with RestartServices and its settings submenu."""
         return pystray.Menu(
             pystray.MenuItem(t("tray_show"), self._show_from_tray, default=True),
-            pystray.MenuItem(f"🧩 {t('profiles_console_title')}", self.open_profiles_console),
+            pystray.MenuItem(f"🧩 {t('profiles_console_title')}", self.open_profiles_console,
+                             visible=lambda _: self._mod("profiles") is not None),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 f"🚀 {t('tray_launch_at_startup')}",
@@ -12248,6 +12402,8 @@ class VlessApp(tk.Tk):
         def reply(ok: bool, **extra) -> str:
             return json.dumps({"ok": ok, **extra}, ensure_ascii=False)
 
+        if name in ("MOD_HELLO", "MOD_LIST"):            # read manifests/settings only: not via the GUI thread
+            return mod_host.ipc_reply(name, args, app_version=APP_VERSION)
         try:
             pid = int(args[0]) if name not in ("GET_SYSTEM_PROFILES", "SP_SET_ORDER", "NODE_SET_ON_BRIDGE") else None
             if name == "SP_SET_ORDER":
@@ -12846,8 +13002,11 @@ def main():
     scrub_session_env()
     # Если запущен с аргументами командной строки (фоновый прокси от GUI или прямой запуск)
     argv = sys.argv[1:]
-    if "--profiles-console" in argv:                 # Пульт профилей: own process, own taskbar button (SPEC 20)
-        return profiles_console.main()
+    if "--mod" in argv:                              # a mod in its own process (frozen exe, MODS_CONTRACT.md)
+        i = argv.index("--mod")
+        return mod_host.run_mod_in_process(argv[i + 1] if i + 1 < len(argv) else "")
+    if "--profiles-console" in argv:                 # old switch of the Пульт профилей = mod "profiles" (SPEC 20)
+        return mod_host.run_mod_in_process("profiles")
     if argv:
         try:
             unpack_bundled_bin()

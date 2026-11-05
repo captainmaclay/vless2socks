@@ -1,0 +1,14 @@
+{
+  "id": "profiles",
+  "api": 1,
+  "version": "1.0.0",
+  "name": {"ru": "Профиль", "en": "Profile"},
+  "description": {
+    "ru": "Пульт профилей: отдельное компактное окно с профилями SystemProfile - CLI, GUI, WSL-CLI и Chrome каждого профиля в один клик.",
+    "en": "Profiles console: a separate compact window with the SystemProfiles - CLI, GUI, WSL-CLI and Chrome of each profile in one click."
+  },
+  "icon": "🧩",
+  "entry": "main.py",
+  "control_port": 10198,
+  "autostart_setting": "profiles_console_autostart"
+}

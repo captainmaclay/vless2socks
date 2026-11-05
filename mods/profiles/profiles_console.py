@@ -10,7 +10,9 @@ the port the profile is pinned to now, IP check with the toast). The cross hides
 Data: GET_SYSTEM_PROFILES from the running GUI (IPC 10199: node state, IP); without the GUI - system_profiles.json
 only (no live state). Single instance: a second start sends SHOW to the console's own port 10198.
 
-    pythonw profiles_console.py            (or: gui.py --profiles-console / vless2socks.exe --profiles-console)
+Mod "profiles" (MODS_CONTRACT.md): lives in mods/profiles/, started by the host through mod_host.
+
+    pythonw mods/profiles/main.py          (or: vless2socks.exe --mod profiles; old --profiles-console = the same)
 """
 
 from __future__ import annotations
@@ -26,9 +28,17 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+# HERE = the app root (APP_DIR: .venv, v2s.ico, gui.py and the host modules below), not the mod folder;
+# MOD_DIR = mods/profiles (this mod's code; its *.py mtimes are the VERSION stamp, as in mod_host.code_stamp)
+if getattr(sys, "frozen", False):
+    HERE = Path(sys.executable).resolve().parent
+    MOD_DIR = HERE / "mods" / "profiles"
+else:
+    MOD_DIR = Path(__file__).resolve().parent
+    HERE = MOD_DIR.parent.parent
+for _p in (str(HERE), str(MOD_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import system_profiles  # noqa: E402
 import chrome_launch  # noqa: E402
@@ -321,12 +331,12 @@ def show_main_gui(show=request_show_running_instance, popen=subprocess.Popen) ->
 
 
 def console_command() -> list:
-    """How the main GUI starts the console (frozen exe: the same exe with --profiles-console)."""
+    """How the console is started (same rule as mod_host.launch_command: frozen exe -> --mod profiles)."""
     if getattr(sys, "frozen", False):
-        return [sys.executable, "--profiles-console"]
+        return [sys.executable, "--mod", "profiles"]
     pyw = HERE / ".venv" / "Scripts" / "pythonw.exe"
     exe = str(pyw) if pyw.exists() else sys.executable.replace("python.exe", "pythonw.exe")
-    return [exe, str(HERE / "profiles_console.py")]
+    return [exe, str(MOD_DIR / "main.py")]
 
 
 def send_console(cmd: str, timeout: float = 1.0) -> Optional[str]:
@@ -339,11 +349,12 @@ def send_console(cmd: str, timeout: float = 1.0) -> Optional[str]:
         return None
 
 
-def code_stamp() -> str:
-    """Modification time of this file: a console started from older code answers an older stamp."""
+def code_stamp(mod_dir: Optional[Path] = None) -> str:
+    """Newest mtime of the mod's *.py files (same rule as mod_host.code_stamp): a console started from older
+    code answers an older stamp to VERSION."""
     try:
-        return str(int(Path(__file__).stat().st_mtime))
-    except OSError:
+        return str(int(max(f.stat().st_mtime for f in (mod_dir or MOD_DIR).rglob("*.py"))))
+    except (OSError, ValueError):
         return "0"
 
 

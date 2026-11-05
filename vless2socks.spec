@@ -31,9 +31,33 @@ CORE_IMPORTS = [
     'vless2socks.xray.runner',
 ]
 
+# Mods (MODS_CONTRACT.md): mods/<id>/ ships inside the exe as data (sys._MEIPASS/mods, found by
+# mod_host.mods_dirs()); a mods/ folder next to the exe is searched first and wins for the same id.
+# "vless2socks.exe --mod <id>" runs the mod's main.py via runpy. The host never imports mod code, so the
+# modules a mod imports must be bundled here as hidden imports, found through pathex.
+MODS_DIR = os.path.join(root, 'mods')
+MOD_DATAS = []
+MOD_PATHS = []
+if os.path.isdir(MODS_DIR):
+    for mod_id in sorted(os.listdir(MODS_DIR)):
+        mod_root = os.path.join(MODS_DIR, mod_id)
+        if not os.path.isfile(os.path.join(mod_root, 'manifest.json')):
+            continue
+        MOD_PATHS.append(mod_root)
+        for folder, dirs, files in os.walk(mod_root):
+            dirs[:] = [d for d in dirs if d != '__pycache__' and not d.startswith('.')]
+            rel = os.path.relpath(folder, root)
+            for name in files:
+                if not name.endswith(('.pyc', '.pyo')):
+                    MOD_DATAS.append((os.path.join(folder, name), rel))
+MOD_IMPORTS = [
+    'profiles_console',          # mod "profiles" (mods/profiles/profiles_console.py), imported by its main.py
+    'runpy',
+]
+
 a = Analysis(
     [os.path.join(root, 'gui.py')],
-    pathex=[root],
+    pathex=[root] + MOD_PATHS,
     binaries=[],
     datas=[
         (os.path.join(root, 'config.example.json'), '.'),
@@ -41,7 +65,7 @@ a = Analysis(
         (os.path.join(root, 'settings.example.json'), '.'),
         (os.path.join(root, 'app_icon.ico'), '.'),
         (os.path.join(root, 'v2s.ico'), '.'),        # Пульт профилей: window, taskbar and tray icon (SPEC 20)
-    ],
+    ] + MOD_DATAS,
     hiddenimports=[
         'backup_manager',
         'geo_ip',
@@ -60,7 +84,8 @@ a = Analysis(
         'proxy_watcher',
         'vendor_c_accounts',
         'claude_accounts',
-    ] + CORE_IMPORTS,
+        'mod_host',
+    ] + CORE_IMPORTS + MOD_IMPORTS,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

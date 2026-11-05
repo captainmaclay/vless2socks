@@ -17,6 +17,7 @@
 8. [Configuration Files](#configuration-files)
 9. [Batch Launchers](#batch-launchers)
 10. [Data Flow Diagrams](#data-flow-diagrams)
+11. [Моды (mods)](#моды-mods)
 
 ---
 
@@ -380,7 +381,7 @@ instances.json + config.json + settings.json + .env
 
 ---
 
-### `profiles_console.py` — Пульт профилей (SYSTEM_PROFILE_SPEC.md 20)
+### `mods/profiles/profiles_console.py` — Пульт профилей (SYSTEM_PROFILE_SPEC.md 20; мод "profiles", см. "Моды (mods)")
 
 - Separate process (own AppUserModelID `vless2socks.ProfilesConsole`: own taskbar button; own tray icon; `v2s.ico`), single instance on `127.0.0.1:10198`. Started by the main GUI's "🧩 Профили" tab / tray item (`open_console`), or `gui.py --profiles-console` in the exe.
 - Compact vertical layouts S / M / L (`SIZES`), scrollable; settings `profiles_console_size`, `profiles_console_geometry`. The cross hides to the tray; "⌂ vless2socks" shows / starts the main window.
@@ -799,6 +800,77 @@ check_geo_now() → fetch_geo_async(host, port, callback)
               │
               └── callback(result) → update geo_card_label in UI
 ```
+
+---
+
+## Моды (mods)
+
+> Контракт: `MODS_CONTRACT.md` (v1, этапы 1-2). Мод - **отдельный процесс со своим окном**; хост (`gui.py`) знает мод только по манифесту и IPC и никогда не импортирует код мода.
+
+### Раскладка `mods/<id>/`
+
+```
+<APP_DIR>/mods/<id>/manifest.json   # описание мода
+<APP_DIR>/mods/<id>/main.py         # точка входа: скрипт (dev) или runpy внутри exe (frozen)
+<APP_DIR>/mods/<id>/...             # собственный код мода
+```
+
+`APP_DIR` - папка `gui.py` (dev) / `vless2socks.exe` (frozen), `vless2socks.paths.APP_DIR`.
+
+### `manifest.json`
+
+| Поле | Обяз. | Смысл |
+|------|-------|-------|
+| `id` | да | `[a-z0-9_-]+`, совпадает с именем папки |
+| `api` | | версия API хоста, под которую написан мод; больше `MOD_API_VERSION` -> мод пропускается |
+| `version` | | версия мода (`"1.0.0"`) |
+| `name` | да | `{"ru": ..., "en": ...}` |
+| `description` | | `{"ru": ..., "en": ...}` |
+| `icon` | | эмодзи для вкладки (`"🧩"`) |
+| `entry` | да | файл входа относительно папки мода (`"main.py"`) |
+| `control_port` | | свой TCP-порт единственного экземпляра (протокол ниже) |
+| `autostart_setting` | | ключ bool в `settings.json`: хост открывает мод при старте |
+
+Битый манифест (не JSON, нет `id` / `entry` / `name`, `id` != папка, `api` новее хоста) - мод пропускается, в лог предупреждение, хост не падает.
+
+### `mod_host.py` — хост модов (без tkinter)
+
+- Константы: `MOD_API_VERSION = 1`, `MODS_DIR_NAME = "mods"`, `DISABLED_KEY = "mods_disabled"` (список выключенных id в `settings.json`).
+- `ModManifest` (frozen dataclass): поля манифеста + `dir`; `title(lang)` - `name[lang]`, иначе `en`, иначе `ru`, иначе `id`; `entry_path()` = `dir / entry`.
+- `load_manifest(mod_dir)` - манифест или `ModError(ValueError)` с причиной. `discover(mods_dir=None, log=None)` - все исправные моды, по `id`; на каждый битый - `log(msg)`.
+- `is_enabled(m, settings_get)` - `id` нет в `mods_disabled`.
+- `launch_command(m, frozen, executable)`: frozen - `[vless2socks.exe, "--mod", id]`; dev - `[<APP_DIR>\.venv\Scripts\pythonw.exe (или pythonw.exe рядом с текущим python), main.py мода]`.
+- `code_stamp(m)` - `str(int(mtime))` самого нового `*.py` в папке мода (`"0"` при ошибке).
+- `send_control(m, cmd, timeout=1.0)` - одна строка на `127.0.0.1:control_port`, ответ или `None`.
+- `open_mod(m, popen, wait)`: мод отвечает на `PING` -> если `VERSION` равен `code_stamp` - `SHOW`, `"shown"`; иначе `QUIT` (не `OK` - `SHOW`, `"shown (old version)"`), ждёт до 3 с, пока `PING` замолчит, запускает заново - `"restarted (newer code)"`. Не отвечает / нет порта - `popen(launch_command(m), cwd=APP_DIR)` - `"started"`.
+- `run_mod_in_process(mod_id, mods_dir=None)` - ветка exe `--mod <id>`: папка мода в `sys.path`, `runpy.run_path(entry, run_name="__main__")`. Старый `--profiles-console` = `--mod profiles`.
+- Тесты: `tests/test_mod_host.py` (всё во временных папках, реальные `mods/` и `settings.json` не трогаются, сокеты только на свободных эфемерных портах).
+
+### Протокол управления мода (свой порт, строка в ответ на строку)
+
+`PING` -> `OK` · `SHOW` -> `OK` (поднять окно) · `VERSION` -> штамп кода (правило `code_stamp`) · `QUIT` -> `OK` (затем выход).
+
+### IPC хоста (`vless2socks/ipc_server.py`, порт 10199, JSON-ответ)
+
+- `MOD_HELLO <id> <api>` -> `{"ok": true, "host_api": 1, "app_version": "<ver>"}`; `api` новее хоста -> `{"ok": false, "error": "api too new"}`.
+- `MOD_LIST` -> `{"ok": true, "mods": [{"id", "version", "api", "enabled"}]}`.
+- `SP_*` / `GET_SYSTEM_PROFILES` остаются как есть - пока это API данных мода "profiles".
+
+### Вкладка "🎛 Моды" (GUI хоста)
+
+- Клик по вкладке "🎛 Моды" выдвигает (slide down) **второй ряд вкладок**: по вкладке на каждый найденный **включённый** мод, текст `"{icon} {title(lang)}"`. Страница мода: иконка, название, описание, версия, кнопка "Открыть" / "Open". Клик по вкладке мода (не перетаскивание) -> `mod_host.open_mod`.
+- Нет модов - в ряду страница-заглушка "Моды не установлены" (i18n).
+- Порядок вкладок меняется перетаскиванием (drag and drop) и сохраняется в `settings.json`: основной ряд - `nav_tab_order`, ряд модов - `mods_tab_order` (id вида `mod:<id>`).
+- `self.profiles_frame` - рамка мода "profiles", если он установлен (совместимость), иначе код к `None` устойчив. Пункт трея и автозапуск Пульта - через `mod_host.open_mod` мода "profiles"; мода нет - ничего. `gui.py` больше не импортирует `profiles_console`.
+
+### Мод "profiles" (этап 2)
+
+`mods/profiles/` = манифест (`control_port` 10198, `autostart_setting` `profiles_console_autostart`) + `main.py` + `profiles_console.py` (перенесён `git mv`). Пульт пока пользуется модулями хоста (`system_profiles`, `settings_manager`, ...) через `APP_DIR` в `sys.path`; его `HERE` (`.venv`, `v2s.ico`, `gui.py`) указывает на `APP_DIR`, а не на папку мода.
+
+### План
+
+- **Этап 3 - `MOD_CARDS`**: мод присылает хосту строки карточек для Обзора, хост рисует их общим шаблоном карточки (мод не рисует в окне хоста).
+- **Этап 4**: `system_profiles` и связанные модули переезжают в мод "profiles"; хост даёт моду хуки - бэкап (данные мода в бэкапах), watcher (перечитывание при внешней записи), WSL.
 
 ---
 

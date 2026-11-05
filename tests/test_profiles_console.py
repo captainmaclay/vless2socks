@@ -3,6 +3,7 @@ and the window itself built off screen (withdrawn, no tray, no IPC port)."""
 
 import json
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import profiles_console as pc
@@ -79,9 +80,32 @@ class ActionsTest(unittest.TestCase):
         self.assertTrue(popen.call_args[0][0][-1].endswith("gui.py"))
 
     def test_console_start_command(self):
-        self.assertTrue(pc.console_command()[-1].endswith("profiles_console.py"))
+        cmd = pc.console_command()
+        self.assertEqual(Path(cmd[-1]), pc.MOD_DIR / "main.py")
+        self.assertEqual(Path(cmd[-1]).parent.parent.parent, pc.HERE)   # mods/profiles/main.py under the app root
         with mock.patch.object(pc.sys, "frozen", True, create=True):
-            self.assertEqual(pc.console_command()[-1], "--profiles-console")
+            self.assertEqual(pc.console_command()[1:], ["--mod", "profiles"])
+
+    def test_here_is_the_app_root(self):
+        self.assertTrue((pc.HERE / "gui.py").exists())
+        self.assertEqual(pc.MOD_DIR.name, "profiles")
+        self.assertEqual(pc.MOD_DIR.parent.name, "mods")
+
+    def test_code_stamp_is_newest_py_of_the_mod(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            self.assertEqual(pc.code_stamp(d), "0")                    # no *.py: "0"
+            (d / "a.py").write_text("")
+            (d / "b.py").write_text("")
+            (d / "c.txt").write_text("")
+            os.utime(d / "a.py", (1000, 1000))
+            os.utime(d / "b.py", (2000.7, 2000.7))
+            os.utime(d / "c.txt", (9000, 9000))                       # not *.py: ignored
+            self.assertEqual(pc.code_stamp(d), "2000")
+        newest = max(int(f.stat().st_mtime) for f in pc.MOD_DIR.glob("*.py"))
+        self.assertEqual(pc.code_stamp(), str(newest))
 
     def _open(self, answers):
         """open_console against a fake running console: answers maps command -> reply (None: no console)."""

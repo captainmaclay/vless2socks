@@ -196,3 +196,100 @@ class ChipReorder:
                 self._anim_job = None
             self._step()
         return order
+
+
+class NotebookReorder:
+    """Drag a ttk.Notebook tab along its row to put it in another place (main tabs and the Моды row).
+
+    Press a tab and move it more than THRESHOLD px: the tab follows the pointer, swapping places with
+    the tabs it passes. On release `on_reorder(tab_ids)` gets the new order when it changed.
+    A press without a move stays a click: `on_click(tab_id)`.
+    """
+
+    def __init__(self, nb, on_reorder: Optional[Callable[[list], None]] = None,
+                 on_click: Optional[Callable[[str], None]] = None):
+        self.nb = nb
+        self.on_reorder = on_reorder
+        self.on_click = on_click
+        self._press: Optional[dict] = None
+        nb.bind("<ButtonPress-1>", self._on_press, add="+")
+        nb.bind("<B1-Motion>", self._on_motion, add="+")
+        nb.bind("<ButtonRelease-1>", self._on_release, add="+")
+
+    def _tab_at(self, x: int, y: int) -> Optional[int]:
+        try:
+            idx = self.nb.tk.call(self.nb._w, "identify", "tab", x, y)
+        except tk.TclError:
+            return None
+        return None if str(idx) == "" else int(idx)
+
+    def _on_press(self, e) -> None:
+        idx = self._tab_at(e.x, e.y)
+        if idx is None:
+            self._press = None
+            return
+        tabs = list(self.nb.tabs())
+        self._press = {"x": e.x, "y": e.y, "last_x": e.x, "tab": tabs[idx], "order": tabs, "moved": False}
+
+    def _on_motion(self, e) -> None:
+        p = self._press
+        if p is None:
+            return
+        if not p["moved"]:
+            if abs(e.x - p["x"]) < THRESHOLD:
+                return
+            p["moved"] = True
+            try:
+                self.nb.configure(cursor="fleur")
+            except tk.TclError:
+                pass
+        dx = e.x - p["last_x"]
+        p["last_x"] = e.x
+        if dx == 0:
+            return
+        tabs = list(self.nb.tabs())
+        try:
+            cur = tabs.index(p["tab"])
+        except ValueError:
+            self._press = None
+            return
+        target = self._tab_at(e.x, p["y"])          # stay on the tab row whatever the pointer's y
+        if target is None:
+            if e.x < 0:
+                target = 0
+            elif e.x > 0 and self._tab_at(max(0, e.x - 1), p["y"]) is None and e.x > self._row_end(p["y"]):
+                target = len(tabs) - 1
+            else:
+                return
+        # only move in the direction of the pointer: a wide tab passing a narrow one does not flip back
+        if (dx > 0 and target > cur) or (dx < 0 and target < cur):
+            self.nb.insert(target, p["tab"])
+
+    def _row_end(self, y: int) -> int:
+        """x right after the last tab of the row."""
+        tabs = self.nb.tabs()
+        if not tabs:
+            return 0
+        x = 0
+        width = self.nb.winfo_width()
+        last = len(tabs) - 1
+        while x < width and self._tab_at(x, y) != last:
+            x += 4
+        while x < width and self._tab_at(x, y) == last:
+            x += 4
+        return x
+
+    def _on_release(self, e) -> None:
+        p, self._press = self._press, None
+        if p is None:
+            return
+        if p["moved"]:
+            try:
+                self.nb.configure(cursor="")
+            except tk.TclError:
+                pass
+            order = list(self.nb.tabs())
+            if order != p["order"] and self.on_reorder:
+                self.on_reorder(order)
+        elif self.on_click and self._tab_at(e.x, e.y) is not None:
+            self.on_click(p["tab"])

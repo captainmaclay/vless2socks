@@ -75,6 +75,9 @@ def _isolate_data_files() -> None:
     app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if app_dir not in sys.path:
         sys.path.insert(0, app_dir)
+    profiles_mod = os.path.join(app_dir, "mods", "profiles")    # mod "profiles": `import profiles_console`
+    if profiles_mod not in sys.path:
+        sys.path.append(profiles_mod)
     tmp = Path(tempfile.mkdtemp(prefix="v2s_tests_data_"))
     atexit.register(shutil.rmtree, tmp, True)
     (tmp / "backups").mkdir()
@@ -123,6 +126,16 @@ def _isolate_data_files() -> None:
     # new proxies in GUI tests: no background bat/shortcut/PowerShell work for their Chrome (SPEC 19.3);
     # chrome_launch.ensure_instance itself is tested in tests/test_chrome_launch.py
     gui.VlessApp._ensure_chrome_instances = lambda self, ports: None
+    # a GUI test never starts a real mod process (MODS_CONTRACT.md); mod_host itself stays real for
+    # tests/test_mod_host.py - only gui's reference to it opens nothing
+    import mod_host
+
+    class _ModHostNoLaunch:
+        open_mod = staticmethod(lambda m, popen=None, wait=None: "test")
+
+        def __getattr__(self, name):
+            return getattr(mod_host, name)
+    gui.mod_host = _ModHostNoLaunch()
     gui.SETTINGS_FILE = tmp / "settings.json"
     gui.INSTANCES_FILE = tmp / "instances.json"
     gui.CONFIG_FILE = tmp / "config.json"
