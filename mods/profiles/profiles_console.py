@@ -7,24 +7,31 @@ Each profile: CLI / GUI / WSL-CLI (its shortcuts {L}_CLI / {L}_GUI / {L}_WSL_CLI
 the port the profile is pinned to now, IP check with the toast). The cross hides the window to the tray;
 "⌂ vless2socks" brings the main window up (or starts it).
 
-Data: GET_SYSTEM_PROFILES from the running GUI (IPC 10199: node state, IP); without the GUI - system_profiles.json
-only (no live state). Single instance: a second start sends SHOW to the console's own port 10198.
+Data (MODS_STAGE4_PLAN.md stage 4): the mod owns system_profiles.json (store.py: load -> change -> save, a 2 s
+mtime watch picks up outside writes); node state comes from the host's NODE_LIST (host_api.py, IPC 10199) -
+without the host the cards show no live state. Single instance: a second start sends SHOW to the console's own
+port 10198 (a second `--background` start does nothing).
+
+Control port 10198, one connection = one thread (long work never blocks PING): PING SHOW VERSION QUIT REFRESH,
+ACTION <json> (card / node actions -> dialogs.py), IPC <line> (commands the host relays from scripts ->
+store.handle_ipc), EVENT <name> <json> (backup_restored, services_restarted).
+Pushes to the host: MOD_CARDS (cards.py) and MOD_NODE_TAGS (node_tags.py; never on a store error).
 
 Mod "profiles" (MODS_CONTRACT.md): lives in mods/profiles/, started by the host through mod_host.
 
-    pythonw mods/profiles/main.py          (or: vless2socks.exe --mod profiles; old --profiles-console = the same)
+    pythonw mods/profiles/main.py [--background]   (or: vless2socks.exe --mod profiles [--background])
 """
 
 from __future__ import annotations
 
 import json
 import os
+import queue
 import socket
 import subprocess
 import sys
 import threading
 import time
-import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -47,11 +54,21 @@ import ordering  # noqa: E402
 import service_names  # noqa: E402
 import wsl_gui_update  # noqa: E402
 import profile_delete  # noqa: E402
+import host_api  # noqa: E402
+import store as store_mod  # noqa: E402
+import texts  # noqa: E402
 from vless2socks.ipc_server import DEFAULT_IPC_PORT, request_show_running_instance, send_ipc_request  # noqa: E402
+
+HOST = host_api.HostAPI()                       # the host's IPC 10199 (tests pass fakes, never this one)
+WATCH_S = 2.0                                   # mtime poll of system_profiles.json (outside writes)
 
 APP_ID = "vless2socks.ProfilesConsole"          # its own taskbar group (the main window has none of its own)
 CONSOLE_PORT = 10198                            # single instance + SHOW for the console
 CONTROL_MAX = 64 * 1024                         # longest control line read (ACTION <json>)
+CONTROL_READ_S = 2.0                            # a client has this long to send its line
+CONTROL_SEND_S = 35.0                           # a relayed IPC reply may be big; the host waits up to 30 s
+UI_TICK_MS = 50                                 # how often the Tk thread takes work from the other threads
+LINK_TRIES = 30                                 # start-up: wait for the host this many times (WATCH_S apart)
 SIZE_KEY = "profiles_console_size"              # settings.json, travels in .hbak backups like every setting
 GEOMETRY_KEY = "profiles_console_geometry"
 REFRESH_MS = 3000
@@ -117,28 +134,18 @@ def moved(order: list, kind: str, index: int) -> list:
 
 
 # ── data (no Tk: tested in tests/test_profiles_console.py) ──
-def fetch_rows(ipc: Callable[[str], Optional[str]] = None, load: Callable[[], dict] = None) -> tuple[list, bool, str]:
-    """(rows, live, error): rows for the cards; live - the data came from the running GUI (node state known)."""
-    ipc = ipc or (lambda cmd: send_ipc_request(cmd, port=DEFAULT_IPC_PORT, timeout=4))
-    load = load or system_profiles.load
-    raw, live, error = None, False, ""
-    try:
-        reply = ipc("GET_SYSTEM_PROFILES")
-        if reply:
-            data = json.loads(reply)
-            if data.get("ok"):
-                raw, live, error = data.get("profiles") or [], True, data.get("error") or ""
-    except (ValueError, OSError):
-        raw = None
-    if raw is None:
-        try:
-            raw = system_profiles.ordered(load())
-        except Exception as e:                                # unreadable file: show why, no cards
-            return [], False, str(e)
-    return [row_of(p, live) for p in raw], live, error
+def _default_nodes() -> Optional[list]:
+    return HOST.node_list()
+
+
+def fetch_rows(nodes: Callable[[], Optional[list]] = None, load: Callable[[], dict] = None) -> tuple[list, bool, str]:
+    """(rows, live, error): rows for the cards from system_profiles.json (the mod owns it) and the host's
+    NODE_LIST; live - the host answered (node state known)."""
+    return fetch_and_feed(None, nodes=nodes, load=load)
 
 
 def row_of(p: dict, live: bool) -> dict:
+    from dialogs import bridge_part
     node = p.get("node") if live else None
     cli, gui = system_profiles.installed(p)
     if node is None:
@@ -151,9 +158,9 @@ def row_of(p: dict, live: bool) -> dict:
         dot = C["red"]
     return {
         "id": int(p["id"]), "logical": int(p.get("logical") or p["id"]),
-        "sid": service_names.profile_sid(p),                      # Profile-N, never changes (SPEC 21)
+        "sid": system_profiles.profile_sid(p),                    # Profile-N, never changes (SPEC 21)
         "user_name": (p.get("name") or "").strip(),
-        "name": service_names.shown_name(p.get("name") or "", service_names.profile_sid(p)),
+        "name": service_names.shown_name(p.get("name") or "", system_profiles.profile_sid(p)),
         "node_sid": (node or {}).get("sid", "") or p.get("pinned_sid", ""),
         "dnd_pos": p.get("dnd_pos"),
         "email": system_profiles.shown_email(p),
@@ -168,20 +175,22 @@ def row_of(p: dict, live: bool) -> dict:
         "running": bool((node or {}).get("running")),
         # On-Bridge node (15.4): the bridge part - its own icon state and the last bridge IP with its date
         "on_bridge": bool((node or {}).get("on_bridge")),
-        "bridge": (node or {}).get("bridge") if (node or {}).get("on_bridge") else None,
+        "bridge": bridge_part(node) if (node or {}).get("on_bridge") else None,
         "installed": {"cli": cli, "gui": gui, "wslcli": system_profiles.installed_wslcli(p),
                       "chrome": p.get("pinned_port") is not None},
     }
 
 
-def check_ip(pid: int, with_bridge: bool = False, ipc=None) -> str:
-    """"Check IP" / "Check IP + Bridge" of the profile's pinned node, done by the GUI (it records the result in
-    the IP history; the card shows it on the next refresh). Returns '' or the error."""
-    cmd = f"{'SP_CHECK_IP_BRIDGE' if with_bridge else 'SP_CHECK_IP'} {int(pid)}"
-    data = _gui_reply(ipc or _default_ipc, cmd)
-    if data is None:
-        return "vless2socks не запущен"
-    return "" if data.get("ok") else str(data.get("error") or "ошибка")
+def check_ip(pid: int, with_bridge: bool = False, host=None, load=None) -> str:
+    """"Check IP" / "Check IP + Bridge" of the profile's pinned node, done by the host (NODE_CHECK_IP: it records
+    the result in the IP history; the card shows it on the next refresh). Returns '' or the error."""
+    try:
+        port = system_profiles.get((load or system_profiles.load)(), int(pid)).get("pinned_port")
+    except Exception as e:
+        return str(e)
+    if port is None:
+        return "no pinned node"
+    return host_api.error_of((host or HOST).node_check_ip(int(port), with_bridge))
 
 
 def ip_date(ts) -> str:
@@ -219,38 +228,53 @@ def log(msg: str) -> None:
             pass
 
 
-def send_cards(line: str) -> bool:
-    """MOD_CARDS profiles <json> to the host IPC; True when the host answered {"ok": true}."""
-    reply = send_ipc_request(f"MOD_CARDS {MOD_ID} {line}", port=DEFAULT_IPC_PORT, timeout=4)
+def _push(line: str) -> bool:
+    """One MOD_CARDS / MOD_NODE_TAGS line to the host IPC; True when the host answered {"ok": true}."""
+    reply = send_ipc_request(line, port=DEFAULT_IPC_PORT, timeout=4)
     if not reply:
         return False
     try:
         data = json.loads(reply)
     except ValueError:
         return False
+    if not isinstance(data, dict):
+        return False
     if not data.get("ok"):
-        log(f"MOD_CARDS refused: {data.get('error')}")
+        log(f"{line.split(' ', 1)[0]} refused: {data.get('error')}")
     return bool(data.get("ok"))
 
 
+def send_cards(line: str) -> bool:
+    """MOD_CARDS profiles <json> to the host IPC; True when the host answered {"ok": true}."""
+    return _push(f"MOD_CARDS {MOD_ID} {line}")
+
+
+def send_tags(line: str) -> bool:
+    """MOD_NODE_TAGS profiles <json> to the host IPC; True when the host answered {"ok": true}."""
+    return _push(f"MOD_NODE_TAGS {MOD_ID} {line}")
+
+
 class CardsPusher:
-    """Background pusher of the cards (never on the Tk thread). feed() gets every GET_SYSTEM_PROFILES reply
-    the console fetched; step() builds the cards and sends them when they changed (rev + 1) or the last push
-    is CARDS_HEARTBEAT old. send / clock / lang / build are injectable (tests never touch the real ports)."""
+    """Background pusher of the cards (never on the Tk thread). feed() gets the store's profiles
+    ({"ok", "profiles", "error"}: the GET_SYSTEM_PROFILES shape); step() builds the cards and sends them when they
+    changed (rev + 1) or the last push is CARDS_HEARTBEAT old. send / clock / lang / build are injectable
+    (tests never touch the real ports)."""
+
+    NAME = "MOD_CARDS"
 
     def __init__(self, send: Callable[[str], bool] = None, clock: Callable[[], float] = time.monotonic,
                  lang: Callable[[], str] = None, build=None, heartbeat: float = CARDS_HEARTBEAT) -> None:
         import cards
-        self.send = send or send_cards
+        self.send = send or self._default_send()
         self.clock = clock
         self.lang = lang or cards.settings_language     # the console itself is ru-only: the app's language
-        self.build = build or cards.build_cards
+        self.build = build or self._default_build()
         self.heartbeat = heartbeat
         self.rev = 0
         self._lock = threading.Lock()
-        self._data: Optional[dict] = None              # last good GET_SYSTEM_PROFILES reply
+        self._data: Optional[dict] = None              # last good data
         self._dirty = False                            # new data not yet built
-        self._body: Optional[str] = None               # last built cards JSON with rev 0 (change check)
+        self._body: Optional[str] = None               # last built JSON with rev 0 (change check)
         self._line: Optional[str] = None               # JSON line to push (with rev)
         self._pending = False                          # _line not delivered yet
         self._sent_at: Optional[float] = None
@@ -259,19 +283,45 @@ class CardsPusher:
         self._stop = False
         self._thread: Optional[threading.Thread] = None
 
+    def _default_send(self):
+        return send_cards
+
+    def _default_build(self):
+        import cards
+        return cards.build_cards
+
+    def accepts(self, reply: dict) -> bool:
+        return bool(reply.get("ok"))
+
     def feed(self, reply) -> bool:
-        """A GET_SYSTEM_PROFILES reply (JSON text or dict); False (ignored) when the GUI did not answer ok."""
+        """The store's profiles (JSON text or dict); False (ignored) when not ok."""
         if isinstance(reply, str):
             try:
                 reply = json.loads(reply)
             except ValueError:
                 return False
-        if not isinstance(reply, dict) or not reply.get("ok"):
+        if not isinstance(reply, dict) or not self.accepts(reply):
             return False
         with self._lock:
             self._data, self._dirty = reply, True
         self._wake.set()
         return True
+
+    def pause(self) -> None:
+        """Push nothing until the next feed (MOD_NODE_TAGS on a store error)."""
+        with self._lock:
+            self._data, self._dirty = None, False
+            self._body = self._line = None
+            self._pending = False
+
+    def force(self) -> None:
+        """Send the current line again at once (an inline edit was refused: the host shows the old value)."""
+        with self._lock:
+            if self._data is not None:
+                self._dirty = True
+            if self._line is not None:
+                self._pending, self._retry_at = True, None
+        self._wake.set()
 
     def step(self) -> bool:
         """Build (when new data came) and push (when changed or the heartbeat is due). True when sent."""
@@ -284,30 +334,38 @@ class CardsPusher:
             lang = self.lang()
             doc = self.build(data, lang, 0)
             body = json.dumps(doc, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-            if body != self._body:
-                self._body = body
-                self.rev += 1
-                doc["rev"] = self.rev
-                self._line = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
-                self._pending, self._retry_at = True, None
-        if self._line is None:
-            return False
-        now = self.clock()
-        if self._pending:
-            due = self._retry_at is None or now >= self._retry_at
-        else:
-            due = self._sent_at is None or now - self._sent_at >= self.heartbeat
+            with self._lock:
+                if self._data is None:                 # paused meanwhile
+                    return False
+                if body != self._body:
+                    self._body = body
+                    self.rev += 1
+                    doc["rev"] = self.rev
+                    self._line = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+                    self._pending, self._retry_at = True, None
+        with self._lock:
+            line = self._line
+            if line is None:
+                return False
+            now = self.clock()
+            if self._pending:
+                due = self._retry_at is None or now >= self._retry_at
+            else:
+                due = self._sent_at is None or now - self._sent_at >= self.heartbeat
         if not due:
             return False
         try:
-            ok = bool(self.send(self._line))
+            ok = bool(self.send(line))
         except Exception as e:                       # never let a send kill the thread
-            log(f"MOD_CARDS send failed: {e}")
+            log(f"{self.NAME} send failed: {e}")
             ok = False
-        if ok:
-            self._sent_at, self._pending, self._retry_at = now, False, None
-        else:                                        # host not there / refused: try again a bit later
-            self._pending, self._retry_at = True, now + CARDS_RETRY
+        with self._lock:
+            if self._line is not line:               # paused / rebuilt meanwhile: that state wins
+                return ok
+            if ok:
+                self._sent_at, self._pending, self._retry_at = now, False, None
+            else:                                    # host not there / refused: try again a bit later
+                self._pending, self._retry_at = True, now + CARDS_RETRY
         return ok
 
     def wake(self) -> None:
@@ -322,10 +380,10 @@ class CardsPusher:
             try:
                 self.step()
             except Exception as e:
-                log(f"MOD_CARDS: {e}")
+                log(f"{self.NAME}: {e}")
 
     def start(self) -> "CardsPusher":
-        self._thread = threading.Thread(target=self._loop, daemon=True, name="console-cards")
+        self._thread = threading.Thread(target=self._loop, daemon=True, name=f"console-{self.NAME.lower()}")
         self._thread.start()
         return self
 
@@ -334,73 +392,96 @@ class CardsPusher:
         self._wake.set()
 
 
-def fetch_and_feed(pusher: Optional[CardsPusher], ipc: Callable[[str], Optional[str]] = None,
+class TagsPusher(CardsPusher):
+    """MOD_NODE_TAGS: the pinned nodes' tags (node_tags.py), on change + CARDS_HEARTBEAT. Data with a store error
+    is refused and pauses the pusher: a broken file must never unpin (unprotect) a node on the host - the host
+    keeps the last complete set until a good one comes."""
+
+    NAME = "MOD_NODE_TAGS"
+
+    def _default_send(self):
+        return send_tags
+
+    def _default_build(self):
+        import node_tags
+        return node_tags.build_tags
+
+    def accepts(self, reply: dict) -> bool:
+        return bool(reply.get("ok")) and not reply.get("error")
+
+    def feed(self, reply) -> bool:
+        if isinstance(reply, dict) and reply.get("error"):
+            self.pause()
+            return False
+        return super().feed(reply)
+
+
+def store_reply(data: Optional[dict], error: str = "") -> dict:
+    """What the pushers get: {"ok": True, "profiles": [...] (ordered), "error": reason or None}."""
+    profiles = system_profiles.ordered(data) if data is not None else []
+    return {"ok": True, "profiles": profiles, "error": error or None}
+
+
+def feed_pushers(pushers, data: Optional[dict], error: str = "") -> None:
+    """Cards always (a store error shows as the section hint); tags only from a store that loaded fine."""
+    if pushers is None:
+        return
+    if not isinstance(pushers, (list, tuple)):
+        pushers = (pushers,)
+    reply = store_reply(data, error)
+    for p in pushers:
+        if p is not None:
+            p.feed(reply)
+
+
+def fetch_and_feed(pushers, nodes: Callable[[], Optional[list]] = None,
                    load: Callable[[], dict] = None) -> tuple[list, bool, str]:
-    """fetch_rows for the window + the same GET_SYSTEM_PROFILES reply to the cards pusher (one IPC call)."""
-    ipc = ipc or (lambda cmd: send_ipc_request(cmd, port=DEFAULT_IPC_PORT, timeout=4))
-    raw: dict = {}
-
-    def capture(cmd: str) -> Optional[str]:
-        raw[cmd] = ipc(cmd)
-        return raw[cmd]
-
-    result = fetch_rows(ipc=capture, load=load)
-    if pusher is not None:
-        pusher.feed(raw.get("GET_SYSTEM_PROFILES"))
-    return result
-
-
-def _default_ipc(cmd: str) -> Optional[str]:
-    return send_ipc_request(cmd, port=DEFAULT_IPC_PORT, timeout=6)
-
-
-def _gui_reply(ipc, cmd: str) -> Optional[dict]:
-    """The GUI's JSON reply, or None when it is not running (then the console writes the file itself)."""
-    try:
-        reply = ipc(cmd)
-    except OSError:
-        return None
-    if not reply:
-        return None
-    try:
-        return json.loads(reply)
-    except ValueError:
-        return {"ok": False, "error": reply}
-
-
-def _edit_file(change: Callable[[dict], Any], load=None, save=None) -> None:
+    """Read system_profiles.json once: feed it to the pushers (cards, tags), ask the host's NODE_LIST for the
+    node state and build the window's rows. (rows, live, error)."""
     load = load or system_profiles.load
-    save = save or system_profiles.save
-    data = load()
-    change(data)
-    save(data)
-
-
-def set_name(pid: int, name: str, ipc=None, load=None, save=None) -> str:
-    """The user's name of a profile (the service name Profile-N stays). Through the GUI (it owns
-    system_profiles.json); without the GUI - in the file. Returns '' or the error."""
-    name = (name or "").strip()
-    data = _gui_reply(ipc or _default_ipc, f"SP_SET_NAME {int(pid)} {urllib.parse.quote(name)}".rstrip())
+    try:
+        data, error = load(), ""
+    except Exception as e:                                # unreadable file: show why, no cards, no tags push
+        data, error = None, str(e)
+    feed_pushers(pushers, data, error)
     if data is None:
-        try:
-            _edit_file(lambda d: system_profiles.set_name(d, pid, name), load, save)
-        except Exception as e:
-            return str(e)
-        return ""
-    return "" if data.get("ok") else str(data.get("error") or "ошибка")
+        return [], False, error
+    try:
+        node_list = (nodes or _default_nodes)()
+    except Exception:
+        node_list = None
+    live = node_list is not None
+    reply = store_mod.reply_of(data, node_list)
+    return [row_of(p, live) for p in reply["profiles"]], live, error
 
 
-def set_order(ids: list, ipc=None, load=None, save=None) -> str:
+def set_name(pid: int, name: str, store=None) -> str:
+    """The user's name of a profile (the service name Profile-N stays): straight into system_profiles.json (the
+    mod owns it). Returns '' or the error."""
+    try:
+        (store or store_mod.Store(HOST)).set_name(int(pid), (name or "").strip())
+    except Exception as e:
+        return str(e)
+    return ""
+
+
+def set_order(ids: list, store=None) -> str:
     """Drag-and-drop order of the cards: ids top to bottom -> "dnd_pos" (system_profiles.json)."""
-    ids = [int(i) for i in ids]
-    data = _gui_reply(ipc or _default_ipc, "SP_SET_ORDER " + ",".join(map(str, ids)))
-    if data is None:
-        try:
-            _edit_file(lambda d: system_profiles.set_positions(d, {p: i for i, p in enumerate(ids)}), load, save)
-        except Exception as e:
-            return str(e)
-        return ""
-    return "" if data.get("ok") else str(data.get("error") or "ошибка")
+    try:
+        (store or store_mod.Store(HOST)).set_positions([int(i) for i in ids])
+    except Exception as e:
+        return str(e)
+    return ""
+
+
+def restart_wsl_any(host=None, local=None) -> tuple[bool, str]:
+    """WSL-Restart: by the host when it runs (SERVICES_RESTART wsl: its lock and HUD), else here."""
+    reply = (host or HOST).services_restart("wsl")
+    if reply is None:
+        return (local or restart_wsl)()
+    if reply.get("ok"):
+        return True, "WSL перезапускается в vless2socks…"
+    return False, "WSL не перезапущен: " + str(reply.get("error") or "ошибка")
 
 
 def service_lines(row: dict) -> list:
@@ -446,7 +527,7 @@ def open_component(row: dict, kind: str) -> str:
 
 def open_chrome(pid: int) -> str:
     """Chrome of the port the profile is pinned to NOW (read from system_profiles.json), IP check first."""
-    port = chrome_launch.port_of_profile(pid)
+    port = system_profiles.port_of_profile(pid)
     chrome_launch.ensure_instance(port)
     return chrome_launch.launch(port, pid, label=f"Chrome Profile-{pid}")
 
@@ -546,15 +627,22 @@ def icon_path() -> Optional[str]:
 
 # ── window ──
 class ProfilesConsole:
-    def __init__(self) -> None:
+    def __init__(self, background: bool = False, host=None) -> None:
         import tkinter as tk
         self.tk = tk
         self._quitting = False
+        self.background = background                 # --background: no window, tray only
+        self._jobs: "queue.SimpleQueue" = queue.SimpleQueue()    # work for the Tk thread (see _ui)
+        self.host = host or HOST
+        self.store = store_mod.Store(self.host, log=log)
         self.pusher = CardsPusher()                  # MOD_CARDS to the host (own thread, started below)
+        self.tags_pusher = TagsPusher()              # MOD_NODE_TAGS (never on a store error)
         self._start_server()                         # first: a taken port (second console) fails before any window
         _set_app_id()
         _set_dpi_aware()                             # sharp window and a full-size taskbar icon at 150-200 %
         self.root = tk.Tk()
+        if background:
+            self.root.withdraw()                     # no window (before any idle task could map it): tray + port
         global SCALE
         SCALE = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
         self.root.title("Пульт профилей - vless2socks")
@@ -586,14 +674,98 @@ class ProfilesConsole:
         self._build_chrome()
         # saved in logical px (the size looks the same at 100-200 %); default M 410x768
         self.root.geometry(to_screen(settings_manager.get_setting(GEOMETRY_KEY, ""), SCALE, self.size))
-        if ico:
+        self._big_icons = ico if background else None     # background: no real window yet, set at the first show
+        if ico and not background:
             self.root.update_idletasks()
             set_window_icons(self.root, ico)
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         self.root.bind("<Configure>", self._on_configure, add="+")
+        import dialogs
+        self.dialogs = dialogs.Dialogs(self.root, self.store, self.host, colors=C, log=log,
+                                       ui=self._ui, on_refused=self.push_now, show_console=self.show)
+        self.store.add_listener(self._store_changed)
         self._start_tray()
         self.pusher.start()
+        self.tags_pusher.start()
+        self._start_workers()
+        self._take_jobs()
         self.refresh()
+
+    def _ui(self, fn: Callable[[], Any]) -> None:
+        """Run fn on the Tk thread, from any thread. Other threads never touch Tk: the control server is up before
+        the window exists (an ACTION right after an ensure_running start must not be lost) and Tk refuses calls
+        from other threads until mainloop runs."""
+        self._jobs.put(fn)
+
+    def _take_jobs(self) -> None:
+        """Tk thread: hand the queued work to Tk, one event each - a job that opens a modal dialog must not hold
+        up the next ones, nor this loop (scheduled first for the same reason)."""
+        try:
+            self._jobs_after = self.root.after(UI_TICK_MS, self._take_jobs)
+            while True:
+                self.root.after(0, self._job(self._jobs.get_nowait()))
+        except queue.Empty:
+            pass
+        except self.tk.TclError:                     # the window is gone
+            pass
+
+    @staticmethod
+    def _job(fn: Callable[[], Any]) -> Callable[[], None]:
+        def run() -> None:
+            try:
+                fn()
+            except Exception as e:                   # one broken job never stops the others
+                log(f"ui job: {type(e).__name__}: {e}")
+        return run
+
+    @property
+    def pushers(self) -> tuple:
+        return tuple(p for p in (getattr(self, "pusher", None), getattr(self, "tags_pusher", None)) if p is not None)
+
+    def push_now(self) -> None:
+        """Re-send the cards and tags at once (an inline edit was refused: the host shows the old value)."""
+        for p in self.pushers:
+            p.force()
+
+    def _start_workers(self) -> None:
+        """The 2 s mtime watch of system_profiles.json and the start-up work (link pins to the nodes' service
+        names, re-check tails of deleted profiles) - in background threads, never on the Tk thread."""
+        def watch():
+            first = True
+            while not self._quitting:
+                try:
+                    if self.store.poll() and not first:
+                        log("🧩 system_profiles.json changed outside - reloaded")
+                        self._store_changed()
+                except Exception as e:
+                    log(f"watch: {e}")
+                first = False
+                time.sleep(WATCH_S)
+
+        def start_up():
+            for _ in range(LINK_TRIES):              # the mod may start before the host
+                try:
+                    nodes = self.host.node_list()
+                    if nodes is not None:
+                        self.store.link_node_sids(nodes)
+                        break
+                except Exception as e:
+                    log(f"link sids: {e}")
+                    break
+                if self._quitting:
+                    return
+                time.sleep(WATCH_S)
+            data, err = self.store.read()
+            if not err and data.get("retired"):
+                time.sleep(4)                        # numbers locked by tails of deleted profiles (SPEC 23)
+                self.store.tails_recheck_all()
+        threading.Thread(target=watch, daemon=True, name="console-watch").start()
+        threading.Thread(target=start_up, daemon=True, name="console-start-up").start()
+
+    def _store_changed(self) -> None:
+        """The store changed (by the mod or outside): push and redraw soon (any thread)."""
+        self.refresh_once()
+        self._ui(self.dialogs.refresh_tails)
 
     # header in two lines (one did not fit at L): title + link state; S/M/L, ⇅, back to the main window
     def _build_chrome(self) -> None:
@@ -608,6 +780,9 @@ class ProfilesConsole:
         self.lbl_title.pack(side=tk.LEFT, padx=px((10, 4)), pady=px((8, 2)))
         self.lbl_link = tk.Label(line1, text="●", bg=C["surface"], fg=C["muted"], font=("Segoe UI", 9))
         self.lbl_link.pack(side=tk.LEFT, pady=px((8, 2)))
+        # ⚙: what used to be in the main window's Options (shortcuts on the Desktop, tails of deleted profiles)
+        self.btn_gear = self._button(line1, texts.t("settings_menu"), C["subtext"], self.show_settings_menu, font=10, pad=7)
+        self.btn_gear.pack(side=tk.RIGHT, padx=px((4, 10)), pady=px((8, 2)))
         line2 = tk.Frame(head, bg=C["surface"])
         line2.pack(fill=tk.X)
         self.head_lines = (line1, line2)
@@ -686,6 +861,33 @@ class ProfilesConsole:
             b.bind("<Leave>", lambda e: b.configure(bg=getattr(b, "rest_bg", C["control"])))
         return b
 
+    # ⚙ menu
+    def show_settings_menu(self, popup: bool = True):
+        tk = self.tk
+        menu = tk.Menu(self.root, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
+                       selectcolor="#ff7700")
+        self.desktop_var = tk.BooleanVar(master=self.root, value=bool(
+            settings_manager.get_setting(system_profiles.DESKTOP_SHORTCUTS_KEY, True)))
+        menu.add_checkbutton(label=texts.t("opt_vendor_desktop_shortcuts"), variable=self.desktop_var,
+                             command=self.toggle_desktop_shortcuts)
+        menu.add_separator()
+        menu.add_command(label=texts.t("settings_tails"), command=self.dialogs.open_tails)
+        self._settings_menu = menu
+        if popup:
+            x = self.btn_gear.winfo_rootx()
+            y = self.btn_gear.winfo_rooty() + self.btn_gear.winfo_height()
+            try:
+                menu.tk_popup(x, y)
+            finally:
+                menu.grab_release()
+        return menu
+
+    def toggle_desktop_shortcuts(self) -> None:
+        """Vendor C set installers also create {L}_CLI / {L}_GUI / {L}_WSL_CLI on the Desktop (settings.json)."""
+        on = bool(self.desktop_var.get())
+        settings_manager.set_setting(system_profiles.DESKTOP_SHORTCUTS_KEY, on)
+        log(f"🖼 Vendor C shortcuts on the Desktop: {'on' if on else 'off'}")
+
     # ⇅ sort toggle (settings.json "sort_default", the same as the GUI's)
     def sort_tip_text(self) -> str:
         if self.sort_default:
@@ -703,11 +905,12 @@ class ProfilesConsole:
         self._mark_sort()
         self._sig = None
         self.render()
+        self.push_now()                               # the cards' order follows ⇅
         self._tell_gui(notify)
 
     def _tell_gui(self, notify=None) -> None:
         """REFRESH: the GUI redraws its Overview (order, ⇅) now, not at its next refresh."""
-        notify = notify or (lambda: send_ipc_request("REFRESH", port=DEFAULT_IPC_PORT, timeout=2))
+        notify = notify or self.host.refresh
         threading.Thread(target=lambda: _quiet(notify), daemon=True).start()
 
     def _mark_size(self) -> None:
@@ -739,7 +942,7 @@ class ProfilesConsole:
                 parent=self.root)
         if not ask():
             return
-        restart = restart or restart_wsl
+        restart = restart or (lambda: restart_wsl_any(self.host))
         self.wsl_busy = True
         self.btn_wsl.configure(text=self._wsl_label() + "…", cursor="watch")
 
@@ -791,14 +994,13 @@ class ProfilesConsole:
 
     # data
     def refresh(self) -> None:
-        def work():
-            rows, live, err = fetch_and_feed(getattr(self, "pusher", None))
-            try:
-                self.root.after(0, lambda: self._apply(rows, live, err))
-            except RuntimeError:
-                pass
-        threading.Thread(target=work, daemon=True, name="console-refresh").start()
+        threading.Thread(target=self._fetch, daemon=True, name="console-refresh").start()
         self.root.after(REFRESH_MS, self.refresh)
+
+    def _fetch(self) -> None:
+        """Background thread: read the store, feed both pushers, ask NODE_LIST; the window follows on the Tk thread."""
+        rows, live, err = fetch_and_feed(self.pushers, nodes=self.host.node_list)
+        self._ui(lambda: self._apply(rows, live, err))
 
     def _apply(self, rows, live, err) -> None:
         default = ordering.is_default(settings_manager.get_setting)   # the GUI may have switched ⇅
@@ -952,7 +1154,7 @@ class ProfilesConsole:
         self.finish_edit = finish
 
     def rename(self, pid: int, name: str, setter=None) -> str:
-        err = (setter or set_name)(pid, name)
+        err = setter(pid, name) if setter else set_name(pid, name, self.store)
         if err:
             self.lbl_status.configure(text=f"Имя не сохранено: {err}")
         else:
@@ -1063,7 +1265,7 @@ class ProfilesConsole:
         """🗑 Удалить профиль: the same window with the prompt as in the GUI (profile_delete.py, SPEC 7.10)."""
         colors = {"bg": C["bg"], "surface": C["surface"], "text": C["text"], "subtext": C["subtext"],
                   "muted": C["muted"], "red": C["red"], "peach": C["peach"], "blue": C["blue"], "control": C["control"]}
-        self._delete_win = profile_delete.open_window(self.root, pids, colors, show=show)
+        self._delete_win = profile_delete.open_window(self.root, pids, colors, show=show, log=log)
         return self._delete_win
 
     def update_wsl_gui(self, pids: list) -> None:
@@ -1150,7 +1352,7 @@ class ProfilesConsole:
 
     def drop_order(self, ids: list, saver=None) -> str:
         """Save the order shown (ids top to bottom); a drop with ⇅ on turns it off (the user's order now)."""
-        err = (saver or set_order)(ids)
+        err = saver(ids) if saver else set_order(ids, self.store)
         if err:
             self.lbl_status.configure(text=f"Порядок не сохранён: {err}")
             return err
@@ -1263,7 +1465,7 @@ class ProfilesConsole:
         b.pack(side=self.tk.RIGHT, padx=px(2))
 
     def check_ip(self, row: dict, with_bridge: bool, checker=None) -> None:
-        checker = checker or check_ip
+        checker = checker or (lambda pid, bridge: check_ip(pid, bridge, host=self.host))
 
         def work():
             err = checker(row["id"], with_bridge)
@@ -1281,13 +1483,7 @@ class ProfilesConsole:
         threading.Thread(target=work, daemon=True, name="console-check-ip").start()
 
     def refresh_once(self) -> None:
-        def work():
-            rows, live, err = fetch_and_feed(getattr(self, "pusher", None))
-            try:
-                self.root.after(0, lambda: self._apply(rows, live, err))
-            except RuntimeError:
-                pass
-        threading.Thread(target=work, daemon=True, name="console-refresh-once").start()
+        threading.Thread(target=self._fetch, daemon=True, name="console-refresh-once").start()
 
     def run(self, row: dict, kind: str) -> None:
         if kind == "chrome":
@@ -1319,6 +1515,10 @@ class ProfilesConsole:
     def show(self) -> None:
         self.root.deiconify()
         self.root.state("normal")
+        if self._big_icons:
+            self.root.update_idletasks()
+            set_window_icons(self.root, self._big_icons)
+            self._big_icons = None
         self.root.lift()
         self.root.attributes("-topmost", True)
         self.root.after(150, lambda: self.root.attributes("-topmost", False))
@@ -1328,8 +1528,12 @@ class ProfilesConsole:
 
     def quit(self) -> None:
         self._quitting = True
-        if getattr(self, "pusher", None) is not None:
-            self.pusher.stop()
+        for p in self.pushers:
+            p.stop()
+        try:
+            self._srv.close()                         # the port is free at once (open_mod starts a new one)
+        except (AttributeError, OSError):
+            pass
         try:
             if self._tray is not None:
                 self._tray.stop()
@@ -1337,9 +1541,10 @@ class ProfilesConsole:
             self.root.after(0, self.root.destroy)
 
     def _start_server(self) -> None:
+        """Control port: one connection = one thread, so a long IPC line never holds up PING."""
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.bind(("127.0.0.1", CONSOLE_PORT))
-        srv.listen(4)
+        srv.listen(16)
         self._srv = srv
 
         def serve():
@@ -1348,50 +1553,83 @@ class ProfilesConsole:
                     conn, _ = srv.accept()
                 except OSError:
                     return
-                with conn:
-                    try:
-                        conn.settimeout(2.0)
-                        buf = b""
-                        while b"\n" not in buf and len(buf) < CONTROL_MAX:
-                            chunk = conn.recv(4096)
-                            if not chunk:
-                                break
-                            buf += chunk
-                        conn.sendall(f"{self.control_reply(buf.decode('utf-8', errors='replace'))}\n".encode())
-                    except OSError:
-                        pass
+                threading.Thread(target=self._serve_connection, args=(conn,), daemon=True,
+                                 name="console-control").start()
         threading.Thread(target=serve, daemon=True, name="console-ipc").start()
 
+    def _serve_connection(self, conn) -> None:
+        with conn:
+            try:
+                conn.settimeout(CONTROL_READ_S)
+                buf = b""
+                while b"\n" not in buf and len(buf) < CONTROL_MAX:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                try:
+                    reply = self.control_reply(buf.decode("utf-8", errors="replace"))
+                except Exception as e:                   # a bad line never kills the server
+                    log(f"control: {type(e).__name__}: {e}")
+                    reply = "UNKNOWN"
+                conn.settimeout(CONTROL_SEND_S)
+                conn.sendall(f"{reply}\n".encode("utf-8"))
+            except OSError:
+                pass
+
     def control_reply(self, line: str) -> str:
-        """One line of the control port -> the answer (MODS_CONTRACT.md: PING SHOW VERSION QUIT; stage 3:
-        REFRESH, ACTION <json>). Never blocks: the work goes to Tk (after) or to background threads."""
+        """One line of the control port -> the answer (MODS_CONTRACT.md: PING SHOW VERSION QUIT; stage 3: REFRESH,
+        ACTION <json>; stage 4: IPC <line>, EVENT <name> <json>). On the connection's own thread: Tk work goes
+        through _ui, only IPC runs here (it may take seconds: a WSL check, NODE_LIST of a busy host)."""
         verb, _, rest = line.strip().partition(" ")
         verb = verb.upper()
-        root = getattr(self, "root", None)
         if verb == "VERSION":                            # code stamp this console runs (stale check)
             return CODE_STAMP
         if verb == "PING":
             return "OK"
         if verb == "SHOW":
-            if root is not None:
-                root.after(0, self.show)
+            self._ui(self.show)
             return "OK"
         if verb == "QUIT":
-            if root is not None:
-                root.after(0, self.quit)
+            self._ui(self.quit)
             return "OK"
-        if verb == "REFRESH":                            # the host changed profile data: fetch + push now
-            if root is not None:
-                self.refresh_once()                      # fetch in its own thread, it feeds the pusher
+        if verb == "REFRESH":                            # the host changed data we show: fetch + push now
+            self.refresh_once()                          # fetch in its own thread, it feeds the pushers
             return "OK"
-        if verb == "ACTION":                             # a card action of kind "mod" (none defined yet)
+        if verb == "ACTION":                             # a card / node action of kind "mod"
             try:
                 action = json.loads(rest)
             except ValueError:
-                action = rest
-            log(f"MOD_CARDS ACTION (no mod actions yet): {json.dumps(action, ensure_ascii=False)}")
+                action = None
+            if isinstance(action, dict):
+                self._ui(lambda: self.dialogs.dispatch(action))
+            else:
+                log(f"ACTION: bad JSON {rest[:200]!r}")
+            return "OK"
+        if verb == "IPC":                                # a script's line relayed by the host
+            return self.store.handle_ipc(rest)
+        if verb == "EVENT":
+            name, _, body = rest.strip().partition(" ")
+            try:
+                data = json.loads(body) if body.strip() else {}
+            except ValueError:
+                data = {}
+            self.on_event(name, data if isinstance(data, dict) else {})
             return "OK"
         return "UNKNOWN"
+
+    def on_event(self, name: str, data: dict) -> None:
+        """Host -> mod events (any thread). Unknown names are ignored."""
+        if name == "backup_restored":                    # system_profiles.json was replaced under us
+            self.refresh_once()
+            self._status(texts.t("backup_restored"))
+        elif name == "services_restarted":
+            which = ", ".join(str(w) for w in data.get("which") or [])
+            self.refresh_once()
+            self._status(texts.t("services_restarted", which=which))
+
+    def _status(self, text: str) -> None:
+        self._ui(lambda: self.lbl_status.configure(text=text))
 
     def _start_tray(self) -> None:
         try:
@@ -1482,17 +1720,20 @@ def _set_app_id() -> None:
         pass
 
 
-def main() -> int:
-    if send_console("SHOW") == "OK":                 # already running: bring it up
+def main(argv: Optional[list] = None) -> int:
+    background = "--background" in (sys.argv[1:] if argv is None else argv)
+    # already running: bring it up; a service start (--background) leaves it as it is
+    if send_console("PING" if background else "SHOW") == "OK":
         return 0
     # The console starts CLI / GUI / WSL-CLI: no Claude Code session markers in their environment,
     # even when the console itself was started from a Claude terminal (vless2socks/session_env.py)
     from vless2socks.session_env import scrub_session_env
     scrub_session_env()
     try:
-        app = ProfilesConsole()
+        app = ProfilesConsole(background=background)
     except OSError:                                  # port taken by a console starting right now
-        send_console("SHOW")
+        if not background:
+            send_console("SHOW")
         return 0
     app.root.mainloop()
     return 0

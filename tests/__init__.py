@@ -23,7 +23,11 @@ _PROTECTED_DIRS = [os.path.normcase(p) for p in (
     r"C:\MyFiles\Proxy", os.path.join(os.path.expanduser("~"), "Documents", "VlessBackups"),
     os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "proxys"),
     os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime", "mods"),   # mod caches (runtime\ itself: temp xray/awg configs)
     r"C:\MyFiles\herdrCenter")]
+# the real app's ports: the GUI IPC server and the profiles mod's control port (MODS_CONTRACT.md) -
+# a test never talks to the running app or its mods
+REAL_PORTS = frozenset({10198, 10199})
 _WRITE_EVENTS = {"os.remove", "os.rename", "os.replace", "os.rmdir", "shutil.rmtree", "os.truncate",
                  "shutil.copyfile", "shutil.move"}
 
@@ -97,13 +101,14 @@ def _isolate_data_files() -> None:
     backup_manager.CONFIG_FILE = tmp / "config.json"
     backup_manager.DEFAULT_BACKUP_DIR = tmp / "backups"
     backup_manager.IP_HISTORY_FILE = tmp / "ip_history.json"
-    backup_manager.SYSTEM_PROFILES_FILE = tmp / "system_profiles.json"
     import ip_history
     ip_history.STORE_FILE = tmp / "ip_history.json"
+    import mod_host                       # host-side mod caches (node tags, cards): never APP_DIR/runtime
+    mod_host.RUNTIME_ROOT = tmp / "runtime" / "mods"
+    # modules of mod "profiles" (mods/profiles/, on sys.path above): their data files point into tmp too
     import system_profiles
     system_profiles.STORE_FILE = tmp / "system_profiles.json"
     system_profiles.USER_HOME = tmp / "home"          # .claude-N, Downloads\Cli-Profile-N of tests
-    backup_manager.TAILS_LOG_FILE = tmp / "logs" / "profile_tails.log"
     import profile_tails                  # tails of deleted SystemProfiles (SPEC 23): nothing real is scanned
     profile_tails.TAILS_LOG = tmp / "logs" / "profile_tails.log"
     profile_tails.BACKUP_ROOT = tmp / "VlessBackups" / "profiles"
@@ -117,8 +122,15 @@ def _isolate_data_files() -> None:
     chrome_launch.INK_DIRS = [tmp / "proxys" / "ink", tmp / "MyFilesProxy" / "ink", tmp / "proxys"]
     chrome_launch.INSTANCES = tmp / "instances.json"
     import profiles_console               # a test never starts the real Пульт профилей process (SPEC 20)
-    profiles_console._real_open_console = profiles_console.open_console      # for its own tests
-    profiles_console.open_console = lambda popen=None, wait=None: "test"
+    if hasattr(profiles_console, "open_console"):
+        profiles_console._real_open_console = profiles_console.open_console      # for its own tests
+        profiles_console.open_console = lambda popen=None, wait=None: "test"
+    try:                                  # its own hard-coded paths next to gui.py
+        import claude_accounts
+        claude_accounts.STATE_FILE = str(tmp / "claude_accounts.json")
+        claude_accounts.INSTANCES_FILE = str(tmp / "instances.json")
+    except ImportError:
+        pass
     try:
         import gui
     except Exception:
@@ -126,12 +138,23 @@ def _isolate_data_files() -> None:
     # new proxies in GUI tests: no background bat/shortcut/PowerShell work for their Chrome (SPEC 19.3);
     # chrome_launch.ensure_instance itself is tested in tests/test_chrome_launch.py
     gui.VlessApp._ensure_chrome_instances = lambda self, ports: None
-    # a GUI test never starts a real mod process (MODS_CONTRACT.md); mod_host itself stays real for
-    # tests/test_mod_host.py - only gui's reference to it opens nothing
-    import mod_host
+
+    # a GUI test never starts a real mod process nor talks to the running app's mod (MODS_CONTRACT.md,
+    # stage 4: ensure_running for "service" mods, REFRESH/ACTION/EVENT/IPC relays); mod_host itself stays
+    # real for tests/test_mod_host.py - only gui's reference to it launches nothing. Tests that need a
+    # control reply patch these attributes on gui.mod_host (mock.patch.object) or use a fake mod on a free port.
+    def _no_real_port(name):
+        def call(m, *args, **kwargs):
+            if getattr(m, "control_port", None) in REAL_PORTS:
+                return None
+            return getattr(mod_host, name)(m, *args, **kwargs)     # late: module-level patches still apply
+        return call
 
     class _ModHostNoLaunch:
         open_mod = staticmethod(lambda m, popen=None, wait=None: "test")
+        ensure_running = staticmethod(lambda m, popen=None, wait=None, timeout=8.0: False)
+        send_control = staticmethod(_no_real_port("send_control"))
+        request_control = staticmethod(_no_real_port("request_control"))
 
         def __getattr__(self, name):
             return getattr(mod_host, name)
@@ -139,14 +162,29 @@ def _isolate_data_files() -> None:
     gui.SETTINGS_FILE = tmp / "settings.json"
     gui.INSTANCES_FILE = tmp / "instances.json"
     gui.CONFIG_FILE = tmp / "config.json"
-    try:                                  # its own hard-coded paths next to gui.py
-        import claude_accounts
-        claude_accounts.STATE_FILE = str(tmp / "claude_accounts.json")
-        claude_accounts.INSTANCES_FILE = str(tmp / "instances.json")
-    except ImportError:
-        pass
+
+
+def _collect_on_the_main_thread_only(every: int = 25) -> None:
+    """No automatic cyclic GC in a test run: it would run in whatever thread allocates, and a dead Tk root collected
+    in a worker thread aborts the process (Tcl_AsyncDelete). Stage 4 of the mods added worker threads to many GUI
+    paths, so one forgotten _release_tk was enough. Collected here between the tests, on the main thread."""
+    import gc
+    import unittest
+    gc.disable()
+    run = unittest.TestCase.run
+    done = [0]
+
+    def run_then_collect(self, result=None):
+        try:
+            return run(self, result)
+        finally:
+            done[0] += 1
+            if done[0] % every == 0:
+                gc.collect()
+    unittest.TestCase.run = run_then_collect
 
 
 if not getattr(sys, "_vless2socks_test_isolated", False):
     sys._vless2socks_test_isolated = True
     _isolate_data_files()
+    _collect_on_the_main_thread_only()

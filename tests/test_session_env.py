@@ -46,7 +46,7 @@ class ScrubTest(unittest.TestCase):
                 mock.patch.object(pc, "send_console", return_value="OK"):
             pc.main()                                  # "already running" path - nothing to scrub for
         src = (ROOT / "mods" / "profiles" / "profiles_console.py").read_text(encoding="utf-8")
-        self.assertIn("scrub_session_env()", src.split("def main() -> int:")[1])
+        self.assertIn("scrub_session_env()", src.split("def main(argv: Optional[list] = None) -> int:")[1])
         gui_main = (ROOT / "gui.py").read_text(encoding="utf-8").split("\ndef main():")[1]
         self.assertLess(gui_main.index("scrub_session_env()"), gui_main.index("--profiles-console"))
 

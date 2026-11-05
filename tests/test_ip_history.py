@@ -19,7 +19,8 @@ import backup_manager
 import gui
 import ip_history
 import system_profiles as sp
-from tests.test_system_profile_gui import _Base
+from tests import helpers
+from tests.gui_base import _Base
 
 DAY = ip_history.DAY
 T0 = 1_790_000_000.0
@@ -95,7 +96,9 @@ class SettingsInBackupTest(_Store):
         (self.tmp / "settings.json").write_text('{"sp_pin_top": false, "workspaces": []}', "utf-8")
         (self.tmp / "system_profiles.json").write_text('{"version": 1, "profiles": []}', "utf-8")
         ip_history.record(1019, True, "1.1.1.1", now=T0)
-        with mock.patch.object(backup_manager, "SETTINGS_FILE", self.tmp / "settings.json"),              mock.patch.object(backup_manager, "SYSTEM_PROFILES_FILE", self.tmp / "system_profiles.json"),              mock.patch.object(backup_manager, "IP_HISTORY_FILE", self.tmp / "ip_history.json"):
+        with mock.patch.object(backup_manager, "SETTINGS_FILE", self.tmp / "settings.json"), \
+             mock.patch.object(backup_manager, "ROOT_DIR", self.tmp), \
+             mock.patch.object(backup_manager, "IP_HISTORY_FILE", self.tmp / "ip_history.json"):
             names = zipfile.ZipFile(io.BytesIO(backup_manager.create_backup_archive())).namelist()
         for name in ("settings.json", "system_profiles.json", "ip_history.json"):
             self.assertIn(name, names)
@@ -141,9 +144,11 @@ class GuiTest(_Base):
         d = sp.empty()
         sp.create(d, pid=5, logical=1)
         sp.pin(d, 5, 1019, self.nodes())
-        self.app.system_profiles_data = d
+        helpers.push_cards(self.app, d)
         ip_history.record(1019, True, "185.13.159.159", "Germany", "DE", now=T0)
-        model = self.app._sp_card_model(d["profiles"][0])
+        self.app.refresh_overview()
+        self.app.update_idletasks()
+        model = self.app._mod_card_models_for(self.node)[0]
         self.assertIn("185.13.159.159", model.geo)
         self.assertEqual(model.globe, gui.C["muted"])
 
@@ -192,16 +197,16 @@ class GuiTest(_Base):
             menu = self.app._card_context_menu
             menu.invoke(self._menu_index(menu, f"🌐 {gui.t('ctx_check_ip')}"))
             self.assertEqual(check.call_count, 1)
-            d = sp.empty()
-            sp.create(d, pid=5, logical=1)
-            sp.pin(d, 5, 1019, self.nodes())
-            self.app.system_profiles_data = d
-            self.app._open_sp_context_menu(5, 0, 0)
-            menu = self.app._sp_context_menu
-            menu.invoke(self._menu_index(menu, f"🌐 {gui.t('sp_ctx_check_ip', port=1019)}"))
-            self.assertEqual(check.call_count, 2)
             self.assertEqual(self.app._check_ip_many([self.node, other]), 1)     # stopped one skipped
-            self.assertEqual(check.call_count, 3)
+            self.assertEqual(check.call_count, 2)
+        d = sp.empty()                                     # the profile menu is the mod's: NODE_CHECK_IP of its port
+        sp.create(d, pid=5, logical=1)
+        sp.pin(d, 5, 1019, self.nodes())
+        sp.save(d)
+        dlg = self.dialogs()
+        menu = dlg._context_menu(5, self.node_list(), 0, 0)
+        menu.invoke(self._menu_index(menu, f"🌐 {gui.t('sp_ctx_check_ip', port=1019)}"))
+        dlg.host.node_check_ip.assert_called_once_with(1019, False)
 
 
 if __name__ == "__main__":

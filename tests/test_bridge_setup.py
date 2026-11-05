@@ -20,7 +20,7 @@ import ip_history
 import profiles_console as pc
 import system_profiles as sp
 from vless2socks import bridge
-from tests.test_system_profile_gui import _Base
+from tests.gui_base import _Base
 
 DAY = ip_history.DAY
 T0 = 1_790_000_000.0
@@ -136,18 +136,12 @@ class BridgeSetupGuiTest(_Base):
         sp.create(d, pid=5, logical=1)
         sp.pin(d, 5, 1019, self.nodes())
         sp.save(d)
-        self.app.system_profiles_data = sp.load()
-        captured = []
-        with mock.patch.object(gui.tk.Menu, "tk_popup", lambda m, *a: captured.append(m)):
-            self.app._open_sp_context_menu(5, 0, 0)
-        labels = self._labels(captured[0])
+        dlg = self.dialogs()                               # the menu of mod "profiles" (mods/profiles/dialogs.py)
+        labels = self._labels(dlg._context_menu(5, self.node_list(), 0, 0))
         self.assertIn(f"🌉 {gui.t('ctx_bridge_setup')}", labels)
         self.assertIn(f"🌐🌉 {gui.t('ctx_check_ip_bridge')}", labels)
         self.node.cfg["on_bridge"] = False
-        captured.clear()
-        with mock.patch.object(gui.tk.Menu, "tk_popup", lambda m, *a: captured.append(m)):
-            self.app._open_sp_context_menu(5, 0, 0)
-        self.assertNotIn(f"🌉 {gui.t('ctx_bridge_setup')}", self._labels(captured[0]))
+        self.assertNotIn(f"🌉 {gui.t('ctx_bridge_setup')}", self._labels(dlg._context_menu(5, self.node_list(), 0, 0)))
 
     def test_modal_lists_bridges_and_saves_the_choice(self):
         dlg = self.app.open_bridge_setup(self.node, show=False)
@@ -220,30 +214,31 @@ class BridgeSetupGuiTest(_Base):
             self.assertFalse(n.check_bridge_ip_now())
         fetch.assert_not_called()
 
-    def test_ipc_gives_the_console_the_bridge_part_and_checks(self):
+    def test_node_list_gives_the_mod_the_bridge_part_and_checks(self):
         d = sp.empty()
         sp.create(d, pid=5, logical=1)
         sp.pin(d, 5, 1019, self.nodes())
         sp.save(d)
-        self.app.system_profiles_data = sp.load()
         n = self.node
         n.running = True
         n._runtime_cfg()
         ip_history.record_bridge(1019, True, 1191, "5.5.5.5", bridge_name="SWEDEN 3")
-        r = json.loads(self.app._ipc_sp_apply("GET_SYSTEM_PROFILES", None, []))
-        node = r["profiles"][0]["node"]
+        node = next(x for x in self._command("NODE_LIST")["nodes"] if x["port"] == 1019)
         self.assertTrue(node["on_bridge"])
         self.assertEqual((node["bridge"]["ip"], node["bridge"]["via"], node["bridge"]["confirmed"]),
                          ("5.5.5.5", 1191, False))
+        # the mod answers GET_SYSTEM_PROFILES with the same part (external scripts see the old shape)
+        r = json.loads(self.dialogs().store.handle_ipc("GET_SYSTEM_PROFILES"))
+        self.assertEqual(r["profiles"][0]["node"]["bridge"]["ip"], "5.5.5.5")
         with mock.patch.object(self.app, "_check_ip_many") as check:
-            self.assertTrue(json.loads(self.app._ipc_sp_apply("SP_CHECK_IP_BRIDGE", 5, []))["ok"])
-            self.assertTrue(json.loads(self.app._ipc_sp_apply("SP_CHECK_IP", 5, []))["ok"])
+            self.assertTrue(self._command("NODE_CHECK_IP", "1019", "bridge")["ok"])
+            self.assertTrue(self._command("NODE_CHECK_IP", "1019")["ok"])
         self.assertEqual([c.kwargs for c in check.call_args_list], [{"with_bridge": True}, {"with_bridge": False}])
         n.cfg["on_bridge"] = False
-        self.assertFalse(json.loads(self.app._ipc_sp_apply("SP_CHECK_IP_BRIDGE", 5, []))["ok"])
+        self.assertEqual(self._command("NODE_CHECK_IP", "1019", "bridge")["error"], "node is not On-Bridge")
 
     def _command(self, name, *args):
-        """_ipc_on_command as the IPC thread calls it, the GUI thread pumping (test_system_profile_ipc)."""
+        """_ipc_on_command as the IPC thread calls it, the GUI thread pumping."""
         box = {}
         worker = threading.Thread(target=lambda: box.setdefault("r", self.app._ipc_on_command(name, list(args))))
         worker.start()
@@ -365,12 +360,15 @@ class ConsoleBridgeTest(unittest.TestCase):
         self.assertIsNone(plain["bridge"])
 
     def test_check_ip_commands(self):
-        sent = []
-        ipc = lambda cmd: (sent.append(cmd), json.dumps({"ok": True}))[1]
-        self.assertEqual(pc.check_ip(5, True, ipc=ipc), "")
-        self.assertEqual(pc.check_ip(5, False, ipc=ipc), "")
-        self.assertEqual(sent, ["SP_CHECK_IP_BRIDGE 5", "SP_CHECK_IP 5"])
-        self.assertEqual(pc.check_ip(5, True, ipc=lambda c: None), "vless2socks не запущен")
+        host = mock.MagicMock()
+        host.node_check_ip.return_value = {"ok": True}
+        data = {"version": 1, "profiles": [{"id": 5, "logical": 1, "name": "", "pinned_port": 1019}]}
+        load = lambda: data
+        self.assertEqual(pc.check_ip(5, True, host=host, load=load), "")
+        self.assertEqual(pc.check_ip(5, False, host=host, load=load), "")
+        self.assertEqual([c.args for c in host.node_check_ip.call_args_list], [(1019, True), (1019, False)])
+        host.node_check_ip.return_value = None                     # the host is down
+        self.assertEqual(pc.check_ip(5, True, host=host, load=load), "vless2socks не запущен")
 
 
 if __name__ == "__main__":

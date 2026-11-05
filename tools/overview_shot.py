@@ -15,11 +15,13 @@ from unittest import mock
 
 PROJ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJ))
+sys.path.insert(0, str(PROJ / "mods" / "profiles"))
 OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(tempfile.gettempdir())
 
 import macui  # noqa: E402
 macui.rounded_photo = lambda *a, **k: None       # rounded shapes as plain polygons with their fill colour
 import gui, proxy_groups, settings_manager, system_profiles as sp  # noqa: E402
+from tests import helpers  # noqa: E402
 from tests.test_proxy_groups import _GroupsTestApp  # noqa: E402
 from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
@@ -57,7 +59,8 @@ sp.set_email(d, 5, "five@example.com")
 sp.set_email_manual(d, 4, "work account")
 sp.set_manual_ip(d, 5, "185.13.159.159")
 sp.create(d)
-app.system_profiles_data = d
+helpers.push_cards(app, d)                        # what mod "profiles" would push
+helpers.push_tags(app, d)
 
 # Bridge line (demo host IP): bridges 1081/1083, SystemProxy5 On-Bridge via :1081 but
 # without egress (deep probe failed)

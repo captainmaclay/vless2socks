@@ -11,6 +11,7 @@ import json
 import os
 import socket
 import sys
+import shutil
 import tempfile
 import threading
 import time
@@ -89,9 +90,10 @@ class TestTelegramProxyFlagAndBackup(unittest.TestCase):
             },
         ]
 
-        with patch("backup_manager.INSTANCES_FILE", Path(PROJECT_ROOT / "runtime" / "test_instances.json")):
-            target_path = Path(PROJECT_ROOT / "runtime" / "test_instances.json")
-            target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = tempfile.mkdtemp(prefix="vless_tg_backup_")          # never APP_DIR/runtime: guarded (tests/__init__.py)
+        self.addCleanup(shutil.rmtree, tmp, True)
+        target_path = Path(tmp) / "test_instances.json"
+        with patch("backup_manager.INSTANCES_FILE", target_path):
             with open(target_path, "w", encoding="utf-8") as f:
                 json.dump(instances_data, f)
 
@@ -288,7 +290,7 @@ class TestTelegramProxyUIIntegration(unittest.TestCase):
             app = MagicMock()
             app.root = root
             app.instances = []
-            app._sp_node_line = lambda inst: ("", False)    # a MagicMock would not unpack into (text, has_account)
+            app._node_tag_label = lambda inst: ("", "#ffffff")    # a MagicMock would not unpack into (text, colour)
 
             # Создаем экземпляр с флагом TelegramProxy
             cfg_data = {

@@ -1,5 +1,6 @@
-"""SystemProfile upkeep (04.11.2026): fresh IP checks of the pinned nodes, a real bridge -> SOCKS5 upstream
-probe, and On-Bridge auto-rotation to the best bridge (bridge.best_bridge, gui.App._sp_rotate_bridges)."""
+"""Upkeep of tagged nodes (04.11.2026; MODS_CONTRACT.md "Stage 4"): fresh IP checks of the nodes a live mod tags
+keep_fresh, a real bridge -> SOCKS5 upstream probe, and On-Bridge auto-rotation to the best bridge
+(bridge.best_bridge, gui.App._rotate_bridges)."""
 
 import socket
 import sys
@@ -13,7 +14,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import gui
+import mod_nodes
 from vless2socks import bridge
+from tests import helpers
 from tests.test_main_proxy_bridge import BridgeGuiTest
 
 SOCKS_URL = "socks5://user:pass@upstream.example:8000#up"
@@ -75,7 +78,7 @@ class SpRotateTest(BridgeGuiTest):
         with mock.patch.object(bridge, "measure_all", return_value=lat) as measure, \
              mock.patch.object(n, "_dispatch_ui", lambda fn: fn()), \
              mock.patch.object(n, "restart") as restart:
-            gui.VlessApp._sp_rotate_bridges(self.app, [n])
+            gui.VlessApp._rotate_bridges(self.app, [n])
         return measure, restart
 
     def test_moves_off_a_dead_bridge(self):
@@ -102,16 +105,53 @@ class SpRotateTest(BridgeGuiTest):
         measure.assert_not_called()
         restart.assert_not_called()
 
-    def test_upkeep_checks_ip_of_every_pinned_node_and_rotates_riders(self):
+    def test_upkeep_checks_ip_of_every_tagged_node_and_rotates_riders(self):
         n = self.node
         n.running, n._bridge_port = True, 1191
-        with mock.patch.object(self.app, "_sp_upkeep_nodes", create=True, return_value=[n]), \
+        with mock.patch.object(self.app, "_tagged_upkeep_nodes", create=True, return_value=[n]), \
              mock.patch.object(n, "check_geo_now") as geo, \
              mock.patch.object(gui, "submit_background", lambda fn: fn()), \
-             mock.patch.object(self.app, "_sp_rotate_bridges", create=True) as rotate:
-            gui.VlessApp._sp_upkeep(self.app)
+             mock.patch.object(self.app, "_rotate_bridges", create=True) as rotate:
+            gui.VlessApp._tagged_upkeep(self.app)
         geo.assert_called_once_with()
         rotate.assert_called_once_with([n])
+
+
+class KeepFreshNodesTest(BridgeGuiTest):
+    """Which nodes get the upkeep: tags with keep_fresh of a LIVE mod, running and not in transition."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = [1000.0]
+        self.app._node_tags = mod_nodes.NodeTagsStore(None, clock=lambda: self.now[0])
+
+    def nodes_now(self):
+        return gui.VlessApp._tagged_upkeep_nodes(self.app)
+
+    def test_only_running_nodes_tagged_keep_fresh(self):
+        other = self.add_proxy(1180, "other", system=False)
+        tagged = self.add_proxy(1181, "tagged", system=False)
+        helpers.tag_node(self.app, 1019, keep_fresh=True)
+        helpers.tag_node(self.app, 1180, keep_fresh=False)
+        self.node.running = other.running = True
+        self.assertEqual(self.nodes_now(), [self.node])     # 1180: no keep_fresh, 1181: no tag
+        self.node.running = False
+        self.assertEqual(self.nodes_now(), [])
+        self.assertFalse(tagged.running)
+
+    def test_node_in_transition_waits(self):
+        helpers.tag_node(self.app, 1019)
+        self.node.running = True
+        self.node.is_transitioning = True
+        self.assertEqual(self.nodes_now(), [])
+
+    def test_upkeep_pauses_while_the_mod_is_not_live_and_the_protection_stays(self):
+        helpers.tag_node(self.app, 1019, protected="pinned")
+        self.node.running = True
+        self.assertEqual(self.nodes_now(), [self.node])
+        self.now[0] += mod_nodes.LIVE_SECONDS + 1
+        self.assertEqual(self.nodes_now(), [])
+        self.assertEqual(self.app._node_lock_reason(self.node), "pinned")     # tags never expire
 
 
 if __name__ == "__main__":

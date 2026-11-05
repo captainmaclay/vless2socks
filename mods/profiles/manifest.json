@@ -1,6 +1,6 @@
 {
   "id": "profiles",
-  "api": 1,
+  "api": 2,
   "version": "1.0.0",
   "name": {"ru": "Профиль", "en": "Profile"},
   "description": {
@@ -10,5 +10,9 @@
   "icon": "🧩",
   "entry": "main.py",
   "control_port": 10198,
-  "autostart_setting": "profiles_console_autostart"
+  "autostart_setting": "profiles_console_autostart",
+  "service": true,
+  "backup_files": ["system_profiles.json", "logs/profile_tails.log"],
+  "ipc_commands": ["GET_SYSTEM_PROFILES", "SP_SET_EMAIL", "SP_PIN", "SP_UNPIN", "SP_SET_NAME", "SP_SET_ORDER",
+                   "SP_CHECK_IP", "SP_CHECK_IP_BRIDGE", "SP_DELETE"]
 }

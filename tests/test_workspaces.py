@@ -17,7 +17,8 @@ import settings_manager
 import system_profiles as sp
 import workspaces
 from tests.test_proxy_groups import _texts
-from tests.test_system_profile_gui import _Base
+from tests import helpers
+from tests.gui_base import _Base
 
 
 class _WsBase(_Base):
@@ -67,7 +68,7 @@ class ViewTest(_WsBase):
         workspaces.set_proxy(self.lone.cfg, self.ws["id"], True)
         d = sp.empty()
         sp.create(d, pid=1)
-        self.app.system_profiles_data = d
+        helpers.push_cards(self.app, d)
 
     def test_workspace_view_shows_only_its_proxies_by_group(self):
         self.app.set_current_workspace(self.ws["id"])                  # header selector (17)
@@ -83,7 +84,7 @@ class ViewTest(_WsBase):
 
     def test_unpinned_systemprofiles_only_in_their_own_tab(self):
         self.app.sp_pin_top_var = gui.tk.BooleanVar(master=self.app, value=False)
-        self.app._on_sp_pin_top_toggled()
+        self.app._on_pin_top_toggled()
         self.assertFalse(settings_manager.get_setting(gui.SP_PIN_TOP_KEY))
         for mode in (proxy_groups.VIEW_LIST, proxy_groups.VIEW_GROUPS, workspaces.view_mode(self.ws["id"])):
             self.app.set_overview_view_mode(mode)

@@ -1,4 +1,4 @@
-# Mods for vless2socks — contract v1 (stages 1-2)
+# Mods for vless2socks — contract v2 (stages 1-2 below; addenda: Stage 3 - MOD_CARDS, Stage 4 - v2, which supersedes what it names)
 
 Goal: low coupling. A mod is a SEPARATE PROCESS with its own window. The host (gui.py) knows a mod only
 through its manifest and IPC. The host never imports mod code.
@@ -171,3 +171,166 @@ def color(name: str, palette: dict) -> str               # semantic -> hex, unkn
 gui.py turns a live section into HeaderModel/CardModel (overview_view.py) and binds actions; the node part
 is computed by the SAME code as today's `_sp_card_model` (refactor it into a helper used by both paths so the
 two paths draw the node part identically).
+
+---
+
+# Stage 4 — SystemProfile leaves the host: generic node tags, node API, IPC relay, mod backup files (contract v2, addendum)
+
+Source: MODS_STAGE4_PLAN.md §5.0 (frozen interfaces). After stage 4 gui.py, backup_manager.py and every other host
+module import none of `system_profiles`, `profile_tails`, `profile_delete`, `vendor_c_accounts`, `claude_accounts`,
+`wsl_gui_update` (they live in `mods/profiles/`). No `_sp_*` methods, no `system_profiles_data`, no legacy `_sp_rows`
+fallback, no `sp.*` card commands in the host. The host imports nothing from `mods/`.
+The stage-3 sentences "falls back to the legacy built-in SystemProfile rows" and "Existing SP_* / GET_SYSTEM_PROFILES
+commands stay as they are" are superseded by this addendum.
+
+## Manifest (MOD_API_VERSION 1 -> 2; api-1 manifests still load; new fields optional)
+```json
+{ "service": true,
+  "backup_files": ["system_profiles.json", "logs/profile_tails.log"],
+  "ipc_commands": ["GET_SYSTEM_PROFILES","SP_SET_EMAIL","SP_PIN","SP_UNPIN","SP_SET_NAME","SP_SET_ORDER","SP_CHECK_IP","SP_CHECK_IP_BRIDGE","SP_DELETE"] }
+```
+- `service`: host starts the mod with `--background` at start (+1.5 s after the IPC server) when enabled and not running.
+- `backup_files`: relative to APP_DIR, "/" separators, no "..", no drive/absolute — an invalid entry makes the manifest invalid.
+- `ipc_commands`: `[A-Z][A-Z0-9_]*`; names the host handles itself are ignored with a warning; on a clash the first mod by id wins.
+- `ModManifest` gains `service: bool`, `backup_files: tuple[str, ...]`, `ipc_commands: tuple[str, ...]`.
+
+## mod_host.py additions
+```python
+def launch_command(m, frozen=None, executable=None, extra: Sequence[str] = ()) -> list[str]
+def request_control(m, line: str, timeout: float = 30.0) -> Optional[str]      # whole one-line reply (<= 4 MB)
+def ensure_running(m, popen=subprocess.Popen, wait=time.sleep, timeout=8.0) -> bool   # PING, else start ["--background"], wait PING
+def backup_files(mods=None) -> list[str]            # union over installed mods, validated, sorted
+def relay_table(mods=None) -> dict[str, ModManifest]
+def runtime_dir(mod_id) -> Path                     # APP_DIR/runtime/mods/<id>
+```
+`run_mod_in_process` passes the remaining argv: `sys.argv = [entry, *rest]` (`vless2socks.exe --mod profiles --background`).
+
+## Mod control protocol additions (mod port; one connection = one thread in the mod; long work never blocks PING)
+- `IPC <original line>` -> the same JSON reply the host used to give; unknown -> `UNKNOWN`.
+- `EVENT <name> <json>` -> `OK` (`backup_restored`, `services_restarted`; unknown names ignored, still OK).
+- `REFRESH`, `ACTION <json>`, `PING`, `SHOW`, `VERSION`, `QUIT` unchanged. ACTION JSON = `{"card": key|null, "id": action_id, "args": [...]}`.
+- start flag `--background`: no window, tray only; a second `--background` start while running does nothing.
+
+## Host IPC (10199) additions
+One-line JSON replies; node commands run on the GUI thread via after(0)+Event.wait(15) -> `{"ok":false,"error":"gui busy"}`.
+
+| Command | Reply |
+|---|---|
+| `NODE_LIST` | `{"ok":true,"nodes":[NODE,...]}` in self.instances order |
+| `NODE_CHECK_IP <port> [bridge]` | `{"ok":true}` / "no such node" / "node stopped" / "node is not On-Bridge" |
+| `NODE_SET_ON_BRIDGE <sid> <0\|1>` | unchanged |
+| `NODE_SHOW <port>` | raise main window, jump to node; `{"ok":true}` / "no such node" |
+| `NODE_BRIDGE_SETUP <port>` | opens BridgeSetupDialog |
+| `NODE_START\|NODE_STOP\|NODE_RESTART <port>` | `{"ok":true,"running":bool}`; stopping a protected node allowed |
+| `SERVICES_RESTART <wsl\|work\|system\|telegram>` | `{"ok":true,"started":true}` async with HUD / `{"ok":false,"error":"restart in progress"}` |
+| `MOD_NODE_TAGS <mod_id> <json>` | rest-of-line like MOD_CARDS; `{"ok":true}` / error |
+| any name in `relay_table()` | raw line -> `request_control(m, "IPC " + line, 30)`; None -> `UNKNOWN` |
+
+NODE = `{"sid","port","listen","name","order","running","healthy","transitioning","system_proxy","work_proxy",
+"telegram_proxy","bridge","on_bridge","ip","country","flag"}` + `_ipc_ip_fields` (ip_shown, ip_at, ip_confirmed, bridge part).
+`listen` and `system_proxy` let the mod pass these dicts to system_profiles.pin / find_node / link_node_sids.
+
+ipc_server.py: commands outside COMMANDS_WITH_ARGS go to the new `on_other(name, raw_line) -> Optional[str]`
+(None -> `UNKNOWN`). SP_* / GET_SYSTEM_PROFILES are removed from COMMANDS_WITH_ARGS (they are relayed to the mod).
+SHOW / RESTART / REFRESH / PING unchanged. Relayed IPC from scripts while the mod is down: the host replies `UNKNOWN`
+at once (no start) and the scripts fall back to the file.
+
+## MOD_NODE_TAGS JSON (pure `mod_nodes.py`, MAX_BYTES 256 KB)
+```json
+{"api": 2, "mod": "profiles", "rev": 5, "complete": true,
+ "nodes": {"1306": {
+     "label": "SystemProfile {6} · Profile-6: a@b.c", "label_color": "peach",
+     "badges": [{"text": " 🧩 SystemProfile {6} · Profile-6 ", "color": "yellow"}, {"text": " 👤 a@b.c ", "color": "peach"}],
+     "links": [["Профиль", "Profile-6"]],
+     "protected": "Узел закреплён за SystemProfile {6} · Profile-6",
+     "keep_fresh": true,
+     "menu": [{"text": "🧩 Открыть профиль", "action": {"kind":"host","cmd":"view.section","args":["sys:profile"]}},
+              {"text": "Открепить профиль", "action": {"kind":"mod","id":"unpin","args":[6]}}]}},
+ "default": {"when": "system_proxy",
+     "label": "SystemProxy · не привязан", "label_color": "muted",
+     "badges": [{"text": " 🧩 SystemProxy · не привязан ", "color": "muted"}],
+     "menu": [{"text": "🧩 Привязать к профилю…", "action": {"kind":"mod","id":"node_menu","args":[]}}]}}
+```
+- Colours = `mod_cards.COLORS`. Several mods on one port: labels joined " · ", badges/menus concatenated by mod id,
+  first `protected` wins. Kind-mod menu actions get `[port, x_root, y_root]` appended.
+- `label` -> proxy-tab node line and card ports text; `badges` -> badges; `links` -> "…" menu lines;
+  `protected` -> lock reason (`app._node_lock_reason(inst)`, generic text `t("node_ip_change_warn", name, reason)`);
+  `keep_fresh` -> upkeep of the node (`_tagged_upkeep`), honoured only while the mod is live;
+  `menu` -> items appended after the flag checkbuttons of the proxy-card menu.
+- `"complete": true` is required; the host refuses pushes without it. A port missing from a new complete push loses
+  its tags (= unpin). Node tags NEVER expire: label/badges/links/menu/protected stay until the same mod pushes a new
+  complete set. The mod pushes tags only after a successful load of its store; on a store error it pushes cards with a
+  hint and NO tags.
+
+```python
+# mod_nodes.py (no tkinter)
+class TagsError(ValueError)
+def parse(raw: str, mod_id: str) -> dict
+class NodeTagsStore:                    # thread-safe, clock + cache dir injectable
+    def __init__(self, cache_root: Path, clock=time.time)
+    def load_cached(self, mod_ids) -> None
+    def put(self, mod_id, data) -> bool  # True when changed; writes cache atomically
+    def for_port(self, port: int, flags: dict) -> list[tuple[str, dict]]   # (mod_id, entry incl. default)
+    def lock_reason(self, port, flags) -> str
+    def live(self, mod_id) -> bool       # push younger than LIVE_SECONDS
+    def keep_fresh_ports(self) -> set[int]   # live mods only
+```
+`mod_cards.CardsStore` gains the same cache (`cache_root`, `load_cached`, `cached(mod_id) -> (data, saved_at) | None`).
+
+## Host caches and a mod that is not running
+`APP_DIR/runtime/mods/<id>/node_tags.json` and `.../cards.json` = `{"saved_at": <epoch s>, "data": <parsed push>}`,
+written atomically on every changed push, loaded at start for every INSTALLED mod (enabled or not); a broken cache is
+ignored with a log line. Cards are live while the last push < LIVE_SECONDS (45); otherwise the cached section is drawn
+(node part live as usual) with the hint `t("mod_stale_hint", name, time=HH:MM)` and a header button "▶ Запустить"
+(host-internal -> open_mod); actions stay clickable. A kind-mod action while the mod is down: host bg thread -> PING
+fails -> `mod_host.ensure_running` (start with `--background`, PING every 0.3 s up to 8 s) -> deliver; else log +
+`t("mod_not_answering", name)`. Upkeep of tagged nodes pauses while the mod is not live.
+Mod not installed: caches kept on disk but ignored; no section / tags / protection / relay.
+Mod disabled (`mods_disabled`): like installed-not-running (caches honoured), not auto-started.
+Rule: the Tk thread never blocks on a mod (send_control / request_control / ensure_running only in bg threads).
+
+## MOD_CARDS section additions
+`"topology": {"label": "Vendor C"} | null`, `"reorder_action": ACTION | null`,
+`"bulk_actions": [BUTTON + {"min_selected": int}]`, `BADGE.edit.validate: "ip" | null`,
+`"hint_always": bool` (default false: a section without cards shows its hint only on its own tab; true - also in the
+common list, for errors).
+Host card keys are always `("mod", mod_id, key)`. The stage-3 `sp.*` host commands are gone:
+`mod_cards.HOST_COMMANDS = {"node.copy_ip": (1,), "node.bridge_setup": (1,), "node.show": (1,), "view.section": (1,)}`;
+any `sp.*` is refused with a log line.
+
+| stage-3 host cmd | stage 4 | mod action id / args (host-appended in *italics*) |
+|---|---|---|
+| sp.create | mod | `create` [] |
+| sp.logical | mod | `logical` [pid] |
+| sp.rename | mod | `rename` [pid] |
+| sp.set_email | mod | `set_email` [pid, *text*] |
+| sp.set_manual_ip | mod | `set_manual_ip` [pid, *text*]; badge edit `"validate": "ip"`: host checks synchronously (empty or ipaddress.ip_address); invalid on Enter -> `t("sp_err_bad_ip")`, editor stays; blur cancels |
+| sp.open_component | mod | `open_component` [pid, kind] |
+| sp.service_names | mod | `service_names` [pid] |
+| sp.chrome | mod | `chrome` [pid] |
+| sp.repin | mod | `repin` [pid] |
+| sp.context_menu | mod | `context_menu` [pid, *x_root*, *y_root*] |
+| node.copy_ip | host | [port] |
+| node.bridge_setup | host | [port] |
+| (new) view.section | host | [section_key] -> set_overview_view_mode(proxy_groups.group_view_mode(key)) |
+| (new) node.show | host | [port] -> _jump_to_instance |
+
+Section-level mod actions: `reorder` [*keys*], `bulk_update_wsl_gui` [*keys*], `bulk_delete` [*keys*].
+Node-menu mod actions: `node_menu` [*port, x, y*], `unpin` [pid].
+Inline edits of kind mod: the host ends the edit on Enter/blur after the optional validate; the result comes with the
+next push; on refusal the mod shows its messagebox and re-pushes the old value.
+Before sending ACTION the host calls `ctypes.windll.user32.AllowSetForegroundWindow(-1)` on the Tk thread (Windows).
+
+## Host -> mod events
+`EVENT backup_restored {}` after _restore_specific_backup; `EVENT services_restarted {"which": [...]}` after
+execute_restart_services; `REFRESH` to reachable mods on ⟳ and on external IPC REFRESH.
+
+## Backups
+`backup_manager.create_backup_archive(extra_files=None)` defaults to `mod_host.backup_files()` and writes
+`manifest["mod_files"]`; restore extracts `manifest.mod_files ∪ mod_host.backup_files()` with a zip-slip check
+(resolved path under ROOT_DIR). system_profiles.json and logs/profile_tails.log stay at APP_DIR (no format change,
+no migration).
+
+## Host libraries mods may import
+vless2socks.* (paths, ipc_server, wsl_restart, session_env), settings_manager, i18n, ordering, service_names
+(shown_name only), chrome_launch, proxy_groups (constants), macui, tooltip, entry_clipboard. The host imports nothing from mods/.

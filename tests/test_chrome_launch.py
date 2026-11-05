@@ -31,13 +31,6 @@ class ChromeLaunchTest(unittest.TestCase):
         self.assertIn("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", args)
         self.assertEqual(args[-1], "https://x")
 
-    def test_port_of_profile_is_read_from_profiles(self):
-        data = {"profiles": [{"id": 1, "logical": 1, "pinned_port": 1015}, {"id": 2, "logical": 2, "pinned_port": None}]}
-        with mock.patch.object(cl.system_profiles, "get", side_effect=lambda d, pid: next(p for p in d["profiles"] if p["id"] == pid)):
-            self.assertEqual(cl.port_of_profile(1, data), 1015)
-            with self.assertRaises(cl.ChromeLaunchError):
-                cl.port_of_profile(2, data)
-
     def test_launch_refuses_unknown_port(self):
         with mock.patch.object(cl, "proxy_ports", return_value={1015}):
             with self.assertRaises(cl.ChromeLaunchError):

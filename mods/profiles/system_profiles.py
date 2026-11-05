@@ -74,6 +74,31 @@ class SystemProfileError(ValueError):
         self.detail = detail
 
 
+# ── service name of a profile (SPEC 21; moved here from the host's service_names.py, MODS_STAGE4_PLAN.md 5.B) ──
+
+PROFILE_PREFIX = "Profile-"
+
+
+def profile_sid(profile: dict[str, Any]) -> str:
+    """The permanent service name of a profile: Profile-<id>."""
+    return f"{PROFILE_PREFIX}{int(profile['id'])}"
+
+
+def port_of_profile(pid: int, data: Optional[dict[str, Any]] = None) -> int:
+    """The port SystemProfile pid is pinned to - read now, never cached (I1). Moved here from the host's
+    chrome_launch.py: a profile that is not pinned raises chrome_launch.ChromeLaunchError (as before), a missing
+    profile SystemProfileError."""
+    profile = get(data if data is not None else load(), int(pid))
+    port = profile.get("pinned_port")
+    if port is None:
+        try:
+            from chrome_launch import ChromeLaunchError      # lazy: no import cycle with the host library
+        except ImportError:                                  # pragma: no cover - host library always present
+            ChromeLaunchError = RuntimeError
+        raise ChromeLaunchError(f"Profile-{pid} не закреплён ни за каким SystemProxy")
+    return int(port)
+
+
 # ── storage ───────────────────────────────────────────────────
 
 def empty() -> dict[str, Any]:

@@ -187,3 +187,64 @@ async def start_udp_echo(host: str = "127.0.0.1") -> tuple[UdpEchoServer, asynci
     proto = UdpEchoServer()
     transport, _ = await loop.create_datagram_endpoint(lambda: proto, local_addr=(host, 0))
     return proto, transport
+
+
+# ── mods (MODS_CONTRACT.md Stage 4): what mod "profiles" would push to the host, put straight into its stores ──
+MOD_ID = "profiles"
+
+
+def card_key(pid, mod_id: str = MOD_ID) -> tuple:
+    """Host key of a mod's card."""
+    return ("mod", mod_id, str(pid))
+
+
+def tag_node(app, port: int, protected: str = "…", keep_fresh: bool = True, mod_id: str = MOD_ID, **entry) -> None:
+    """Tag node ``port`` as mod ``mod_id`` would (a complete set: earlier tag_node calls on this app stay in it).
+    entry: other tag fields (label, label_color, badges, links, menu); protected="" = not protected."""
+    import json
+    import mod_nodes
+    tagged = app.__dict__.setdefault("_test_tagged", {}).setdefault(mod_id, {})
+    tag = dict(entry)
+    if protected:
+        tag["protected"] = protected
+    if keep_fresh:
+        tag["keep_fresh"] = True
+    tagged[str(int(port))] = tag
+    raw = json.dumps({"api": 2, "mod": mod_id, "rev": len(tagged), "complete": True, "nodes": tagged},
+                     ensure_ascii=False)
+    app._node_tags_store().put(mod_id, mod_nodes.parse(raw, mod_id))
+
+
+def push_tags(app, data: dict, lang: str = None) -> None:
+    """The node tags mod "profiles" builds from its store data (mods/profiles/node_tags.py)."""
+    import json
+    import i18n
+    import mod_nodes
+    import node_tags
+    built = node_tags.build_tags({"profiles": data["profiles"]}, lang or i18n.get_current_language(), 1)
+    app._node_tags_store().put(MOD_ID, mod_nodes.parse(json.dumps(built, ensure_ascii=False), MOD_ID))
+
+
+def push_cards(app, data: dict, lang: str = None, sort_default=None, installed=None, error: str = "") -> None:
+    """The cards mod "profiles" builds from its store data (mods/profiles/cards.py), live in the host's store."""
+    import json
+    import cards
+    import i18n
+    import mod_cards
+    kwargs = {"installed": installed} if installed else {}
+    built = cards.build_cards({"profiles": data["profiles"], "error": error}, lang or i18n.get_current_language(), 1,
+                              sort_default=sort_default, **kwargs)
+    app._mod_cards_store().put(MOD_ID, mod_cards.parse(json.dumps(built, ensure_ascii=False), MOD_ID))
+
+
+def console_patches(pc) -> list:
+    """Patches (not started) for a ProfilesConsole built in a test: no control server, tray, pushers or workers -
+    nothing reaches the real ports 10198 / 10199 - and no icon (an update before the window is withdrawn)."""
+    from unittest import mock
+    return [mock.patch.object(pc.ProfilesConsole, "_start_server"),
+            mock.patch.object(pc.ProfilesConsole, "_start_tray"),
+            mock.patch.object(pc.ProfilesConsole, "_start_workers"),
+            mock.patch.object(pc.ProfilesConsole, "refresh"),
+            mock.patch.object(pc.CardsPusher, "start"),
+            mock.patch.object(pc, "icon_path", return_value=None),
+            mock.patch.object(pc, "_set_app_id")]

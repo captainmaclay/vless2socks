@@ -1,52 +1,49 @@
-"""Overview cards of mod "profiles" for the host (MODS_CONTRACT.md, Stage 3 - MOD_CARDS).
+"""Overview cards of mod "profiles" for the host (MODS_CONTRACT.md Stage 3 - MOD_CARDS, MODS_STAGE4_PLAN.md 4).
 
-Pure: no tkinter, no gui / mod_cards imports. build_cards() turns the GET_SYSTEM_PROFILES reply into the
-contract JSON of the SystemProfile section; the content is the same as gui.py `_sp_rows` / `_sp_card_model`
-(the profile part only: the host fills the node part - dot, node line, geo, globe, bridge - from node_port).
+Pure: no tkinter, no gui / mod_cards imports. build_cards() turns the store's profiles ({"profiles", "error"},
+the shape of GET_SYSTEM_PROFILES) into the contract JSON of the SystemProfile section; the content is the same
+as gui.py `_sp_card_model` had (the profile part only: the host fills the node part - dot, node line, geo,
+globe, bridge - from node_port).
 
-Host modules are used for now (stage 4 moves them): system_profiles (display order, installed CLI / GUI /
-WSL-CLI, shown email), service_names (shown name), ordering + settings_manager (the ⇅ default sort),
-proxy_groups (section id / icon / name) and i18n (texts in ru / en).
+Stage 4: every profile action is a mod action ({"kind": "mod", "id": ...}) that comes back to this mod as
+ACTION on its control port (profiles_console.py -> dialogs.py); only node.* / view.section stay host commands.
+Section: topology {"label": "Vendor C"}, reorder_action (drag order), bulk_actions (⬆ GUI_WSL, 🗑).
+
+Host libraries used (MODS_STAGE4_PLAN.md 5.0): service_names (shown name only), ordering + settings_manager
+(the ⇅ default sort), proxy_groups (section id / icon / name) and i18n (texts in ru / en, via texts.py).
 """
 
 from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
-import i18n
 import ordering
 import proxy_groups
 import service_names
 import settings_manager
 import system_profiles
+import texts
 
-API = 1
+API = 2
 MOD_ID = "profiles"
 NODE_LABEL = "SystemProxy"
-LANGS = ("ru", "en")
-
-
-def tr(key: str, lang: str, **kwargs: Any) -> str:
-    """i18n text of key in lang (not the process-wide language), en when the key is missing in lang."""
-    val = i18n.TRANSLATIONS.get(lang, {}).get(key)
-    if val is None:
-        val = i18n.TRANSLATIONS["en"].get(key, key)
-    if kwargs:
-        try:
-            return val.format(**kwargs)
-        except (KeyError, IndexError, ValueError):
-            return val
-    return val
+LANGS = texts.LANGS
+TOPOLOGY_LABEL = "Vendor C"
+tr = texts.tr
 
 
 def settings_language(get=None) -> str:
     """The app's language (settings.json "language", as i18n.load_language_preference)."""
-    lang = (get or settings_manager.get_setting)("language", "en")
-    return lang if lang in LANGS else "en"
+    return texts.settings_language(get or settings_manager.get_setting)
 
 
 def host(cmd: str, *args: Any) -> dict:
     return {"kind": "host", "cmd": cmd, "args": list(args)}
+
+
+def mod(action_id: str, *args: Any) -> dict:
+    """A mod action: comes back as ACTION {"card", "id", "args"} on the mod's control port."""
+    return {"kind": "mod", "id": action_id, "args": list(args)}
 
 
 def _installed(p: dict) -> dict:
@@ -62,29 +59,29 @@ def card_of(p: dict, lang: str, installed: Callable[[dict], dict] = _installed) 
     manual_ip = p.get("manual_ip", "") or ""
     badges = [
         {"text": f" 👤 {email or tr('sp_not_signed_in', lang)} ", "color": "peach" if email else "muted",
-         "action": None, "edit": {"value": email, "action": host("sp.set_email", pid)}},
+         "action": None, "edit": {"value": email, "action": mod("set_email", pid), "validate": None}},
         {"text": f" 📍 {manual_ip or tr('sp_manual_ip_none', lang)} ", "color": "text" if manual_ip else "muted",
-         "action": None, "edit": {"value": manual_ip, "action": host("sp.set_manual_ip", pid)}},
+         "action": None, "edit": {"value": manual_ip, "action": mod("set_manual_ip", pid), "validate": "ip"}},
     ]
     have = installed(p)
     for kind, label in (("wslcli", "WSL-CLI"), ("cli", "CLI"), ("gui", "GUI")):
         ok = bool(have.get(kind))
         badges.append({"text": f" {label} ✓ " if ok else f" {label} – ", "color": "green" if ok else "muted",
-                       "action": host("sp.open_component", pid, kind) if ok else None, "edit": None})
+                       "action": mod("open_component", pid, kind) if ok else None, "edit": None})
     buttons = [
         {"text": "…", "short": None, "name": "sp_sid", "enabled": True, "style": "control",
-         "action": host("sp.service_names", pid)},
+         "action": mod("service_names", pid)},
         {"text": tr("btn_chrome", lang), "short": "◎", "name": "sp_chrome", "enabled": port is not None,
-         "style": "control", "action": host("sp.chrome", pid)},
+         "style": "control", "action": mod("chrome", pid)},
         {"text": tr("sp_btn_node", lang), "short": None, "name": "sp_node", "enabled": True, "style": "control",
-         "action": host("sp.repin", pid)},
+         "action": mod("repin", pid)},
     ]
     return {
         "key": str(pid),
         "order_text": f"{{{p['logical']}}}",
-        "order_action": host("sp.logical", pid),
-        "name": service_names.shown_name(p.get("name") or "", service_names.profile_sid(p)),
-        "rename_action": host("sp.rename", pid),
+        "order_action": mod("logical", pid),
+        "name": service_names.shown_name(p.get("name") or "", system_profiles.profile_sid(p)),
+        "rename_action": mod("rename", pid),
         "node_port": int(port) if port is not None else None,
         "node_label": NODE_LABEL,
         # gui: "not pinned" without a pin, "no proxy on port :N" when pinned to a port with no node
@@ -92,13 +89,13 @@ def card_of(p: dict, lang: str, installed: Callable[[dict], dict] = _installed) 
         "badges": badges,
         "buttons": buttons,
         "select": str(pid),
-        "context_action": host("sp.context_menu", pid),
+        "context_action": mod("context_menu", pid),        # host appends x_root, y_root
     }
 
 
 def build_cards(data: dict, lang: str, rev: int, *, sort_default: Optional[bool] = None,
                 installed: Callable[[dict], dict] = _installed) -> dict:
-    """The MOD_CARDS JSON (as a dict) from a GET_SYSTEM_PROFILES reply {"ok", "profiles", "error"}.
+    """The MOD_CARDS JSON (as a dict) from {"profiles", "error"} (store snapshot / GET_SYSTEM_PROFILES shape).
     sort_default: the ⇅ toggle (None: read settings.json "sort_default", as gui._sort_default)."""
     lang = lang if lang in LANGS else "en"
     if sort_default is None:
@@ -121,8 +118,20 @@ def build_cards(data: dict, lang: str, rev: int, *, sort_default: Optional[bool]
             "key": proxy_groups.PROFILE_CATEGORY_ID,
             "icon": cat["icon"], "name": cat["name"], "count_text": f"({len(shown)})",
             "button": {"text": tr("sp_btn_create", lang), "short": None, "name": "sp_create", "enabled": True,
-                       "style": "accent", "action": host("sp.create")},
+                       "style": "accent", "action": mod("create")},
             "hint": hint,
+            "hint_always": bool(error),      # a store error shows in the common list too, an empty section does not
             "cards": [card_of(p, lang, installed) for p in shown],
+            # the host counts the running healthy nodes of these cards in its topology (G9)
+            "topology": {"label": TOPOLOGY_LABEL},
+            # drop inside the section: the host appends [keys in the new order]
+            "reorder_action": mod("reorder"),
+            # selection bar while >= 1 card is checked: the host appends [checked keys in display order]
+            "bulk_actions": [
+                {"text": tr("bulk_wsl_gui", lang), "short": None, "name": "sp_bulk_wsl_gui", "enabled": True,
+                 "style": "control", "action": mod("bulk_update_wsl_gui"), "min_selected": 1},
+                {"text": tr("bulk_delete", lang), "short": None, "name": "sp_bulk_delete", "enabled": True,
+                 "style": "control", "action": mod("bulk_delete"), "min_selected": 2},
+            ],
         },
     }

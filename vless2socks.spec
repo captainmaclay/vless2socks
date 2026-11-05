@@ -52,6 +52,19 @@ if os.path.isdir(MODS_DIR):
                     MOD_DATAS.append((os.path.join(folder, name), rel))
 MOD_IMPORTS = [
     'profiles_console',          # mod "profiles" (mods/profiles/profiles_console.py), imported by its main.py
+    # mod "profiles": modules moved out of the host in stage 4 (MODS_STAGE4_PLAN.md) + the mod's own modules
+    'system_profiles',
+    'profile_tails',
+    'profile_delete',
+    'vendor_c_accounts',
+    'claude_accounts',
+    'wsl_gui_update',
+    'cards',
+    'store',
+    'host_api',
+    'node_tags',
+    'dialogs',
+    'texts',
     'runpy',
 ]
 
@@ -82,9 +95,9 @@ a = Analysis(
         'cryptography',
         'macui',
         'proxy_watcher',
-        'vendor_c_accounts',
-        'claude_accounts',
         'mod_host',
+        'mod_cards',
+        'mod_nodes',
     ] + CORE_IMPORTS + MOD_IMPORTS,
     hookspath=[],
     hooksconfig={},

@@ -3,16 +3,23 @@
 A mod sends ``MOD_CARDS <mod_id> <json>`` to the host IPC; the host validates it here (parse), keeps the
 last push per mod (CardsStore) and draws the cards while the push is fresh (live). The mod owns the profile
 part of a card; the host fills the node part from ``node_port`` at every redraw.
+
+Stage 4 (MODS_STAGE4_PLAN.md 5.0): api 2 adds section ``topology`` / ``reorder_action`` / ``bulk_actions`` and
+badge ``edit.validate``; the host commands are generic (``node.*``, ``view.section``) - the old ``sp.*``
+commands are refused. CardsStore keeps a cache on disk (``<cache_root>/<mod_id>/cards.json``) so the
+section is drawn (stale) while the mod is not running.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Optional
 
-API = 1
+API = 2
 MAX_BYTES = 256 * 1024
 LIVE_SECONDS = 45
 
@@ -21,19 +28,13 @@ BUTTON_STYLES = ("control", "accent")
 
 # kind "host": cmd -> allowed arg counts (before the text the host appends on an inline badge edit)
 HOST_COMMANDS: dict[str, tuple[int, ...]] = {
-    "sp.create": (0,),
-    "sp.logical": (1,),
-    "sp.rename": (1,),
-    "sp.set_email": (1, 2),
-    "sp.set_manual_ip": (1, 2),
-    "sp.open_component": (2,),
-    "sp.service_names": (1,),
-    "sp.chrome": (1,),
-    "sp.repin": (1,),
-    "sp.context_menu": (1,),
     "node.copy_ip": (1,),
     "node.bridge_setup": (1,),
+    "node.show": (1,),
+    "view.section": (1,),
 }
+VALIDATORS = ("ip",)                          # BADGE.edit.validate: checked by the host before the action
+CACHE_FILE = "cards.json"
 
 
 class CardsError(ValueError):
@@ -144,7 +145,10 @@ def _badge(v: Any, where: str) -> dict:
         act = _action(e, "action", f"{where}.edit")
         if act is None:
             raise CardsError(f"{where}.edit: 'action' is required")
-        edit = {"value": _str(e, "value", f"{where}.edit", ""), "action": act}
+        validate = e.get("validate")
+        if validate is not None and validate not in VALIDATORS:
+            raise CardsError(f"{where}.edit: 'validate' must be one of {VALIDATORS} or null")
+        edit = {"value": _str(e, "value", f"{where}.edit", ""), "action": act, "validate": validate}
     return {
         "text": _str(b, "text", where, required=True),
         "color": _str(b, "color", where, "text"),
@@ -221,6 +225,21 @@ def parse(raw: str, mod_id: str) -> dict:
             raise CardsError(f"section: duplicate card key {c['key']!r}")
         seen.add(c["key"])
     button = section.get("button")
+    topology = section.get("topology")
+    if topology is not None:
+        topology = _dict(topology, "section.topology")
+        topology = {"label": _str(topology, "label", "section.topology", required=True)}
+    bulk = []
+    for i, b in enumerate(_list(section, "bulk_actions", "section")):
+        where = f"section.bulk_actions[{i}]"
+        btn = _button(b, where)
+        if btn["action"] is None:
+            raise CardsError(f"{where}: 'action' is required")
+        n = b.get("min_selected", 1)
+        if not _is_int(n) or n < 1:
+            raise CardsError(f"{where}: 'min_selected' must be a positive integer")
+        btn["min_selected"] = n
+        bulk.append(btn)
     return {
         "api": api,
         "mod": mod_id,
@@ -233,34 +252,110 @@ def parse(raw: str, mod_id: str) -> dict:
             "count_text": _str(section, "count_text", "section", ""),
             "button": None if button is None else _button(button, "section.button"),
             "hint": _opt_str(section, "hint", "section"),
+            "hint_always": section.get("hint_always") is True,
             "cards": cards,
+            "topology": topology,
+            "reorder_action": _action(section, "reorder_action", "section"),
+            "bulk_actions": bulk,
         },
     }
 
 
-class CardsStore:
-    """Last push per mod with its time; thread-safe (IPC thread writes, GUI thread reads)."""
+def write_cache(path: Path, data: Any, saved_at: float) -> None:
+    """``{"saved_at": <epoch s>, "data": data}`` written atomically (tmp + replace)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"saved_at": saved_at, "data": data}, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic):
+
+def read_cache(path: Path) -> tuple[Any, float]:
+    """(data, saved_at) of a cache file; ValueError / OSError when missing or broken."""
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or "data" not in doc:
+        raise ValueError("not a cache document")
+    at = doc.get("saved_at")
+    if isinstance(at, bool) or not isinstance(at, (int, float)):
+        raise ValueError("'saved_at' missing")
+    return doc["data"], float(at)
+
+
+class CardsStore:
+    """Last push per mod with its time; thread-safe (IPC thread writes, GUI thread reads).
+    With ``cache_root`` every changed push is also written to ``<cache_root>/<mod_id>/cards.json``
+    (``saved_at`` from ``wall``) and :meth:`load_cached` reads them back at start: :meth:`cached`
+    gives the last push even when it is not live (the host draws it as a stale section)."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic, cache_root: Optional[Path] = None,
+                 wall: Callable[[], float] = time.time, log: Optional[Callable[[str], None]] = None):
         self._clock = clock
+        self._wall = wall
+        self._log = log
+        self.cache_root = Path(cache_root) if cache_root is not None else None
         self._lock = threading.Lock()
         self._data: dict[str, dict] = {}
         self._at: dict[str, float] = {}
+        self._saved: dict[str, float] = {}          # mod_id -> epoch seconds of the last push / cache
+
+    def _cache_path(self, mod_id: str) -> Optional[Path]:
+        return None if self.cache_root is None else self.cache_root / mod_id / CACHE_FILE
+
+    def load_cached(self, mod_ids) -> None:
+        """Read the cache of each mod (installed mods only); a broken cache is ignored with a log line.
+        A cached push is never live - only :meth:`cached` gives it."""
+        for mod_id in mod_ids:
+            path = self._cache_path(mod_id)
+            if path is None or not path.exists():
+                continue
+            try:
+                raw, saved_at = read_cache(path)
+                data = parse(json.dumps(raw, ensure_ascii=False), mod_id)
+            except (OSError, ValueError) as err:
+                if self._log:
+                    self._log(f"⚠️ [Mods] {mod_id}: cards cache ignored - {err}")
+                continue
+            with self._lock:
+                if mod_id not in self._data:
+                    self._data[mod_id] = data
+                    self._saved[mod_id] = saved_at
+
+    def cached(self, mod_id: str) -> Optional[tuple[dict, float]]:
+        """(last push, saved_at epoch s) whether live or not; None when the mod never pushed / no cache."""
+        with self._lock:
+            data = self._data.get(mod_id)
+            if data is None:
+                return None
+            return data, self._saved.get(mod_id, 0.0)
 
     def put(self, mod_id: str, data: dict) -> bool:
         """Store a push (its time is now); True when its content changed (rev or JSON differs) or the
         mod's cards were not live before (so the host redraws when they come back)."""
         now = self._clock()
+        wall = self._wall()
         with self._lock:
             old = self._data.get(mod_id)
             was_live = mod_id in self._at and now - self._at[mod_id] < LIVE_SECONDS
             self._data[mod_id] = data
             self._at[mod_id] = now
+            self._saved[mod_id] = wall
+        same = old is not None and json.dumps(old, sort_keys=True, ensure_ascii=False) == json.dumps(
+            data, sort_keys=True, ensure_ascii=False)
+        if not same:
+            self._write_cache(mod_id, data, wall)
         if old is None or not was_live:
             return True
-        if old.get("rev") != data.get("rev"):
-            return True
-        return json.dumps(old, sort_keys=True, ensure_ascii=False) != json.dumps(data, sort_keys=True, ensure_ascii=False)
+        return not same
+
+    def _write_cache(self, mod_id: str, data: dict, wall: float) -> None:
+        path = self._cache_path(mod_id)
+        if path is None:
+            return
+        try:
+            write_cache(path, data, wall)
+        except OSError as err:
+            if self._log:
+                self._log(f"⚠️ [Mods] {mod_id}: cards cache not written - {err}")
 
     def live(self, mod_id: str) -> Optional[dict]:
         """The mod's last push while it is younger than LIVE_SECONDS; None when never pushed or stale."""
@@ -274,6 +369,7 @@ class CardsStore:
         with self._lock:
             self._data.pop(mod_id, None)
             self._at.pop(mod_id, None)
+            self._saved.pop(mod_id, None)
 
 
 def color(name: str, palette: dict) -> str:

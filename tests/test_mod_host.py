@@ -106,7 +106,7 @@ class ManifestTest(_TempMods):
         self.assertTrue(issubclass(mod_host.ModError, ValueError))
 
     def test_constants(self):
-        self.assertEqual(mod_host.MOD_API_VERSION, 1)
+        self.assertEqual(mod_host.MOD_API_VERSION, 2)
         self.assertEqual(mod_host.MODS_DIR_NAME, "mods")
         self.assertEqual(mod_host.DISABLED_KEY, "mods_disabled")
 
@@ -283,6 +283,116 @@ class SendControlTest(_TempMods):
         self.assertIsNone(mod_host.send_control(m, "PING"))
 
 
+class ManifestV2Test(_TempMods):
+    """api 2 fields (MODS_STAGE4_PLAN.md 5.0); an api-1 manifest without them still loads."""
+
+    def test_defaults_for_api_1(self):
+        m = mod_host.load_manifest(self.make_mod())
+        self.assertEqual((m.service, m.backup_files, m.ipc_commands), (False, (), ()))
+
+    def test_fields_load(self):
+        m = mod_host.load_manifest(self.make_mod(data=_manifest(
+            api=2, service=True, backup_files=["a.json", "logs/b.log"], ipc_commands=["DO_IT", "GET_2"])))
+        self.assertTrue(m.service)
+        self.assertEqual(m.backup_files, ("a.json", "logs/b.log"))
+        self.assertEqual(m.ipc_commands, ("DO_IT", "GET_2"))
+
+    def test_bad_fields_invalidate_the_manifest(self):
+        for over in ({"service": "yes"}, {"backup_files": "a.json"}, {"backup_files": ["../a"]},
+                     {"backup_files": ["a/../b"]}, {"backup_files": ["C:/a"]}, {"backup_files": ["/a"]},
+                     {"backup_files": ["a\\b"]}, {"ipc_commands": ["lower"]}, {"ipc_commands": "X"}):
+            with self.subTest(over=over), self.assertRaises(mod_host.ModError):
+                mod_host.load_manifest(self.make_mod(data=_manifest(api=2, **over)))
+
+    def two_mods(self):
+        a = mod_host.load_manifest(self.make_mod("aaa", data=_manifest(
+            "aaa", backup_files=["z.json", "same.json"], ipc_commands=["X_CMD", "SHOW", "NODE_LIST"])))
+        b = mod_host.load_manifest(self.make_mod("bbb", data=_manifest(
+            "bbb", backup_files=["same.json", "b.json"], ipc_commands=["X_CMD", "Y_CMD"])))
+        return [b, a]
+
+    def test_backup_files_union_sorted(self):
+        self.assertEqual(mod_host.backup_files(self.two_mods()), ["b.json", "same.json", "z.json"])
+
+    def test_relay_table_first_by_id_wins_and_host_names_are_ignored(self):
+        said = []
+        table = mod_host.relay_table(self.two_mods(), log=said.append)
+        self.assertEqual({k: v.id for k, v in table.items()}, {"X_CMD": "aaa", "Y_CMD": "bbb"})
+        self.assertEqual(len(said), 3)                     # SHOW, NODE_LIST, the clash
+
+    def test_runtime_dir_under_the_root(self):
+        self.assertEqual(mod_host.runtime_dir("x"), mod_host.runtime_root() / "x")
+
+
+class LaunchExtraTest(_TempMods):
+    def test_extra_is_appended(self):
+        m = mod_host.load_manifest(self.make_mod())
+        self.assertEqual(mod_host.launch_command(m, frozen=True, executable="v.exe", extra=["--background"]),
+                         ["v.exe", "--mod", "demo", "--background"])
+        self.assertEqual(mod_host.launch_command(m, frozen=False, extra=["--background"])[-2:],
+                         [str(m.entry_path()), "--background"])
+
+
+class EnsureRunningTest(_TempMods):
+    def setUp(self):
+        super().setUp()
+        self.m = mod_host.load_manifest(self.make_mod(data=_manifest(control_port=40999)))
+        self.popen = mock.MagicMock()
+
+    def test_running_is_not_started(self):
+        with mock.patch.object(mod_host, "send_control", return_value="OK"):
+            self.assertTrue(mod_host.ensure_running(self.m, popen=self.popen, wait=lambda s: None))
+        self.popen.assert_not_called()
+
+    def test_started_in_the_background_then_answers(self):
+        replies = iter([None, None, "OK"])
+        with mock.patch.object(mod_host, "send_control", lambda *a, **k: next(replies)):
+            self.assertTrue(mod_host.ensure_running(self.m, popen=self.popen, wait=lambda s: None))
+        self.assertEqual(self.popen.call_args[0][0][-1], "--background")
+
+    def test_gives_up_after_the_timeout(self):
+        waits = []
+        with mock.patch.object(mod_host, "send_control", return_value=None):
+            self.assertFalse(mod_host.ensure_running(self.m, popen=self.popen, wait=waits.append, timeout=1.0))
+        self.assertEqual(len(waits), 4)
+
+    def test_no_control_port(self):
+        m = mod_host.load_manifest(self.make_mod("noport"))
+        self.assertFalse(mod_host.ensure_running(m, popen=self.popen))
+        self.popen.assert_not_called()
+
+
+class RequestControlTest(_TempMods):
+    def serve(self, reply: bytes):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        got = {}
+
+        def run():
+            conn, _ = srv.accept()
+            with conn:
+                got["line"] = conn.recv(65536)
+                conn.sendall(reply)
+        threading.Thread(target=run, daemon=True).start()
+        return srv.getsockname()[1], got
+
+    def test_long_reply_is_read_whole(self):
+        body = "x" * 300000
+        port, got = self.serve(body.encode() + b"\n")
+        m = mod_host.load_manifest(self.make_mod(data=_manifest(control_port=port)))
+        self.assertEqual(mod_host.request_control(m, "IPC GET_IT", timeout=5), body)
+        self.assertEqual(got["line"], b"IPC GET_IT\n")
+
+    def test_nothing_listening_is_none(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        m = mod_host.load_manifest(self.make_mod(data=_manifest(control_port=port)))
+        self.assertIsNone(mod_host.request_control(m, "IPC X", timeout=1))
+
+
 class OpenModTest(_TempMods):
     """send_control is replaced by a scripted fake: no sockets at all."""
 
@@ -374,6 +484,28 @@ class RunInProcessTest(_TempMods):
         rc = mod_host.run_mod_in_process("runme", mods_dir=self.mods)
         self.assertEqual(rc, 0)
         self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
+
+    def _argv_mod(self):
+        marker = self.tmp / "argv.json"
+        main = ("import json, sys\n"
+                f"with open({str(marker)!r}, 'w', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]))\n")
+        self.make_mod("argvmod", main=main)
+        saved_path, saved_argv = list(sys.path), list(sys.argv)
+        self.addCleanup(lambda: (sys.path.__setitem__(slice(None), saved_path),
+                                 sys.argv.__setitem__(slice(None), saved_argv)))
+        return marker
+
+    def test_rest_of_argv_reaches_the_mod(self):
+        marker = self._argv_mod()
+        self.assertEqual(mod_host.run_mod_in_process("argvmod", mods_dir=self.mods, rest=["--background"]), 0)
+        self.assertEqual(json.loads(marker.read_text(encoding="utf-8")), ["--background"])
+
+    def test_rest_defaults_to_what_follows_mod_id_in_sys_argv(self):
+        marker = self._argv_mod()
+        sys.argv = ["v.exe", "--mod", "argvmod", "--background", "x"]
+        self.assertEqual(mod_host.run_mod_in_process("argvmod", mods_dir=self.mods), 0)
+        self.assertEqual(json.loads(marker.read_text(encoding="utf-8")), ["--background", "x"])
 
 
 if __name__ == "__main__":

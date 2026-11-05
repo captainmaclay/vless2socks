@@ -1,6 +1,6 @@
 """Service names (служебные названия), SYSTEM_PROFILE_SPEC.md 21.
 
-Every proxy has a service name `Proxy-<n>` (cfg "sid") and every SystemProfile the service name `Profile-<id>`.
+Every proxy has a service name `Proxy-<n>` (cfg "sid"); SystemProfile names live in mod "profiles".
 A service name is given once and never changes: not by renaming (the shown name is the user's), not by a new
 port, link or group. Links between entities are checked by it (a SystemProfile pin records the node's sid).
 
@@ -14,16 +14,11 @@ import re
 from typing import Any, Iterable
 
 PROXY_PREFIX = "Proxy-"
-PROFILE_PREFIX = "Profile-"
 _SID_RE = re.compile(r"^Proxy-(\d+)$")
 
 
 def proxy_sid(cfg: dict[str, Any]) -> str:
     return str(cfg.get("sid") or "")
-
-
-def profile_sid(profile: dict[str, Any]) -> str:
-    return f"{PROFILE_PREFIX}{int(profile['id'])}"
 
 
 def ensure_proxy_sids(cfgs: Iterable[dict[str, Any]]) -> bool:

@@ -3,6 +3,10 @@
 A mod is a separate process with its own window. The host knows a mod only through its
 ``mods/<id>/manifest.json`` and its control port; it never imports mod code. No tkinter here:
 gui.py draws the tabs, this module finds, checks, starts and talks to the mods.
+
+Stage 4 (MODS_STAGE4_PLAN.md 5.0, api 2): manifest fields ``service`` (started in the background with the
+host), ``backup_files`` (files under APP_DIR the host's backups carry) and ``ipc_commands`` (host IPC lines
+relayed to the mod as ``IPC <line>``); request_control / ensure_running / runtime_dir for the host.
 """
 
 from __future__ import annotations
@@ -16,20 +20,32 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Optional, Sequence
 
 import settings_manager
 from vless2socks.paths import APP_DIR, BUNDLE_DIR, FROZEN
 
 __all__ = ["MOD_API_VERSION", "MODS_DIR_NAME", "DISABLED_KEY", "ModError", "ModManifest", "mods_dirs",
            "load_manifest", "discover", "find", "is_enabled", "launch_command", "send_control", "open_mod",
-           "code_stamp", "run_mod_in_process", "ipc_reply"]
+           "code_stamp", "run_mod_in_process", "ipc_reply", "request_control", "ensure_running",
+           "backup_files", "valid_backup_path", "relay_table", "runtime_dir", "runtime_root", "BACKGROUND_FLAG", "HOST_IPC_COMMANDS"]
 
-MOD_API_VERSION = 1
+MOD_API_VERSION = 2
 MODS_DIR_NAME = "mods"
 DISABLED_KEY = "mods_disabled"            # settings.json: list of mod ids switched off
 
 _ID_RE = re.compile(r"^[a-z0-9_-]+$")
+_IPC_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+BACKGROUND_FLAG = "--background"          # a service mod started with the host: no window, tray only
+MAX_REPLY_BYTES = 4 * 1024 * 1024         # request_control: longest reply read
+#: host-side state of the mods (node tags / cards caches): <RUNTIME_ROOT>/<mod_id>/...
+RUNTIME_ROOT = APP_DIR / "runtime" / "mods"
+#: host IPC commands the host answers itself - a mod cannot take them over (relay_table)
+HOST_IPC_COMMANDS = frozenset({
+    "SHOW", "RESTART", "REFRESH", "UPDATE_CLAUDE", "UPDATE_VENDOR_C", "PING",
+    "MOD_HELLO", "MOD_LIST", "MOD_CARDS", "MOD_NODE_TAGS",
+    "NODE_LIST", "NODE_CHECK_IP", "NODE_SET_ON_BRIDGE", "NODE_SHOW", "NODE_BRIDGE_SETUP",
+    "NODE_START", "NODE_STOP", "NODE_RESTART", "SERVICES_RESTART"})
 
 
 class ModError(ValueError):
@@ -48,6 +64,9 @@ class ModManifest:
     control_port: Optional[int]
     autostart_setting: Optional[str]
     dir: Path = field(compare=False)
+    service: bool = False                         # api 2: started with --background at host start
+    backup_files: tuple = ()                      # api 2: paths relative to APP_DIR, "/" separators
+    ipc_commands: tuple = ()                      # api 2: host IPC names relayed to the mod
 
     def title(self, lang: str) -> str:
         return _pick(self.name, lang) or self.id
@@ -121,12 +140,35 @@ def load_manifest(mod_dir: Path) -> ModManifest:
     if autostart is not None and (not isinstance(autostart, str) or not autostart.strip()):
         raise ModError("'autostart_setting' must be a setting name")
 
+    service = data.get("service", False)
+    if not isinstance(service, bool):
+        raise ModError("'service' must be true or false")
+    files = data.get("backup_files") or []
+    if not isinstance(files, list):
+        raise ModError("'backup_files' must be a list")
+    for f in files:
+        if not valid_backup_path(f):
+            raise ModError(f"'backup_files': bad path {f!r} (relative, '/' separators, no '..')")
+    commands = data.get("ipc_commands") or []
+    if not isinstance(commands, list) or not all(isinstance(c, str) and _IPC_NAME_RE.match(c) for c in commands):
+        raise ModError("'ipc_commands' must be a list of names [A-Z][A-Z0-9_]*")
+
     return ModManifest(
         id=mod_id, api=api, version=str(data.get("version") or "0"),
         name=_texts(data.get("name"), "name", True),
         description=_texts(data.get("description"), "description", False),
         icon=str(data.get("icon") or "🧩"), entry=entry, control_port=port,
-        autostart_setting=autostart, dir=mod_dir)
+        autostart_setting=autostart, dir=mod_dir, service=service,
+        backup_files=tuple(dict.fromkeys(files)), ipc_commands=tuple(dict.fromkeys(commands)))
+
+
+def valid_backup_path(f) -> bool:
+    """A backup_files entry: relative to APP_DIR, "/" separators, no "..", no drive / absolute path."""
+    if not isinstance(f, str) or not f or f != f.strip():
+        return False
+    if "\\" in f or ":" in f or f.startswith("/"):
+        return False
+    return all(p not in ("", ".", "..") for p in f.split("/"))
 
 
 def mods_dirs() -> list:
@@ -188,18 +230,20 @@ def is_enabled(m: ModManifest, settings_get=None) -> bool:
     return m.id not in disabled
 
 
-def launch_command(m: ModManifest, frozen: Optional[bool] = None, executable: Optional[str] = None) -> list:
-    """Frozen: the same exe with ``--mod <id>``; dev: pythonw (the project's .venv first) + the entry script."""
+def launch_command(m: ModManifest, frozen: Optional[bool] = None, executable: Optional[str] = None,
+                   extra: Sequence[str] = ()) -> list:
+    """Frozen: the same exe with ``--mod <id>``; dev: pythonw (the project's .venv first) + the entry script.
+    ``extra`` (e.g. ``["--background"]``) is appended to the mod's own argv."""
     frozen = FROZEN if frozen is None else frozen
     exe = executable or sys.executable
     if frozen:
-        return [exe, "--mod", m.id]
+        return [exe, "--mod", m.id, *extra]
     pyw = APP_DIR / ".venv" / "Scripts" / "pythonw.exe"
     if pyw.exists():
         exe = str(pyw)
     else:
         exe = exe.replace("python.exe", "pythonw.exe")
-    return [exe, str(m.entry_path())]
+    return [exe, str(m.entry_path()), *extra]
 
 
 def send_control(m: ModManifest, cmd: str, timeout: float = 1.0) -> Optional[str]:
@@ -213,6 +257,92 @@ def send_control(m: ModManifest, cmd: str, timeout: float = 1.0) -> Optional[str
             return s.recv(256).decode(errors="replace").strip()
     except OSError:
         return None
+
+
+def request_control(m: ModManifest, line: str, timeout: float = 30.0) -> Optional[str]:
+    """One line to the mod's control port and its WHOLE one-line answer (up to MAX_REPLY_BYTES; used for
+    ``IPC <line>`` relays whose JSON can be long). None when nothing answers or it times out.
+    Blocks up to ``timeout``: never call it on the Tk thread."""
+    if not m.control_port:
+        return None
+    buf = b""
+    try:
+        with socket.create_connection(("127.0.0.1", m.control_port), timeout=min(timeout, 2.0)) as s:
+            s.settimeout(timeout)
+            s.sendall(f"{line.strip()}\n".encode("utf-8"))
+            while b"\n" not in buf and len(buf) <= MAX_REPLY_BYTES:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+    except OSError:
+        return None
+    if not buf:
+        return None
+    return buf.split(b"\n", 1)[0][:MAX_REPLY_BYTES].decode("utf-8", errors="replace").strip()
+
+
+def ensure_running(m: ModManifest, popen=subprocess.Popen, wait=time.sleep, timeout: float = 8.0) -> bool:
+    """True when the mod answers PING - started with ``--background`` first when it does not (then PING
+    every 0.3 s up to ``timeout``). A mod without a control port cannot be checked: False.
+    Blocks: never call it on the Tk thread."""
+    if not m.control_port:
+        return False
+    if send_control(m, "PING") == "OK":
+        return True
+    try:
+        popen(launch_command(m, extra=[BACKGROUND_FLAG]), cwd=str(APP_DIR), close_fds=True)
+    except OSError:
+        return False
+    waited = 0.0
+    while waited < timeout:
+        wait(0.3)
+        waited += 0.3
+        if send_control(m, "PING", timeout=0.5) == "OK":
+            return True
+    return False
+
+
+def _installed(mods) -> list:
+    return list(discover()) if mods is None else list(mods)
+
+
+def backup_files(mods=None) -> list:
+    """Union of the installed mods' ``backup_files`` (validated again), sorted."""
+    out = set()
+    for m in _installed(mods):
+        for f in getattr(m, "backup_files", ()) or ():
+            if valid_backup_path(f):
+                out.add(f)
+    return sorted(out)
+
+
+def relay_table(mods=None, log: Optional[Callable[[str], None]] = None) -> dict:
+    """Host IPC name -> the mod that answers it (``IPC <line>`` on its control port). Names the host
+    handles itself are ignored with a warning; on a clash the first mod by id wins."""
+    table: dict = {}
+    for m in sorted(_installed(mods), key=lambda x: x.id):
+        for name in getattr(m, "ipc_commands", ()) or ():
+            if name in HOST_IPC_COMMANDS:
+                if log:
+                    log(f"⚠️ [Mods] {m.id}: IPC command {name} belongs to the host - ignored")
+                continue
+            if name in table:
+                if log:
+                    log(f"⚠️ [Mods] {m.id}: IPC command {name} already taken by {table[name].id} - ignored")
+                continue
+            table[name] = m
+    return table
+
+
+def runtime_root() -> Path:
+    """Folder of the host-side mod state (caches); tests point RUNTIME_ROOT elsewhere."""
+    return Path(RUNTIME_ROOT)
+
+
+def runtime_dir(mod_id: str) -> Path:
+    """APP_DIR/runtime/mods/<id>: node tags / cards caches of one mod (not created here)."""
+    return runtime_root() / mod_id
 
 
 def code_stamp(m: ModManifest) -> str:
@@ -261,14 +391,23 @@ def open_mod(m: ModManifest, popen=subprocess.Popen, wait=time.sleep) -> str:
     return "started"
 
 
-def run_mod_in_process(mod_id: str, mods_dir: Optional[Path] = None) -> int:
-    """``vless2socks.exe --mod <id>``: run the mod's entry in this process as ``__main__``."""
+def run_mod_in_process(mod_id: str, mods_dir: Optional[Path] = None, rest: Optional[Sequence[str]] = None) -> int:
+    """``vless2socks.exe --mod <id> [args...]``: run the mod's entry in this process as ``__main__`` with
+    ``sys.argv = [entry, *rest]``; ``rest`` defaults to what follows ``--mod <id>`` in sys.argv
+    (``--background`` of a service mod)."""
+    if rest is None:
+        argv = list(sys.argv)
+        rest = []
+        for i in range(len(argv) - 1):
+            if argv[i] == "--mod" and argv[i + 1] == mod_id:
+                rest = argv[i + 2:]
+                break
     m = find(mod_id, mods_dir, log=lambda msg: print(msg, file=sys.stderr))
     if m is None:
         print(f"mod '{mod_id}' is not installed", file=sys.stderr)
         return 2
     sys.path.insert(0, str(m.dir))
-    sys.argv = [str(m.entry_path())]
+    sys.argv = [str(m.entry_path()), *rest]
     try:
         runpy.run_path(str(m.entry_path()), run_name="__main__")
     except SystemExit as e:

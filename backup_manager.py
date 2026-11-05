@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives import hashes
 
+import mod_host
 import settings_manager
 from vless2socks.paths import APP_DIR
 
@@ -38,12 +39,6 @@ INSTANCES_FILE = ROOT_DIR / "instances.json"
 CONFIG_FILE = ROOT_DIR / "config.json"
 # IP history of the proxies, 60 days (ip_history.py, SYSTEM_PROFILE_SPEC.md 16)
 IP_HISTORY_FILE = ROOT_DIR / "ip_history.json"
-# GUI profiles (SystemProfile): numbers, pins, e-mails - the backup is encrypted (MODULES.md rule)
-SYSTEM_PROFILES_FILE = ROOT_DIR / "system_profiles.json"
-# Tails log of deleted SystemProfiles (profile_tails.py, SYSTEM_PROFILE_SPEC.md 23); the locked numbers
-# themselves are in system_profiles.json -> retired
-TAILS_LOG_FILE = ROOT_DIR / "logs" / "profile_tails.log"
-TAILS_LOG_ARC = "logs/profile_tails.log"
 
 DEFAULT_BACKUP_DIR = Path.home() / "Documents" / "VlessBackups"
 
@@ -166,9 +161,26 @@ def derive_key(password: str, salt: bytes) -> bytes:
     return kdf.derive(password.encode("utf-8"))
 
 
-def create_backup_archive() -> bytes:
-    """Pack instances.json, config.json, settings.json, .env, ip_history.json, system_profiles.json and the
-    tails log logs/profile_tails.log into in-memory zip bytes (every setting travels with backups - MODULES.md, Configuration Files)."""
+def _mod_file_target(name: str) -> Optional[Path]:
+    """Where a mod's backup file goes: a path under ROOT_DIR; None for anything that would leave it (zip-slip)."""
+    if not mod_host.valid_backup_path(name):
+        return None
+    root = Path(ROOT_DIR).resolve()
+    target = (root / name).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return None
+    return target
+
+
+def create_backup_archive(extra_files: Optional[list] = None) -> bytes:
+    """Pack instances.json, config.json, settings.json, .env, ip_history.json and the mods' files into in-memory
+    zip bytes (every setting travels with backups - MODULES.md, Configuration Files). ``extra_files``: paths
+    relative to ROOT_DIR, by default what the installed mods list (manifest ``backup_files``); the ones packed
+    are named in the archive's manifest as ``mod_files``."""
+    wanted = mod_host.backup_files() if extra_files is None else list(extra_files)
+    mod_files = []
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         if INSTANCES_FILE.exists():
@@ -181,20 +193,34 @@ def create_backup_archive() -> bytes:
             zf.write(ENV_FILE, arcname=".env")
         if IP_HISTORY_FILE.exists():
             zf.write(IP_HISTORY_FILE, arcname="ip_history.json")
-        if SYSTEM_PROFILES_FILE.exists():
-            zf.write(SYSTEM_PROFILES_FILE, arcname="system_profiles.json")
-        if TAILS_LOG_FILE.exists():
-            zf.write(TAILS_LOG_FILE, arcname=TAILS_LOG_ARC)
+        for name in wanted:
+            target = _mod_file_target(name)
+            if target is not None and target.is_file():
+                zf.write(target, arcname=name)
+                mod_files.append(name)
 
         manifest = {
             "version": "1.0",
             "timestamp": time.time(),
             "date": time.strftime("%Y-%m-%d %H:%M:%S"),
             "app": "vless2socks",
+            "mod_files": mod_files,
         }
         zf.writestr("manifest.json", json.dumps(manifest, indent=2))
 
     return buf.getvalue()
+
+
+def _mod_files_of(zf: zipfile.ZipFile) -> list:
+    """Mods' files to restore: the archive's own list plus what the installed mods list now (an archive made
+    before the mods has no list, its system_profiles.json comes back through the mod's manifest)."""
+    listed = []
+    try:
+        listed = json.loads(zf.read("manifest.json")).get("mod_files") or []
+    except (KeyError, ValueError, AttributeError):
+        pass
+    names = {n for n in listed if isinstance(n, str)} if isinstance(listed, list) else set()
+    return sorted(names | set(mod_host.backup_files()))
 
 
 def export_encrypted_backup(password: str, dest_dir: Optional[Path] = None) -> Path:
@@ -282,11 +308,12 @@ def restore_encrypted_backup(hbak_file: Path | str, password: str) -> int:
             zf.extract("config.json", path=ROOT_DIR)
         if "settings.json" in namelist:
             zf.extract("settings.json", path=ROOT_DIR)
-        if "system_profiles.json" in namelist:
-            zf.extract("system_profiles.json", path=ROOT_DIR)
-        if TAILS_LOG_ARC in namelist:
-            TAILS_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-            TAILS_LOG_FILE.write_bytes(zf.read(TAILS_LOG_ARC))
+        for name in _mod_files_of(zf):
+            if name in namelist:
+                target = _mod_file_target(name)
+                if target is not None:                # anything leaving ROOT_DIR is refused
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(zf.read(name))
         if "ip_history.json" in namelist:
             zf.extract("ip_history.json", path=ROOT_DIR)
             try:

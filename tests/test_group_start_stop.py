@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
 import gui
 import proxy_groups
 from tests.test_proxy_groups import _buttons
-from tests.test_system_profile_gui import _Base
+from tests.gui_base import _Base
 
 
 class GroupStartStopTest(_Base):

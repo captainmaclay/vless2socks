@@ -359,7 +359,7 @@ instances.json + config.json + settings.json + .env
 |----------|-------------|
 | `export_encrypted_backup(password, dest_dir)` | Create `.hbak` file: ZIP → encrypt → write |
 | `restore_encrypted_backup(hbak_file, password)` | Read `.hbak` → decrypt → unzip → overwrite configs |
-| `create_backup_archive()` | Pack config files into in-memory ZIP |
+| `create_backup_archive(extra_files=None)` | Pack config files into in-memory ZIP, plus the mods' `backup_files` (default `mod_host.backup_files()`, listed in the archive manifest as `mod_files`); restore extracts `manifest.mod_files ∪ mod_host.backup_files()` with a zip-slip check (MODS_CONTRACT.md "Stage 4") |
 | `derive_key(password, salt)` | PBKDF2-HMAC-SHA256 key derivation |
 | `compute_password_fingerprint(password)` | SHA-256 → first 16 hex chars formatted as `A1B2 C3D4 E5F6 7890` |
 | `load_backup_password()` | Read from `.env` or settings.json |
@@ -374,10 +374,10 @@ instances.json + config.json + settings.json + .env
 
 ### `chrome_launch.py` — Chrome of a proxy / SystemProfile (SYSTEM_PROFILE_SPEC.md 19)
 
-- The port is read at launch from vless2socks (`instances.json`, or `pinned_port` of the SystemProfile); Chrome instance `%LOCALAPPDATA%\Google\Chrome\Proxy<port>` with `--proxy-server=socks5://127.0.0.1:<port>` and WebRTC limited to proxied UDP.
+- The port is read at launch from vless2socks (`instances.json`; for a SystemProfile the mod reads its `pinned_port` with `system_profiles.port_of_profile`, moved to the mod in stage 4); Chrome instance `%LOCALAPPDATA%\Google\Chrome\Proxy<port>` with `--proxy-server=socks5://127.0.0.1:<port>` and WebRTC limited to proxied UDP.
 - Before Chrome starts: `new_claude/verify_and_notify.py` (exit IP + toast; `--no-profile-gate` for plain proxies, `--profile N` for SystemProfiles). A failed check or a Chrome of the same instance already running with another port blocks the launch.
 - `ensure_instance(port)`: `Chrome_Socket_<port>.bat` + "Chrome Socket <port>.lnk" if missing - the GUI calls it for every new proxy and on each "◎ Chrome" click. `bat_content(port)` is the only Chrome bat template; `--rewrite-bats` moves old bats to it (backup in `backups/`).
-- GUI: button "◎ Chrome" on proxy and SystemProfile cards (`open_chrome_for`, `open_chrome_for_profile`, background thread).
+- GUI: button "◎ Chrome" on proxy cards (`open_chrome_for`, background thread); on SystemProfile cards it is the mod action `chrome` [pid] (the mod launches Chrome through `chrome_launch`). chrome_launch imports no mod module.
 
 ---
 
@@ -385,19 +385,19 @@ instances.json + config.json + settings.json + .env
 
 - Separate process (own AppUserModelID `vless2socks.ProfilesConsole`: own taskbar button; own tray icon; `v2s.ico`), single instance on `127.0.0.1:10198`. Started by the main GUI's "🧩 Профили" tab / tray item (`open_console`), or `gui.py --profiles-console` in the exe.
 - Compact vertical layouts S / M / L (`SIZES`), scrollable; settings `profiles_console_size`, `profiles_console_geometry`. The cross hides to the tray; "⌂ vless2socks" shows / starts the main window.
-- Data: IPC `GET_SYSTEM_PROFILES` (live node state), else `system_profiles.json`. Actions: `{L}_CLI` / `{L}_GUI` / `{L}_WSL_CLI` shortcuts and `chrome_launch` (IP check with the toast).
+- Data (stage 4): its own store (`mods/profiles/store.py` over `system_profiles.json`, 2 s mtime watch) + the host's `NODE_LIST` (live node state); the host only relays `GET_SYSTEM_PROFILES` / `SP_*` to it (`IPC <line>`). Started with `--background` by the host at start (manifest `"service": true`): no window, tray only. Actions: `{L}_CLI` / `{L}_GUI` / `{L}_WSL_CLI` shortcuts and `chrome_launch` (IP check with the toast).
 - Header in two lines (title + link; S / M / L, ⇅, ⌂). Geometry saved in logical px (`to_logical` / `to_screen`), default M 410x768.
-- Rename (double click / ✎ -> `set_name` -> IPC `SP_SET_NAME`), "…" service names menu (`service_lines`), card drag and drop (`_drag_press/_motion/_release` -> `set_order` -> IPC `SP_SET_ORDER`), ⇅ (`toggle_sort_default`, `sorted_rows`, `REFRESH` to the GUI). Without the GUI, name and order are written to the file (SPEC 21, 22).
+- Rename (double click / ✎ -> `set_name`), "…" service names menu (`service_lines`), card drag and drop (`_drag_press/_motion/_release` -> `set_order`), ⇅ (`toggle_sort_default`, `sorted_rows`, `REFRESH` to the GUI). Since stage 4 the console writes the store itself (SPEC 21, 22).
 
 ### `service_names.py` — Service names Proxy-n / Profile-N (SYSTEM_PROFILE_SPEC.md 21)
 
-- `ensure_proxy_sids(cfgs)`: every proxy cfg gets a unique permanent `sid` (`Proxy-<n>`); called on load and in `save_all`. `profile_sid(p)` -> `Profile-<id>`; `shown_name(name, sid)` - the user's name or the service name.
-- Links: `system_profiles.pin` writes `pinned_sid`, `link_node_sids` (migration), `sid_mismatch` (launch gate in `verify_and_notify.system_profile_gate`).
+- `ensure_proxy_sids(cfgs)`: every proxy cfg gets a unique permanent `sid` (`Proxy-<n>`); called on load and in `save_all`. `shown_name(name, sid)` - the user's name or the service name. `profile_sid(p)` -> `Profile-<id>` and `PROFILE_PREFIX` moved to `mods/profiles/system_profiles.py` (stage 4).
+- Links (mod "profiles"): `system_profiles.pin` writes `pinned_sid`, `link_node_sids` (migration), `sid_mismatch` (launch gate in `verify_and_notify.system_profile_gate`).
 
 ### `ordering.py` — Card order: drag and drop or default (SYSTEM_PROFILE_SPEC.md 22)
 
 - `SORT_DEFAULT_KEY = "sort_default"` (settings.json, shared by the GUI and the Пульт), `is_default(get_setting)`, `sort_key(dnd_pos, number, default, tie)`, `reorder(displayed, section_new)` -> `{key: position}`, `move(keys, src, dst)`.
-- Positions: proxies `cfg["dnd_pos"]` (instances.json), profiles `dnd_pos` (system_profiles.json, `display_ordered` / `set_positions`). Drag and drop in the Overview: `overview_view.OverviewView.on_card_reorder` -> `VlessApp.on_card_reorder`.
+- Positions: proxies `cfg["dnd_pos"]` (instances.json), profiles `dnd_pos` (system_profiles.json, `display_ordered` / `set_positions`, written by the mod). Drag and drop in the Overview: `overview_view.OverviewView.on_card_reorder` -> `VlessApp.on_card_reorder`; inside a mod section the host turns ⇅ off and sends the section's `reorder_action` with the keys in the new order.
 
 ### `vendor_c_active.py` - Registry of active Vendor C profiles (SYSTEM_PROFILE_SPEC.md 24) - to be implemented
 
@@ -646,7 +646,7 @@ Package exports: `XrayProcess`, `XrayStartupError`, `build_xray_config`, `XRAY`.
 > | Per-proxy flags and memberships (`system_proxy`, `telegram_proxy`, `work_proxy`, `bridge`, `on_bridge`, `killswitch`, `groups`, `workspaces`, `order`, `name`) | `instances.json` | yes |
 > | Proxy IP history (60 days) | `ip_history.json` | yes |
 > | Master password | `.env` | yes |
-> | GUI profiles (SystemProfile): numbers, pins, names, e-mails | `system_profiles.json` | yes (the backup is encrypted) |
+> | GUI profiles (SystemProfile): numbers, pins, names, e-mails | `system_profiles.json` | yes, as a `backup_files` entry of mod "profiles" (the backup is encrypted; only while the mod is installed) |
 
 
 ### `config.json` — Single Proxy Config
@@ -771,7 +771,8 @@ User clicks "Create Backup"
 export_encrypted_backup(password)
       │
       ├── create_backup_archive()
-      │   └── ZIP(instances.json, config.json, settings.json, .env)
+      │   └── ZIP(instances.json, config.json, settings.json, .env, ip_history.json,
+      │           + mod_host.backup_files(): system_profiles.json, logs/profile_tails.log of mod "profiles")
       │
       ├── os.urandom(16) → salt
       ├── os.urandom(12) → nonce
@@ -805,7 +806,7 @@ check_geo_now() → fetch_geo_async(host, port, callback)
 
 ## Моды (mods)
 
-> Контракт: `MODS_CONTRACT.md` (v1, этапы 1-2 и дополнение "Stage 3 — MOD_CARDS"). Мод - **отдельный процесс со своим окном**; хост (`gui.py`) знает мод только по манифесту и IPC и никогда не импортирует код мода.
+> Контракт: `MODS_CONTRACT.md` (v1, этапы 1-2, дополнения "Stage 3 — MOD_CARDS" и "Stage 4" (v2); план этапа 4 - `MODS_STAGE4_PLAN.md`). Мод - **отдельный процесс со своим окном**; хост (`gui.py`) знает мод только по манифесту и IPC и никогда не импортирует код мода.
 
 ### Раскладка `mods/<id>/`
 
@@ -829,43 +830,53 @@ check_geo_now() → fetch_geo_async(host, port, callback)
 | `icon` | | эмодзи для вкладки (`"🧩"`) |
 | `entry` | да | файл входа относительно папки мода (`"main.py"`) |
 | `control_port` | | свой TCP-порт единственного экземпляра (протокол ниже) |
-| `autostart_setting` | | ключ bool в `settings.json`: хост открывает мод при старте |
+| `autostart_setting` | | ключ bool в `settings.json`: хост открывает мод при старте (галочка на странице мода) |
+| `service` | | (api 2) `true` - хост запускает мод с `--background` при старте (через 1.5 с после IPC-сервера), если он включён и не запущен |
+| `backup_files` | | (api 2) файлы мода относительно `APP_DIR` (`/`, без `..`, без диска) - входят в бэкапы хоста; неверная запись - манифест битый |
+| `ipc_commands` | | (api 2) имена команд IPC хоста `[A-Z][A-Z0-9_]*`, которые хост пересылает моду (`IPC <строка>`); имена самого хоста пропускаются с предупреждением, при совпадении выигрывает первый мод по id |
 
 Битый манифест (не JSON, нет `id` / `entry` / `name`, `id` != папка, `api` новее хоста) - мод пропускается, в лог предупреждение, хост не падает.
 
 ### `mod_host.py` — хост модов (без tkinter)
 
-- Константы: `MOD_API_VERSION = 1`, `MODS_DIR_NAME = "mods"`, `DISABLED_KEY = "mods_disabled"` (список выключенных id в `settings.json`).
+- Константы: `MOD_API_VERSION = 2` (манифесты api 1 загружаются), `BACKGROUND_FLAG = "--background"`, `RUNTIME_ROOT` (`APP_DIR/runtime/mods`; тесты переносят во временную папку), `MODS_DIR_NAME = "mods"`, `DISABLED_KEY = "mods_disabled"` (список выключенных id в `settings.json`).
 - `ModManifest` (frozen dataclass): поля манифеста + `dir`; `title(lang)` - `name[lang]`, иначе `en`, иначе `ru`, иначе `id`; `entry_path()` = `dir / entry`.
 - `load_manifest(mod_dir)` - манифест или `ModError(ValueError)` с причиной. `discover(mods_dir=None, log=None)` - все исправные моды, по `id`; на каждый битый - `log(msg)`.
 - `is_enabled(m, settings_get)` - `id` нет в `mods_disabled`.
-- `launch_command(m, frozen, executable)`: frozen - `[vless2socks.exe, "--mod", id]`; dev - `[<APP_DIR>\.venv\Scripts\pythonw.exe (или pythonw.exe рядом с текущим python), main.py мода]`.
+- `launch_command(m, frozen, executable, extra=())`: frozen - `[vless2socks.exe, "--mod", id, *extra]`; dev - `[<APP_DIR>\.venv\Scripts\pythonw.exe (или pythonw.exe рядом с текущим python), main.py мода, *extra]`.
 - `code_stamp(m)` - `str(int(mtime))` самого нового `*.py` в папке мода (`"0"` при ошибке).
 - `send_control(m, cmd, timeout=1.0)` - одна строка на `127.0.0.1:control_port`, ответ или `None`.
+- `request_control(m, line, timeout=30.0)` - то же, но читает **весь** однострочный ответ (до 4 МБ; ретрансляция `IPC <строка>`).
+- `ensure_running(m, popen, wait, timeout=8.0) -> bool` - `PING`, иначе запуск с `--background` и `PING` каждые 0.3 с до `timeout`.
+- `backup_files(mods=None)` - объединение `backup_files` установленных модов (проверенное, по алфавиту); `relay_table(mods=None)` - `{команда: манифест}`; `runtime_dir(mod_id)` = `RUNTIME_ROOT/<id>` (кэши хоста).
+- Вызовы, ждущие мод (`send_control` / `request_control` / `ensure_running`), - только в фоновых потоках: поток Tk никогда не ждёт мод.
 - `open_mod(m, popen, wait)`: мод отвечает на `PING` -> если `VERSION` равен `code_stamp` - `SHOW`, `"shown"`; иначе `QUIT` (не `OK` - `SHOW`, `"shown (old version)"`), ждёт до 3 с, пока `PING` замолчит, запускает заново - `"restarted (newer code)"`. Не отвечает / нет порта - `popen(launch_command(m), cwd=APP_DIR)` - `"started"`.
-- `run_mod_in_process(mod_id, mods_dir=None)` - ветка exe `--mod <id>`: папка мода в `sys.path`, `runpy.run_path(entry, run_name="__main__")`. Старый `--profiles-console` = `--mod profiles`.
+- `run_mod_in_process(mod_id, mods_dir=None, rest=None)` - ветка exe `--mod <id> [args]`: папка мода в `sys.path`, `sys.argv = [entry, *rest]`, `runpy.run_path(entry, run_name="__main__")`. Старый `--profiles-console` = `--mod profiles`.
 - Тесты: `tests/test_mod_host.py` (всё во временных папках, реальные `mods/` и `settings.json` не трогаются, сокеты только на свободных эфемерных портах).
 
 ### Протокол управления мода (свой порт, строка в ответ на строку)
 
 `PING` -> `OK` · `SHOW` -> `OK` (поднять окно) · `VERSION` -> штамп кода (правило `code_stamp`) · `QUIT` -> `OK` (затем выход).
+Этап 4: `IPC <исходная строка>` -> тот же JSON, что раньше отвечал хост (неизвестное - `UNKNOWN`); `EVENT <имя> <json>` -> `OK` (`backup_restored`, `services_restarted`, неизвестные имена пропускаются). Одно соединение - один поток в моде: долгая работа не блокирует `PING`.
 
 ### IPC хоста (`vless2socks/ipc_server.py`, порт 10199, JSON-ответ)
 
 - `MOD_HELLO <id> <api>` -> `{"ok": true, "host_api": 1, "app_version": "<ver>"}`; `api` новее хоста -> `{"ok": false, "error": "api too new"}`.
 - `MOD_LIST` -> `{"ok": true, "mods": [{"id", "version", "api", "enabled"}]}`.
-- `SP_*` / `GET_SYSTEM_PROFILES` остаются как есть - пока это API данных мода "profiles".
+- Этап 4: `SP_*` / `GET_SYSTEM_PROFILES` хост больше не обрабатывает - это `ipc_commands` мода "profiles": `ipc_server` отдаёт команды вне `COMMANDS_WITH_ARGS` в `on_other(name, raw_line)`, хост пересылает строку моду (`request_control(m, "IPC " + line, 30)`); мод не отвечает - сразу `UNKNOWN` (скрипты пишут файл сами).
+- API узлов для модов: `NODE_LIST`, `NODE_CHECK_IP <port> [bridge]`, `NODE_SET_ON_BRIDGE <sid> <0|1>`, `NODE_SHOW <port>`, `NODE_BRIDGE_SETUP <port>`, `NODE_START|NODE_STOP|NODE_RESTART <port>`, `SERVICES_RESTART <wsl|work|system|telegram>`, `MOD_NODE_TAGS <mod_id> <json>` (выполняются в потоке GUI через `after(0)` + ожидание 15 с, иначе `gui busy`).
 
 ### Вкладка "🎛 Моды" (GUI хоста)
 
 - Клик по вкладке "🎛 Моды" выдвигает (slide down) **второй ряд вкладок**: по вкладке на каждый найденный **включённый** мод, текст `"{icon} {title(lang)}"`. Страница мода: иконка, название, описание, версия, кнопка "Открыть" / "Open". Клик по вкладке мода (не перетаскивание) -> `mod_host.open_mod`.
 - Нет модов - в ряду страница-заглушка "Моды не установлены" (i18n).
 - Порядок вкладок меняется перетаскиванием (drag and drop) и сохраняется в `settings.json`: основной ряд - `nav_tab_order`, ряд модов - `mods_tab_order` (id вида `mod:<id>`).
-- `self.profiles_frame` - рамка мода "profiles", если он установлен (совместимость), иначе код к `None` устойчив. Пункт трея и автозапуск Пульта - через `mod_host.open_mod` мода "profiles"; мода нет - ничего. `gui.py` больше не импортирует `profiles_console`.
+- `self.profiles_frame` - рамка мода "profiles", если он установлен (совместимость), иначе код к `None` устойчив. `gui.py` больше не импортирует `profiles_console` (и, с этапа 4, ни одного модуля мода).
+- Этап 4: на странице каждого мода с `autostart_setting` - своя галочка автозапуска; в трее подменю "🎛 Моды" - пункт на каждый включённый мод (`open_profiles_console` - однострочный псевдоним).
 
 ### Мод "profiles" (этап 2)
 
-`mods/profiles/` = манифест (`control_port` 10198, `autostart_setting` `profiles_console_autostart`) + `main.py` + `profiles_console.py` (перенесён `git mv`). Пульт пока пользуется модулями хоста (`system_profiles`, `settings_manager`, ...) через `APP_DIR` в `sys.path`; его `HERE` (`.venv`, `v2s.ico`, `gui.py`) указывает на `APP_DIR`, а не на папку мода.
+`mods/profiles/` = манифест (`control_port` 10198, `autostart_setting` `profiles_console_autostart`) + `main.py` + `profiles_console.py` (перенесён `git mv`). Пульт пользуется библиотеками хоста (`settings_manager`, `i18n`, ...) через `APP_DIR` в `sys.path`; его `HERE` (`.venv`, `v2s.ico`, `gui.py`) указывает на `APP_DIR`, а не на папку мода. Состав мода после этапа 4 - ниже, "Этап 4".
 
 ### Этап 3: карточки от мода (MOD_CARDS)
 
@@ -876,10 +887,10 @@ check_geo_now() → fetch_geo_async(host, port, callback)
 **Push и heartbeat.** Мод шлёт на IPC хоста (порт 10199) одну строку `MOD_CARDS <mod_id> <json>` -> `{"ok": true}` / `{"ok": false, "error": "..."}`:
 - при каждом изменении своих данных и **не реже раза в 15 с** (heartbeat, тот же JSON допустим);
 - хост считает карточки мода **живыми**, пока последний push моложе **45 с** (`LIVE_SECONDS`);
-- иначе (мод не запущен, завис, прислал битый JSON) хост рисует **прежние встроенные** карточки SystemProfile (`_sp_rows`) - запасной путь, остаётся до этапа 4.
+- иначе (мод не запущен, завис, прислал битый JSON) хост рисует **кэш** последнего push (`runtime/mods/<id>/cards.json`) с подсказкой "данные на HH:MM" и кнопкой "▶ Запустить" (этап 4; встроенные карточки `_sp_rows` удалены).
 
 **Хост -> мод** (порт управления мода, строка на строку):
-- `REFRESH` -> `OK`: хост изменил данные, которые показывает мод (любая команда `SP_*`, перепривязка, переименование...); мод перечитывает `GET_SYSTEM_PROFILES` и присылает `MOD_CARDS` быстро (< 1 с).
+- `REFRESH` -> `OK`: по ⟳ хоста и внешнему IPC `REFRESH` - мод перечитывает свои данные и `NODE_LIST` и присылает `MOD_CARDS` быстро (< 1 с).
 - `ACTION <json>` -> `OK`: нажато действие вида `"mod"`: `{"card": key, "id": action_id, "args": [...]}`.
 
 **JSON (UTF-8, одна строка, <= 256 КБ, `MAX_BYTES`)** - кратко:
@@ -895,7 +906,7 @@ check_geo_now() → fetch_geo_async(host, port, callback)
 
 Цвета - семантические имена `peach | muted | text | green | yellow | red | blue`; хост переводит их в свою палитру, неизвестное -> `text`.
 
-**Белый список команд хоста** (`kind: "host"`, `HOST_COMMANDS`):
+**Белый список команд хоста** (`kind: "host"`, `HOST_COMMANDS`) - таблица ниже - состояние этапа 3. **С этапа 4** в нём только `node.copy_ip` [port], `node.bridge_setup` [port], `node.show` [port] (`_jump_to_instance`) и `view.section` [key] (`set_overview_view_mode(proxy_groups.group_view_mode(key))`); любые `sp.*` отклоняются со строкой в лог, а прежние `sp.*` стали действиями мода (`create`, `logical`, `rename`, `set_email`, `set_manual_ip`, `open_component`, `service_names`, `chrome`, `repin`, `context_menu`; соответствие - MODS_CONTRACT.md "Stage 4"):
 
 | cmd | args | метод хоста |
 |-----|------|-------------|
@@ -912,24 +923,73 @@ check_geo_now() → fetch_geo_async(host, port, callback)
 | `node.copy_ip` | `[port]` | `copy_proxy_ip(node)` |
 | `node.bridge_setup` | `[port]` | `open_bridge_setup(node)` |
 
-Неизвестная команда / неверные аргументы - пропуск со строкой в лог, исключение в Tk не уходит. Галочка выбора (`select`) мода "profiles" ведёт в прежние `_selected_sp` / `_on_sp_selected(int(id))`.
+Неизвестная команда / неверные аргументы - пропуск со строкой в лог, исключение в Tk не уходит. Галочка выбора (`select`): этап 3 - `_selected_sp`; этап 4 - общий `_selected_mod[mod_id]` (ключи карточек хоста всегда `("mod", mod_id, key)`).
 
 **`mod_cards.py` (хост, без tkinter, чистый модуль):**
 - `MAX_BYTES = 256 * 1024`, `LIVE_SECONDS = 45`, `CardsError(ValueError)`.
 - `parse(raw, mod_id) -> dict` - проверка схемы и нормализованный dict; иначе `CardsError`.
-- `CardsStore(clock=time.monotonic)` - потокобезопасное хранилище: `put(mod_id, data) -> bool` (`True`, если изменились `rev` или JSON, а также первый push после того, как карточки устарели - хост перерисует), `forget(mod_id)`, `live(mod_id) -> dict | None` (`None`, если push не было или он старше `LIVE_SECONDS`).
+- `CardsStore(clock=..., cache_root=...)` - потокобезопасное хранилище (этап 4: кэш `runtime/mods/<id>/cards.json`, `load_cached(mod_ids)`, `cached(mod_id) -> (data, saved_at) | None`): `put(mod_id, data) -> bool` (`True`, если изменились `rev` или JSON, а также первый push после того, как карточки устарели - хост перерисует), `forget(mod_id)`, `live(mod_id) -> dict | None` (`None`, если push не было или он старше `LIVE_SECONDS`).
 - `HOST_COMMANDS: dict[str, tuple[int, ...]]` - команда -> допустимые числа аргументов (до текста, который добавляет хост).
 - `check_action(action) -> ("host"|"mod", cmd_или_id, args)`; иначе `CardsError`.
 - `color(name, palette) -> hex`, неизвестное -> `palette["text"]`.
 - `gui.py` превращает живую секцию в `HeaderModel` / `CardModel` (`overview_view.py`) и привязывает действия.
 - Тесты: `tests/test_mod_cards.py`.
 
-**`mods/profiles/cards.py` (мод, чистый модуль без tkinter и без импорта `gui` / `mod_cards`):** `build_cards(data, lang, rev, ...)` превращает ответ `GET_SYSTEM_PROFILES` в JSON контракта для секции "🧩 Профили (SystemProfile)": карточка на профиль с тем же содержимым, что у `_sp_rows` / `_sp_card_model` (только профильная часть), действия - команды `sp.*` / `node.*` из белого списка (`host(cmd, *args)`); `card_of(p, lang)` - одна карточка. Пока пользуется модулями хоста (`system_profiles`, `service_names`, `ordering`, `settings_manager`, `proxy_groups`, `i18n`; этап 4 их перенесёт). Отправляет Пульт (`profiles_console.py`): `MOD_CARDS` при изменении данных, по `REFRESH` и heartbeat раз в 15 с.
+**`mods/profiles/cards.py` (мод, чистый модуль без tkinter и без импорта `gui` / `mod_cards`):** (описание этапа 3; с этапа 4 действия - действия мода, добавлены `topology`, `reorder_action`, `bulk_actions`, `validate: "ip"`, данные - из хранилища мода + `NODE_LIST`) `build_cards(data, lang, rev, ...)` превращает ответ `GET_SYSTEM_PROFILES` в JSON контракта для секции "🧩 Профили (SystemProfile)": карточка на профиль с тем же содержимым, что у `_sp_rows` / `_sp_card_model` (только профильная часть), действия - команды `sp.*` / `node.*` из белого списка (`host(cmd, *args)`); `card_of(p, lang)` - одна карточка. Пока пользуется модулями хоста (`system_profiles`, `service_names`, `ordering`, `settings_manager`, `proxy_groups`, `i18n`; этап 4 их перенесёт). Отправляет Пульт (`profiles_console.py`): `MOD_CARDS` при изменении данных, по `REFRESH` и heartbeat раз в 15 с.
+
+### Этап 4: SystemProfile целиком в моде "profiles"
+
+> Контракт: `MODS_CONTRACT.md`, раздел "Stage 4" (= §5.0 `MODS_STAGE4_PLAN.md`, замороженные интерфейсы).
+
+**Хост ничего не знает о профилях.** `gui.py`, `backup_manager.py`, `chrome_launch.py`, `service_names.py` и прочие
+модули хоста не импортируют `system_profiles`, `profile_tails`, `profile_delete`, `vendor_c_accounts`,
+`claude_accounts`, `wsl_gui_update` и ничего из `mods/` (проверяет `tests/test_host_decoupling.py`, AST). В `VlessApp`
+нет `_sp_*`, `system_profiles_data`, `_sp_rows`, команд `sp.*`. Хост владеет узлами / портами и говорит с модами только
+общими API: метки узлов, API узлов, ретрансляция IPC, файлы бэкапа, события, действия карточек.
+
+**Перенесено `git mv` в `mods/profiles/`:** `system_profiles.py` (+ `profile_sid`, `PROFILE_PREFIX`, `port_of_profile`),
+`profile_tails.py`, `profile_delete.py`, `vendor_c_accounts.py` (сам ставит `APP_DIR` в `sys.path`), `claude_accounts.py`,
+`wsl_gui_update.py`. Новые модули мода: `store.py` (load -> change -> atomic save, `handle_ipc(line)` с прежними ответами
+`_ipc_sp_apply`), `host_api.py` (клиенты `NODE_*`, `SERVICES_RESTART`, `MOD_CARDS`, `MOD_NODE_TAGS`), `node_tags.py`
+(хранилище + узлы -> `MOD_NODE_TAGS`), `dialogs.py` (окна перепривязки, выбора узла, контекстные меню, хвосты),
+`texts.py` (строки только мода ru/en, остальные - из `i18n` хоста). `system_profiles.json` и `logs/profile_tails.log`
+остаются в `APP_DIR` (формат прежний, миграции нет).
+
+**Метки узлов (`MOD_NODE_TAGS`, хост `mod_nodes.py`, без tkinter).** Мод шлёт полный набор (`"complete": true`) меток
+по портам: `label` (строка узла на вкладке прокси и в карточке), `badges`, `links` (строки меню "…"), `protected`
+(причина защиты: узел нельзя удалить / сменить URL без подтверждения - `_node_lock_reason`), `keep_fresh` (свежий IP и
+ротация мостов - `_tagged_upkeep` / `_rotate_bridges`, только пока мод живой), `menu` (пункты меню карточки прокси), и
+`default` для узлов с флагом (`when: "system_proxy"`). Метки **не устаревают**: порт пропал из нового полного набора -
+метки сняты (= открепление). Кэш: `APP_DIR/runtime/mods/<id>/node_tags.json` (`{"saved_at", "data"}`), читается при
+старте для каждого установленного мода, поэтому закреплённые узлы защищены и без запущенного мода.
+`NodeTagsStore(cache_root, clock)`: `load_cached`, `put`, `for_port`, `lock_reason`, `live`, `keep_fresh_ports`.
+
+**Бэкап.** `backup_manager.create_backup_archive(extra_files=None)` берёт `mod_host.backup_files()` и пишет их список в
+манифест архива (`mod_files`); восстановление - `mod_files ∪ backup_files()` с проверкой zip-slip; после него хост шлёт
+модам `EVENT backup_restored {}`. Старые архивы с `system_profiles.json` восстанавливают его, пока мод установлен.
+
+**Перезапуск служб.** Мод просит хост `SERVICES_RESTART wsl` (HUD и блокировка хоста; хоста нет - мод перезапускает WSL
+сам); после `execute_restart_services` хост шлёт `EVENT services_restarted {"which": [...]}`.
+
+**Внешние скрипты.** `new_claude/*.py`, `tools/ui_shot.py`, `tools/overview_shot.py` ставят `APP_DIR/mods/profiles` в
+`sys.path`; `vendor_c_sync.py` (запускается из `.bat` как `python C:\MyFiles\vless2socks\vendor_c_sync.py --port N`) -
+`<своя папка>/mods/profiles`. IPC `GET_SYSTEM_PROFILES` / `SP_*` от скриптов хост пересылает моду; мод не запущен -
+`UNKNOWN`, скрипты работают с файлом. Сборка: `vless2socks.spec` - модули мода в `MOD_IMPORTS`, `mod_cards` /
+`mod_nodes` в hiddenimports хоста.
+
+**Тесты.** `tests/__init__.py` переносит `mod_host.RUNTIME_ROOT` во временную папку и подменяет у `gui.mod_host`
+`open_mod` / `ensure_running` (не запускают процессов) и `send_control` / `request_control` (никогда не ходят на
+реальные порты 10198 / 10199). `tests/helpers.py` - `tag_node(app, port, protected=..., keep_fresh=True)`: метки
+узла, как от мода, без процесса мода; `push_tags` / `push_cards` - настоящие метки и карточки мода из данных профилей;
+`console_patches` - окно Пульта в тесте без сервера, трея и пушеров. `tests/gui_base.py` - общая база GUI-тестов (`_Base`,
+`dialogs()` - окна мода с поддельным хостом). `test_mod_nodes`, `test_mod_relay`, `test_node_tags_gui`, `test_backup_mod_files`,
+`test_profiles_store`, `test_profiles_dialogs`, `test_profiles_order`, `test_profiles_repin_window`, `test_mod_section_view`,
+`test_external_scripts` (скрипты из чужой папки, хост или мод не отвечают), `test_ipc_commands`, `test_host_decoupling`.
 
 ### План
 
 - **Этап 3 - `MOD_CARDS`** - сделан (06.11.2026), см. выше.
-- **Этап 4**: `system_profiles` и команды хоста `SP_*` переезжают в мод "profiles"; хост даёт моду хуки - бэкап (данные мода в бэкапах), watcher (перечитывание при внешней записи), WSL; встроенные карточки `_sp_rows` (запасной путь этапа 3) удаляются.
+- **Этап 4** - сделан (06.11.2026), см. выше: `system_profiles` и команды `SP_*` в моде "profiles"; хост даёт моду общие хуки - метки узлов, API узлов, ретрансляция IPC, бэкап, события; встроенные карточки `_sp_rows` удалены.
 
 ---
 

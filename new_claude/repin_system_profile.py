@@ -30,6 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROJ = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, PROJ)
+sys.path.insert(0, os.path.join(PROJ, "mods", "profiles"))  # moved modules (stage 4)
 import remove_vendor_c_socket as rm  # noqa: E402
 import system_profiles as sp  # noqa: E402
 from verify_and_notify import system_profile_gate  # noqa: E402

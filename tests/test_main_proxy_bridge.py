@@ -24,7 +24,8 @@ from vless2socks.config import load_config
 from vless2socks.tunnel_probe import probe_socks5_tunnel
 from vless2socks.xray import config_builder
 from tests.test_proxy_groups import _buttons, _texts
-from tests.test_system_profile_gui import _Base
+from tests import helpers
+from tests.gui_base import _Base
 
 HAPP_ROUTES_TUN_FIRST = (
     "          0.0.0.0          0.0.0.0         10.6.7.2         10.6.7.1      0\n"
@@ -185,11 +186,13 @@ class ProfileCardEgressTest(_Base):
         d = sp.empty()
         sp.create(d, pid=5, logical=1)
         sp.pin(d, 5, 1019, self.nodes())
-        self.app.system_profiles_data = d
+        helpers.push_cards(self.app, d)
         node.running, node.healthy = True, False
         node._upstream_failures = gui.SELF_RECOVERY_FAIL_THRESHOLD
         node.cfg["on_bridge"], node._bridge_port = True, 1191
-        model = self.app._sp_card_model(d["profiles"][0])
+        self.app.refresh_overview()
+        self.app.update_idletasks()
+        model = self.app._mod_card_models_for(node)[0]
         self.assertEqual(model.dot, gui.C["red"])
         self.assertIn(gui.t("sp_no_egress"), model.ports)
         self.assertIn("↪ :1191", model.ports)
@@ -200,10 +203,10 @@ class ProfileCardEgressTest(_Base):
         d = sp.empty()
         sp.create(d, pid=1)
         sp.create(d, pid=2)
-        self.app.system_profiles_data = d
         sp.save(d)
-        with mock.patch.object(gui.simpledialog, "askstring", return_value="1"):
-            self.app._sp_prompt_logical(2)
+        dlg = self.dialogs()                               # the {L} action of the card is the mod's prompt
+        with mock.patch.object(dlg, "askstring", return_value="1"):
+            self.assertTrue(dlg.dispatch({"card": "2", "id": "logical", "args": [2]}))
         self.assertEqual({p["id"]: p["logical"] for p in sp.load()["profiles"]}, {1: 2, 2: 1})
 
 
@@ -212,10 +215,7 @@ class PinnedUrlWarningTest(_Base):
         super().setUp()
         self.node = self.add_proxy(1019, "SystemProxy5")
         self.node.cfg["url"] = "vless://old@a:1"
-        d = sp.empty()
-        sp.create(d, pid=5, logical=1)
-        sp.pin(d, 5, 1019, self.nodes())
-        self.app.system_profiles_data = d
+        helpers.tag_node(self.app, 1019, protected="SystemProfile {1} · Profile-5")
         self.node.url_entry = gui.tk.Entry(self.app)
         self.node.url_entry.insert(0, "vless://new@b:2")
 
@@ -453,13 +453,13 @@ class BridgeGuiTest(_Base):
         d = sp.empty()
         sp.create(d, pid=5, logical=1)
         sp.pin(d, 5, 1019, self.nodes())
-        self.app.system_profiles_data = d
+        sp.save(d)
         self.node.cfg["on_bridge"] = False
-        with mock.patch.object(gui.tk.Menu, "tk_popup", lambda *a, **k: None):
-            self.app._open_sp_context_menu(5, 0, 0)
-        menu = self.app._sp_context_menu
+        self.node.cfg["sid"] = "Proxy-5"
+        dlg = self.dialogs()                               # the mod's menu: NODE_SET_ON_BRIDGE by the node's sid
+        menu = dlg._context_menu(5, self.node_list(), 0, 0)
         menu.invoke(self._menu_index(menu, f"↪ {gui.t('sp_ctx_on_bridge', port=1019)}"))
-        self.assertTrue(self.node.is_on_bridge())
+        dlg.host.node_set_on_bridge.assert_called_once_with("Proxy-5", True)
 
     def test_selection_menu(self):
         free = self.add_proxy(1180, "free", system=False)

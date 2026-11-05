@@ -30,7 +30,6 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 import traceback
-import urllib.parse
 import weakref
 from collections import deque
 from pathlib import Path
@@ -40,9 +39,8 @@ from typing import Any, Callable, Iterable, Optional
 import autostart
 import backup_manager
 import geo_ip
+import ipaddress
 import proxy_groups
-import system_profiles
-import profile_tails
 import chrome_launch
 import ordering
 from tooltip import Tooltip
@@ -50,9 +48,8 @@ import service_names
 from vless2socks import __version__ as APP_VERSION
 import mod_host                       # mods: separate processes, known by manifest only (MODS_CONTRACT.md)
 import mod_cards                      # overview cards pushed by mods (MODS_CONTRACT.md Stage 3)
+import mod_nodes                      # node tags pushed by mods (MODS_STAGE4_PLAN.md 5.0)
 import ip_history
-import wsl_gui_update
-import profile_delete
 import workspaces
 import tab_drag
 import settings_manager
@@ -60,7 +57,6 @@ import subscriptions
 import proxy_watcher
 import updater
 from macui import MAC, MacButton, MacCheckRow, MacDivider, MacSegmented, MacTabChip, refresh_icon, ui_font
-import re
 import responsive
 from responsive import Adaptive, AdaptiveRow, variants
 from overview_view import Button as OverviewButton, CardModel, HeaderModel, HintModel, OverviewView, TopologyModel
@@ -72,24 +68,6 @@ from vless2socks.power_watcher import PowerBroadcastWatcher
 from vless2socks.wsl_watchdog import WSL_OPERATION_LOCK, WslWatchdog
 from vless2socks.ipc_server import SingleInstanceIpcServer, request_show_running_instance
 from vless2socks.tunnel_probe import probe_socks5_tunnel
-try:
-    from vendor_c_accounts import get_vendor_c_account_for_port, get_default_account_num
-except ImportError:
-    try:
-        from claude_accounts import get_vendor_c_account_for_port, get_default_account_num
-    except ImportError:
-        def get_vendor_c_account_for_port(port, cfg=None):
-            return {
-                "port": port,
-                "account_num": 1,
-                "email": "",
-                "name": "",
-                "org_type": "",
-                "logged_in": False,
-            }
-
-        def get_default_account_num(port, cfg=None):
-            return 1
 try:
     import pystray
     from PIL import Image, ImageDraw
@@ -417,16 +395,14 @@ _LEAK_CHECK_SLOTS = threading.BoundedSemaphore(3)
 #: Proxies starting at the same time on "Start all" / autostart
 START_CONCURRENCY = 6
 START_SPACING_MS = 400
-SP_PICK_PAGE = 6                    # nodes per page of the "Pick a SystemProxy" window (SPEC 8.4)
-SP_PIN_TOP_KEY = "sp_pin_top"       # Options -> View: SystemProfiles pinned above the list / groups / WorkSpace views
-CONSOLE_AUTOSTART_KEY = "profiles_console_autostart"   # Options -> View: open the Пульт профилей with vless2socks
+SP_PIN_TOP_KEY = "sp_pin_top"       # Options -> View: the mods' sections above the list / groups / WorkSpace views
 HOST_IP_MASK = "***.***.***.***"   # host IP on the Overview until the eye is clicked
 TOPOLOGY_PERIOD_S = 120.0     # Main-Proxy-Bridge line: host / tunnel IPs re-measured this often
 BRIDGE_PROBE_INTERVAL_S = 10.0  # end-to-end probe period of an On-Bridge proxy (others: 20 s)
 BRIDGE_FALLBACK_THRESHOLD = 2  # failed end-to-end probes (20 s apart) before a bridged node goes direct
-SP_UPKEEP_PERIOD_S = 180.0      # SystemProfile nodes: fresh IP check + On-Bridge bridge measurement this often
-SP_BRIDGE_PROBE_TIMEOUT_S = 6.0  # one bridge -> node's server measurement
-SP_BRIDGE_ROTATE_COOLDOWN_S = 600.0  # a working but slower bridge is swapped at most this often (restart)
+FRESH_UPKEEP_PERIOD_S = 180.0      # nodes tagged keep_fresh by a live mod: fresh IP check + bridge measurement
+FRESH_BRIDGE_PROBE_TIMEOUT_S = 6.0  # one bridge -> node's server measurement
+FRESH_BRIDGE_ROTATE_COOLDOWN_S = 600.0  # a working but slower bridge is swapped at most this often (restart)
 #: How often the Watcher checks TelegramProxy end to end (a DC must answer through it)
 TELEGRAM_SELF_CHECK_S = 60.0
 TELEGRAM_SELF_CHECK_FAST_S = 5.0    # check period until Telegram answers (start, after a failure): quick pick
@@ -850,26 +826,6 @@ def make_tray_icon(color: str = "green") -> "Image.Image":
     return img
 
 
-# ── Vendor C line ("Vendor C [N]: email") ─────────────────────
-def vendor_c_display(port, cfg: dict, info: Optional[dict] = None) -> tuple[int, str, bool]:
-    """(profile number, email, has account) for the "Vendor C [N]: email" line.
-
-    The overview badges edited by the user win: N comes from the System_Proxy badge
-    ("System_Proxy (4 профиль)" -> 4), the email from the account badge; without them,
-    the detected profile and its logged-in email."""
-    if info is None:
-        info = get_vendor_c_account_for_port(port, cfg)
-    num = info.get("account_num") or get_default_account_num(port, cfg)
-    label = str(cfg.get("system_proxy_label", "")).strip()
-    match = re.search(r"\((\d+)", label) or re.search(r"\d+", label)
-    if match:
-        num = int(match.group(match.lastindex or 0))
-    email = str(cfg.get("account_label", "")).strip()
-    if not email and info.get("logged_in") and info.get("email"):
-        email = info["email"]
-    return num, email or "Не авторизован", bool(email)
-
-
 # ── Context Menu & Clipboard Helper ────────────────────────────
 def attach_clipboard_and_context_menu(widget: tk.Entry) -> None:
     """Enable Ctrl+V (EN/RU layout) and right-click context menu."""
@@ -1062,43 +1018,34 @@ class ProxyInstance:
         self.cfg["system_proxy"] = val
         self.cfg["System_Proxy"] = val
         if hasattr(self, "claude_info_lbl") and self.claude_info_lbl:
-            if val:
-                self.claude_info_lbl.pack(side=tk.LEFT, padx=(0, 12))
-                self.refresh_sp_lock()
-            else:
-                self.claude_info_lbl.pack_forget()
+            self.refresh_route_lock()
         self.app.save_all()
         self.app.update_overview_card(self)
 
     def _route_lock_reason(self) -> str:
-        """'' when the node's route may change; otherwise why not (pinned to a SystemProfile, I4)."""
-        reason = getattr(self.app, "_sp_lock_reason", None)
+        """'' when the node's route may change; otherwise why not: a mod protects it (node tag ``protected``,
+        e.g. pinned to a SystemProfile, I4)."""
+        reason = getattr(self.app, "_node_lock_reason", None)
         return reason(self) if callable(reason) else ""
 
     def _confirm_pinned_url_change(self, new_url: str) -> bool:
-        """SYSTEM_PROFILE_SPEC.md 7.9: a new vless link of a node pinned to a SystemProfile changes the
-        profile's exit IP - ask first. True: go on with new_url; False: the old link is put back in the
-        field and stays. Nodes that are not pinned, or an unchanged link, pass without a question."""
+        """SYSTEM_PROFILE_SPEC.md 7.9: a new vless link of a protected node changes its exit IP (and the exit
+        IP of what a mod pinned to it) - ask first. True: go on with new_url; False: the old link is put back
+        in the field and stays. Free nodes, or an unchanged link, pass without a question."""
         old_url = str(self.cfg.get("url", "")).strip()
         new_url = (new_url or "").strip()
-        if not old_url or new_url == old_url or not self._route_lock_reason():
+        reason = self._route_lock_reason() if old_url and new_url != old_url else ""
+        if not reason:
             return True
         if threading.current_thread() is not threading.main_thread():
             return False                 # no dialogs off the GUI thread: keep the saved link
-        profile = None
-        try:
-            profile = self.app._sp_profile_of(self)
-        except Exception:
-            pass
-        pid = profile["id"] if profile else "?"
-        logical = profile.get("logical", "?") if profile else "?"
         ok = messagebox.askyesno(
-            t("sp_ip_change_title"),
-            t("sp_ip_change_warn", name=self.get_display_name(), logical=logical, id=pid),
+            t("node_ip_change_title"),
+            t("node_ip_change_warn", name=self.get_display_name(), reason=reason),
             icon=messagebox.WARNING, parent=self.app,
         )
         if ok:
-            self._log(f"🧩 [SystemProfile] new vless link for Profile-{pid}: exit IP will change")
+            self._log(f"🧩 [Node] new vless link of a protected node: exit IP will change ({reason})")
             return True
         if self.url_entry is not None:
             try:
@@ -1108,10 +1055,10 @@ class ProxyInstance:
                 pass
         return False
 
-    def refresh_sp_lock(self) -> None:
-        """A node pinned to a SystemProfile keeps its route (SYSTEM_PROFILE_SPEC.md I4, 7.9): host, port and the
-        System_Proxy flag are read-only in its tab (and typed values go back to the saved ones); the
-        SystemProfile line follows the pin."""
+    def refresh_route_lock(self) -> None:
+        """A protected node (a mod's node tag, e.g. pinned to a SystemProfile - SPEC I4, 7.9) keeps its route:
+        host, port and the System_Proxy flag are read-only in its tab (and typed values go back to the saved
+        ones); the node's label line from the mods' tags follows."""
         locked = bool(self._route_lock_reason())
         if locked:
             h, p = self.get_listen()
@@ -1130,12 +1077,16 @@ class ProxyInstance:
                 except tk.TclError:
                     pass
         lbl = getattr(self, "claude_info_lbl", None)
-        line = getattr(self.app, "_sp_node_line", None)
-        if lbl is not None and callable(line):
-            text, has_account = line(self)
+        label = getattr(self.app, "_node_tag_label", None)
+        if lbl is not None and callable(label):
+            text, color = label(self)
             try:
-                lbl.config(text=text, fg=C["peach"] if has_account else C["subtext"])
-            except tk.TclError:
+                lbl.config(text=text, fg=color)
+                if text and not lbl.winfo_manager():
+                    lbl.pack(side=tk.LEFT, padx=(0, 12), after=self.sp_chk)
+                elif not text and lbl.winfo_manager():
+                    lbl.pack_forget()
+            except (tk.TclError, AttributeError):
                 pass
 
     def _on_work_proxy_toggled(self) -> None:
@@ -1562,11 +1513,10 @@ class ProxyInstance:
         sp_chk.pack(side=tk.LEFT, padx=(0, 12))
         self.sp_chk = sp_chk
 
-        # the node's SystemProfile (SYSTEM_PROFILE_SPEC.md 8.3), set by refresh_sp_lock below
+        # the node's label from the mods' node tags (e.g. its SystemProfile, SPEC 8.3), shown by
+        # refresh_route_lock below when a mod labels the node
         self.claude_info_lbl = tk.Label(flags_frame, text="", font=("Segoe UI", 9, "bold"), fg=C["subtext"], bg=bg)
-        if self.is_system_proxy():
-            self.claude_info_lbl.pack(side=tk.LEFT, padx=(0, 12))
-        self.refresh_sp_lock()
+        self.refresh_route_lock()
 
         self.work_proxy_var = tk.BooleanVar(value=self.is_work_proxy())
         wp_chk = tk.Checkbutton(
@@ -5027,7 +4977,7 @@ class GroupTabPickerDialog(tk.Toplevel):
         ).pack(anchor="w", pady=(0, 2))
         for cat in proxy_groups.SYSTEM_CATEGORIES:
             if cat["id"] == proxy_groups.PROFILE_CATEGORY_ID:
-                count = len(self.app.system_profiles_data["profiles"])
+                count = self.app._mod_section_count(cat["id"])         # the mods' cards of that section
             else:
                 count = sum(1 for inst in self.app.instances if proxy_groups.in_system_category(cat["id"], inst))
             self._add_row(cat["id"], f"{cat['icon']} {cat['name']}", count, cat["id"] in open_tabs)
@@ -5742,11 +5692,9 @@ class VlessApp(tk.Tk):
         self._update_telegram_dispatcher_pool()
         self._setup_tray()
         self._poll_loop()
-        # Mods with an autostart setting open with the program (Пульт профилей: SPEC 20.5, its setting is
-        # CONSOLE_AUTOSTART_KEY); IPC answers before the mod asks for its data
-        for m in self._mods:
-            if m.autostart_setting and settings_manager.get_setting(m.autostart_setting, True):
-                self.after(1500, lambda mod_id=m.id: self.open_mod(mod_id))
+        # Mods with an autostart setting open with the program (Пульт профилей: SPEC 20.5); "service" mods
+        # start in the background (--background, tray only); IPC answers before the mod asks for its data
+        self._start_mods()
 
         # Single-Instance IPC & Wake-from-sleep Auto-Recovery
         self._power_watcher = PowerBroadcastWatcher(on_resume=self._on_power_resume)
@@ -5756,6 +5704,7 @@ class VlessApp(tk.Tk):
             on_restart=self._ipc_on_restart,
             on_refresh=self._ipc_on_refresh,
             on_command=self._ipc_on_command,
+            on_other=self._ipc_on_other,
         )
         self._ipc_server.start()
 
@@ -5800,84 +5749,13 @@ class VlessApp(tk.Tk):
             self.instances = [ProxyInstance(self, base, 0)]
         if sids_added:
             self.save_all()
-        self._load_system_profiles()
-        self.after(self.SP_WATCH_MS, self._sp_watch_file)
-        self._link_profile_sids()
         self._migrate_bridge_ports()
-        if (getattr(self, "system_profiles_data", None) or {}).get("retired"):
-            # numbers locked by tails of deleted profiles (SPEC 23): checked again a bit after the start
-            self.after(4000, self._sp_tails_recheck_all)
-
-    def _load_system_profiles(self):
-        """SystemProfiles (system_profiles.json). A broken file is never reset: the GUI shows the error
-        and keeps the profiles read-only until the file is fixed."""
-        self.system_profiles_error = ""
-        try:
-            self.system_profiles_data = system_profiles.load()
-        except Exception as err:
-            self.system_profiles_data = system_profiles.empty()
-            self.system_profiles_error = f"{system_profiles.STORE_FILE}: {err}"
-            self._log(f"⚠️ [SystemProfile] {self.system_profiles_error} - profiles are read-only")
-        self._sp_file_stamp = self._sp_stamp()
-
-    # ── system_profiles.json written outside the GUI (agent, Пульт, scripts): picked up live (03.11.2026) ──
-    SP_WATCH_MS = 2000
-
-    def _sp_stamp(self):
-        try:
-            st = system_profiles.STORE_FILE.stat()
-            return (st.st_mtime_ns, st.st_size)
-        except OSError:
-            return None
-
-    def _sp_reload_from_disk(self, force: bool = False) -> bool:
-        """Re-read system_profiles.json; True when the profiles changed (views redrawn). The GUI's own saves
-        leave the file equal to its data, so only outside changes count. A file caught mid-write or broken
-        is left for the next try; the data in memory stays."""
-        stamp = self._sp_stamp()
-        if not force and stamp == getattr(self, "_sp_file_stamp", None):
-            return False
-        try:
-            data = system_profiles.load()
-        except Exception:
-            return False
-        self._sp_file_stamp = stamp
-        was_error = bool(self.system_profiles_error)
-        self.system_profiles_error = ""
-        if data == self.system_profiles_data and not was_error:
-            return False
-        self.system_profiles_data = data
-        self._log("🧩 [SystemProfile] system_profiles.json changed outside the GUI - reloaded")
-        self._sp_refresh_views()
-        return True
-
-    def _sp_watch_file(self) -> None:
-        try:
-            self._sp_reload_from_disk()
-        except Exception as err:
-            self._log(f"⚠️ [SystemProfile] reload: {err}")
-        try:
-            self.after(self.SP_WATCH_MS, self._sp_watch_file)
-        except Exception:
-            pass
 
     def manual_refresh_ui(self) -> None:
-        """⟳ in the header: re-read system_profiles.json and redraw the Overview, profile cards and locks."""
-        changed = self._sp_reload_from_disk(force=True)
-        if not changed:
-            self._sp_refresh_views()
-        self._log("⟳ [UI] refreshed" + (" - SystemProfiles re-read from disk" if changed else ""))
-
-    def _link_profile_sids(self) -> None:
-        """Pins made before service names get the sid of their node (SPEC 21); saved once."""
-        if self.system_profiles_error:
-            return
-        try:
-            if system_profiles.link_node_sids(self.system_profiles_data, [i.cfg for i in self.instances]):
-                system_profiles.save(self.system_profiles_data)
-                self._log("🧩 [SystemProfile] pins linked to the nodes' service names")
-        except Exception as err:
-            self._log(f"⚠️ [SystemProfile] service names: {err}")
+        """⟳ in the header: redraw the Overview, mod cards and route locks; the live mods get REFRESH (they
+        re-read their data - e.g. system_profiles.json written by an agent - and push)."""
+        self._refresh_views()
+        self._log("⟳ [UI] refreshed")
 
     def _build_main_ui(self):
         # 1. Top Header Bar (active and visible across all pages)
@@ -5925,8 +5803,8 @@ class VlessApp(tk.Tk):
         )
         self.btn_restart_arrow.pack(side=tk.LEFT, padx=(3, 0), fill=tk.Y)
 
-        # Manual UI refresh (03.11.2026): compact grey button left of RestartServices - re-reads
-        # system_profiles.json (pins made by an agent / the Пульт) and redraws; restarts nothing
+        # Manual UI refresh (03.11.2026): compact grey button left of RestartServices - redraws and asks the
+        # mods to re-read their data (pins made by an agent / the Пульт); restarts nothing
         # a drawn Material "refresh" icon (a ⟳ glyph came from a fallback font and sat off-centre); square,
         # as tall as the neighbouring buttons, the icon exactly in the middle
         icon_px = max(14, int(int(ui_font(self).metrics("linespace")) * 0.95))
@@ -6079,7 +5957,11 @@ class VlessApp(tk.Tk):
     def _create_mods_row(self) -> None:
         """Find the mods and give every enabled one a tab in the Моды row (keys "mod:<id>" for the saved
         order); no mods -> one placeholder page. ``self.profiles_frame`` = the tab of mod "profiles" or None."""
-        self._mods = [m for m in mod_host.discover(log=self._log) if mod_host.is_enabled(m)]
+        self._all_mods = list(mod_host.discover(log=self._log))      # enabled or not: caches, relays, backups
+        self._mods = [m for m in self._all_mods if mod_host.is_enabled(m)]
+        self._mod_relay = None
+        self._node_tags_store()                          # pinned nodes stay protected from the first draw
+        self._mod_cards_store()
         self._mod_frames = {}
         self._mods_tab_keys = {}
         self._mods_placeholder = None
@@ -6202,6 +6084,14 @@ class VlessApp(tk.Tk):
                  font=(self._font_family(), 9)).pack(pady=(0, 14))
         MacButton(box, text=t("mod_open"), command=lambda mod_id=m.id: self.open_mod(mod_id),
                   variant="secondary").pack()
+        if m.autostart_setting:
+            var = tk.BooleanVar(value=bool(settings_manager.get_setting(m.autostart_setting, True)))
+            self.__dict__.setdefault("_mod_autostart_vars", {})[m.id] = var
+            tk.Checkbutton(box, text=f"  {t('mod_autostart')}", variable=var, bg=C["bg"], fg=C["text"],
+                           selectcolor=C["surface"], activebackground=C["bg"], activeforeground=C["text"],
+                           font=(self._font_family(), 9),
+                           command=lambda key=m.autostart_setting, v=var: settings_manager.set_setting(
+                               key, bool(v.get()))).pack(pady=(12, 0))
 
     def _font_family(self) -> str:
         try:
@@ -6222,6 +6112,25 @@ class VlessApp(tk.Tk):
             except Exception as e:
                 say(f"{m.icon} [{m.id}] {e}")
         self._run_bg(f"mod-{mod_id}", work)
+
+    def _start_mods(self) -> None:
+        """At program start, MOD_SERVICE_START_MS after the IPC server came up: enabled mods with their autostart
+        setting on open their window; other ``service`` mods start in the background (--background, tray only)
+        when not running. Disabled mods stay down; ensure_running blocks, so it never runs on the Tk thread."""
+        for m in getattr(self, "_mods", None) or []:
+            if m.autostart_setting and settings_manager.get_setting(m.autostart_setting, True):
+                self.after(self.MOD_SERVICE_START_MS, lambda mod_id=m.id: self.open_mod(mod_id))
+            elif m.service:
+                self.after(self.MOD_SERVICE_START_MS, lambda mod=m: self._start_service_mod(mod))
+
+    def _start_service_mod(self, m) -> None:
+        def work(say):
+            try:
+                if not mod_host.ensure_running(m):
+                    say(f"⚠️ [Mods] {m.id}: {t('mod_not_answering', name=m.title(get_current_language()))}")
+            except Exception as err:
+                say(f"⚠️ [Mods] {m.id}: {err}")
+        self._run_bg(f"mod-{m.id}", work)
 
     def open_profiles_console(self, icon=None, item=None) -> None:
         """Tray / autostart: the Пульт профилей = mod "profiles" (nothing but a log line when not installed)."""
@@ -6344,7 +6253,7 @@ class VlessApp(tk.Tk):
 
         self._selection_mode = False
         self._selected: set[ProxyInstance] = set()
-        self._selected_sp: set[int] = set()          # SystemProfile ids (their cards get checkboxes too)
+        self._selected_mod: dict = {}                # mod id -> checked card ids ("select") of its section
         self.select_mode_btn = MacButton(actions_bar, text=t("btn_select_mode"), variant="violet",
                                          command=self.toggle_selection_mode)
         self.select_mode_btn.pack(side=tk.RIGHT, padx=(0, 6))
@@ -6382,15 +6291,10 @@ class VlessApp(tk.Tk):
         self.bulk_delete_btn = MacButton(self.selection_bar, text=t("btn_delete_selected"), variant="danger",
                                          command=lambda: self.delete_proxies_flow(self.selected_proxies()))
         self.bulk_delete_btn.pack(side=tk.RIGHT, padx=(0, 6))
-        # SystemProfiles checked: Claude Desktop of their WSL GUI to the latest version (wsl_gui_update.py)
-        self.bulk_wsl_gui_btn = MacButton(self.selection_bar, text=t("btn_update_wsl_gui"), variant="violet",
-                                          command=lambda: self.update_wsl_gui(self.selected_profiles()))
-        self.bulk_wsl_gui_btn.pack(side=tk.RIGHT, padx=(0, 6))
-        # 🗑 more than one SystemProfile checked: delete them with all their sets (window with the prompt, 7.10);
-        # shown only then (_sync_selection_bar)
-        self.bulk_sp_delete_btn = MacButton(self.selection_bar, text="🗑", variant="danger", padx=10,
-                                            command=lambda: self.open_profile_delete(self.selected_profiles()))
-        self.bulk_sp_delete_tip = Tooltip(self.bulk_sp_delete_btn, lambda: t("sp_bulk_delete_tip"))
+        # bulk actions of the mods' sections (MOD_CARDS bulk_actions), shown while their cards are checked
+        self.mod_bulk_frame = tk.Frame(self.selection_bar, bg=bg)
+        self.mod_bulk_frame.pack(side=tk.RIGHT, padx=(0, 6))
+        self.mod_bulk_btns = {}
 
         # Scrollable container for proxy rows
         canvas_frame = tk.Frame(self.overview_frame, bg=bg)
@@ -6445,8 +6349,8 @@ class VlessApp(tk.Tk):
         if view is None:
             return
         if inst not in view.card_slots:
-            if not any(k in view.card_slots for k in self._sp_card_keys_for(inst)):
-                return      # neither the proxy nor its SystemProfile is on screen: nothing to draw
+            if not any(k in view.card_slots for k in self._mod_card_keys_for(inst)):
+                return      # neither the proxy nor a mod card of it is on screen: nothing to draw
         dirty = self.__dict__.setdefault("_dirty_cards", set())
         dirty.add(inst)
         if not getattr(self, "_card_flush_pending", False):
@@ -6475,9 +6379,9 @@ class VlessApp(tk.Tk):
                 view.update_card(self._card_model(inst, index[inst], badge))
             except tk.TclError:
                 pass
-        # a pinned node's state is also its SystemProfile card's dot (the mod's card when its cards are live)
+        # a node's state is also the dot / node line of the mod cards that draw it (node_port)
         for inst in dirty:
-            for model in self._sp_card_models_for(inst):
+            for model in self._mod_card_models_for(inst):
                 if model.key in view.card_slots:
                     try:
                         view.update_card(model)
@@ -6518,9 +6422,10 @@ class VlessApp(tk.Tk):
         if not hasattr(self, "_selected"):
             self._selected = set()
         self._selected &= set(self.instances)  # forget removed proxies
-        if not hasattr(self, "_selected_sp"):
-            self._selected_sp = set()
-        self._sp_visible_ids = []                # filled by _sp_rows when the SystemProfile section is shown
+        if not hasattr(self, "_selected_mod"):
+            self._selected_mod = {}
+        # filled by _mod_section_rows for the sections drawn now
+        self._mod_card_index, self._mod_visible_keys, self._mod_live_shown = {}, {}, {}
 
         groups = proxy_groups.load_groups()
         known = {g["id"] for g in groups}
@@ -6552,7 +6457,7 @@ class VlessApp(tk.Tk):
             # Main-Proxy-Bridge chain on the main Overview (and the SystemProfile tab), above the cards
             rows.append(self._topology_row())
         if tab_gid == proxy_groups.PROFILE_CATEGORY_ID:
-            rows.extend(self._sp_rows(first=True, standalone=True))
+            rows.extend(self._mod_section_rows(first=True, standalone=True, key=tab_gid))
         elif system_tab is not None:
             members = [inst for inst in pool if proxy_groups.in_system_category(tab_gid, inst)]
             rows.append(self._header_model(system_tab, members, first=True, system=True))
@@ -6568,7 +6473,7 @@ class VlessApp(tk.Tk):
         elif self.overview_view_mode == proxy_groups.VIEW_GROUPS:
             # SystemProfiles go above every proxy (SYSTEM_PROFILE_SPEC.md 8.1) unless unpinned (Options -> View)
             if sp_on_top:
-                rows.extend(self._sp_rows(first=True, standalone=False))
+                rows.extend(self._mod_section_rows(first=True, standalone=False))
             if ws is not None:
                 rows.append(HintModel(t("ws_view_title", name=ws["name"], n=len(pool)), italic=False))
                 if not pool:
@@ -6585,7 +6490,7 @@ class VlessApp(tk.Tk):
                 rows.extend(self._card_model(inst, index[inst], None) for inst in members)
         else:
             if sp_on_top:
-                rows.extend(self._sp_rows(first=True, standalone=False))
+                rows.extend(self._mod_section_rows(first=True, standalone=False))
             if ws is not None:
                 rows.append(HintModel(t("ws_view_title", name=ws["name"], n=len(pool)), italic=False))
                 if not pool:
@@ -6596,6 +6501,10 @@ class VlessApp(tk.Tk):
                 badge = ", ".join(names[g] for g in member_ids[inst]) or None
                 rows.append(self._card_model(inst, index[inst], badge))
 
+        # checked mod cards no longer on screen are forgotten
+        self._selected_mod = {mid: keys & set(self._mod_visible_keys.get(mid, ()))
+                              for mid, keys in (self._selected_mod or {}).items()
+                              if keys & set(self._mod_visible_keys.get(mid, ()))}
         view.render(rows, reset_scroll=reset_scroll)
         self._sync_selection_bar()
 
@@ -6644,17 +6553,11 @@ class VlessApp(tk.Tk):
         if inst.cfg.get("killswitch", False):
             badges.append((" 🛡️ KS ", C["green"]))
 
-        # A SystemProxy shows its SystemProfile (number and email live there, SYSTEM_PROFILE_SPEC.md 8.3)
-        sp_line = None
-        if inst.is_system_proxy():
-            profile = self._sp_profile_of(inst)
-            sp_line, has_account = self._sp_node_line(inst, profile)
-            if profile is not None:
-                email = system_profiles.shown_email(profile)
-                badges.append((f" 🧩 {self._sp_title(profile)} ", C["yellow"]))
-                badges.append((f" 👤 {email or t('sp_not_signed_in')} ", C["peach"] if has_account else C["muted"]))
-            else:
-                badges.append((f" 🧩 SystemProxy · {t('sp_not_pinned')} ", C["muted"]))
+        # the mods' node tags: badges and the label line (e.g. its SystemProfile, SYSTEM_PROFILE_SPEC.md 8.3)
+        tags = self._node_tags_for(inst)
+        palette = self._mod_palette()
+        badges.extend((b["text"], mod_cards.color(b["color"], palette)) for b in tags["badges"])
+        sp_line = tags["label"] or None
 
         if inst.is_work_proxy():
             badges.append((f" {t('badge_work_proxy')} ", C["teal"]))
@@ -6729,15 +6632,7 @@ class VlessApp(tk.Tk):
             on_check=(lambda value, i=inst: self._on_card_selected(i, value)) if selecting else None,
         )
 
-    # ── SystemProfile (SYSTEM_PROFILE_SPEC.md 8) ─────────────
-    # A SystemProfile card is keyed ("system_profile", id); it has no checkbox and no Start/Stop:
-    # it runs nothing, its dot shows the pinned SystemProxy node.
-    SP_CARD = "system_profile"
-
-    def _sp_node(self, profile: dict) -> Optional[ProxyInstance]:
-        """The proxy listening on the profile's pinned port (the port is the node's identity)."""
-        return self._node_by_port(profile.get("pinned_port"))
-
+    # ── node part of the mods' cards ─────────────
     def _node_by_port(self, port) -> Optional[ProxyInstance]:
         """The proxy listening on ``port`` (None for no port / no such proxy)."""
         if port is None:
@@ -6750,12 +6645,9 @@ class VlessApp(tk.Tk):
                 continue
         return None
 
-    def _sp_installed(self, profile: dict) -> tuple[bool, bool]:
-        return system_profiles.installed(profile)
-
     def _node_card_part(self, port, label: str = "SystemProxy", no_node_text: Optional[str] = None) -> dict:
-        """The node part of a profile card, filled live from the node on ``port`` at every redraw - the same
-        for the built-in SystemProfile cards and the cards a mod pushes (MODS_CONTRACT.md Stage 3): status dot,
+        """The node part of a mod card, filled live from the node on ``port`` at every redraw
+        (MODS_CONTRACT.md Stage 3): status dot,
         node line "<label>: <node> :<port> ...", geo, globe, bridge. CardModel keyword arguments.
         ``no_node_text``: the node line when there is no port or no such node (None: the built-in texts)."""
         node = self._node_by_port(port)
@@ -6799,107 +6691,23 @@ class VlessApp(tk.Tk):
             on_bridge_click=(lambda n=node: self.open_bridge_setup(n)) if shows_bridge(node) else None,
         )
 
-    def _sp_card_model(self, profile: dict) -> CardModel:
-        pid, logical = profile["id"], profile["logical"]
-        port = profile.get("pinned_port")
-
-        badges, edits = [], {}
-        # The logical number is shown once, as {L} on the left; clicking it edits it (no "№ L" badge)
-        email = system_profiles.shown_email(profile)
-        edits[len(badges)] = (email, lambda text, blur, p=pid: self._sp_set_email(p, text, blur))
-        badges.append((f" 👤 {email or t('sp_not_signed_in')} ", C["peach"] if email else C["muted"]))
-        manual_ip = profile.get("manual_ip", "")
-        edits[len(badges)] = (manual_ip, lambda text, blur, p=pid: self._sp_set_manual_ip(p, text, blur))
-        badges.append((f" 📍 {manual_ip or t('sp_manual_ip_none')} ", C["text"] if manual_ip else C["muted"]))
-        cli, gui = self._sp_installed(profile)
-        wslcli = system_profiles.installed_wslcli(profile)          # WSL CLI Claude N (SPEC 18)
-        # installed component: a click on its badge starts its shortcut {L}_CLI / {L}_GUI / {L}_WSL_CLI (SPEC 8.6)
-        clicks = {}
-        for kind, label, ok in (("wslcli", "WSL-CLI", wslcli), ("cli", "CLI", cli), ("gui", "GUI", gui)):
-            if ok:
-                clicks[len(badges)] = lambda k=kind, p=pid: self._sp_open_component(p, k)
-            badges.append((f" {label} ✓ " if ok else f" {label} – ", C["green"] if ok else C["muted"]))
-
-        # SystemProxy: the "Change SystemProxy" window (prompt for an agent); jumping to the node is in the menu
-        buttons = [OverviewButton(
-            "…", lambda p=pid: self.show_service_names(None, p), bg=MAC["control"], fg=MAC["label"], name="sp_sid",
-        ), OverviewButton(
-            # Chrome of the port the profile is pinned to NOW (read at click, SPEC 19)
-            t("btn_chrome"), lambda p=pid: self.open_chrome_for_profile(p),
-            bg=MAC["control"], fg=MAC["label"], name="sp_chrome", short="◎", enabled=port is not None,
-        ), OverviewButton(
-            t("sp_btn_node"), lambda p=pid: self._open_repin_modal(p),
-            bg=MAC["control"], fg=MAC["label"], name="sp_node",
-        )]
-        return CardModel(
-            key=(self.SP_CARD, pid),
-            order_text=f"{{{logical}}}",
-            on_order=lambda p=pid: self._sp_prompt_logical(p),
-            name=service_names.shown_name(profile.get("name") or "", service_names.profile_sid(profile)),
-            **self._node_card_part(port),
-            on_rename=lambda p=pid: self._sp_prompt_rename(p),
-            badges=badges,
-            badge_edits=edits,
-            badge_clicks=clicks,
-            buttons=buttons,
-            # "☑ Выделить": profiles are checked too (bulk "⬆ Обновить GUI_WSL")
-            checked=(pid in self._selected_sp) if getattr(self, "_selection_mode", False) else None,
-            on_check=((lambda value, p=pid: self._on_sp_selected(p, value))
-                      if getattr(self, "_selection_mode", False) else None),
-        )
-
-    def _sp_open_component(self, pid: int, kind: str) -> None:
-        """CLI / GUI / WSL-CLI badge: start the component's own shortcut {L}_CLI / {L}_GUI / {L}_WSL_CLI - the
-        same chain as from the Desktop (its bat checks the IP with the toast and blocks a launch off the pin)."""
-        try:
-            profile = system_profiles.get(system_profiles.load(), pid)
-        except (system_profiles.SystemProfileError, OSError, ValueError) as e:
-            self._sp_error(e)
-            return
-        lnk = system_profiles.find_shortcut(kind, profile["logical"])
-        name = system_profiles.shortcut_name(kind, profile["logical"])
-        if lnk is None:
-            self._log(f"🧩 [SystemProfile] Profile-{pid}: {name} not found in the shortcut folders")
-            messagebox.showwarning("vless2socks", t("sp_shortcut_missing", name=name))
-            return
-        try:
-            os.startfile(str(lnk))
-            self._log(f"🧩 [SystemProfile] Profile-{pid}: {name} started")
-        except OSError as e:
-            self._log(f"🧩 [SystemProfile] Profile-{pid}: {name}: {e}")
-            messagebox.showerror("vless2socks", f"{name}: {e}")
-
     # ── Service names (service_names.py, SYSTEM_PROFILE_SPEC.md 21) ──
-    def service_name_lines(self, inst=None, pid=None) -> list:
-        """(label, value) lines of the "…" menu: the service name first, then what is linked by it."""
-        if pid is not None:
-            try:
-                p = system_profiles.get(self.system_profiles_data, pid)
-            except system_profiles.SystemProfileError:
-                return []
-            lines = [(t("sid_service"), service_names.profile_sid(p)),
-                     (t("sid_user_name"), p.get("name") or "-")]
-            node = self._sp_node(p)
-            if node is not None:
-                lines.append((t("sid_pinned_node"), f"{node.cfg.get('sid', '?')} ({node.get_display_name()} :{p['pinned_port']})"))
-            elif p.get("pinned_sid"):
-                lines.append((t("sid_pinned_node"), f"{p['pinned_sid']} (:{p.get('pinned_port')})"))
-            return lines
+    def service_name_lines(self, inst) -> list:
+        """(label, value) lines of the "…" menu: the service name first, then what is linked by it (the mods'
+        node tag ``links``, e.g. ("SystemProfile", "Profile-6"))."""
         lines = [(t("sid_service"), inst.cfg.get("sid", "")), (t("sid_user_name"), inst.get_display_name())]
         try:
             lines.append((t("sid_port"), f":{inst.get_listen()[1]}"))
         except Exception:
             pass
-        profile = self._sp_profile_of(inst) if inst.is_system_proxy() else None
-        if profile is not None:
-            lines.append((t("sid_profile"), service_names.profile_sid(profile)))
+        lines.extend((label, value) for label, value in self._node_tags_for(inst)["links"])
         return lines
 
-    def show_service_names(self, inst=None, pid=None) -> None:
+    def show_service_names(self, inst) -> None:
         """Menu at the pointer: service name (permanent), the user's name, links; a click copies the value."""
         menu = tk.Menu(self, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
                        activeforeground=C["text"])
-        for label, value in self.service_name_lines(inst, pid):
+        for label, value in self.service_name_lines(inst):
             menu.add_command(label=f"{label}: {value}", command=lambda v=value: self._copy_text(v))
         menu.add_separator()
         menu.add_command(label=t("sid_hint"), state=tk.DISABLED)
@@ -6924,16 +6732,6 @@ class VlessApp(tk.Tk):
         except ValueError:
             return
         self._open_chrome(port, None, inst.get_display_name())
-
-    def open_chrome_for_profile(self, pid: int) -> None:
-        """The port comes from system_profiles.json at the click (vless2socks is the source of truth)."""
-        try:
-            port = chrome_launch.port_of_profile(pid)
-        except (chrome_launch.ChromeLaunchError, system_profiles.SystemProfileError) as e:
-            self._log(f"🌐 [Chrome] Profile-{pid}: {e}")
-            chrome_launch.toast_failure(f"Chrome Profile-{pid}", str(e))
-            return
-        self._open_chrome(port, pid, f"Profile-{pid}")
 
     def _run_bg(self, name: str, work) -> None:
         """Run work(say) in a daemon thread that holds NO reference to the app: say(msg) logs through the UI
@@ -7207,16 +7005,21 @@ class VlessApp(tk.Tk):
         stages.append(("vless2socks", f"{len(healthy)}/{len(running)}",
                        C["green"] if running and len(healthy) == len(running) else C["yellow"]))
 
-        profiles = system_profiles.ordered(self.system_profiles_data) if not self.system_profiles_error else []
-        ok = 0
-        for p in profiles:
-            node = self._sp_node(p)
-            if (node is not None and node.running and node.healthy
-                    and getattr(node, "_upstream_failures", 0) < SELF_RECOVERY_FAIL_THRESHOLD):
-                ok += 1
-        vc_color = C["muted"] if not profiles else (C["green"] if ok == len(profiles) else
-                                                    (C["red"] if ok == 0 else C["yellow"]))
-        stages.append(("Vendor C", f"{ok}/{len(profiles)}", vc_color))
+        # a stage per mod section with "topology": its cards whose node runs, is healthy and reaches out
+        for _m, data, _live, _at in self._mod_sections():
+            topo = data["section"].get("topology")
+            if not topo:
+                continue
+            cards = data["section"]["cards"]
+            ok = 0
+            for card in cards:
+                node = self._node_by_port(card["node_port"])
+                if (node is not None and node.running and node.healthy
+                        and getattr(node, "_upstream_failures", 0) < SELF_RECOVERY_FAIL_THRESHOLD):
+                    ok += 1
+            color = C["muted"] if not cards else (C["green"] if ok == len(cards) else
+                                                  (C["red"] if ok == 0 else C["yellow"]))
+            stages.append((topo["label"], f"{ok}/{len(cards)}", color))
 
         note = ""
         if getattr(self, "_host_ip_at", 0):
@@ -7268,54 +7071,161 @@ class VlessApp(tk.Tk):
         launch_next()
         return len(order)
 
-    def _sp_rows(self, first: bool, standalone: bool) -> list:
-        """The SystemProfile section: header with "+ SystemProfile", then the cards by logical number.
-        While the profiles mod's pushed cards are live (MODS_CONTRACT.md Stage 3) they are drawn instead;
-        the built-in rows below are the fallback."""
-        live = self._mod_cards_live(self.PROFILES_MOD)
-        self._mod_cards_shown = live is not None
-        if live is not None:
-            try:
-                return self._mod_sp_rows(self.PROFILES_MOD, live, first, standalone)
-            except Exception as err:          # a bad push must never break the Overview: built-in rows
-                self._log(f"⚠️ [mods] {self.PROFILES_MOD}: cards not drawn ({err}) - built-in rows")
-                self._mod_cards_shown = False
-        self._mod_card_index = {}
-        cat = proxy_groups.system_category(proxy_groups.PROFILE_CATEGORY_ID)
-        profiles = system_profiles.display_ordered(self.system_profiles_data, self._sort_default())
-        rows: list = [HeaderModel(
-            key=proxy_groups.PROFILE_CATEGORY_ID, icon=cat["icon"], name=cat["name"],
-            count_text=f"({len(profiles)})", first=first,
-            select_button=OverviewButton(t("sp_btn_create"), self._sp_create, bg=MAC["control"],
-                                         fg="#64a8ff", bold=True, name="sp_create"),
-        )]
-        if self.system_profiles_error:
-            rows.append(HintModel(t("sp_store_error", error=self.system_profiles_error)))
-        elif not profiles and standalone:
-            rows.append(HintModel(t("sp_empty_hint")))
-        self._sp_visible_ids = [int(p["id"]) for p in profiles]
-        self._selected_sp &= {int(p["id"]) for p in (self.system_profiles_data or {}).get("profiles", [])}
-        rows.extend(self._sp_card_model(p) for p in profiles)
-        return rows
-
-    # ── cards pushed by mods (MODS_CONTRACT.md Stage 3 - MOD_CARDS) ─────────────
-    PROFILES_MOD = "profiles"
+    # ── Mods on the Overview (MODS_CONTRACT.md Stage 3, MODS_STAGE4_PLAN.md) ─────────────
+    # The host knows mods only by manifest and IPC: node tags (label / badges / links / protected /
+    # keep_fresh / menu per port), sections of cards (live, or cached + stale), card and section actions,
+    # the node API (NODE_*), relayed IPC commands and events. Nothing here blocks the Tk thread on a mod:
+    # every send_control / request_control / ensure_running runs in a background thread.
     MOD_REFRESH_DEBOUNCE_MS = 300
     MOD_CARDS_WATCH_MS = 5000
+    MOD_CONTROL_TIMEOUT_S = 2.0
+    MOD_SERVICE_START_MS = 1500        # service mods are started this long after the IPC server
+    IPC_GUI_WAIT_S = 15.0              # node commands wait this long for the GUI thread ("gui busy")
+
+    def _installed_mods(self) -> list:
+        """Every installed (valid) mod, enabled or not: their caches, relays and backup files count."""
+        mods = self.__dict__.get("_all_mods")
+        if mods is None:
+            try:
+                mods = list(mod_host.discover(log=self._log))
+            except Exception:
+                mods = []
+            self._all_mods = mods
+        return mods
+
+    def _installed_mod(self, mod_id: str):
+        return next((m for m in self._installed_mods() if m.id == mod_id), None)
+
+    def _node_tags_store(self) -> "mod_nodes.NodeTagsStore":
+        store = self.__dict__.get("_node_tags")
+        if store is None:
+            store = mod_nodes.NodeTagsStore(mod_host.runtime_root(), log=self._log)
+            try:
+                store.load_cached([m.id for m in self._installed_mods()])
+            except Exception as err:
+                self._log(f"⚠️ [Mods] node tags cache: {err}")
+            store = self.__dict__.setdefault("_node_tags", store)
+        return store
 
     def _mod_cards_store(self) -> "mod_cards.CardsStore":
         store = self.__dict__.get("_mod_cards")
         if store is None:
-            store = self.__dict__.setdefault("_mod_cards", mod_cards.CardsStore())
+            store = mod_cards.CardsStore(cache_root=mod_host.runtime_root(), log=self._log)
+            try:
+                store.load_cached([m.id for m in self._installed_mods()])
+            except Exception as err:
+                self._log(f"⚠️ [Mods] cards cache: {err}")
+            store = self.__dict__.setdefault("_mod_cards", store)
         return store
 
-    def _mod_cards_live(self, mod_id: str) -> Optional[dict]:
-        """The mod's last MOD_CARDS push while it is fresh, else None (then the built-in rows are drawn)."""
+    def _mod_is_live(self, mod_id: str) -> bool:
+        """The mod pushed cards or node tags within LIVE_SECONDS (= it is running and talks to the host)."""
         try:
-            return self._mod_cards_store().live(mod_id)
+            return (self._mod_cards_store().live(mod_id) is not None) or self._node_tags_store().live(mod_id)
         except Exception:
+            return False
+
+    # ── node tags (MOD_NODE_TAGS) ──
+    @staticmethod
+    def _inst_port(inst) -> Optional[int]:
+        try:
+            return int(inst.get_listen()[1])
+        except (ValueError, AttributeError, TypeError, IndexError):
             return None
 
+    @staticmethod
+    def _node_flags(inst) -> dict:
+        """The node's flags a mod's ``default`` tag entry may depend on."""
+        out = {}
+        for key, method in (("system_proxy", "is_system_proxy"), ("work_proxy", "is_work_proxy"),
+                            ("telegram_proxy", "is_telegram_proxy"), ("bridge", "is_bridge_node"),
+                            ("on_bridge", "is_on_bridge")):
+            try:
+                out[key] = bool(getattr(inst, method)())
+            except Exception:
+                out[key] = False
+        return out
+
+    def _node_tags_for(self, inst) -> dict:
+        """The mods' tags of this node merged (mod_nodes.NodeTagsStore.merged); empty for no port."""
+        port = self._inst_port(inst)
+        if port is not None:
+            try:
+                return self._node_tags_store().merged(port, self._node_flags(inst))
+            except Exception:
+                pass
+        return {"label": "", "label_color": "text", "badges": [], "links": [], "menu": [], "protected": ""}
+
+    def _node_lock_reason(self, inst) -> str:
+        """Why the node's route may not change ('' = free): the first ``protected`` of the mods' node tags,
+        live or cached (tags never expire) - e.g. a node pinned to a SystemProfile (SPEC I4)."""
+        return self._node_tags_for(inst)["protected"]
+
+    def _node_tag_label(self, inst) -> tuple:
+        """(text, colour) of the node's line in its tab and on its card; ("", ...) when no mod labels it."""
+        tags = self._node_tags_for(inst)
+        return tags["label"], mod_cards.color(tags["label_color"], self._mod_palette())
+
+    def _add_node_tag_menu(self, menu: tk.Menu, inst, x_root: int, y_root: int) -> None:
+        """The mods' ``menu`` items of this node, after the flag checkbuttons of its card menu."""
+        items = self._node_tags_for(inst)["menu"]
+        if not items:
+            return
+        port = self._inst_port(inst)
+        menu.add_separator()
+        for mod_id, item in items:
+            menu.add_command(label=item["text"], command=lambda m=mod_id, a=item["action"]:
+                             self._node_tag_action(m, port, a, x_root, y_root))
+
+    def _node_tag_action(self, mod_id: str, port, action: dict, x_root: int, y_root: int) -> None:
+        """A node-menu item of a mod: kind "mod" gets [port, x_root, y_root] appended; kind "host" runs."""
+        try:
+            kind, name, args = mod_cards.check_action(action)
+            if kind == "mod":
+                self._mod_send_action(mod_id, None, name, args + [port, int(x_root), int(y_root)])
+            else:
+                self._mod_host_action(name, args)
+        except Exception as err:
+            self._log(f"⚠️ [Mods] {mod_id}: node menu action refused: {err}")
+
+    def _ipc_mod_node_tags(self, args: list) -> str:
+        """``MOD_NODE_TAGS <mod_id> <json>`` from the IPC thread: validated and stored here; a changed set
+        redraws the Overview and the route locks of the tabs on the GUI thread."""
+        def reply(ok: bool, **extra) -> str:
+            return json.dumps({"ok": ok, **extra}, ensure_ascii=False)
+
+        if len(args) != 2:
+            return reply(False, error="bad arguments")
+        mod_id, raw = args
+        if self._installed_mod(mod_id) is None:
+            return reply(False, error="mod not installed")
+        try:
+            data = mod_nodes.parse(raw, mod_id)
+        except mod_nodes.TagsError as err:
+            self._mod_push_refused(mod_id, "MOD_NODE_TAGS", err)
+            return reply(False, error=str(err))
+        if self._node_tags_store().put(mod_id, data):
+            self.after(0, self._on_node_tags_changed)
+        self._mod_watch_start()
+        return reply(True)
+
+    def _on_node_tags_changed(self) -> None:
+        self.refresh_overview()
+        for inst in list(self.instances):
+            try:
+                inst.refresh_route_lock()
+            except Exception:
+                pass
+
+    def _mod_push_refused(self, mod_id: str, what: str, err) -> None:
+        """A refused push is logged once per distinct reason (a mod pushes every 15 s)."""
+        seen = self.__dict__.setdefault("_mod_push_errors", {})
+        text = str(err)
+        if seen.get((mod_id, what)) != text:
+            seen[(mod_id, what)] = text
+            self._log(f"⚠️ [Mods] {mod_id}: {what} refused - {text}")
+
+    # ── sections of cards (MOD_CARDS) ──
     def _ipc_mod_cards(self, args: list) -> str:
         """``MOD_CARDS <mod_id> <json>`` from the IPC thread: validated and stored here (not on the GUI thread);
         a changed push redraws the Overview on the GUI thread."""
@@ -7325,37 +7235,120 @@ class VlessApp(tk.Tk):
         if len(args) != 2:
             return reply(False, error="bad arguments")
         mod_id, raw = args
+        if self._installed_mod(mod_id) is None:
+            return reply(False, error="mod not installed")
         try:
             data = mod_cards.parse(raw, mod_id)
         except mod_cards.CardsError as err:
+            self._mod_push_refused(mod_id, "MOD_CARDS", err)
             return reply(False, error=str(err))
-        changed = self._mod_cards_store().put(mod_id, data)
-        if changed:
+        if self._mod_cards_store().put(mod_id, data):
             self.refresh_overview()                   # thread-safe: queued to the GUI thread
-        if not getattr(self, "_mod_cards_watch_pending", False):
-            self._mod_cards_watch_pending = True
-            self.after(self.MOD_CARDS_WATCH_MS, self._mod_cards_watch)
+        self._mod_watch_start()
         return reply(True)
 
-    def _mod_cards_watch(self) -> None:
-        """GUI thread, every few seconds while a mod's cards are live: when they go stale (no push for
-        LIVE_SECONDS) the Overview is redrawn once with the built-in rows, then the watch stops."""
-        live = self._mod_cards_live(self.PROFILES_MOD) is not None
-        if live != bool(getattr(self, "_mod_cards_shown", False)):
-            self.refresh_overview()
-        if live:
+    def _mod_watch_start(self) -> None:
+        if not getattr(self, "_mod_watch_pending", False):
+            self._mod_watch_pending = True
             try:
-                self.after(self.MOD_CARDS_WATCH_MS, self._mod_cards_watch)
+                self.after(self.MOD_CARDS_WATCH_MS, self._mod_watch)
+            except Exception:
+                self._mod_watch_pending = False
+
+    def _mod_watch(self) -> None:
+        """GUI thread, every few seconds while a mod is live: a section whose liveness changed since it was
+        drawn (live -> stale, stale -> live) is redrawn; the watch stops when no mod is live."""
+        store = self._mod_cards_store()
+        shown = dict(getattr(self, "_mod_live_shown", None) or {})
+        if any((store.live(mod_id) is not None) != was for mod_id, was in shown.items()):
+            self.refresh_overview()
+        if any(self._mod_is_live(m.id) for m in self._installed_mods()):
+            try:
+                self.after(self.MOD_CARDS_WATCH_MS, self._mod_watch)
                 return
             except Exception:
                 pass
-        self._mod_cards_watch_pending = False
+        self._mod_watch_pending = False
+
+    def _mod_section_data(self, m):
+        """(push, live, saved_at) of the mod's section: its live push, else the cached one; None when none."""
+        store = self._mod_cards_store()
+        live = store.live(m.id)
+        cached = store.cached(m.id)
+        if live is not None:
+            return live, True, cached[1] if cached else time.time()
+        if cached is None:
+            return None
+        return cached[0], False, cached[1]
+
+    def _mod_sections(self, key: Optional[str] = None) -> list:
+        """[(manifest, push, live, saved_at)] of the installed mods that have a section (live or cached), by
+        id; only the sections with ``key`` when given."""
+        out = []
+        for m in self._installed_mods():
+            try:
+                found = self._mod_section_data(m)
+            except Exception:
+                found = None
+            if found is None:
+                continue
+            data, live, at = found
+            if key is not None and data["section"]["key"] != key:
+                continue
+            out.append((m, data, live, at))
+        return out
+
+    def _mod_section_count(self, key: str) -> int:
+        """Cards of the mods' sections with this key (the count of a system category tab)."""
+        return sum(len(d["section"]["cards"]) for _m, d, _l, _a in self._mod_sections(key))
+
+    def _mod_section_rows(self, first: bool, standalone: bool, key: Optional[str] = None) -> list:
+        """The mods' sections (header, hints, cards in the mod's order); ``standalone``: the section's own
+        tab (the empty-list hint is shown; nothing at all -> "no mods")."""
+        rows: list = []
+        for m, data, live, at in self._mod_sections(key):
+            try:
+                rows.extend(self._mod_rows(m, data, live, at, first and not rows, standalone))
+            except Exception as err:          # a bad push must never break the Overview
+                self._log(f"⚠️ [Mods] {m.id}: section not drawn ({err})")
+        if standalone and not rows:
+            rows.append(HintModel(t("mods_none")))
+        return rows
+
+    def _mod_rows(self, m, data: dict, live: bool, saved_at: float, first: bool, standalone: bool) -> list:
+        sec = data["section"]
+        mod_id = m.id
+        name = m.title(get_current_language())
+        enabled = mod_host.is_enabled(m)
+        actions = []
+        if not live and enabled:
+            actions.append(OverviewButton(t("mod_start"), lambda mid=mod_id: self.open_mod(mid), bg=MAC["control"],
+                                          fg=MAC["start_fg"], bold=True, name="mod_start", short="▶"))
+        head = sec["button"]
+        rows: list = [HeaderModel(
+            key=sec["key"], icon=sec["icon"], name=sec["name"], count_text=sec["count_text"], first=first,
+            select_button=self._mod_button(mod_id, None, head) if head else None, actions=actions,
+        )]
+        if not live:
+            when = time.strftime("%H:%M", time.localtime(saved_at)) if saved_at else "--:--"
+            rows.append(HintModel(t("mod_stale_hint", name=name, time=when) if enabled
+                                  else t("mod_disabled", name=name)))
+        if sec["hint"] and (standalone or sec["cards"] or sec["hint_always"]):
+            rows.append(HintModel(sec["hint"]))
+        index = self.__dict__.setdefault("_mod_card_index", {})
+        visible = []
+        for card in sec["cards"]:
+            model = self._mod_card_model(mod_id, card)
+            index[model.key] = (mod_id, card)
+            if card["select"] is not None:
+                visible.append(card["select"])
+            rows.append(model)
+        self.__dict__.setdefault("_mod_visible_keys", {})[mod_id] = visible
+        self.__dict__.setdefault("_mod_live_shown", {})[mod_id] = live
+        return rows
 
     def _mod_card_key(self, mod_id: str, key: str):
-        """Overview key of a mod card: the profiles mod's cards keep the built-in keys (SP_CARD, id), so
-        selection, per-card updates, the context menu and drag order work as before."""
-        if mod_id == self.PROFILES_MOD and str(key).isdigit():
-            return (self.SP_CARD, int(key))
+        """Overview key of a mod card - always ("mod", mod_id, key)."""
         return ("mod", mod_id, key)
 
     def _mod_palette(self) -> dict:
@@ -7372,24 +7365,22 @@ class VlessApp(tk.Tk):
         )
 
     def _mod_card_model(self, mod_id: str, card: dict) -> CardModel:
-        """A mod card -> CardModel: the profile part from the mod, the node part live from ``node_port``
-        (the same _node_card_part as the built-in cards)."""
+        """A mod card -> CardModel: the profile part from the mod, the node part live from ``node_port``."""
         ck = card["key"]
         palette = self._mod_palette()
         badges, edits, clicks = [], {}, {}
         for i, b in enumerate(card["badges"]):
             badges.append((b["text"], mod_cards.color(b["color"], palette)))
             if b["edit"]:
-                edits[i] = (b["edit"]["value"], lambda text, blur, a=b["edit"]["action"]:
-                            self._mod_card_action(mod_id, ck, a, text, from_blur=blur))
+                edits[i] = (b["edit"]["value"], lambda text, blur, e=b["edit"]:
+                            self._mod_badge_edit(mod_id, ck, e, text, blur))
             if b["action"]:
                 clicks[i] = lambda a=b["action"]: self._mod_card_action(mod_id, ck, a)
         checked = on_check = None
         select = card["select"]
-        if (mod_id == self.PROFILES_MOD and select is not None and select.isdigit()
-                and getattr(self, "_selection_mode", False)):
-            checked = int(select) in self._selected_sp
-            on_check = lambda value, p=int(select): self._on_sp_selected(p, value)
+        if select is not None and getattr(self, "_selection_mode", False):
+            checked = select in (getattr(self, "_selected_mod", None) or {}).get(mod_id, set())
+            on_check = lambda value, s=select: self._on_mod_selected(mod_id, s, value)
         order, rename = card["order_action"], card["rename_action"]
         return CardModel(
             key=self._mod_card_key(mod_id, ck),
@@ -7406,817 +7397,353 @@ class VlessApp(tk.Tk):
             on_check=on_check,
         )
 
-    def _mod_sp_rows(self, mod_id: str, data: dict, first: bool, standalone: bool = False) -> list:
-        """The profiles section from the mod's live push: its header (button, hint) and cards in its order."""
-        sec = data["section"]
-        head = sec["button"]
-        rows: list = [HeaderModel(
-            key=sec["key"], icon=sec["icon"], name=sec["name"], count_text=sec["count_text"], first=first,
-            select_button=self._mod_button(mod_id, None, head) if head else None,
-        )]
-        # as the built-in rows: the empty-list hint only on the profiles' own tab, a store error always
-        if sec["hint"] and (standalone or sec["cards"] or getattr(self, "system_profiles_error", "")):
-            rows.append(HintModel(sec["hint"]))
-        index: dict = {}
-        cards = []
-        for card in sec["cards"]:
-            model = self._mod_card_model(mod_id, card)
-            index[model.key] = (mod_id, card)
-            cards.append(model)
-        self._mod_card_index = index
-        self._sp_visible_ids = [int(c["select"]) for c in sec["cards"] if (c["select"] or "").isdigit()]
-        self._selected_sp &= {int(p["id"]) for p in (self.system_profiles_data or {}).get("profiles", [])}
-        rows.extend(cards)
-        return rows
+    def _mod_card_keys_for(self, inst) -> list:
+        """Overview keys of the mod cards on screen that draw this node (its state is their dot / node line)."""
+        port = self._inst_port(inst)
+        if port is None:
+            return []
+        return [k for k, (_m, card) in (getattr(self, "_mod_card_index", None) or {}).items()
+                if card["node_port"] == port]
 
-    def _sp_card_keys_for(self, inst: ProxyInstance) -> list:
-        """Overview keys of the profile cards that draw this node (the mod's cards while they are shown)."""
-        live = self._mod_cards_live(self.PROFILES_MOD) if getattr(self, "_mod_cards_shown", False) else None
-        if live is not None:
-            port = self._inst_port(inst)
-            return [self._mod_card_key(self.PROFILES_MOD, c["key"]) for c in live["section"]["cards"]
-                    if port is not None and c["node_port"] == port]
-        profile = self._sp_profile_of(inst) if hasattr(self, "system_profiles_data") else None
-        return [] if profile is None else [(self.SP_CARD, profile["id"])]
+    def _mod_card_models_for(self, inst) -> list:
+        """Fresh models of the mod cards on screen that draw this node."""
+        index = getattr(self, "_mod_card_index", None) or {}
+        return [self._mod_card_model(index[k][0], index[k][1]) for k in self._mod_card_keys_for(inst)]
 
-    def _sp_card_models_for(self, inst: ProxyInstance) -> list:
-        """Fresh models of the profile cards that draw this node (its state is their dot / node line)."""
-        live = self._mod_cards_live(self.PROFILES_MOD) if getattr(self, "_mod_cards_shown", False) else None
-        if live is not None:
-            port = self._inst_port(inst)
-            return [self._mod_card_model(self.PROFILES_MOD, c) for c in live["section"]["cards"]
-                    if port is not None and c["node_port"] == port]
-        profile = self._sp_profile_of(inst) if hasattr(self, "system_profiles_data") else None
-        return [] if profile is None else [self._sp_card_model(profile)]
+    def _mod_badge_edit(self, mod_id: str, card_key, edit: dict, text: str, from_blur: bool) -> bool:
+        """Inline edit of a mod badge: the host ends the edit (True) after the optional check; the result comes
+        with the mod's next push. ``validate: "ip"``: empty or an IP address - else on Enter an error and the
+        editor stays (False), on blur the edit is cancelled."""
+        text = (text or "").strip()
+        if text == (edit.get("value") or "").strip():
+            return True
+        if edit.get("validate") == "ip" and text:
+            try:
+                ipaddress.ip_address(text)
+            except ValueError:
+                if from_blur:
+                    return True
+                messagebox.showerror("vless2socks", t("sp_err_bad_ip"), parent=self)
+                return False
+        self._mod_card_action(mod_id, card_key, edit["action"], extra_text=text)
+        return True
+
+    def _mod_card_action(self, mod_id: str, card_key, action: Optional[dict], extra_text: Optional[str] = None,
+                         pointer: Optional[tuple] = None):
+        """A click / inline edit / right click on a mod card. kind "host": a whitelisted host command
+        (mod_cards.HOST_COMMANDS); kind "mod": ``ACTION <json>`` to the mod in the background (started when
+        it does not answer). ``extra_text``: the text of an inline edit, ``pointer``: (x_root, y_root) of a
+        right click - both appended to args. Errors are logged, never raised into Tk; returns True."""
+        try:
+            kind, name, args = mod_cards.check_action(action)
+            if extra_text is not None:
+                args = args + [extra_text]
+            if kind == "mod":
+                if pointer is not None:
+                    args = args + [int(pointer[0]), int(pointer[1])]
+                self._mod_send_action(mod_id, card_key, name, args)
+                return True
+            self._mod_host_action(name, args)
+        except Exception as err:
+            self._log(f"⚠️ [Mods] {mod_id}: card {card_key} action refused: {err}")
+        return True
+
+    def _mod_section_action(self, mod_id: str, action: Optional[dict], keys: list) -> None:
+        """A section-level action (bulk button, drop of a card): kind "mod" gets the card keys appended."""
+        try:
+            kind, name, args = mod_cards.check_action(action)
+            if kind == "mod":
+                self._mod_send_action(mod_id, None, name, args + [str(k) for k in keys])
+            else:
+                self._mod_host_action(name, args)
+        except Exception as err:
+            self._log(f"⚠️ [Mods] {mod_id}: section action refused: {err}")
+
+    def _mod_host_action(self, cmd: str, args: list):
+        """kind "host" of a mod: node.copy_ip / node.bridge_setup / node.show [port], view.section [key]."""
+        if cmd in ("node.copy_ip", "node.bridge_setup", "node.show"):
+            node = self._node_by_port(int(args[0]))
+            if node is None:
+                raise ValueError(f"no node on port {args[0]}")
+            if cmd == "node.copy_ip":
+                return self.copy_proxy_ip(node)
+            if cmd == "node.bridge_setup":
+                return self.open_bridge_setup(node)
+            return self._show_node(node)
+        if cmd == "view.section":
+            return self._show_section(str(args[0]))
+        raise ValueError(f"unknown host command {cmd!r}")
+
+    def _show_node(self, node) -> None:
+        """The node's tab in "Proxies" (main window raised by the caller when needed)."""
+        if node in self.instances:
+            self._jump_to_instance(self.instances.index(node))
+
+    def _show_section(self, key: str) -> None:
+        """The Overview with the tab of the system category / group ``key``."""
+        try:
+            self.nav_notebook.select(self.overview_frame)
+        except Exception:
+            pass
+        self.set_overview_view_mode(proxy_groups.group_view_mode(key))
 
     @staticmethod
-    def _inst_port(inst) -> Optional[int]:
+    def _allow_foreground() -> None:
+        """Let the mod's process bring its popup to the front (Windows: AllowSetForegroundWindow(ASFW_ANY))."""
+        if sys.platform != "win32":
+            return
         try:
-            return int(inst.get_listen()[1])
-        except (ValueError, AttributeError, TypeError, IndexError):
-            return None
+            import ctypes
+            ctypes.windll.user32.AllowSetForegroundWindow(-1)
+        except Exception:
+            pass
 
-    def _mod_control(self, mod_id: str, cmd: str) -> Optional[str]:
-        """One line to the mod's control port (any thread; blocks up to ~1 s); None when not reachable."""
-        m = next((m for m in getattr(self, "_mods", None) or [] if m.id == mod_id), None)
-        if m is None:
-            m = mod_host.find(mod_id)
-        if m is None:
-            return None
-        return mod_host.send_control(m, cmd)
+    def _mod_send_action(self, mod_id: str, card_key, action_id: str, args: list) -> None:
+        """``ACTION {"card", "id", "args"}`` to the mod - in the background, the mod started when needed."""
+        self._allow_foreground()
+        line = "ACTION " + json.dumps({"card": card_key, "id": action_id, "args": args}, ensure_ascii=False)
+        self._mod_deliver(mod_id, line, start=True)
 
-    def _mod_control_async(self, mod_id: str, cmd: str) -> None:
-        verb = cmd.split(" ", 1)[0]
+    def _mod_deliver(self, mod_id: str, line: str, start: bool = False) -> None:
+        """One line to a mod's control port in a background thread. ``start``: a mod that does not answer is
+        started (mod_host.ensure_running) and gets the line then; a disabled mod gets nothing."""
+        m = self._installed_mod(mod_id)
+        verb = line.split(" ", 1)[0]
+        if m is None:
+            self._log(f"⚠️ [Mods] {mod_id}: {verb} - {t('mod_not_installed')}")
+            return
+        name = m.title(get_current_language())
+        if start and not mod_host.is_enabled(m):
+            text = t("mod_disabled", name=name)
+            self._log(f"🎛 [Mods] {mod_id}: {verb} - {text}")
+            self._tray_notify(text)
+            return
+        timeout = self.MOD_CONTROL_TIMEOUT_S
 
         def run():
             try:
-                if self._mod_control(mod_id, cmd) is None:
-                    self._log(f"⚠️ [mods] {mod_id}: {verb} not delivered (mod not answering)")
+                # PING and start first, the line last and once: no answer to the line does not mean it was not
+                # received, so it is never sent again (a repeated create / bulk_delete would do the work twice)
+                if start and mod_host.send_control(m, "PING", timeout=timeout) != "OK" and not mod_host.ensure_running(m):
+                    text = t("mod_not_answering", name=name)
+                    self._log(f"⚠️ [Mods] {mod_id}: {verb} - {text}")
+                    self._tray_notify(text)
+                    return
+                if mod_host.send_control(m, line, timeout=timeout) is None:
+                    self._log(f"⚠️ [Mods] {mod_id}: {verb} - no answer, not sent again")
             except Exception as err:
-                self._log(f"⚠️ [mods] {mod_id}: {verb}: {err}")
+                self._log(f"⚠️ [Mods] {mod_id}: {verb}: {err}")
         threading.Thread(target=run, name=f"ModControl-{mod_id}", daemon=True).start()
 
-    def _mod_notify_refresh(self) -> None:
-        """The host changed SystemProfiles: tell the profiles mod (REFRESH) so it re-reads and pushes its cards.
-        Only while its cards are live (a mod that does not push has nothing to redraw); calls within
-        MOD_REFRESH_DEBOUNCE_MS are sent once; failures are ignored."""
-        if self._mod_cards_live(self.PROFILES_MOD) is None:
+    def _mod_broadcast(self, line: str) -> None:
+        """One line (REFRESH, EVENT ...) to every installed mod that is live (running and pushing) - in the
+        background; nothing is started, failures are ignored."""
+        mods = [m for m in self._installed_mods() if m.control_port and self._mod_is_live(m.id)]
+        if not mods:
             return
+        timeout = self.MOD_CONTROL_TIMEOUT_S
+
+        def run():
+            for m in mods:
+                try:
+                    mod_host.send_control(m, line, timeout=timeout)
+                except Exception:
+                    pass
+        threading.Thread(target=run, name="ModBroadcast", daemon=True).start()
+
+    def _mod_event(self, name: str, payload: dict) -> None:
+        """Host -> mods: ``EVENT <name> <json>`` (backup_restored, services_restarted)."""
+        self._mod_broadcast(f"EVENT {name} {json.dumps(payload, ensure_ascii=False)}")
+
+    def _mod_notify_refresh(self) -> None:
+        """REFRESH to the live mods (they re-read their data and push); calls within MOD_REFRESH_DEBOUNCE_MS
+        are sent once."""
         if getattr(self, "_mod_refresh_pending", False):
             return
         self._mod_refresh_pending = True
 
         def fire():
             self._mod_refresh_pending = False
-            self._mod_control_async(self.PROFILES_MOD, "REFRESH")
+            self._mod_broadcast("REFRESH")
         try:
             self.after(self.MOD_REFRESH_DEBOUNCE_MS, fire)
         except Exception:
             self._mod_refresh_pending = False
 
-    def _mod_card_action(self, mod_id: str, card_key, action: Optional[dict], extra_text: Optional[str] = None,
-                         event=None, from_blur: bool = False):
-        """A click / inline edit / right click on a mod card. kind "host": a whitelisted host method
-        (mod_cards.HOST_COMMANDS); kind "mod": ``ACTION <json>`` to the mod's control port in the background.
-        ``extra_text``: the text of an inline badge edit (appended to args). Returns the HeaderModel on_rename
-        result for edits (True: the edit is over). Errors are logged, never raised into Tk."""
-        try:
-            kind, name, args = mod_cards.check_action(action)
-            if extra_text is not None:
-                args = args + [extra_text]
-            if kind == "mod":
-                line = json.dumps({"card": card_key, "id": name, "args": args}, ensure_ascii=False)
-                self._mod_control_async(mod_id, f"ACTION {line}")
-                return True
-            return self._mod_host_action(name, args, event, from_blur)
-        except Exception as err:
-            self._log(f"⚠️ [mods] {mod_id}: card {card_key} action refused: {err}")
-            return True
-
-    def _mod_host_action(self, cmd: str, args: list, event=None, from_blur: bool = False):
-        """kind "host" of a mod card: the whitelisted command -> the host method the built-in cards use."""
-        if cmd == "sp.create":
-            return self._sp_create()
-        if cmd in ("node.copy_ip", "node.bridge_setup"):
-            node = self._node_by_port(int(args[0]))
-            if node is None:
-                raise ValueError(f"no node on port {args[0]}")
-            return self.copy_proxy_ip(node) if cmd == "node.copy_ip" else self.open_bridge_setup(node)
-        pid = int(args[0])
-        if cmd == "sp.logical":
-            return self._sp_prompt_logical(pid)
-        if cmd == "sp.rename":
-            return self._sp_prompt_rename(pid)
-        if cmd in ("sp.set_email", "sp.set_manual_ip"):
-            if len(args) != 2 or not isinstance(args[1], str):
-                raise ValueError(f"{cmd}: needs [pid, text]")
-            setter = self._sp_set_email if cmd == "sp.set_email" else self._sp_set_manual_ip
-            return setter(pid, args[1], from_blur)
-        if cmd == "sp.open_component":
-            if args[1] not in ("cli", "gui", "wslcli"):
-                raise ValueError(f"unknown component {args[1]!r}")
-            return self._sp_open_component(pid, args[1])
-        if cmd == "sp.service_names":
-            return self.show_service_names(None, pid)
-        if cmd == "sp.chrome":
-            return self.open_chrome_for_profile(pid)
-        if cmd == "sp.repin":
-            return self._open_repin_modal(pid)
-        if cmd == "sp.context_menu":
-            if isinstance(event, tuple):
-                x, y = event
-            elif event is not None:
-                x, y = event.x_root, event.y_root
-            else:
-                x, y = self.winfo_pointerxy()
-            return self._open_sp_context_menu(pid, x, y)
-        raise ValueError(f"unknown host command {cmd!r}")
-
-    def _sp_profile_of(self, inst: ProxyInstance) -> Optional[dict]:
-        try:
-            return system_profiles.profile_for_port(self.system_profiles_data, int(inst.get_listen()[1]))
-        except (ValueError, AttributeError):
-            return None
-
-    def _sp_title(self, profile: dict) -> str:
-        name = service_names.shown_name(profile.get("name") or "", service_names.profile_sid(profile))
-        return f"SystemProfile {{{profile['logical']}}} · {name}"
-
-    def _sp_node_line(self, inst: ProxyInstance, profile: Optional[dict] = None) -> tuple[str, bool]:
-        """The node's SystemProfile line (card and proxy tab): 'SystemProfile {L} · Profile-N: email', or not pinned."""
-        if profile is None:
-            profile = self._sp_profile_of(inst)
-        if profile is None:
-            return f"SystemProxy · {t('sp_not_pinned')}", False
-        email = system_profiles.shown_email(profile)
-        return f"{self._sp_title(profile)}: {email or t('sp_not_signed_in')}", bool(email)
-
-    def _sp_error(self, err: Exception) -> None:
-        code = getattr(err, "code", "")
-        text = t(f"sp_err_{code}") if code else str(err)
-        if text == f"sp_err_{code}":           # no translation for this code
-            text = str(err)
-        detail = getattr(err, "detail", "")
-        messagebox.showerror(t("sp_title"), f"{text}\n\n{detail}" if detail and detail not in text else text, parent=self)
-
-    def _sp_change(self, change) -> Any:
-        """Apply change(data) to a copy, save it, then take it: a failed save never leaves the GUI
-        with data that is not on disk. Returns change's result, or None when refused / failed."""
-        if self.system_profiles_error:
-            messagebox.showerror(t("sp_title"), t("sp_err_readonly", error=self.system_profiles_error), parent=self)
-            return None
-        data = json.loads(json.dumps(self.system_profiles_data))
-        try:
-            result = change(data)
-            system_profiles.save(data)
-        except (system_profiles.SystemProfileError, OSError) as err:
-            self._sp_error(err)
-            return None
-        self.system_profiles_data = data
+    def _refresh_views(self) -> None:
+        """Redraw everything the mods' data shows (Overview, route locks) and ask the live mods to push."""
+        self._style_sort_default_btn()           # a mod may have switched ⇅ (shared setting, SPEC 22)
         self.refresh_overview()
         self._mod_notify_refresh()
-        return result if result is not None else True
-
-    def _sp_create(self) -> None:
-        """New SystemProfile with the smallest free number (SPEC 23): a number locked by tails of a deleted
-        profile is skipped; before a number is given out a quick disk check makes sure nothing of an older
-        Profile-N is there - if something is, N is locked (stuck, see the tails log) and the next one is taken."""
-        found: list = []
-
-        def change(d):
-            while True:
-                pid = system_profiles.free_id(d)
-                tails = profile_tails.quick_scan(pid)
-                if not tails:
-                    return system_profiles.create(d, pid=pid)
-                system_profiles.lock_id(d, pid, "stuck", [{**tl, "note": tl.get("note") or "найдено до выдачи номера"}
-                                                          for tl in tails])
-                found.append((pid, tails))
-
-        profile = self._sp_change(change)
-        for pid, tails in found:
-            profile_tails.log_result(pid, {"state": "stuck", "tails": tails, "checked_at": int(time.time())},
-                                     "найдено на диске при создании профиля - номер пропущен")
-            self._log(f"🧹 [SystemProfile] number {pid} skipped: {len(tails)} tail(s) of an older Profile-{pid} on disk "
-                      f"(Options -> Advanced)")
-        if profile:
-            self._log(f"🧩 [SystemProfile] created Profile-{profile['id']} (№ {profile['logical']})")
-        self._refresh_tails_panel()
-
-    # ── tails of deleted SystemProfiles (profile_tails.py, SPEC 23) ──
-    def _sp_tails_check(self, pid: int, clean: bool = True, reason: str = "") -> None:
-        """Off the Tk thread: backup + remove the tails of deleted Profile-N (clean) and scan again; the result
-        releases the number (nothing left) or keeps it locked with the tails written to the tails log."""
-        running = getattr(self, "_tails_running", None)
-        if running is None:
-            running = self._tails_running = set()
-        if pid in running:
-            return
-        running.add(pid)
-        ref = weakref.ref(self)
-
-        def work():
+        for inst in self.instances:
             try:
-                res = profile_tails.run(pid, clean=clean)
-            except Exception as e:                       # a failed check never releases the number
-                res = {"state": "stuck", "tails": [{"kind": "error", "path": "profile_tails.run", "side": "windows",
-                                                     "note": f"{type(e).__name__}: {e}"}],
-                       "failed": [], "backup": "", "checked_at": int(time.time())}
-            try:
-                profile_tails.log_result(pid, res, reason)
-            except OSError:
+                inst.refresh_route_lock()
+            except Exception:
                 pass
-            app = ref()
-            if app is not None:
-                app.after(0, lambda: app._sp_tails_done(pid, res))
 
-        threading.Thread(target=work, name=f"sp-tails-{pid}", daemon=True).start()
-
-    def _sp_tails_done(self, pid: int, res: dict) -> None:
-        getattr(self, "_tails_running", set()).discard(pid)
-        if self._sp_change(lambda d: system_profiles.tails_result(d, pid, res) or True) is None:
-            return
-        if res["state"] == "clean":
-            self._log(f"🧹 [SystemProfile] Profile-{pid}: no tails left" + (f" (backup {res['backup']})" if res.get("backup") else "")
-                      + f" - number {pid} is free again")
+    # ── selection of mod cards (section bulk_actions) ──
+    def _on_mod_selected(self, mod_id: str, key: str, selected: bool) -> None:
+        sel = self.__dict__.setdefault("_selected_mod", {})
+        keys = sel.setdefault(mod_id, set())
+        if selected:
+            keys.add(key)
         else:
-            self._log(f"🧹 [SystemProfile] Profile-{pid}: {len(res['tails'])} tail(s) left ({res['state']}) - number {pid} "
-                      f"stays locked; details and a cleanup prompt: Options -> Advanced")
-        self._refresh_tails_panel()
+            keys.discard(key)
+        if not keys:
+            sel.pop(mod_id, None)
+        self._sync_selection_ui()
 
-    def _sp_tails_recheck_all(self) -> None:
-        for r in list((getattr(self, "system_profiles_data", None) or {}).get("retired") or []):
-            self._sp_tails_check(int(r["id"]), clean=True, reason="повторная проверка")
+    def selected_mod_keys(self, mod_id: str) -> list:
+        """Checked card ids ("select") of a mod in display order."""
+        chosen = (getattr(self, "_selected_mod", None) or {}).get(mod_id, set())
+        order = (getattr(self, "_mod_visible_keys", None) or {}).get(mod_id, [])
+        return [k for k in order if k in chosen] + sorted(chosen - set(order))
 
-    def _sp_prompt_rename(self, pid: int) -> None:
-        try:
-            profile = system_profiles.get(self.system_profiles_data, pid)
-        except system_profiles.SystemProfileError:
+    def _mod_bulk_buttons(self) -> list:
+        """[(mod_id, bulk BUTTON, checked count)] for the selection bar: a section's bulk actions are shown
+        while at least one of its cards is checked (enabled from ``min_selected``)."""
+        out = []
+        selected = getattr(self, "_selected_mod", None) or {}
+        for m, data, _live, _at in self._mod_sections():
+            n = len(selected.get(m.id, ()))
+            if n:
+                out.extend((m.id, b, n) for b in data["section"].get("bulk_actions") or [])
+        return out
+
+    def _sync_mod_bulk_buttons(self) -> None:
+        frame = getattr(self, "mod_bulk_frame", None)
+        if frame is None or not frame.winfo_exists():
             return
-        res = simpledialog.askstring(t("sp_title"), t("sp_rename_prompt", id=pid),
-                                     initialvalue=profile.get("name", ""), parent=self)
-        if res is not None:
-            self._sp_change(lambda d: system_profiles.set_name(d, pid, res))
-
-    def _sp_prompt_logical(self, pid: int) -> None:
-        """Click on {L}: ask for a new logical number (the card shows it only there, no badge)."""
-        try:
-            profile = system_profiles.get(self.system_profiles_data, pid)
-        except system_profiles.SystemProfileError:
+        wanted = self._mod_bulk_buttons()
+        sig = [(mid, b["name"], b["text"], bool(b["enabled"] and n >= b["min_selected"])) for mid, b, n in wanted]
+        if sig == getattr(self, "_mod_bulk_sig", None):
             return
-        while True:
-            res = simpledialog.askstring(t("sp_title"), t("sp_logical_prompt", id=pid),
-                                         initialvalue=str(profile.get("logical", "")), parent=self)
-            if res is None or self._sp_set_logical(pid, res, False):
-                return
+        self._mod_bulk_sig = sig
+        for w in frame.winfo_children():
+            w.destroy()
+        self.mod_bulk_btns = {}
+        for (mid, b, n), (_m, _n, _t, enabled) in zip(wanted, sig):
+            btn = MacButton(frame, text=b["text"], variant="violet" if b["style"] == "accent" else "secondary",
+                            command=lambda m=mid, a=b["action"]: self._mod_section_action(m, a, self.selected_mod_keys(m)))
+            btn.config(state=tk.NORMAL if enabled else tk.DISABLED)
+            btn.pack(side=tk.LEFT, padx=(0, 6))
+            self.mod_bulk_btns[(mid, b["name"] or b["text"])] = btn
 
-    def _sp_set_logical(self, pid: int, text: str, from_blur: bool) -> bool:
-        """Inline edit of № (logical number): a number held by another profile is swapped; shortcuts
-        {L}_CLI / {L}_GUI / {L}_WSL_CLI follow (renamed before saving, renamed back if the save fails)."""
-        try:
-            logical = int(text.strip())
-            if logical < 1:
-                raise ValueError
-        except ValueError:
-            if from_blur:
-                return True                  # clicking away with a bad number just cancels
-            self.bell()
-            return False
-        if self.system_profiles_error:
-            messagebox.showerror(t("sp_title"), t("sp_err_readonly", error=self.system_profiles_error), parent=self)
-            return True
-        data = json.loads(json.dumps(self.system_profiles_data))
-        try:
-            changes = system_profiles.set_logical(data, pid, logical)
-            if not changes:
-                return True
-            system_profiles.rename_shortcuts(changes)
-        except system_profiles.SystemProfileError as err:
-            self._sp_error(err)
-            return True
-        try:
-            system_profiles.save(data)
-        except OSError as err:
+    # ── host IPC: node API, relay, services (MODS_STAGE4_PLAN.md 5.0) ──
+    def _ipc_on_gui(self, fn) -> str:
+        """Run fn() on the GUI thread and wait for its one-line reply (IPC threads only)."""
+        done = threading.Event()
+        box: dict = {}
+
+        def run():
             try:
-                system_profiles.rename_shortcuts({p: (new, old) for p, (old, new) in changes.items()})
-            except system_profiles.SystemProfileError:
-                pass
-            self._sp_error(err)
-            return True
-        self.system_profiles_data = data
-        self._log("🧩 [SystemProfile] № " + ", ".join(f"Profile-{p}: {o} -> {n}" for p, (o, n) in changes.items()))
-        self.refresh_overview()
-        self._mod_notify_refresh()
-        return True
+                box["reply"] = fn()
+            except Exception as err:
+                box["reply"] = json.dumps({"ok": False, "error": str(err)}, ensure_ascii=False)
+            finally:
+                done.set()
 
-    def _sp_set_email(self, pid: int, text: str, from_blur: bool) -> bool:
-        """Inline edit of the email: typed text becomes the manual label; empty (or the detected
-        email itself) goes back to the detected one."""
-        text = text.strip()
+        self.after(0, run)
+        if not done.wait(self.IPC_GUI_WAIT_S):
+            return json.dumps({"ok": False, "error": "gui busy"})
+        return box["reply"]
+
+    def _node_dict(self, inst) -> dict:
+        """NODE of the node API: what a mod needs to pin, show and check a node (+ the IP part of the tab)."""
+        listen = str(inst.cfg.get("listen", ""))
+        geo = inst.geo_info or {}
+        out = {
+            "sid": inst.cfg.get("sid", ""), "port": self._inst_port(inst), "listen": listen,
+            "name": inst.get_display_name(), "order": inst.get_order(), "running": bool(inst.running),
+            "healthy": bool(inst.healthy), "transitioning": bool(inst.is_transitioning),
+            "system_proxy": inst.is_system_proxy(), "work_proxy": inst.is_work_proxy(),
+            "telegram_proxy": inst.is_telegram_proxy(), "bridge": inst.is_bridge_node(),
+            "bridge_node": inst.is_bridge_node(), "on_bridge": inst.is_on_bridge(),
+            "ip": geo.get("ip", ""), "country": geo.get("country", ""), "flag": geo.get("flag", ""),
+        }
+        # the IP part (ip_shown, ip_at, ip_confirmed; for On-Bridge nodes "on_bridge" and the "bridge" part)
+        out.update(self._ipc_ip_fields(inst))
+        return out
+
+    def _ipc_node_command(self, name: str, args: list) -> str:
+        """NODE_* / SERVICES_RESTART from the IPC thread; the work runs on the GUI thread."""
+        def reply(ok: bool, **extra) -> str:
+            return json.dumps({"ok": ok, **extra}, ensure_ascii=False)
+
+        if name == "NODE_LIST":
+            return self._ipc_on_gui(lambda: reply(True, nodes=[self._node_dict(i) for i in list(self.instances)]))
+        if name == "SERVICES_RESTART":
+            which = args[0].lower() if args else ""
+            if len(args) != 1 or which not in ("wsl", "work", "system", "telegram"):
+                return reply(False, error="bad arguments")
+            return self._ipc_on_gui(lambda: self._ipc_services_restart(which))
         try:
-            detected = system_profiles.get(self.system_profiles_data, pid).get("email", "")
-        except system_profiles.SystemProfileError:
-            return True
-        self._sp_change(lambda d: system_profiles.set_email_manual(d, pid, "" if text == detected else text))
-        return True
+            port = int(args[0])
+            if name == "NODE_CHECK_IP" and len(args) > 1 and args[1].lower() != "bridge":
+                raise ValueError(args[1])
+        except (IndexError, ValueError):
+            return reply(False, error="bad arguments")
+        bridge = name == "NODE_CHECK_IP" and len(args) > 1
 
-    def _sp_set_manual_ip(self, pid: int, text: str, from_blur: bool) -> bool:
-        try:
-            system_profiles.set_manual_ip(json.loads(json.dumps(self.system_profiles_data)), pid, text)
-        except system_profiles.SystemProfileError as err:
-            if from_blur:
-                return True
-            self._sp_error(err)
-            return False
-        self._sp_change(lambda d: system_profiles.set_manual_ip(d, pid, text))
-        return True
-
-    def _sp_delete(self, pid: int) -> None:
-        """Only a profile with no pinned node (SYSTEM_PROFILE_SPEC.md 7.8) and with its set's processes stopped.
-        Its tails (CLI profile, work folders, launchers, shortcuts, WSL home...) are then backed up and removed
-        in the background; the number stays locked until a check finds nothing left (23)."""
-        try:
-            profile = system_profiles.get(self.system_profiles_data, pid)
-        except system_profiles.SystemProfileError:
-            return
-        if profile.get("pinned_port") is not None:
-            self._sp_error(system_profiles.SystemProfileError("pinned", str(profile["pinned_port"])))
-            return
-        if not messagebox.askyesno(t("sp_title"), t("sp_delete_confirm", id=pid, backup=profile_tails.BACKUP_ROOT),
-                                   parent=self):
-            return
-        self._log(f"🧩 [SystemProfile] Profile-{pid}: checking that its CLI / GUI are stopped...")
-
-        def check():
-            running = system_profiles.running_set_processes(pid)
-            self.after(0, lambda: finish(running))
-
-        def finish(running):
-            if running:
-                messagebox.showerror(t("sp_title"), t("sp_err_running_delete", id=pid) + "\n\n" + "\n".join(running[:12]),
-                                     parent=self)
-                return
-            if self._sp_change(lambda d: system_profiles.delete(d, pid)):
-                self._log(f"🧩 [SystemProfile] deleted Profile-{pid}; removing its tails in the background (number {pid} locked)")
-                self._refresh_tails_panel()
-                self._sp_tails_check(pid, clean=True, reason="удаление профиля")
-
-        threading.Thread(target=check, name=f"sp-delete-check-{pid}", daemon=True).start()
-
-    def _open_sp_context_menu(self, pid: int, x_root: int, y_root: int) -> None:
-        try:
-            profile = system_profiles.get(self.system_profiles_data, pid)
-        except system_profiles.SystemProfileError:
-            return
-        menu = tk.Menu(
-            self, tearoff=0, bg=C["surface"], fg=C["text"],
-            activebackground=C["hover"], activeforeground=C["blue"], font=("Segoe UI", 9),
-        )
-        menu.add_command(label=f"🧩 {{{profile['logical']}}} · {profile.get('name') or f'Profile-{pid}'}", state=tk.DISABLED)
-        menu.add_separator()
-        node = self._sp_node(profile)
-        if node in self.instances:
-            menu.add_command(label=t("sp_ctx_open_node", name=node.get_display_name(), port=profile["pinned_port"]),
-                             command=lambda n=self.instances.index(node): self._jump_to_instance(n))
-        menu.add_command(label=t("sp_ctx_change_node"), command=lambda: self._open_repin_modal(pid))
-        if profile.get("pinned_port") is not None:
-            menu.add_command(label=t("sp_ctx_unpin"), command=lambda: self._sp_unpin_flow(pid))
-        if node in self.instances:
-            # On-Bridge of the pinned node: reach its server through a bridge (15); exit IP unchanged
-            via_var = tk.BooleanVar(value=node.is_on_bridge())
-            menu._vars = [via_var]
-            menu.add_separator()
-            menu.add_checkbutton(label=f"↪ {t('sp_ctx_on_bridge', port=profile['pinned_port'])}", variable=via_var,
-                                 state=tk.DISABLED if node.is_bridge_node() else tk.NORMAL,
-                                 command=lambda n=node, v=via_var: self._set_on_bridge_many([n], bool(v.get())))
-            menu.add_command(label=f"🌐 {t('sp_ctx_check_ip', port=profile['pinned_port'])}",
-                             command=lambda n=node: self._check_ip_many([n]))
-            if shows_bridge(node):
-                menu.add_command(label=f"🌐🌉 {t('ctx_check_ip_bridge')}",
-                                 command=lambda n=node: self._check_ip_many([n], with_bridge=True))
-                menu.add_command(label=f"🌉 {t('ctx_bridge_setup')}", command=lambda n=node: self.open_bridge_setup(n))
-        menu.add_separator()
-        menu.add_command(label=t("sp_ctx_update_wsl_gui"), command=lambda: self.update_wsl_gui([pid]),
-                         state=tk.NORMAL if wsl_gui_update.has_gui(profile) else tk.DISABLED)
-        menu.add_separator()
-        menu.add_command(label=t("sp_ctx_rename"), command=lambda: self._sp_prompt_rename(pid))
-        # the whole profile with its CLI / GUI / WSL-CLI sets: a window with the prompt for an agent (7.10)
-        menu.add_command(label=t("sp_ctx_delete_full"), foreground=C["red"], activeforeground=C["red"],
-                         command=lambda: self.open_profile_delete([pid]))
-        self._sp_context_menu = menu
-        try:
-            menu.tk_popup(x_root, y_root)
-        finally:
-            menu.grab_release()
-
-    def _add_sp_node_menu(self, menu: tk.Menu, inst: ProxyInstance) -> None:
-        """SystemProfile items of a SystemProxy card menu (SYSTEM_PROFILE_SPEC.md 7.3, 7.6, 8.3)."""
-        menu.add_separator()
-        profile = self._sp_profile_of(inst)
-        if profile is not None:
-            pid = profile["id"]
-            menu.add_command(label=t("sp_ctx_open_profile", title=self._sp_title(profile)),
-                             command=lambda: self.set_overview_view_mode(
-                                 proxy_groups.group_view_mode(proxy_groups.PROFILE_CATEGORY_ID)))
-            menu.add_command(label=t("sp_ctx_unpin"), command=lambda: self._sp_unpin_flow(pid))
-            return
-        sub = tk.Menu(menu, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
-                      activeforeground=C["blue"], font=("Segoe UI", 9))
-        for p in system_profiles.ordered(self.system_profiles_data):
-            title = f"{{{p['logical']}}} · {p.get('name') or 'Profile-' + str(p['id'])}"
-            if p.get("pinned_port") is not None:
-                # pinning is permanent: a pinned profile changes its node only by the agent (SystemProxy button)
-                sub.add_command(label=t("sp_attach_taken", title=title, port=p["pinned_port"]), state=tk.DISABLED)
+        def run():
+            node = self._node_by_port(port)
+            if node is None:
+                return reply(False, error="no such node", port=port)
+            if name == "NODE_CHECK_IP":
+                if not node.running:
+                    return reply(False, error="node stopped")
+                if bridge and not shows_bridge(node):
+                    return reply(False, error="node is not On-Bridge")
+                self._check_ip_many([node], with_bridge=bridge)
+                return reply(True)
+            if name == "NODE_SHOW":
+                self._do_show()
+                self._show_node(node)
+                return reply(True)
+            if name == "NODE_BRIDGE_SETUP":
+                self._do_show()
+                self.open_bridge_setup(node)
+                return reply(True)
+            if name == "NODE_START":
+                if not node.running and not node.is_transitioning:
+                    node.start_async()
+            elif name == "NODE_STOP":                        # allowed for a protected node too
+                if node.running and not node.is_transitioning:
+                    node.stop_async()
+            elif name == "NODE_RESTART":
+                if not node.is_transitioning:
+                    node.restart_async()
             else:
-                sub.add_command(label=title, command=lambda pid=p["id"]: self._sp_pin(pid, inst))
-        if sub.index(tk.END) is not None:
-            sub.add_separator()
+                return reply(False, error="unknown command")
+            return reply(True, running=bool(node.running))
+        return self._ipc_on_gui(run)
 
-        def create_and_pin():
-            created = self._sp_change(lambda d: system_profiles.create(d))
-            if created:
-                self._sp_pin(created["id"], inst)
+    def _ipc_services_restart(self, which: str) -> str:
+        if getattr(self, "_restart_services_busy", False):
+            return json.dumps({"ok": False, "error": "restart in progress"})
+        self.execute_restart_services(only=which)
+        return json.dumps({"ok": True, "started": True})
 
-        sub.add_command(label=t("sp_ctx_attach_new"), command=create_and_pin)
-        menu._sp_submenu = sub
-        menu.add_cascade(label=t("sp_ctx_attach"), menu=sub)
-
-    def _sp_pin(self, pid: int, inst: ProxyInstance) -> bool:
-        """First pinning of a SystemProxy node (SYSTEM_PROFILE_SPEC.md 7.3); permanent at this stage."""
-        try:
-            port = int(inst.get_listen()[1])
-        except ValueError:
-            return False
-        nodes = [i.get_config() for i in self.instances]
-        if not self._sp_change(lambda d: system_profiles.pin(d, pid, port, nodes)):
-            return False
-        self._log(f"🧩 [SystemProfile] Profile-{pid} pinned to {inst.get_display_name()} :{port}")
-        self.update_overview_card(inst)
-        inst.refresh_sp_lock()
-        return True
-
-    def _sp_unpin_flow(self, pid: int) -> None:
-        """Unpin only with the set's processes stopped (7.6); the check (WSL call) runs off the GUI thread."""
-        try:
-            profile = system_profiles.get(self.system_profiles_data, pid)
-        except system_profiles.SystemProfileError:
-            return
-        port = profile.get("pinned_port")
-        if port is None:
-            return
-        self._log(f"🧩 [SystemProfile] Profile-{pid}: checking that its CLI / GUI are stopped...")
-
-        def check():
-            running = system_profiles.running_set_processes(pid)
-            self.after(0, lambda: finish(running))
-
-        def finish(running):
-            if running:
-                messagebox.showerror(t("sp_title"), t("sp_err_running", id=pid) + "\n\n" + "\n".join(running[:12]), parent=self)
-                return
-            if not messagebox.askyesno(t("sp_title"), t("sp_unpin_confirm", id=pid, port=port), parent=self):
-                return
-            if self._sp_change(lambda d: system_profiles.unpin(d, pid)):
-                self._log(f"🧩 [SystemProfile] Profile-{pid} unpinned from :{port}; its CLI / GUI launches are blocked until a new SystemProxy is pinned")
-                for inst in self.instances:
-                    if inst.get_listen()[1] == str(port):
-                        inst.refresh_sp_lock()
-                        self.update_overview_card(inst)
-
-        threading.Thread(target=check, name=f"sp-unpin-check-{pid}", daemon=True).start()
-
-    def _sp_lock_reason(self, inst: ProxyInstance) -> str:
-        """Why the node's route may not change ('' = free): it is pinned to a SystemProfile (I4)."""
-        profile = self._sp_profile_of(inst) if hasattr(self, "system_profiles_data") else None
-        return t("sp_err_node_locked", title=self._sp_title(profile)) if profile is not None else ""
-
-    def _sp_repin_candidates(self) -> list[ProxyInstance]:
-        """Nodes a SystemProfile may move to: System_Proxy flag, not pinned to any SystemProfile."""
-        return [i for i in self.instances if i.is_system_proxy() and self._sp_profile_of(i) is None]
-
-    def _sp_node_desc(self, inst: ProxyInstance) -> str:
-        ip, country = inst.geo_info.get("ip", ""), inst.geo_info.get("country", "")
-        extra = " · ".join(x for x in (ip, country if country != "Unknown" else "") if x)
-        sid = inst.cfg.get("sid") or ""
-        return (f"{sid} · " if sid else "") + f"{inst.get_display_name()} :{inst.get_listen()[1]}" + (f" · {extra}" if extra else "")
-
-    def _open_repin_modal(self, pid: int, show: bool = True) -> Optional[tk.Toplevel]:
-        """"Change SystemProxy" window (SYSTEM_PROFILE_SPEC.md 8.4): it changes nothing itself (I6) - it builds
-        the personal prompt for an agent working by SYSTEM_PROFILE_REPIN_SPEC.md; only the new SystemProxy is typed."""
-        try:
-            profile = system_profiles.get(self.system_profiles_data, pid)
-        except system_profiles.SystemProfileError:
-            return None
-        node = self._sp_node(profile)
-        current = ""
-        if profile.get("pinned_port") is not None:
-            ip = node.geo_info.get("ip", "") if node is not None else ""
-            sid = (node.cfg.get("sid") if node is not None else "") or profile.get("pinned_sid") or ""
-            name = node.get_display_name() if node is not None else t("sp_node_missing")
-            # the service name first: the agent links by it, the user's name is only a label (SPEC 21.2)
-            current = (f"{sid} " if sid else "") + f"\"{name}\" (порт {profile['pinned_port']}" + (f", IP {ip})" if ip else ")")
-        try:
-            template = system_profiles.REPIN_TEMPLATE.read_text(encoding="utf-8")
-        except OSError as err:
-            self._sp_error(err)
-            return None
-        opened = time.strftime("%d.%m.%Y %H:%M")
-
-        win = tk.Toplevel(self)
-        if not show:
-            win.withdraw()               # built for checks only: never mapped
-        win.title(t("sp_repin_title", title=f"{{{profile['logical']}}} · {profile.get('name') or f'Profile-{pid}'}"))
-        win.configure(bg=C["bg"])
-        win.transient(self)
-        pad = dict(padx=14, pady=(10, 0))
-
-        tk.Label(win, text=t("sp_repin_title", title=self._sp_title(profile)), font=("Segoe UI", 12, "bold"),
-                 fg=C["text"], bg=C["bg"], anchor="w").pack(fill=tk.X, **pad)
-        now_text = "\n".join((
-            f"{t('sp_repin_current')}: {current or t('sp_not_pinned')}",
-            f"{t('sp_repin_email')}: {system_profiles.shown_email(profile) or t('sp_not_signed_in')}",
-            f"{t('sp_repin_manual_ip')}: {profile.get('manual_ip') or t('sp_manual_ip_none')}",
-        ))
-        tk.Label(win, text=now_text, font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"], justify=tk.LEFT,
-                 anchor="w").pack(fill=tk.X, **pad)
-
-        # New SystemProxy: picked in a list of the free SystemProxy nodes (not typed), so the prompt always
-        # carries the node's service name and parameters (SPEC 8.4, 21.5)
-        pick_row = tk.Frame(win, bg=C["bg"])
-        pick_row.pack(fill=tk.X, **pad)
-        tk.Label(pick_row, text=t("sp_repin_new"), font=("Segoe UI", 9, "bold"), fg=C["text"], bg=C["bg"],
-                 anchor="w").pack(side=tk.LEFT)
-        chosen: dict = {"inst": None}
-        choice_lbl = tk.Label(pick_row, text=t("sp_repin_none_picked"), font=("Segoe UI", 9), fg=C["subtext"],
-                              bg=C["bg"], anchor="w")
-        pick_btn = tk.Button(pick_row, text=t("sp_repin_pick"), bg=MAC["accent"], fg="#ffffff", relief=tk.FLAT,
-                             padx=12, pady=3, font=("Segoe UI", 9, "bold"), activebackground=MAC["accent"],
-                             cursor="hand2", command=lambda: self._open_sp_picker(win, set_target, show=show))
-        pick_btn.pack(side=tk.LEFT, padx=(10, 10))
-        choice_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        win.sp_pick_button = pick_btn
-        win.sp_choice_label = choice_lbl
-
-        text = scrolledtext.ScrolledText(win, height=12, width=104, wrap=tk.WORD, font=("Consolas", 9),
-                                         bg=C["surface"], fg=C["text"], relief=tk.FLAT, borderwidth=0)
-        text.pack(fill=tk.BOTH, expand=True, padx=14, pady=(10, 0))
-        text.tag_configure("todo", background=C["yellow"], foreground="#1d1d1f")
-        win.sp_text = text
-
-        # Every prompt field has its own copy button right under it, named after what it copies (03.11.2026);
-        # an active one is blue, an inactive one grey with a hint why (a blue disabled button was unreadable)
-        def copy_button(parent, command) -> tk.Button:
-            return tk.Button(parent, command=command, relief=tk.FLAT, padx=12, pady=4, fg="#ffffff",
-                             font=("Segoe UI", 9, "bold"), activebackground=MAC["accent"],
-                             activeforeground="#ffffff", disabledforeground=C["subtext"], cursor="hand2")
-
-        def set_copy_state(btn: tk.Button, hint: tk.Label, enabled: bool, hint_text: str = "") -> None:
-            btn.config(state=tk.NORMAL if enabled else tk.DISABLED,
-                       bg=MAC["accent"] if enabled else MAC["control"], cursor="hand2" if enabled else "arrow")
-            hint.config(text="" if enabled else hint_text)
-
-        repin_row = tk.Frame(win, bg=C["bg"])
-        repin_row.pack(fill=tk.X, padx=14, pady=(6, 0))
-
-        # Second, compact prompt "Install the set" (SPEC 8.4): CLI / GUI / WSL CLI on the pinned node's port, also
-        # done by an agent (howToCreate.md 5-7); only for a pinned profile (I2)
-        pinned = profile.get("pinned_port") is not None
-        tk.Label(win, text=t("sp_install_head", port=profile["pinned_port"]) if pinned else t("sp_install_head_none"),
-                 font=("Segoe UI", 9, "bold"), fg=C["text"], bg=C["bg"], anchor="w").pack(fill=tk.X, padx=14,
-                                                                                         pady=(14, 0))
-        install_text = scrolledtext.ScrolledText(win, height=6, width=104, wrap=tk.WORD, font=("Consolas", 9),
-                                                 bg=C["surface"], fg=C["text"], relief=tk.FLAT, borderwidth=0)
-        install_text.pack(fill=tk.BOTH, expand=True, padx=14, pady=(6, 0))
-        win.sp_install_text = install_text
-        win.sp_install_prompt = ""
-        if pinned:
+    def _relay_table(self) -> dict:
+        """Host IPC name -> installed mod that answers it (manifest ``ipc_commands``)."""
+        table = self.__dict__.get("_mod_relay")
+        if table is None:
             try:
-                win.sp_install_prompt = system_profiles.render_install_prompt(
-                    system_profiles.install_values(profile, current, now=opened))
-            except (OSError, system_profiles.SystemProfileError) as err:
-                self._log(f"⚠️ [SystemProfile] Profile-{pid}: install prompt not built ({err})")
-        install_text.insert("1.0", win.sp_install_prompt or t("sp_install_unpinned"))
-        install_text.config(state=tk.DISABLED)
-        install_row = tk.Frame(win, bg=C["bg"])
-        install_row.pack(fill=tk.X, padx=14, pady=(6, 0))
+                table = mod_host.relay_table(self._installed_mods(), log=self._log)
+            except Exception:
+                table = {}
+            self._mod_relay = table
+        return table
 
-        tk.Label(win, text=t("sp_repin_warning", id=pid), font=("Segoe UI", 9), fg=C["peach"], bg=C["bg"],
-                 justify=tk.LEFT, anchor="w", wraplength=760).pack(fill=tk.X, **pad)
-        bar = tk.Frame(win, bg=C["bg"])
-        bar.pack(fill=tk.X, padx=14, pady=12)
-
-        def target() -> str:
-            inst = chosen["inst"]
-            return self._sp_target_text(inst) if inst is not None else ""
-
-        def set_target(inst) -> None:
-            chosen["inst"] = inst
-            choice_lbl.config(text=self._sp_target_text(inst) if inst is not None else t("sp_repin_none_picked"),
-                              fg=C["text"] if inst is not None else C["subtext"])
-            copy_btn.config(text=t("sp_repin_copy"))
-            render()
-
-        def render(*_):
-            values = system_profiles.repin_values(profile, current, target(), now=opened)
-            prompt = system_profiles.render_repin_prompt(values, template)
-            text.config(state=tk.NORMAL)
-            text.delete("1.0", tk.END)
-            text.insert("1.0", prompt)
-            start = "1.0"
-            while True:
-                pos = text.search(system_profiles.TARGET_PLACEHOLDER, start, stopindex=tk.END)
-                if not pos:
-                    break
-                end = f"{pos}+{len(system_profiles.TARGET_PLACEHOLDER)}c"
-                text.tag_add("todo", pos, end)
-                start = end
-            text.config(state=tk.DISABLED)
-            set_copy_state(copy_btn, copy_hint, bool(target()), t("sp_repin_copy_hint"))
-            win.sp_prompt = prompt
-
-        def copy():
-            render()
-            self.clipboard_clear()
-            self.clipboard_append(win.sp_prompt)
-            copy_btn.config(text=t("sp_repin_copied"))
-            self._log(f"🧩 [SystemProfile] Profile-{pid}: repin prompt copied (new SystemProxy: {target()})")
-
-        copy_btn = copy_button(repin_row, copy)
-        copy_btn.config(text=t("sp_repin_copy"))
-        copy_btn.pack(side=tk.LEFT)
-        copy_hint = tk.Label(repin_row, font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"], anchor="w")
-        copy_hint.pack(side=tk.LEFT, padx=(10, 0))
-
-        def copy_install():
-            self.clipboard_clear()
-            self.clipboard_append(win.sp_install_prompt)
-            install_btn.config(text=t("sp_install_copied"))
-            self._log(f"🧩 [SystemProfile] Profile-{pid}: install-set prompt copied (port {profile['pinned_port']})")
-
-        install_btn = copy_button(install_row, copy_install)
-        install_btn.config(text=t("sp_install_copy"))
-        install_btn.pack(side=tk.LEFT)
-        install_hint = tk.Label(install_row, font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"], anchor="w")
-        install_hint.pack(side=tk.LEFT, padx=(10, 0))
-        set_copy_state(install_btn, install_hint, bool(win.sp_install_prompt), t("sp_install_copy_hint"))
-
-        tk.Button(bar, text=t("sp_repin_close"), command=win.destroy, bg=MAC["control"], fg=MAC["label"],
-                  relief=tk.FLAT, padx=12, pady=4, font=("Segoe UI", 9)).pack(side=tk.RIGHT)
-        win.sp_install_button = install_btn
-        win.sp_install_hint = install_hint
-        win.sp_copy_button = copy_btn
-        win.sp_copy_hint = copy_hint
-        win.sp_render = render
-        win.sp_set_target = set_target
-        render()
-        if show:
-            win.update_idletasks()
-            x = self.winfo_rootx() + max(0, (self.winfo_width() - win.winfo_reqwidth()) // 2)
-            y = self.winfo_rooty() + max(0, (self.winfo_height() - win.winfo_reqheight()) // 3)
-            win.geometry(f"+{x}+{y}")
-            win.grab_set()
-            pick_btn.focus_set()
-        return win
-
-    def _sp_target_text(self, inst: ProxyInstance) -> str:
-        """The new node in the repin prompt: service name first (the link key, SPEC 21.5), the user's name in
-        quotes as a label, then port, IP and country: 'Proxy-n "<name>" (порт P, IP X, Country)'."""
-        sid = inst.cfg.get("sid") or ""
-        ip, country = inst.geo_info.get("ip", ""), inst.geo_info.get("country", "")
-        parts = [f"IP {ip}" if ip else "", country if country not in ("", "Unknown") else ""]
-        extra = "".join(f", {x}" for x in parts if x)
-        return (f"{sid} " if sid else "") + f"\"{inst.get_display_name()}\" (порт {inst.get_listen()[1]}{extra})"
-
-    def _open_sp_picker(self, parent: tk.Misc, on_pick, show: bool = True) -> tk.Toplevel:
-        """"Pick a SystemProxy" window of the repin window, in the style of the subscription wizard (SPEC 8.4):
-        the free SystemProxy nodes (flag System_Proxy, not pinned to any SystemProfile) as radio toggles -
-        "Proxy-n · name" and a line ":port · state · IP · country". Running nodes first; a stopped one is shown
-        but cannot be picked (REPIN_SPEC: node B runs). Pages of SP_PICK_PAGE; the page switch and "Page x / y"
-        appear only when there is more than one page. "Pick" (or double click) calls on_pick(inst) and closes."""
-        bg = C["bg"]
-        dlg = tk.Toplevel(parent)
-        if not show:
-            dlg.withdraw()
-        dlg.title(t("sp_pick_title"))
-        dlg.configure(bg=bg)
-        dlg.resizable(False, False)
-        dlg.transient(parent)
-        cands = sorted(self._sp_repin_candidates(), key=lambda i: (not i.running, i.get_order()))
-        pages = max(1, (len(cands) + SP_PICK_PAGE - 1) // SP_PICK_PAGE)
-        state = {"page": 0}
-        by_key: dict = {f"n{k}": inst for k, inst in enumerate(cands)}
-        var = tk.StringVar(dlg, value="")
-
-        head = tk.Frame(dlg, bg=bg)
-        head.pack(fill=tk.X, padx=18, pady=(14, 4))
-        tk.Label(head, text=f"🧭 {t('sp_pick_title')}", font=("Segoe UI", 12, "bold"), fg=C["text"], bg=bg
-                 ).pack(side=tk.LEFT)
-        page_lbl = tk.Label(head, text="", font=("Segoe UI", 9), fg=C["subtext"], bg=bg)
-        page_lbl.pack(side=tk.RIGHT)
-        tk.Label(dlg, text=t("sp_pick_hint") if cands else t("sp_pick_empty"), font=("Segoe UI", 8),
-                 fg=C["subtext"], bg=bg, wraplength=480, justify=tk.LEFT, anchor="w"
-                 ).pack(fill=tk.X, padx=18, pady=(0, 6))
-        body = tk.Frame(dlg, bg=bg)
-        body.pack(fill=tk.BOTH, padx=18, pady=(4, 6))
-
-        footer = tk.Frame(dlg, bg=bg)
-        footer.pack(fill=tk.X, padx=18, pady=(8, 14))
-        btn = dict(font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=12, pady=3, cursor="hand2")
-        ok = tk.Button(footer, text=f"{t('sp_pick_ok')} ►", state=tk.DISABLED, bg=MAC["dark_btn"], fg=C["blue"],
-                       activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1,
-                       highlightbackground=C["blue"], highlightcolor=C["blue"], **btn)
-        ok.pack(side=tk.RIGHT)
-        tk.Button(footer, text=t("btn_cancel"), bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
-                  command=dlg.destroy, **btn).pack(side=tk.LEFT)
-        nav = tk.Frame(footer, bg=bg)
-        prev_btn = tk.Button(nav, text="◄", bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
-                             command=lambda: go(-1), **btn)
-        next_btn = tk.Button(nav, text="►", bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
-                             command=lambda: go(1), **btn)
-        prev_btn.pack(side=tk.LEFT, padx=(0, 4))
-        next_btn.pack(side=tk.LEFT)
-        if pages > 1:                       # page switch only when there is more than one page
-            nav.pack(side=tk.RIGHT, padx=(0, 12))
-
-        def selected():
-            return by_key.get(var.get())
-
-        def on_select(*_):
-            inst = selected()
-            ok.config(state=tk.NORMAL if (inst is not None and inst.running) else tk.DISABLED)
-
-        def choose(*_):
-            inst = selected()
-            if inst is None or not inst.running:
-                return
-            dlg.destroy()
-            on_pick(inst)
-
-        def draw():
-            for w in body.winfo_children():
-                w.destroy()
-            page = state["page"]
-            page_lbl.config(text=t("sp_pick_page", page=page + 1, pages=pages) if pages > 1 else "")
-            prev_btn.config(state=tk.NORMAL if page > 0 else tk.DISABLED)
-            next_btn.config(state=tk.NORMAL if page < pages - 1 else tk.DISABLED)
-            start = page * SP_PICK_PAGE
-            for k, inst in list(by_key.items())[start:start + SP_PICK_PAGE]:
-                sid = inst.cfg.get("sid") or ""
-                ip, country = inst.geo_info.get("ip", ""), inst.geo_info.get("country", "")
-                desc = " · ".join(x for x in (
-                    f":{inst.get_listen()[1]}", t("sp_pick_running") if inst.running else t("sp_pick_stopped"),
-                    ip, "" if country in ("", "Unknown") else country) if x)
-                rb = tk.Radiobutton(
-                    body, text=f" {sid} · {inst.get_display_name()}" if sid else f" {inst.get_display_name()}",
-                    variable=var, value=k, command=on_select, font=("Segoe UI", 10, "bold"),
-                    fg=C["text"], bg=bg, selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
-                    disabledforeground=C["subtext"], state=tk.NORMAL if inst.running else tk.DISABLED)
-                rb.pack(anchor="w")
-                lbl = tk.Label(body, text=desc, font=("Segoe UI", 8), fg=C["subtext"], bg=bg,
-                               wraplength=460, justify=tk.LEFT)
-                lbl.pack(anchor="w", padx=(26, 0), pady=(0, 4))
-                if inst.running:
-                    for w in (rb, lbl):
-                        w.bind("<Double-Button-1>", lambda e, key=k: (var.set(key), on_select(), choose()))
-            dlg.geometry("")
-
-        def go(step):
-            state["page"] = min(max(0, state["page"] + step), pages - 1)
-            draw()
-
-        ok.config(command=choose)
-        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
-        dlg.bind("<Escape>", lambda e: dlg.destroy())
-        dlg.bind("<Return>", choose)
-        draw()
-        dlg.sp_var, dlg.sp_ok, dlg.sp_rows, dlg.sp_choose, dlg.sp_on_select = var, ok, by_key, choose, on_select
-        dlg.sp_go, dlg.sp_nav, dlg.sp_page_label, dlg.sp_body = go, nav, page_lbl, body
-        parent.sp_picker = dlg
-        if show:
-            _center_over(dlg, parent)
-            dlg.grab_set()
-            dlg.focus_force()
-        return dlg
+    def _ipc_on_other(self, name: str, line: str) -> Optional[str]:
+        """IPC thread: a command the host does not know - relayed as ``IPC <line>`` to the mod that lists it
+        (up to 30 s; the mod may call back NODE_LIST meanwhile - the GUI thread is free). None (= UNKNOWN)
+        when no mod lists it or the mod does not answer: callers then fall back to the files (nothing is
+        started for a relayed command)."""
+        m = self._relay_table().get(name)
+        if m is None:
+            return None
+        return mod_host.request_control(m, "IPC " + line, 30.0)
 
     # ── Proxy Groups ──────────────────────────────────────────
     def _style_view_mode_buttons(self):
@@ -8265,8 +7792,9 @@ class VlessApp(tk.Tk):
 
     def on_card_reorder(self, keys: list) -> None:
         """A card dropped in a new place of its section (overview_view drag and drop, SPEC 22).
-        keys: that section's card keys in the new order. Profiles -> "dnd_pos" in system_profiles.json,
-        proxies -> cfg "dnd_pos" (instances.json) for every proxy so the whole view stays as shown.
+        keys: that section's card keys in the new order. A mod's section -> its ``reorder_action`` with the
+        card keys in the new order (the mod saves them; none: the drop is undone), proxies -> cfg "dnd_pos"
+        (instances.json) for every proxy so the whole view stays as shown.
         A drop while "sort by default" is on turns it off: the order shown is the user's from now on."""
         if not keys:
             return
@@ -8275,16 +7803,16 @@ class VlessApp(tk.Tk):
             self._style_sort_default_btn()
         view = getattr(self, "overview_view", None)
         shown = [r.key for r in (view.rows if view is not None else []) if isinstance(r, CardModel)]
-        if isinstance(keys[0], tuple) and keys[0][:1] == (self.SP_CARD,):
-            profiles = [k for k in shown if isinstance(k, tuple) and k[:1] == (self.SP_CARD,)]
-            positions = ordering.reorder(profiles, list(keys))
-            # profiles not on screen (none today) keep their places after the shown ones
-            rest = [p["id"] for p in system_profiles.display_ordered(self.system_profiles_data, False)
-                    if (self.SP_CARD, p["id"]) not in positions]
-            pos = {k[1]: v for k, v in positions.items()}
-            pos.update({pid: float(len(pos) + i) for i, pid in enumerate(rest)})
-            if self._sp_change(lambda d: system_profiles.set_positions(d, pos)):
-                self._log("🧩 [SystemProfile] " + t("dnd_saved_log"))
+        if isinstance(keys[0], tuple) and keys[0][:1] == ("mod",):
+            mod_id = keys[0][1]
+            found = next((d for m, d, _l, _a in self._mod_sections() if m.id == mod_id), None)
+            action = found["section"].get("reorder_action") if found else None
+            if action is None:
+                self.refresh_overview()                   # the mod does not take an order: back as it was
+                return
+            card_keys = [k[2] for k in keys if isinstance(k, tuple) and k[:2] == ("mod", mod_id)]
+            self._mod_section_action(mod_id, action, card_keys)
+            self._log(f"🎛 [Mods] {mod_id}: " + t("dnd_saved_log"))
             return
         proxies = [k for k in shown if not isinstance(k, tuple)]
         # proxies of other WorkSpaces / views keep their order after the shown ones
@@ -8695,20 +8223,17 @@ class VlessApp(tk.Tk):
             bulk_labels = variants(t("btn_move_to_group"), t("short_move_to_group"), "📁 ▾")
             sel_items = [Adaptive(w, v) for w, v in zip(
                 [c for c in self.selection_bar.winfo_children()
-                 if isinstance(c, MacButton) and c not in (self.bulk_group_btn, self.bulk_delete_btn,
-                                                           self.bulk_wsl_gui_btn)],
+                 if isinstance(c, MacButton) and c not in (self.bulk_group_btn, self.bulk_delete_btn)],
                 [variants(t("btn_select_all"), t("short_select_all"), "☑"),
                  variants(t("btn_clear_selection"), t("short_clear_selection"), "☐")])]
             sel_items = [a for a in sel_items if a.widget is not self.select_filter_btn]
             sel_items.append(Adaptive(self.select_filter_btn, variants(t("btn_select_filter"), "🔎 ▾", "🔎")))
             rows["selection"] = AdaptiveRow(
                 items=sel_items + [Adaptive(self.selection_count_lbl, self._selected_variants()),
-                                   Adaptive(self.bulk_wsl_gui_btn, variants(t("btn_update_wsl_gui"),
-                                                                            t("short_update_wsl_gui"), "⬆")),
                                    Adaptive(self.bulk_delete_btn, variants(t("btn_delete_selected"),
                                                                            t("short_delete_selected"), "🗑")),
                                    Adaptive(self.bulk_group_btn, bulk_labels)],
-                gap=int(40 * s))
+                fixed=[self.mod_bulk_frame], gap=int(40 * s))
         self._rows_cache = rows
         return rows
 
@@ -8726,7 +8251,8 @@ class VlessApp(tk.Tk):
         return [full, short, short]
 
     def _selected_variants(self):
-        count = len(getattr(self, "_selected", ())) + len(getattr(self, "_selected_sp", ()))
+        count = len(getattr(self, "_selected", ())) + sum(
+            len(keys) for keys in (getattr(self, "_selected_mod", None) or {}).values())
         return [t("lbl_selected", count=count), t("lbl_selected", count=count), t("short_selected", count=count)]
 
     def _fit_notebook_tabs(self):
@@ -9049,7 +8575,7 @@ class VlessApp(tk.Tk):
         """Show/hide checkboxes on proxy cards together with the bulk actions bar."""
         self._selection_mode = not getattr(self, "_selection_mode", False)
         self._selected = set()
-        self._selected_sp = set()
+        self._selected_mod = {}
         self._style_select_mode_button()
         bar = getattr(self, "selection_bar", None)
         if bar is not None:
@@ -9080,51 +8606,9 @@ class VlessApp(tk.Tk):
 
     def select_all_proxies(self):
         self._selected = set(self._visible_instances())
-        self._selected_sp = set(getattr(self, "_sp_visible_ids", []))
+        self._selected_mod = {mid: set(keys) for mid, keys in (getattr(self, "_mod_visible_keys", None) or {}).items()
+                              if keys}
         self._sync_selection_ui()
-
-    def _on_sp_selected(self, pid: int, selected: bool):
-        if selected:
-            self._selected_sp.add(int(pid))
-        else:
-            self._selected_sp.discard(int(pid))
-        self._sync_selection_ui()
-
-    def selected_profiles(self) -> list[int]:
-        """Checked SystemProfile ids in display order."""
-        chosen = getattr(self, "_selected_sp", set())
-        order = getattr(self, "_sp_visible_ids", []) or sorted(chosen)
-        return [p for p in order if p in chosen] + sorted(chosen - set(order))
-
-    def _sp_node_text(self, profile: dict) -> str:
-        """The pinned node for the delete prompt: 'Proxy-n "name" (порт P, IP X)' - service name first (21.5)."""
-        node = self._sp_node(profile)
-        if node is None:
-            return ""
-        sid = node.cfg.get("sid") or profile.get("pinned_sid") or ""
-        ip = node.geo_info.get("ip", "")
-        return (f"{sid} " if sid else "") + f"\"{node.get_display_name()}\" (порт {profile['pinned_port']}" + \
-            (f", IP {ip})" if ip else ")")
-
-    def open_profile_delete(self, pids: list, show: bool = True):
-        """🗑 Удалить профиль (one from the card menu, several from the 🗑 of the selection bar): the window with
-        the prompt for an agent - profile_delete.py, the same window as in the Пульт (SYSTEM_PROFILE_SPEC.md 7.10)."""
-        colors = {"bg": C["bg"], "surface": C["surface"], "text": C["text"], "subtext": C["subtext"],
-                  "muted": C["muted"], "red": C["red"], "peach": C["peach"], "blue": C["blue"], "control": C["hover"]}
-        self._profile_delete_win = profile_delete.open_window(
-            self, pids, colors, data=self.system_profiles_data, node_text=self._sp_node_text, show=show,
-            log=self._log)
-        return self._profile_delete_win
-
-    def update_wsl_gui(self, pids: list) -> None:
-        """⬆ Обновить GUI_WSL версию: Claude Desktop of the profiles' WSL GUI to the latest (wsl_gui_update.py)."""
-        if not pids:
-            messagebox.showinfo(wsl_gui_update.TITLE, t("update_wsl_gui_none"), parent=self)
-            return
-        colors = {"bg": C["bg"], "surface": C["surface"], "text": C["text"], "muted": C["muted"],
-                  "green": C["green"], "red": C["red"], "purple": "#b9a3ff"}
-        self._wsl_gui_update_win = wsl_gui_update.run_with_window(
-            self, pids, colors, on_done=lambda res: self.after(0, self._sp_refresh_views))
 
     def _ip_updated_today(self, inst) -> bool:
         """The proxy's IP was confirmed today (local date) - IP history (16)."""
@@ -9152,7 +8636,7 @@ class VlessApp(tk.Tk):
 
     def clear_proxy_selection(self):
         self._selected = set()
-        self._selected_sp = set()
+        self._selected_mod = {}
         self._sync_selection_ui()
 
     def toggle_group_selection(self, members: list):
@@ -9183,16 +8667,7 @@ class VlessApp(tk.Tk):
             for btn in (getattr(self, "bulk_group_btn", None), getattr(self, "bulk_delete_btn", None)):
                 if btn is not None and btn.winfo_exists():
                     btn.config(state=tk.NORMAL if selected else tk.DISABLED)
-            btn = getattr(self, "bulk_wsl_gui_btn", None)
-            if btn is not None and btn.winfo_exists():
-                btn.config(state=tk.NORMAL if getattr(self, "_selected_sp", None) else tk.DISABLED)
-            trash = getattr(self, "bulk_sp_delete_btn", None)
-            if trash is not None and trash.winfo_exists():
-                if len(getattr(self, "_selected_sp", None) or ()) > 1:
-                    if not trash.winfo_manager():           # right next to ⬆ GUI_WSL, on its left
-                        trash.pack(side=tk.RIGHT, padx=(0, 6), after=btn)
-                else:
-                    trash.pack_forget()
+            self._sync_mod_bulk_buttons()
         except Exception:
             pass
 
@@ -9329,16 +8804,12 @@ class VlessApp(tk.Tk):
     def _open_card_context_menu(self, inst: ProxyInstance, x_root: int, y_root: int):
         """Right click on a proxy card: Killswitch, the system categories (the proxy's flags),
         then — below a line — the user's groups, like the "+ Group" picker."""
-        if isinstance(inst, tuple) and inst[:1] in ((self.SP_CARD,), ("mod",)):
-            found = ((getattr(self, "_mod_card_index", None) or {}).get(inst)
-                     if getattr(self, "_mod_cards_shown", False) else None)
+        if isinstance(inst, tuple) and inst[:1] == ("mod",):
+            found = (getattr(self, "_mod_card_index", None) or {}).get(inst)
             if found is not None:                   # a mod's card: its own context action (none: no menu)
                 mod_id, card = found
                 if card["context_action"]:
-                    self._mod_card_action(mod_id, card["key"], card["context_action"], event=(x_root, y_root))
-                return
-            if inst[:1] == (self.SP_CARD,):
-                self._open_sp_context_menu(inst[1], x_root, y_root)
+                    self._mod_card_action(mod_id, card["key"], card["context_action"], pointer=(x_root, y_root))
             return
         if inst not in self.instances:
             return
@@ -9388,8 +8859,8 @@ class VlessApp(tk.Tk):
                 command=lambda s=setters[cat["id"]], v=var: (s(bool(v.get())), after_flag_change()),
             )
 
-        if inst.is_system_proxy():
-            self._add_sp_node_menu(menu, inst)
+        # the mods' node menu items (e.g. "Open profile", "Attach to a profile…")
+        self._add_node_tag_menu(menu, inst, x_root, y_root)
 
         groups = proxy_groups.load_groups()
         member_of = set(inst.get_group_ids({g["id"] for g in groups}))
@@ -9635,9 +9106,9 @@ class VlessApp(tk.Tk):
         ws = proxy_watcher.scope_ws()                     # a WorkSpace is shown: delete = take out of it
         if ws is not None:
             return self._ws_remove_flow(ws, members, parent)
-        locked = [f"• {inst.get_display_name()} (:{inst.get_listen()[1]}) - {self._sp_lock_reason(inst)}"
-                  for inst in members if self._sp_lock_reason(inst)]
-        if locked:                         # a pinned node is never deleted (SYSTEM_PROFILE_SPEC.md I4)
+        locked = [f"• {inst.get_display_name()} (:{inst.get_listen()[1]}) - {self._node_lock_reason(inst)}"
+                  for inst in members if self._node_lock_reason(inst)]
+        if locked:                         # a protected (pinned) node is never deleted (SYSTEM_PROFILE_SPEC.md I4)
             messagebox.showerror(t("del_proxies_title"), "\n".join(locked[:15]), parent=parent)
             return False
         if len(members) >= len(self.instances):
@@ -10280,15 +9751,7 @@ class VlessApp(tk.Tk):
             inst.cfg.pop(key, None)
         self.save_all()
         self.update_overview_card(inst)
-        lbl = getattr(inst, "claude_info_lbl", None)
-        if lbl is not None and inst.is_system_proxy():
-            # the tab's "Vendor C [N]: email" line follows the badges too
-            _, port = inst.get_listen()
-            num, email, has_account = vendor_c_display(port, inst.cfg)
-            try:
-                lbl.config(text=f"Vendor C [{num}]: {email}", fg=C["peach"] if has_account else C["subtext"])
-            except tk.TclError:
-                pass
+        inst.refresh_route_lock()               # the tab's label line (mods' node tags) follows
         return True
 
     def prompt_reorder_proxy(self, inst: ProxyInstance):
@@ -10310,18 +9773,12 @@ class VlessApp(tk.Tk):
             except ValueError:
                 messagebox.showerror(t("app_title"), t("err_invalid_number"), parent=self)
 
-    def _on_sp_pin_top_toggled(self) -> None:
+    def _on_pin_top_toggled(self) -> None:
         """Options -> View: SystemProfiles above the list / groups / WorkSpace views, or only in their own group."""
         on = bool(self.sp_pin_top_var.get())
         settings_manager.set_setting(SP_PIN_TOP_KEY, on)
         self._log(f"🖼 [View] SystemProfile pinned on top: {'on' if on else 'off'}")
         self.refresh_overview()
-
-    def _on_vendor_desktop_toggled(self) -> None:
-        """Options -> View: Vendor C set installers also create {L}_CLI / {L}_GUI / {L}_WSL_CLI on the Desktop."""
-        on = bool(self.vendor_desktop_var.get())
-        settings_manager.set_setting(system_profiles.DESKTOP_SHORTCUTS_KEY, on)
-        self._log(f"🖼 [View] Vendor C shortcuts on the Desktop: {'on' if on else 'off'}")
 
     def _save_start_port(self) -> bool:
         """Options: persist the first port new proxies may take (part of settings.json, so of backups)."""
@@ -10535,30 +9992,10 @@ class VlessApp(tk.Tk):
         tk.Checkbutton(card_view, text=f"  {t('opt_sp_pin_top')}", variable=self.sp_pin_top_var,
                        font=(family, 9), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
                        activebackground=C["card"], activeforeground=C["blue"],
-                       command=self._on_sp_pin_top_toggled, wraplength=640, justify=tk.LEFT,
+                       command=self._on_pin_top_toggled, wraplength=640, justify=tk.LEFT,
                        ).pack(anchor="w", padx=32, pady=(0, 2))
         tk.Label(card_view, text=t("opt_sp_pin_top_desc"), font=(family, 8), fg=C["subtext"], bg=C["card"],
-                 wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 6))
-        # Пульт профилей opens with vless2socks (SPEC 20.5), on by default; in settings.json -> in backups
-        self.console_autostart_var = tk.BooleanVar(
-            value=bool(settings_manager.get_setting(CONSOLE_AUTOSTART_KEY, True)))
-        tk.Checkbutton(card_view, text=f"  {t('opt_console_autostart')}", variable=self.console_autostart_var,
-                       font=(family, 9), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
-                       activebackground=C["card"], activeforeground=C["blue"],
-                       command=lambda: settings_manager.set_setting(
-                           CONSOLE_AUTOSTART_KEY, bool(self.console_autostart_var.get())),
-                       wraplength=640, justify=tk.LEFT,
-                       ).pack(anchor="w", padx=32, pady=(0, 2))
-        # Vendor C set installers put shortcuts on the Desktop too (SPEC 5); in settings.json -> in backups
-        self.vendor_desktop_var = tk.BooleanVar(
-            value=bool(settings_manager.get_setting(system_profiles.DESKTOP_SHORTCUTS_KEY, True)))
-        tk.Checkbutton(card_view, text=f"  {t('opt_vendor_desktop_shortcuts')}", variable=self.vendor_desktop_var,
-                       font=(family, 9), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
-                       activebackground=C["card"], activeforeground=C["blue"],
-                       command=self._on_vendor_desktop_toggled, wraplength=640, justify=tk.LEFT,
-                       ).pack(anchor="w", padx=32, pady=(0, 2))
-        tk.Label(card_view, text=t("opt_vendor_desktop_shortcuts_desc"), font=(family, 8), fg=C["subtext"],
-                 bg=C["card"], wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 10))
+                 wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 10))
 
         # 0.5. Start port for new proxies (manual "Add" and subscriptions)
         card_port = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
@@ -10776,111 +10213,11 @@ class VlessApp(tk.Tk):
         )
         self.tg_link_options_button.pack(side=tk.LEFT)
 
-        self._build_advanced_options(opt_content)
-
         # Footer note
         tk.Label(
             opt_content, text=t("opt_saved_hint"), font=("Segoe UI", 9, "bold"),
             fg=C["green"], bg=bg,
         ).pack(anchor="w", pady=(14, 4), padx=4)
-
-    def _build_advanced_options(self, parent) -> None:
-        """Options -> "Расширенные / Advanced" (spoiler, closed by default): tails of deleted SystemProfiles
-        (SPEC 23.5) - locked numbers, the tails log, "Check again" and the prompt for a safe manual cleanup."""
-        family = "Segoe UI"
-        wrap = tk.Frame(parent, bg=C["bg"])
-        wrap.pack(fill=tk.X, pady=(10, 2), padx=2)
-        body = tk.Frame(wrap, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        toggle = tk.Button(wrap, text=f"▸ {t('opt_advanced')}", font=(family, 10, "bold"), fg=C["text"], bg=C["bg"],
-                           activebackground=C["bg"], activeforeground=C["blue"], relief=tk.FLAT, anchor="w",
-                           cursor="hand2", bd=0)
-        toggle.pack(fill=tk.X)
-
-        def flip():
-            if body.winfo_manager():
-                body.pack_forget()
-                toggle.config(text=f"▸ {t('opt_advanced')}")
-            else:
-                body.pack(fill=tk.X, pady=(4, 0))
-                toggle.config(text=f"▾ {t('opt_advanced')}")
-                self._refresh_tails_panel()
-
-        toggle.config(command=flip)
-        self.advanced_toggle, self.advanced_body = toggle, body
-
-        tk.Label(body, text=f"  🧹 {t('tails_title')}", font=(family, 10, "bold"), fg=C["text"], bg=C["card"]
-                 ).pack(anchor="w", padx=12, pady=(10, 2))
-        tk.Label(body, text=t("tails_desc"), font=(family, 8), fg=C["subtext"], bg=C["card"], wraplength=700,
-                 justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 6))
-        self.tails_status_lbl = tk.Label(body, text="", font=(family, 9), fg=C["text"], bg=C["card"], justify=tk.LEFT,
-                                         anchor="w")
-        self.tails_status_lbl.pack(fill=tk.X, padx=36)
-        row = tk.Frame(body, bg=C["card"])
-        row.pack(fill=tk.X, padx=36, pady=(6, 4))
-        btn = dict(font=(family, 9, "bold"), relief=tk.FLAT, padx=10, pady=3, cursor="hand2")
-        self.tails_check_btn = tk.Button(row, text=t("tails_check"), bg=MAC["dark_btn"], fg=C["blue"],
-                                         activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"],
-                                         highlightthickness=1, highlightbackground=C["blue"],
-                                         command=self._sp_tails_recheck_all, **btn)
-        self.tails_check_btn.pack(side=tk.LEFT)
-        tk.Button(row, text=t("tails_open_log"), bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
-                  command=self._open_tails_log, **btn).pack(side=tk.LEFT, padx=(6, 0))
-
-        tk.Label(body, text=t("tails_log_title", path=profile_tails.TAILS_LOG), font=(family, 8, "bold"),
-                 fg=C["subtext"], bg=C["card"], anchor="w").pack(fill=tk.X, padx=36, pady=(6, 2))
-        self.tails_log_text = scrolledtext.ScrolledText(body, height=8, wrap=tk.WORD, font=("Consolas", 8),
-                                                        bg=C["surface"], fg=C["text"], relief=tk.FLAT, borderwidth=0)
-        self.tails_log_text.pack(fill=tk.X, padx=36)
-        tk.Label(body, text=t("tails_prompt_title"), font=(family, 8, "bold"), fg=C["subtext"], bg=C["card"],
-                 anchor="w").pack(fill=tk.X, padx=36, pady=(8, 2))
-        self.tails_prompt_text = scrolledtext.ScrolledText(body, height=8, wrap=tk.WORD, font=("Consolas", 8),
-                                                           bg=C["surface"], fg=C["text"], relief=tk.FLAT, borderwidth=0)
-        self.tails_prompt_text.pack(fill=tk.X, padx=36)
-        prow = tk.Frame(body, bg=C["card"])
-        prow.pack(fill=tk.X, padx=36, pady=(6, 12))
-        self.tails_copy_btn = tk.Button(prow, text=t("tails_copy_prompt"), bg=MAC["accent"], fg="#ffffff",
-                                        activebackground=MAC["accent"], command=self._copy_tails_prompt, **btn)
-        self.tails_copy_btn.pack(side=tk.RIGHT)
-
-    def _refresh_tails_panel(self) -> None:
-        """Locked numbers, the tail of the log and the cleanup prompt in Options -> Advanced (if built)."""
-        lbl = getattr(self, "tails_status_lbl", None)
-        try:
-            if lbl is None or not lbl.winfo_exists():
-                return
-        except tk.TclError:
-            return
-        retired = list((getattr(self, "system_profiles_data", None) or {}).get("retired") or [])
-        busy = getattr(self, "_tails_running", set())
-        lines = []
-        for r in retired:
-            state = t("tails_state_checking") if int(r["id"]) in busy else t(f"tails_state_{r.get('state', 'stuck')}")
-            lines.append(t("tails_line", id=r["id"], state=state, n=len(r.get("tails") or [])))
-        lbl.config(text="\n".join(lines) or t("tails_none"), fg=C["text"] if lines else C["green"])
-        for widget, text in ((self.tails_log_text, profile_tails.read_log() or t("tails_log_empty")),
-                             (self.tails_prompt_text, profile_tails.cleanup_prompt(retired))):
-            widget.config(state=tk.NORMAL)
-            widget.delete("1.0", tk.END)
-            widget.insert("1.0", text)
-            widget.config(state=tk.DISABLED)
-        self.tails_log_text.see(tk.END)
-
-    def _open_tails_log(self) -> None:
-        path = profile_tails.TAILS_LOG
-        if not path.exists():
-            messagebox.showinfo(t("tails_title"), t("tails_log_empty"), parent=self)
-            return
-        try:
-            os.startfile(str(path))
-        except OSError as e:
-            messagebox.showerror(t("tails_title"), str(e), parent=self)
-
-    def _copy_tails_prompt(self) -> None:
-        retired = list((getattr(self, "system_profiles_data", None) or {}).get("retired") or [])
-        self.clipboard_clear()
-        self.clipboard_append(profile_tails.cleanup_prompt(retired))
-        self.tails_copy_btn.config(text=t("tails_prompt_copied"))
-        self._log("🧹 [SystemProfile] tails cleanup prompt copied")
 
     # ── Backup & Security Tab ─────────────────────────────────
     def _build_backup_tab(self):
@@ -11164,6 +10501,7 @@ class VlessApp(tk.Tk):
             self.refresh_current_page_tabs()
             self.on_groups_changed()  # restored settings.json brings its own groups
             self._update_header_stats()
+            self._mod_event("backup_restored", {})    # the mods' files came back too: they re-read them
             messagebox.showinfo("vless2socks", t("restore_success", count=count))
         except Exception as e:
             messagebox.showerror("vless2socks", f"{t('restore_bad_pwd')}\n({e})")
@@ -12304,6 +11642,8 @@ class VlessApp(tk.Tk):
                 pass
 
         self._set_restart_button_busy(True)
+        self._restart_services_busy = True               # SERVICES_RESTART of a mod is refused meanwhile
+        which = [name for name, on in (("wsl", wsl), ("work", work), ("system", sys_p), ("telegram", tg_p)) if on]
 
         def _worker():
             restarted_items = []
@@ -12374,10 +11714,13 @@ class VlessApp(tk.Tk):
                 self._log(f"🎉 [RestartServices] Finished restarting: {summary_str}.")
                 self.after(0, lambda: self._set_restart_button_success(summary_str))
                 self.after(0, lambda: _finish_hud(summary_str))
+                self.after(0, lambda: self._mod_event("services_restarted", {"which": which}))
             except Exception as e:
                 self._log(f"❌ [RestartServices] Error: {e}")
                 self.after(0, lambda: self._set_restart_button_busy(False))
                 self.after(0, lambda: _finish_hud("Error"))
+            finally:
+                self._restart_services_busy = False
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -12462,8 +11805,8 @@ class VlessApp(tk.Tk):
         """Build tray context menu with RestartServices and its settings submenu."""
         return pystray.Menu(
             pystray.MenuItem(t("tray_show"), self._show_from_tray, default=True),
-            pystray.MenuItem(f"🧩 {t('profiles_console_title')}", self.open_profiles_console,
-                             visible=lambda _: self._mod("profiles") is not None),
+            pystray.MenuItem(f"🎛 {t('tray_mods')}", pystray.Menu(*self._tray_mod_items()),
+                             visible=lambda _: bool(getattr(self, "_mods", None))),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 f"🚀 {t('tray_launch_at_startup')}",
@@ -12597,6 +11940,17 @@ class VlessApp(tk.Tk):
         except Exception:
             pass
 
+    def _tray_mod_items(self) -> list:
+        """Tray submenu "Mods": one item per enabled mod."""
+        lang = get_current_language()
+        return [pystray.MenuItem(f"{m.icon} {m.title(lang)}", self._tray_open_mod(m.id))
+                for m in getattr(self, "_mods", None) or []]
+
+    def _tray_open_mod(self, mod_id: str):
+        def run(icon=None, item=None):               # pystray counts the arguments: exactly these two
+            self.after(0, lambda: self.open_mod(mod_id))
+        return run
+
     def _tray_notify(self, message: str):
         """Balloon from the tray icon; safe from any thread, silent when there is no tray."""
         try:
@@ -12672,59 +12026,26 @@ class VlessApp(tk.Tk):
             pass
 
     def _ipc_on_refresh(self):
-        """REFRESH / UPDATE_VENDOR_C: redraw. Accounts live in SystemProfiles (SP_SET_EMAIL); nothing is
-        guessed per port or written into instances.json any more (SYSTEM_PROFILE_SPEC.md 9.1)."""
+        """REFRESH / UPDATE_VENDOR_C: redraw; the live mods are asked to re-read their data and push."""
         try:
-            self.after(0, self._sp_refresh_views)
+            self.after(0, self._refresh_views)
         except Exception:
             pass
 
-    def _sp_refresh_views(self):
-        self._style_sort_default_btn()           # the Пульт профилей may have switched ⇅ (shared setting, 22)
-        self.refresh_overview()
-        self._mod_notify_refresh()               # the profiles mod re-reads and pushes its cards
-        for inst in self.instances:
-            if inst.is_system_proxy():
-                inst.refresh_sp_lock()
-
     def _ipc_on_command(self, name: str, args: list) -> str:
-        """SystemProfile IPC commands (SYSTEM_PROFILE_SPEC.md 10), from the IPC thread. Data changes run on the
-        GUI thread (the GUI owns system_profiles.json); the reply is one line of JSON."""
-        def reply(ok: bool, **extra) -> str:
-            return json.dumps({"ok": ok, **extra}, ensure_ascii=False)
-
+        """Host IPC commands with arguments (MODS_STAGE4_PLAN.md 5.0), from the IPC thread; the reply is one
+        line of JSON. Mods' pushes are parsed here, node commands run on the GUI thread."""
         if name in ("MOD_HELLO", "MOD_LIST"):            # read manifests/settings only: not via the GUI thread
             return mod_host.ipc_reply(name, args, app_version=APP_VERSION)
         if name == "MOD_CARDS":                          # parsed and stored here; only the redraw is on the GUI thread
             return self._ipc_mod_cards(args)
-        try:
-            pid = int(args[0]) if name not in ("GET_SYSTEM_PROFILES", "SP_SET_ORDER", "NODE_SET_ON_BRIDGE") else None
-            if name == "SP_SET_ORDER":
-                [int(x) for x in args[0].split(",")]
-            if name == "NODE_SET_ON_BRIDGE" and (len(args) != 2 or args[1] not in ("0", "1")):
-                raise ValueError(name)
-        except (IndexError, ValueError):
-            return reply(False, error="bad arguments")
-        if name in ("SP_UNPIN", "SP_DELETE"):
-            running = system_profiles.running_set_processes(pid)       # slow (WSL): here, not on the GUI thread
-            if running:
-                return reply(False, error="set is running", processes=running)
-
-        done = threading.Event()
-        box: dict = {}
-
-        def run():
-            try:
-                box["reply"] = self._ipc_sp_apply(name, pid, args[1:] if pid is not None else args)
-            except Exception as err:
-                box["reply"] = reply(False, error=str(err))
-            finally:
-                done.set()
-
-        self.after(0, run)
-        if not done.wait(15):
-            return reply(False, error="gui busy")
-        return box["reply"]
+        if name == "MOD_NODE_TAGS":
+            return self._ipc_mod_node_tags(args)
+        if name == "NODE_SET_ON_BRIDGE":
+            if len(args) != 2 or args[1] not in ("0", "1"):
+                return json.dumps({"ok": False, "error": "bad arguments"})
+            return self._ipc_on_gui(lambda: self._ipc_node_on_bridge(args[0], args[1] == "1"))
+        return self._ipc_node_command(name, args)
 
     def _ipc_ip_fields(self, node: "ProxyInstance") -> dict:
         """IP part of a node for the Пульт (15.4, 16): the IP shown (checked now or last confirmed), when it was
@@ -12756,64 +12077,6 @@ class VlessApp(tk.Tk):
         node.set_on_bridge(on)
         return reply(True, sid=sid, port=node.cfg.get("listen", ""), on_bridge=node.is_on_bridge(),
                      running=bool(node.running), restarting=restarting)
-
-    def _ipc_sp_apply(self, name: str, pid: Optional[int], rest: list) -> str:
-        def reply(ok: bool, **extra) -> str:
-            return json.dumps({"ok": ok, **extra}, ensure_ascii=False)
-
-        if name == "GET_SYSTEM_PROFILES":
-            profiles = []
-            for p in system_profiles.ordered(self.system_profiles_data):
-                node = self._sp_node(p)
-                profiles.append({**p, "node": None if node is None else {
-                    "name": node.get_display_name(), "running": bool(node.running),
-                    "healthy": bool(node.healthy), "ip": node.geo_info.get("ip", ""),
-                    "country": node.geo_info.get("country", ""), "system_proxy": node.is_system_proxy(),
-                    "sid": node.cfg.get("sid", ""), **self._ipc_ip_fields(node)}})
-            return reply(True, profiles=profiles, error=self.system_profiles_error or None)
-        if name in ("SP_CHECK_IP", "SP_CHECK_IP_BRIDGE"):      # Пульт: IP (+ bridge IP) of the pinned node
-            node = self._sp_node(system_profiles.get(self.system_profiles_data, pid))
-            if node is None:
-                return reply(False, error="no pinned node")
-            if not node.running:
-                return reply(False, error="node stopped")
-            bridge = name == "SP_CHECK_IP_BRIDGE"
-            if bridge and not shows_bridge(node):
-                return reply(False, error="node is not On-Bridge")
-            self._check_ip_many([node], with_bridge=bridge)
-            return reply(True)
-        if name == "NODE_SET_ON_BRIDGE":                     # agent: On-Bridge by service name (REPIN_SPEC step 2)
-            return self._ipc_node_on_bridge(rest[0], rest[1] == "1")
-        if self.system_profiles_error:
-            return reply(False, error="read-only: " + self.system_profiles_error)
-        data = json.loads(json.dumps(self.system_profiles_data))
-        try:
-            if name == "SP_SET_EMAIL":
-                system_profiles.set_email(data, pid, rest[0] if rest else "")
-            elif name == "SP_PIN":
-                system_profiles.pin(data, pid, int(rest[0]), [i.get_config() for i in self.instances])
-            elif name == "SP_UNPIN":
-                system_profiles.unpin(data, pid)
-            elif name == "SP_SET_NAME":                      # the user's name; the service name stays (21)
-                system_profiles.set_name(data, pid, urllib.parse.unquote(rest[0]) if rest else "")
-            elif name == "SP_SET_ORDER":                     # drag order from the Пульт профилей (22)
-                order = [int(x) for x in rest[0].split(",")]
-                system_profiles.set_positions(data, {p: i for i, p in enumerate(order)})
-            elif name == "SP_DELETE":                        # agent of the "Delete profile" prompt (7.10)
-                system_profiles.delete(data, pid)            # refuses a pinned profile: SP_UNPIN first
-            system_profiles.save(data)
-        except (system_profiles.SystemProfileError, OSError, IndexError, ValueError) as err:
-            return reply(False, error=getattr(err, "code", "") or str(err), detail=getattr(err, "detail", ""))
-        self.system_profiles_data = data
-        self._log(f"🧩 [SystemProfile] IPC {name} Profile-{pid}" + (f" :{rest[0]}" if name == "SP_PIN" and rest else ""))
-        self._sp_refresh_views()
-        if name == "SP_DELETE":                              # same as the GUI's delete: number locked, tails cleaned
-            self._refresh_tails_panel()
-            self._sp_tails_check(pid, clean=True, reason="удаление профиля (промпт)")
-            return reply(True, id=pid, state="cleaning", backup_root=str(profile_tails.BACKUP_ROOT))
-        if pid is None:
-            return reply(True)
-        return reply(True, profile=system_profiles.get(data, pid))
 
     def _on_power_resume(self):
         self._log("⚡ [PowerWatcher] System resumed from sleep. Scheduling self-recovery in 2.5s...")
@@ -13036,34 +12299,30 @@ class VlessApp(tk.Tk):
         if refresh_topology and time.monotonic() - getattr(self, "_topology_at", -1e9) >= TOPOLOGY_PERIOD_S:
             refresh_topology(self)
 
-        # SystemProfile nodes: fresh IP check + On-Bridge auto-rotation every SP_UPKEEP_PERIOD_S (04.11.2026)
-        sp_upkeep = getattr(type(self), "_sp_upkeep", None)
-        if sp_upkeep and time.monotonic() - getattr(self, "_sp_upkeep_at", -1e9) >= SP_UPKEEP_PERIOD_S:
-            sp_upkeep(self)
+        # nodes tagged keep_fresh by a live mod: fresh IP check + On-Bridge auto-rotation (04.11.2026)
+        upkeep = getattr(type(self), "_tagged_upkeep", None)
+        if upkeep and time.monotonic() - getattr(self, "_tagged_upkeep_at", -1e9) >= FRESH_UPKEEP_PERIOD_S:
+            upkeep(self)
 
         self.after(4000, self._poll_loop)
 
-    def _sp_upkeep_nodes(self) -> list:
-        """Running nodes pinned to a SystemProfile (the ones the CLI / GUI / WSL-CLI / Chrome sets ride)."""
-        nodes = []
-        for p in system_profiles.ordered(getattr(self, "system_profiles_data", None) or {"profiles": []}):
-            if p.get("pinned_port") is None:
-                continue
-            node = self._sp_node(p)
-            if node is not None and node.running and not node.is_transitioning and node not in nodes:
-                nodes.append(node)
-        return nodes
+    def _tagged_upkeep_nodes(self) -> list:
+        """Running nodes a live mod tagged ``keep_fresh`` (e.g. the ones SystemProfile sets ride)."""
+        ports = self._node_tags_store().keep_fresh_ports()
+        return [n for n in list(self.instances) if self._inst_port(n) in ports
+                and n.running and not n.is_transitioning]
 
-    def _sp_upkeep(self) -> None:
-        """Keeps every SystemProfile connection current (user's request 04.11.2026): a fresh IP check of each
-        pinned running node (green globe = confirmed in this run, the Пульт shows the real exit IP), and for
-        On-Bridge nodes a measurement of every bridge to the node's own server - a dead or much slower bridge
-        is swapped for the best one (bridge.best_bridge, hysteresis + cooldown, strict choice respected)."""
-        self._sp_upkeep_at = time.monotonic()
+    def _tagged_upkeep(self) -> None:
+        """Keeps every keep_fresh connection current (user's request 04.11.2026): a fresh IP check of each such
+        running node (green globe = confirmed in this run, the mod shows the real exit IP), and for On-Bridge
+        nodes a measurement of every bridge to the node's own server - a dead or much slower bridge is swapped
+        for the best one (bridge.best_bridge, hysteresis + cooldown, strict choice respected). Pauses while the
+        mod is not live (mod_nodes.NodeTagsStore.keep_fresh_ports)."""
+        self._tagged_upkeep_at = time.monotonic()
         try:
-            nodes = self._sp_upkeep_nodes()
+            nodes = self._tagged_upkeep_nodes()
         except Exception as err:
-            self._log(f"⚠️ [SP upkeep] {err}")
+            self._log(f"⚠️ [Upkeep] {err}")
             return
         for node in nodes:
             try:
@@ -13071,15 +12330,15 @@ class VlessApp(tk.Tk):
                 geo_ip.invalidate_cache(h, int(p))
                 node.check_geo_now()                 # + the bridge IP when it rides a bridge
             except Exception as err:
-                node._safe_log(f"⚠️ [SP upkeep] IP check: {err}")
+                node._safe_log(f"⚠️ [Upkeep] IP check: {err}")
         riders = [n for n in nodes if n._bridge_route_active() and getattr(n, "_bridge_port", None)
                   and not getattr(n, "_bridge_picking", False)]
         if riders:
-            submit_background(lambda: self._sp_rotate_bridges(riders))
+            submit_background(lambda: self._rotate_bridges(riders))
 
-    def _sp_rotate_bridges(self, riders: list) -> None:
-        """Worker: measure the bridges of each On-Bridge SystemProfile node against its server and move it
-        to a better one when the bridge in use fails or is much slower (restart through the new bridge)."""
+    def _rotate_bridges(self, riders: list) -> None:
+        """Worker: measure the bridges of each On-Bridge keep_fresh node against its server and move it to a
+        better one when the bridge in use fails or is much slower (restart through the new bridge)."""
         from vless2socks import bridge
         for node in riders:
             try:
@@ -13097,20 +12356,20 @@ class VlessApp(tk.Tk):
                          if p != own and p not in failed and self._bridge_state(p) == "up"]
                 if current is not None and current not in cands:
                     cands.append(current)
-                lat = bridge.measure_all(cands, *info, timeout=SP_BRIDGE_PROBE_TIMEOUT_S,
+                lat = bridge.measure_all(cands, *info, timeout=FRESH_BRIDGE_PROBE_TIMEOUT_S,
                                          socks=bridge.socks_upstream(url))
                 target = bridge.best_bridge(lat, current, pref)
                 shown = ", ".join(f":{p} {'-' if t is None else f'{t:.1f}s'}" for p, t in sorted(lat.items()))
                 if target is None or target == current:
-                    node._safe_log(f"🌉 [SP upkeep] bridges: {shown} - staying on :{current}")
+                    node._safe_log(f"🌉 [Upkeep] bridges: {shown} - staying on :{current}")
                     continue
                 current_ok = lat.get(current) is not None
-                if current_ok and time.time() - getattr(node, "_bridge_rotated_at", 0.0) < SP_BRIDGE_ROTATE_COOLDOWN_S:
+                if current_ok and time.time() - getattr(node, "_bridge_rotated_at", 0.0) < FRESH_BRIDGE_ROTATE_COOLDOWN_S:
                     continue                              # works, only slower: not more often than the cooldown
                 node._bridge_auto_port = target
                 node._bridge_rotated_at = time.time()
                 node._record_bridge_event("auto", target)
-                node._safe_log(f"🌉 [SP upkeep] bridges: {shown} - :{current} "
+                node._safe_log(f"🌉 [Upkeep] bridges: {shown} - :{current} "
                                f"{'is slow' if current_ok else 'does not reach the server'}, moving to :{target}")
 
                 def restart(n=node):
@@ -13118,7 +12377,7 @@ class VlessApp(tk.Tk):
                         n.restart(blocking=False)
                 node._dispatch_ui(restart)
             except Exception as err:
-                node._safe_log(f"⚠️ [SP upkeep] bridge rotation: {err}")
+                node._safe_log(f"⚠️ [Upkeep] bridge rotation: {err}")
 
     def _apply_poll_results(self, statuses):
         self._poll_sweep_running = False
@@ -13297,9 +12556,9 @@ def main():
     argv = sys.argv[1:]
     if "--mod" in argv:                              # a mod in its own process (frozen exe, MODS_CONTRACT.md)
         i = argv.index("--mod")
-        return mod_host.run_mod_in_process(argv[i + 1] if i + 1 < len(argv) else "")
+        return mod_host.run_mod_in_process(argv[i + 1] if i + 1 < len(argv) else "", rest=argv[i + 2:])
     if "--profiles-console" in argv:                 # old switch of the Пульт профилей = mod "profiles" (SPEC 20)
-        return mod_host.run_mod_in_process("profiles")
+        return mod_host.run_mod_in_process("profiles", rest=[])
     if argv:
         try:
             unpack_bundled_bin()

@@ -1,4 +1,4 @@
-"""Overview cards pushed by a mod (mod_cards.py, MODS_CONTRACT.md "Stage 3 - MOD_CARDS").
+"""Overview cards pushed by a mod (mod_cards.py, MODS_CONTRACT.md "Stage 3 - MOD_CARDS" and "Stage 4").
 
 Pure module, no tkinter, no sockets: schema validation of the MOD_CARDS JSON, the host command
 whitelist and action checks, semantic colors, and the CardsStore (change detection, liveness with an
@@ -7,38 +7,45 @@ injected clock, thread safety).
 
 import copy
 import json
+import shutil
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 
 import mod_cards
 
 
-def _action_host(cmd="sp.chrome", args=(6,)):
+def _action_host(cmd="node.copy_ip", args=(1306,)):
     return {"kind": "host", "cmd": cmd, "args": list(args)}
+
+
+def _action_mod(action_id, args=()):
+    return {"kind": "mod", "id": action_id, "args": list(args)}
 
 
 def _card(key="6", **over):
     card = {
         "key": key,
-        "order_text": "{%s}" % key, "order_action": _action_host("sp.logical", [int(key)]),
-        "name": "Profile-%s" % key, "rename_action": _action_host("sp.rename", [int(key)]),
+        "order_text": "{%s}" % key, "order_action": _action_mod("logical", [int(key)]),
+        "name": "Profile-%s" % key, "rename_action": _action_mod("rename", [int(key)]),
         "node_port": 1300 + int(key),
         "node_label": "SystemProxy",
         "no_node_text": "не привязан",
         "badges": [
             {"text": " 👤 a@b.c ", "color": "peach", "action": None,
-             "edit": {"value": "a@b.c", "action": _action_host("sp.set_email", [int(key)])}},
+             "edit": {"value": "a@b.c", "action": _action_mod("set_email", [int(key)])}},
             {"text": " CLI ✓ ", "color": "green",
-             "action": _action_host("sp.open_component", [int(key), "cli"]), "edit": None},
+             "action": _action_mod("open_component", [int(key), "cli"]), "edit": None},
         ],
         "buttons": [
             {"text": "Chrome", "short": "◎", "name": "sp_chrome", "enabled": True,
-             "style": "control", "action": _action_host("sp.chrome", [int(key)])},
+             "style": "control", "action": _action_mod("chrome", [int(key)])},
             {"text": "Mine", "short": None, "name": "mod_btn", "enabled": True,
              "style": "accent", "action": {"kind": "mod", "id": "do_it", "args": [key]}},
         ],
         "select": key,
-        "context_action": _action_host("sp.context_menu", [int(key)]),
+        "context_action": _action_mod("context_menu", [int(key)]),
     }
     card.update(over)
     return card
@@ -50,7 +57,7 @@ def _doc(**over):
         "section": {
             "key": "profiles", "icon": "🧩", "name": "Профили (SystemProfile)", "count_text": "(2)",
             "button": {"text": "+ Профиль", "short": None, "name": "sp_create", "enabled": True,
-                       "style": "accent", "action": _action_host("sp.create", [])},
+                       "style": "accent", "action": _action_mod("create")},
             "hint": None,
             "cards": [_card("6"), _card("7", node_port=None)],
         },
@@ -177,15 +184,15 @@ class ParseRejects(unittest.TestCase):
 
 class CheckAction(unittest.TestCase):
     def test_host_action_tuple(self):
-        kind, name, args = mod_cards.check_action(_action_host("sp.chrome", [6]))
-        self.assertEqual((kind, name, args), ("host", "sp.chrome", [6]))
+        kind, name, args = mod_cards.check_action(_action_host("node.show", [1306]))
+        self.assertEqual((kind, name, args), ("host", "node.show", [1306]))
 
     def test_mod_action_tuple(self):
         kind, name, args = mod_cards.check_action({"kind": "mod", "id": "x1", "args": ["a", 2]})
         self.assertEqual((kind, name, args), ("mod", "x1", ["a", 2]))
 
     def test_returns_tuple_type(self):
-        res = mod_cards.check_action(_action_host("sp.create", []))
+        res = mod_cards.check_action(_action_host("view.section", ["sys:profile"]))
         self.assertIsInstance(res, tuple)
         self.assertEqual(len(res), 3)
         self.assertIsInstance(res[2], list)
@@ -198,22 +205,17 @@ class CheckAction(unittest.TestCase):
                     self.assertEqual(mod_cards.check_action(_action_host(cmd, args)), ("host", cmd, args))
 
     def test_whitelist_matches_contract(self):
-        expected = {"sp.create", "sp.logical", "sp.rename", "sp.set_email", "sp.set_manual_ip",
-                    "sp.open_component", "sp.service_names", "sp.chrome", "sp.repin",
-                    "sp.context_menu", "node.copy_ip", "node.bridge_setup"}
-        self.assertEqual(set(mod_cards.HOST_COMMANDS), expected)
-        for cmd, counts in mod_cards.HOST_COMMANDS.items():
-            self.assertIsInstance(counts, tuple, cmd)
-            self.assertTrue(all(isinstance(n, int) for n in counts), cmd)
-        # contract table: arg counts per command
-        self.assertIn(0, mod_cards.HOST_COMMANDS["sp.create"])
-        self.assertIn(1, mod_cards.HOST_COMMANDS["sp.chrome"])
-        self.assertIn(2, mod_cards.HOST_COMMANDS["sp.open_component"])
-        self.assertIn(1, mod_cards.HOST_COMMANDS["node.copy_ip"])
+        self.assertEqual(mod_cards.HOST_COMMANDS, {"node.copy_ip": (1,), "node.bridge_setup": (1,),
+                                                   "node.show": (1,), "view.section": (1,)})
+
+    def test_stage3_sp_commands_are_refused(self):
+        for cmd, args in (("sp.create", []), ("sp.chrome", [6]), ("sp.open_component", [6, "cli"])):
+            with self.subTest(cmd=cmd), self.assertRaises(mod_cards.CardsError):
+                mod_cards.check_action(_action_host(cmd, args))
 
     def test_unknown_kind(self):
         with self.assertRaises(mod_cards.CardsError):
-            mod_cards.check_action({"kind": "shell", "cmd": "sp.chrome", "args": [6]})
+            mod_cards.check_action({"kind": "shell", "cmd": "node.show", "args": [6]})
 
     def test_not_a_dict(self):
         for bad in (None, "sp.chrome", ["host"]):
@@ -226,19 +228,88 @@ class CheckAction(unittest.TestCase):
 
     def test_wrong_arg_count(self):
         with self.assertRaises(mod_cards.CardsError):
-            mod_cards.check_action(_action_host("sp.create", [1]))
+            mod_cards.check_action(_action_host("node.show", []))
         with self.assertRaises(mod_cards.CardsError):
-            mod_cards.check_action(_action_host("sp.chrome", []))
-        with self.assertRaises(mod_cards.CardsError):
-            mod_cards.check_action(_action_host("sp.open_component", [6, "cli", "x"]))
+            mod_cards.check_action(_action_host("view.section", ["a", "b"]))
 
     def test_args_not_list(self):
         with self.assertRaises(mod_cards.CardsError):
-            mod_cards.check_action({"kind": "host", "cmd": "sp.chrome", "args": 6})
+            mod_cards.check_action({"kind": "host", "cmd": "node.show", "args": 6})
 
     def test_mod_action_needs_id(self):
         with self.assertRaises(mod_cards.CardsError):
             mod_cards.check_action({"kind": "mod", "args": []})
+
+
+class SectionAdditions(unittest.TestCase):
+    """Stage 4 fields of a section: topology, reorder_action, bulk_actions, badge edit validate."""
+
+    def section(self, **over):
+        data = _doc()
+        data["section"].update(over)
+        return mod_cards.parse(_raw(data), "profiles")["section"]
+
+    def test_defaults(self):
+        sec = self.section()
+        self.assertIsNone(sec["topology"])
+        self.assertIsNone(sec["reorder_action"])
+        self.assertEqual(sec["bulk_actions"], [])
+
+    def test_all_fields(self):
+        bulk = {"text": "Del", "short": None, "name": "bulk_delete", "enabled": True, "style": "control",
+                "action": _action_mod("bulk_delete"), "min_selected": 2}
+        sec = self.section(topology={"label": "Vendor C"}, reorder_action=_action_mod("reorder"), bulk_actions=[bulk])
+        self.assertEqual(sec["topology"], {"label": "Vendor C"})
+        self.assertEqual(sec["reorder_action"]["id"], "reorder")
+        self.assertEqual(sec["bulk_actions"][0]["min_selected"], 2)
+
+    def test_bulk_needs_an_action_and_a_positive_minimum(self):
+        base = {"text": "Del", "name": "b", "enabled": True, "style": "control"}
+        for bad in (dict(base, action=None), dict(base, action=_action_mod("x"), min_selected=0)):
+            with self.subTest(bad=bad), self.assertRaises(mod_cards.CardsError):
+                self.section(bulk_actions=[bad])
+
+    def test_badge_validate(self):
+        data = _doc()
+        badge = data["section"]["cards"][0]["badges"][0]
+        badge["edit"]["validate"] = "ip"
+        out = mod_cards.parse(_raw(data), "profiles")
+        self.assertEqual(out["section"]["cards"][0]["badges"][0]["edit"]["validate"], "ip")
+        badge["edit"]["validate"] = "regex"
+        with self.assertRaises(mod_cards.CardsError):
+            mod_cards.parse(_raw(data), "profiles")
+
+
+class Cache(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="v2s_cards_cache_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.doc = mod_cards.parse(_raw(_doc()), "profiles")
+
+    def test_push_is_cached_and_reads_back_not_live(self):
+        mod_cards.CardsStore(cache_root=self.tmp, wall=lambda: 1000.0).put("profiles", self.doc)
+        store = mod_cards.CardsStore(cache_root=self.tmp)
+        store.load_cached(["profiles"])
+        self.assertIsNone(store.live("profiles"))
+        data, saved_at = store.cached("profiles")
+        self.assertEqual(data, self.doc)
+        self.assertEqual(saved_at, 1000.0)
+
+    def test_only_listed_mods_are_loaded(self):
+        mod_cards.CardsStore(cache_root=self.tmp).put("profiles", self.doc)
+        store = mod_cards.CardsStore(cache_root=self.tmp)
+        store.load_cached(["other"])
+        self.assertIsNone(store.cached("profiles"))
+
+    def test_broken_cache_is_ignored_with_a_log_line(self):
+        d = self.tmp / "profiles"
+        d.mkdir()
+        (d / mod_cards.CACHE_FILE).write_text("{broken", encoding="utf-8")
+        said = []
+        store = mod_cards.CardsStore(cache_root=self.tmp, log=said.append)
+        store.load_cached(["profiles"])
+        self.assertIsNone(store.cached("profiles"))
+        self.assertEqual(len(said), 1)
 
 
 class Colors(unittest.TestCase):

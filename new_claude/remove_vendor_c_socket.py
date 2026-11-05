@@ -312,6 +312,7 @@ def clear_profile_email(port):
     vendor_c_sync reads the (now missing) profile of the SystemProfile pinned to the port; no SystemProfile -
     nothing is written."""
     sys.path.insert(0, PROJ_DIR)
+    sys.path.insert(0, os.path.join(PROJ_DIR, "mods", "profiles"))  # moved modules (stage 4)
     import vendor_c_accounts as vca
     vca.sync_vendor_c_account(port)
 

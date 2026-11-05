@@ -14,9 +14,10 @@ for p in (ROOT, ROOT / "new_claude"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
+import cards
 import system_profiles as sp
 import add_vendor_c_wslcli_instance as w
-from tests.test_system_profile_gui import _Base
+from tests.gui_base import _Base
 
 
 class NamesTest(unittest.TestCase):
@@ -67,50 +68,43 @@ class LauncherTest(unittest.TestCase):
 
 
 class CardTest(_Base):
+    """The profile card of mod "profiles" (mods/profiles/cards.py): the WSL-CLI part."""
+
+    def profile(self):
+        self.add_proxy(1018, "SystemProxy4")
+        d = sp.empty()
+        sp.create(d, pid=4, logical=2)
+        sp.pin(d, 4, 1018, self.nodes())
+        sp.save(d)
+        return d["profiles"][0]
+
     def test_card_shows_wsl_cli_state(self):
-        node = self.add_proxy(1018, "SystemProxy4")
-        d = sp.empty()
-        sp.create(d, pid=4, logical=2)
-        sp.pin(d, 4, 1018, self.nodes())
-        self.app.system_profiles_data = d
-        texts = [b[0] for b in self.app._sp_card_model(d["profiles"][0]).badges]
-        self.assertIn(" WSL-CLI – ", texts)
-        (sp.CLI_BAT_DIR).mkdir(exist_ok=True)
-        sp.wslcli_bat(4).write_text("x")
-        texts = [b[0] for b in self.app._sp_card_model(d["profiles"][0]).badges]
-        self.assertIn(" WSL-CLI ✓ ", texts)
-
-    def test_wsl_cli_badge_comes_first(self):
-        self.add_proxy(1018, "SystemProxy4")
-        d = sp.empty()
-        sp.create(d, pid=4, logical=2)
-        sp.pin(d, 4, 1018, self.nodes())
-        self.app.system_profiles_data = d
-        texts = [b[0].strip().split(" ")[0] for b in self.app._sp_card_model(d["profiles"][0]).badges]
-        comps = [x for x in texts if x in ("WSL-CLI", "CLI", "GUI")]
-        self.assertEqual(comps, ["WSL-CLI", "CLI", "GUI"])
-
-    def test_installed_badges_open_their_shortcuts(self):
-        self.add_proxy(1018, "SystemProxy4")
-        d = sp.empty()
-        sp.create(d, pid=4, logical=2)
-        sp.pin(d, 4, 1018, self.nodes())
-        self.app.system_profiles_data = d
+        p = self.profile()
+        self.assertIn(" WSL-CLI – ", [b["text"] for b in cards.card_of(p, "ru")["badges"]])
         sp.CLI_BAT_DIR.mkdir(exist_ok=True)
         sp.wslcli_bat(4).write_text("x")
-        m = self.app._sp_card_model(d["profiles"][0])
-        wsl_idx = next(i for i, b in enumerate(m.badges) if b[0] == " WSL-CLI ✓ ")
-        self.assertIn(wsl_idx, m.badge_clicks)
-        for i, b in enumerate(m.badges):                 # not installed - not clickable
-            if b[0].endswith("– "):
-                self.assertNotIn(i, m.badge_clicks)
+        self.assertIn(" WSL-CLI ✓ ", [b["text"] for b in cards.card_of(p, "ru")["badges"]])
+
+    def test_wsl_cli_badge_comes_first(self):
+        texts = [b["text"].strip().split(" ")[0] for b in cards.card_of(self.profile(), "ru")["badges"]]
+        self.assertEqual([x for x in texts if x in ("WSL-CLI", "CLI", "GUI")], ["WSL-CLI", "CLI", "GUI"])
+
+    def test_installed_badges_open_their_shortcuts(self):
+        p = self.profile()
+        sp.CLI_BAT_DIR.mkdir(exist_ok=True)
+        sp.wslcli_bat(4).write_text("x")
+        badges = cards.card_of(p, "ru")["badges"]
+        wsl = next(b for b in badges if b["text"] == " WSL-CLI ✓ ")
+        self.assertEqual(wsl["action"], {"kind": "mod", "id": "open_component", "args": [4, "wslcli"]})
+        for b in badges:                                 # not installed - not clickable
+            if b["text"].endswith("– "):
+                self.assertIsNone(b["action"])
         shortcuts = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, shortcuts, True)
         (shortcuts / "2_WSL_CLI.lnk").write_bytes(b"x")
         with mock.patch.object(sp, "SHORTCUT_DIRS", (shortcuts,)), \
-             mock.patch.object(sp, "load", return_value=d), \
              mock.patch("os.startfile", create=True) as start:
-            m.badge_clicks[wsl_idx]()
+            self.assertTrue(self.dialogs().dispatch({"card": "4", "id": "open_component", "args": [4, "wslcli"]}))
             start.assert_called_once_with(str(shortcuts / "2_WSL_CLI.lnk"))
         self.assertEqual(sp.find_shortcut("gui", 2, (shortcuts,)), None)
 

@@ -22,6 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import remove_vendor_c_socket as rm  # noqa: E402
 sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "mods", "profiles"))  # moved modules (stage 4)
 import system_profiles as sp  # noqa: E402
 from add_vendor_c_cli_instance import PORT_THEMES as CLI_THEMES  # noqa: E402
 from add_vendor_c_gui_instance import PORT_THEMES as GUI_THEMES  # noqa: E402

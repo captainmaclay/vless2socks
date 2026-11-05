@@ -20,9 +20,18 @@ import os
 import sys
 from typing import Any, Optional
 
-VLESS2SOCKS_DIR = os.path.dirname(os.path.abspath(__file__))
-if VLESS2SOCKS_DIR not in sys.path:
-    sys.path.insert(0, VLESS2SOCKS_DIR)
+# Mod "profiles" (MODS_STAGE4_PLAN.md 5.B): this file lives in <APP_DIR>/mods/profiles. MOD_DIR first (its own
+# modules: system_profiles), APP_DIR right after it (host libraries: vless2socks.paths, settings_manager).
+MOD_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    APP_DIR = os.path.dirname(os.path.dirname(MOD_DIR))
+VLESS2SOCKS_DIR = APP_DIR                       # old name (scripts read it)
+if MOD_DIR not in sys.path:
+    sys.path.insert(0, MOD_DIR)
+if APP_DIR not in sys.path:
+    sys.path.insert(sys.path.index(MOD_DIR) + 1, APP_DIR)
 
 import system_profiles as sp  # noqa: E402
 

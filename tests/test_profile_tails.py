@@ -20,7 +20,8 @@ import backup_manager
 import gui
 import profile_tails as pt
 import system_profiles as sp
-from tests.test_system_profile_gui import _Base
+import store as store_mod
+from tests.gui_base import _Base
 
 
 class _TailsDirs(unittest.TestCase):
@@ -147,7 +148,7 @@ class BackupCarriesTheLog(unittest.TestCase):
         log = tmp / "logs" / "profile_tails.log"
         log.parent.mkdir()
         log.write_text("=== Profile-7: stuck\n", encoding="utf-8")
-        with mock.patch.object(backup_manager, "TAILS_LOG_FILE", log), mock.patch.object(backup_manager, "ROOT_DIR", tmp):
+        with mock.patch.object(backup_manager, "ROOT_DIR", tmp):       # a backup_files entry of mod "profiles"
             data = backup_manager.create_backup_archive()
             self.assertIn("logs/profile_tails.log", zipfile.ZipFile(io.BytesIO(data)).namelist())
             path = backup_manager.export_encrypted_backup("pw", dest_dir=tmp)
@@ -156,76 +157,58 @@ class BackupCarriesTheLog(unittest.TestCase):
         self.assertEqual(log.read_text(encoding="utf-8"), "=== Profile-7: stuck\n")
 
 
-class GuiDeleteAndAdvanced(_Base):
+class ModDeleteAndTails(_Base):
+    """Delete, tails and the tails window of mod "profiles" (store.py, dialogs.py; before stage 4 in gui.py)."""
+
     def setUp(self):
         super().setUp()
         self.home = Path(sp.USER_HOME)
         self.home.mkdir(parents=True, exist_ok=True)
-
-    def _sync(self, pid):
-        """_sp_tails_check without threads."""
-        res = pt.run(pid, shortcuts=[])
-        pt.log_result(pid, res, "test")
-        self.app._sp_tails_done(pid, res)
+        self.jobs = []                                                # background work, run when the test says
+        self.store = store_mod.Store(None, running=lambda pid: [], spawn=lambda fn, name="": self.jobs.append(fn),
+                                     tails_run=lambda pid, clean=True: pt.run(pid, clean=clean, shortcuts=[]))
 
     def test_delete_locks_cleans_and_frees_the_number(self):
         d = sp.empty()
         sp.create(d)
         sp.save(d)
-        self.app.system_profiles_data = sp.load()
         (self.home / ".claude-1").mkdir(exist_ok=True)
-        with mock.patch.object(gui.messagebox, "askyesno", return_value=True), \
-                mock.patch.object(sp, "running_set_processes", return_value=[]), \
-                mock.patch.object(gui.threading, "Thread") as thread, \
-                mock.patch.object(self.app, "_sp_tails_check") as check:
-            self.app._sp_delete(1)
-            thread.call_args.kwargs["target"]()                      # the process check
-            self.app.update()
-        check.assert_called_once()
+        self.store.delete(1)
         self.assertEqual(sp.load()["profiles"], [])
         self.assertEqual(sp.locked_ids(sp.load()), {1})
-        self._sync(1)
+        self.jobs.pop()()                                             # the tails check
         self.assertEqual(sp.locked_ids(sp.load()), set())
         self.assertFalse((self.home / ".claude-1").exists())
-        self.app._sp_create()
+        self.store.create()
         self.assertEqual([p["id"] for p in sp.load()["profiles"]], [1])     # the number is given again
 
     def test_running_set_blocks_delete(self):
         d = sp.empty()
         sp.create(d)
         sp.save(d)
-        self.app.system_profiles_data = sp.load()
-        with mock.patch.object(gui.messagebox, "askyesno", return_value=True), \
-                mock.patch.object(sp, "running_set_processes", return_value=["Windows: CLI uses .claude-1"]), \
-                mock.patch.object(gui.threading, "Thread") as thread:
-            self.app._sp_delete(1)
-            thread.call_args.kwargs["target"]()
-            self.app.update()
+        self.store.running = lambda pid: ["Windows: CLI uses .claude-1"]
+        with self.assertRaises(store_mod.SetRunning):
+            self.store.delete(1)
         self.assertEqual([p["id"] for p in sp.load()["profiles"]], [1])
 
     def test_create_skips_a_number_with_tails_on_disk(self):
-        self.app.system_profiles_data = sp.load()
         (self.home / ".claude-1").mkdir(exist_ok=True)               # an older Profile-1 left something
-        self.app._sp_create()
+        self.store.create()
         data = sp.load()
         self.assertEqual([p["id"] for p in data["profiles"]], [2])
         self.assertEqual(sp.retired_entry(data, 1)["state"], "stuck")
         self.assertIn("номер пропущен", pt.read_log())
 
-    def test_advanced_panel_shows_locked_numbers_log_and_prompt(self):
+    def test_tails_window_shows_locked_numbers_log_and_prompt(self):
         import tkinter as tk
         d = sp.empty()
         sp.lock_id(d, 7, "stuck", [pt._tail("win_workdir", "C:/Users/x/Downloads/Cli-Profile-7", "занят")])
         sp.save(d)
-        self.app.system_profiles_data = sp.load()
-        frame = tk.Frame(self.app)
-        self.app._build_advanced_options(frame)
-        self.assertEqual(self.app.advanced_body.winfo_manager(), "")      # spoiler closed by default
-        self.app.advanced_toggle.invoke()
-        self.assertEqual(self.app.advanced_body.winfo_manager(), "pack")
-        self.assertIn("Profile-7", self.app.tails_status_lbl.cget("text"))
-        self.assertIn("Profile-7", self.app.tails_prompt_text.get("1.0", tk.END))
-        self.app.tails_copy_btn.invoke()
+        dlg = self.dialogs(store=self.store)
+        win = dlg.open_tails()
+        self.assertIn("Profile-7", win.status.cget("text"))
+        self.assertIn("Profile-7", win.prompt_text.get("1.0", tk.END))
+        win.copy_btn.invoke()
         self.assertIn("Cli-Profile-7", self.app.clipboard_get())
 
 

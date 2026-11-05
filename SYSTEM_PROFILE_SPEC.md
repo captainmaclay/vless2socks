@@ -6,6 +6,8 @@
 
 Статус: спецификация утверждена 30.10.2026, реализация по блокам раздела 12.
 
+> **Этап 4 модов (06.11.2026): где теперь код.** SystemProfile целиком в моде "profiles": `system_profiles.py`, `profile_tails.py`, `profile_delete.py`, `vendor_c_accounts.py`, `claude_accounts.py`, `wsl_gui_update.py` лежат в `mods/profiles/`, там же `store.py`, `dialogs.py`, `node_tags.py`, `cards.py`, `host_api.py`, `profiles_console.py`. Где спека ниже называет эти модули без пути - это `mods/profiles/<имя>`; где говорит "GUI" как о владельце `system_profiles.json`, окнах и меню профиля, командах `SP_*` / `GET_SYSTEM_PROFILES` и `_sp_*` - теперь это мод (`store.py`, `dialogs.py`): хост только пересылает команды моду, а при неработающем моде отвечает `UNKNOWN`, и скрипты пишут файл сами. Защита закреплённых узлов - метки `protected` (живые или из кэша хоста). Файлы `system_profiles.json` и `logs/profile_tails.log` остались в `APP_DIR`, формат прежний. Контракт: `MODS_CONTRACT.md`, раздел "Stage 4"; описание: `MODULES.md`, "Этап 4". `python mods\profiles\profile_tails.py --scan N` и прочие запуски этих модулей - по новому пути.
+
 ## 0. Сводка возможностей (на 02.11.2026)
 
 Что умеет SystemProfile ("Профили (SystemProfile)" в интерфейсе) и что с ним связано. Подробности - в разделах по ссылкам.
@@ -587,7 +589,7 @@
 - **Новый прокси из GUI** ("+ Новая вкладка", импорт подписки) сразу получает свой экземпляр Chrome (`_ensure_chrome_instances`, в фоне). Смена порта у прокси и прокси, созданные вне GUI, получают экземпляр при первом нажатии "◎ Chrome" (кнопка сама вызывает `ensure_instance`).
 - Батники Chrome больше не запускают `chrome.exe` напрямую: `start "" pythonw "C:\MyFiles\vless2socks\chrome_launch.py" --port P -- %*` - та же проверка IP и тот же отказ при открытом экземпляре с другим портом. Шаблон один - `chrome_launch.bat_content()`; его использует и `setup_helpers/07_generate_chrome_instances.py`.
 - Старые батники переводятся на шаблон командой `python chrome_launch.py --rewrite-bats` (старые копии - в `backups\chrome_bats_<время>\`, папка в `.gitignore`). Выполнено 02.11.2026: 470 батников (235 портов x 2 папки).
-- CLI: `python chrome_launch.py --port P [-- URL]`, `--profile N` (Chrome порта, за которым закреплён Profile-N), `--ensure P`.
+- CLI: `python chrome_launch.py --port P [-- URL]`, `--ensure P`. Ключ `--profile N` убран на этапе 4 модов: Chrome профиля открывает мод profiles (`port_of_profile` + `chrome_launch.launch`).
 - `vless2socks/ink/launchers.build_chrome_bat` (старый конвейер `ink.pipeline`) по-прежнему пишет прямой запуск без проверки - для экземпляров vless2socks не использовать.
 - Тесты: `tests/test_chrome_launch.py`. Тестовый пакет перенаправляет папки батников и ярлыков во временную папку, а `proxys\` добавлена в защищённые от записи (`tests/__init__.py`).
 
@@ -788,7 +790,7 @@
 - Данные производные: потерянный файл пересчитывается из `system_profiles.json` и диска, поэтому в `.hbak` он не входит. В файле почты: вместе с кодом добавить его в `.gitignore`.
 
 ### 24.3. Модуль `vendor_c_active.py`
-В корне, рядом с `profile_tails.py`. Берёт из `system_profiles.py` `load`, `ordered`, `installed`, `installed_wslcli`, `locked_ids`, `shown_email`, `gui_launcher_settings`, из `service_names.py` `profile_sid`. CLI-батник ищется и по содержимому (строка `.claude-N` внутри), как `profile_tails._set_bats`, отдельной функцией этого модуля: откреплённый профиль остаётся активным, пока набор на диске; `system_profiles.installed()` не меняется, от неё зависят карточки. Только проверки файлов на стороне Windows: WSL не запрашивается и не будится. Запись атомарная (как 4.1); если список `profiles` не изменился, файл не переписывается.
+В `mods/profiles/`, рядом с `profile_tails.py` (этап 4 модов). Берёт из `system_profiles.py` `load`, `ordered`, `installed`, `installed_wslcli`, `locked_ids`, `shown_email`, `gui_launcher_settings`, `profile_sid`. CLI-батник ищется и по содержимому (строка `.claude-N` внутри), как `profile_tails._set_bats`, отдельной функцией этого модуля: откреплённый профиль остаётся активным, пока набор на диске; `system_profiles.installed()` не меняется, от неё зависят карточки. Только проверки файлов на стороне Windows: WSL не запрашивается и не будится. Запись атомарная (как 4.1); если список `profiles` не изменился, файл не переписывается.
 
 ### 24.4. Когда актуализируется
 | Событие | Место | `reason` |

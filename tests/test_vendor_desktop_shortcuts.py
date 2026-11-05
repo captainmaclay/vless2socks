@@ -24,7 +24,7 @@ import settings_manager
 import system_profiles as sp
 import add_vendor_c_cli_instance as cli
 import add_vendor_c_wslcli_instance as wslcli
-from tests.test_system_profile_gui import _Base
+from tests import helpers
 
 KEY = sp.DESKTOP_SHORTCUTS_KEY
 
@@ -121,13 +121,25 @@ class InstallersTest(_Dirs):
         self.assertTrue((self.desktop / "8_GUI.lnk").exists())
 
 
-class OptionTest(_Base):
+class OptionTest(unittest.TestCase):
+    """The checkbox moved from the host's Options to the ⚙ menu of mod "profiles" (stage 4); same settings key."""
+
+    def setUp(self):
+        import profiles_console as pc
+        tmp = Path(tempfile.mkdtemp(prefix="vless_desktop_opt_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for p in helpers.console_patches(pc) + [mock.patch.object(settings_manager, "SETTINGS_FILE", tmp / "s.json")]:
+            p.start()
+            self.addCleanup(p.stop)
+        self.app = pc.ProfilesConsole(background=True)
+        self.addCleanup(self.app.root.destroy)
+
     def test_option_checkbox_writes_the_flag(self):
-        self.app.vendor_desktop_var = __import__("tkinter").BooleanVar(master=self.app, value=False)
-        self.app._on_vendor_desktop_toggled()
+        self.app.desktop_var = __import__("tkinter").BooleanVar(master=self.app.root, value=False)
+        self.app.toggle_desktop_shortcuts()
         self.assertIs(settings_manager.get_setting(KEY, True), False)
-        self.app.vendor_desktop_var.set(True)
-        self.app._on_vendor_desktop_toggled()
+        self.app.desktop_var.set(True)
+        self.app.toggle_desktop_shortcuts()
         self.assertIs(settings_manager.get_setting(KEY, False), True)
 
 

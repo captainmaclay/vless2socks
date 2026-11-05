@@ -11,7 +11,6 @@ Chrome without the IP check (user's decision 02.11.2026, SPEC 19.4). A Chrome of
 proxy port is reported and the launch is refused (Chrome would only open a window in the old process).
 
     python chrome_launch.py --port 1030 [-- URL...]
-    python chrome_launch.py --profile 1          # Chrome of the SystemProxy pinned to SystemProfile 1
     python chrome_launch.py --ensure 1234        # create Chrome_Socket_1234.bat + shortcuts if missing
 """
 
@@ -30,8 +29,6 @@ from typing import Optional
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-
-import system_profiles  # noqa: E402
 
 CHROME_PATHS = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -112,15 +109,6 @@ def work_proxy_ports(path: Path = INSTANCES) -> set:
         if m and is_work_proxy_cfg(d):
             out.add(int(m.group(1)))
     return out
-
-
-def port_of_profile(pid: int, data: Optional[dict] = None) -> int:
-    """The port SystemProfile pid is pinned to - read now, never cached (I1)."""
-    profile = system_profiles.get(data if data is not None else system_profiles.load(), int(pid))
-    port = profile.get("pinned_port")
-    if port is None:
-        raise ChromeLaunchError(f"Profile-{pid} не закреплён ни за каким SystemProxy")
-    return int(port)
 
 
 def chrome_args(exe: str, port: int, extra: Optional[list] = None) -> list:
@@ -273,7 +261,6 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Chrome of a vless2socks proxy / SystemProfile with an IP check.")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--port", type=int)
-    g.add_argument("--profile", type=int, help="SystemProfile N: Chrome of the port it is pinned to")
     g.add_argument("--ensure", type=int, metavar="PORT", help="create the Chrome instance files of PORT if missing")
     g.add_argument("--rewrite-bats", action="store_true",
                    help="rewrite every existing Chrome_Socket_<port>.bat to the checked template (old ones -> backup)")
@@ -289,13 +276,12 @@ def main() -> int:
             made = ensure_instance(a.ensure)
             print("\n".join(made) or f"[=] Chrome instance :{a.ensure} already exists")
             return 0
-        port = a.port if a.port else port_of_profile(a.profile)
-        print("[+] " + launch(port, a.profile, a.extra, check_ip=False if a.no_check else None))
+        print("[+] " + launch(a.port, None, a.extra, check_ip=False if a.no_check else None))
         return 0
-    except (ChromeLaunchError, system_profiles.SystemProfileError) as e:
+    except ChromeLaunchError as e:
         print(f"[BLOCKED] {e}")
-        if not isinstance(e, ChromeLaunchError) or "проверка IP" not in str(e):   # IP failure is toasted already
-            toast_failure(f"Chrome {'Profile-' + str(a.profile) if a.profile else ':' + str(a.port)}", str(e))
+        if "проверка IP" not in str(e):               # IP failure is toasted already
+            toast_failure(f"Chrome :{a.port}", str(e))
         return 1
 
 

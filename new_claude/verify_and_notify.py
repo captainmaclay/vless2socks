@@ -28,6 +28,9 @@ import tkinter as tk
 VLESS2SOCKS_DIR = r"C:\MyFiles\vless2socks"
 if VLESS2SOCKS_DIR not in sys.path:
     sys.path.insert(0, VLESS2SOCKS_DIR)
+_PROFILES_MOD_DIR = os.path.join(VLESS2SOCKS_DIR, "mods", "profiles")  # moved modules (stage 4)
+if _PROFILES_MOD_DIR not in sys.path:
+    sys.path.insert(0, _PROFILES_MOD_DIR)
 
 try:
     from geo_ip import fetch_geo_via_socks, extract_country_hint

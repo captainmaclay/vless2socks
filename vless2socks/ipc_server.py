@@ -17,18 +17,25 @@ from .logging_setup import get_logger
 log = get_logger("vless2socks.ipc")
 
 DEFAULT_IPC_PORT = 10199
-# SP_SET_NAME <id> <percent-encoded name>, SP_SET_ORDER <id,id,...> - from the Пульт профилей (SPEC 21, 22)
-# SP_CHECK_IP <id>, SP_CHECK_IP_BRIDGE <id> - IP check of the pinned node (with its bridge IP) from the Пульт (SPEC 15.4)
 # NODE_SET_ON_BRIDGE <Proxy-n> <0|1> - On-Bridge of a node by its service name (REPIN_SPEC step 2, SPEC 15)
-# SP_DELETE <id> - delete an unpinned SystemProfile with its set stopped; its tails are removed with a backup (SPEC 7.10)
 # MOD_HELLO <id> <api>, MOD_LIST - mods ask the host's API / app version and the installed mods (MODS_CONTRACT.md)
-# MOD_CARDS <id> <json> - a mod pushes its overview cards (MODS_CONTRACT.md Stage 3); the JSON has spaces:
-# args = [id, the whole rest of the line]
-COMMANDS_WITH_ARGS = ("GET_SYSTEM_PROFILES", "SP_SET_EMAIL", "SP_PIN", "SP_UNPIN", "SP_SET_NAME", "SP_SET_ORDER",
-                      "SP_CHECK_IP", "SP_CHECK_IP_BRIDGE", "NODE_SET_ON_BRIDGE", "SP_DELETE",
-                      "MOD_HELLO", "MOD_LIST", "MOD_CARDS")
+# MOD_CARDS <id> <json>, MOD_NODE_TAGS <id> <json> - a mod pushes its overview cards / node tags (MODS_CONTRACT.md
+# Stage 3, MODS_STAGE4_PLAN.md 5.0); the JSON has spaces: args = [id, the whole rest of the line]
+# NODE_LIST, NODE_CHECK_IP <port> [bridge], NODE_SHOW|NODE_BRIDGE_SETUP|NODE_START|NODE_STOP|NODE_RESTART <port>,
+# SERVICES_RESTART <wsl|work|system|telegram> - the node API mods use (MODS_STAGE4_PLAN.md 5.0)
+# Any other command goes to on_other(name, raw line): the host relays the names mods list in their manifests
+# ("ipc_commands", e.g. GET_SYSTEM_PROFILES / SP_* of mod "profiles") to the mod; None -> UNKNOWN.
+COMMANDS_WITH_ARGS = ("NODE_SET_ON_BRIDGE", "MOD_HELLO", "MOD_LIST", "MOD_CARDS", "MOD_NODE_TAGS",
+                      "NODE_LIST", "NODE_CHECK_IP", "NODE_SHOW", "NODE_BRIDGE_SETUP", "NODE_START", "NODE_STOP",
+                      "NODE_RESTART", "SERVICES_RESTART")
 # commands whose last argument is the rest of the line (spaces kept): name -> number of args
-REST_OF_LINE = {"MOD_CARDS": 2}
+REST_OF_LINE = {"MOD_CARDS": 2, "MOD_NODE_TAGS": 2}
+# pushed every 15 s by the mods: not worth a log line each
+QUIET_COMMANDS = ("MOD_CARDS", "MOD_NODE_TAGS", "NODE_LIST")
+# a client has this long to send its line; the reply may take longer: a relayed command waits for the mod up
+# to 30 s, then the reply (up to 4 MB) still has to be written
+READ_TIMEOUT_S = 2.0
+REPLY_TIMEOUT_S = 35.0
 # longest request line read (MOD_CARDS JSON <= 256 KB plus the command and the mod id)
 MAX_LINE_BYTES = 256 * 1024 + 1024
 
@@ -79,6 +86,7 @@ class SingleInstanceIpcServer:
         on_restart: Optional[Callable[[], None]] = None,
         on_refresh: Optional[Callable[[], None]] = None,
         on_command: Optional[Callable[[str, list], str]] = None,
+        on_other: Optional[Callable[[str, str], Optional[str]]] = None,
     ) -> None:
         self.port = port
         self.on_show = on_show
@@ -87,6 +95,8 @@ class SingleInstanceIpcServer:
         # Commands with arguments (SystemProfile: GET_SYSTEM_PROFILES, SP_SET_EMAIL, SP_PIN, SP_UNPIN):
         # on_command(NAME, args as sent - not upper-cased) -> one-line reply
         self.on_command = on_command
+        # any other command: on_other(NAME, the raw line) -> one-line reply, None -> UNKNOWN (mods' IPC relay)
+        self.on_other = on_other
         self._server_sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
         self._running = False
@@ -144,10 +154,11 @@ class SingleInstanceIpcServer:
     def _handle_client(self, conn: socket.socket) -> None:
         try:
             with conn:
-                conn.settimeout(2.0)
+                conn.settimeout(READ_TIMEOUT_S)
                 data = self._read_line(conn)
                 if not data:
                     return
+                conn.settimeout(REPLY_TIMEOUT_S)
 
                 cmd = data.upper()
                 name, *args = data.split()
@@ -155,7 +166,7 @@ class SingleInstanceIpcServer:
                 if name in REST_OF_LINE:
                     args = data.split(None, REST_OF_LINE[name])[1:]
                 if name in COMMANDS_WITH_ARGS:
-                    if name != "MOD_CARDS":                      # pushed every 15 s: not worth a log line
+                    if name not in QUIET_COMMANDS:
                         log.info(f"Received IPC command: {name}")
                     reply = '{"ok": false, "error": "not supported"}'
                     if self.on_command:
@@ -192,6 +203,13 @@ class SingleInstanceIpcServer:
                 elif cmd == "PING":
                     conn.sendall(b"PONG\n")
                 else:
-                    conn.sendall(b"UNKNOWN\n")
+                    reply = None
+                    if self.on_other:
+                        try:
+                            reply = self.on_other(name, data)
+                        except Exception as e:
+                            log.warning(f"Error in on_other {name}: {e}")
+                            reply = None
+                    conn.sendall(f"{reply if reply else 'UNKNOWN'}\n".encode("utf-8"))
         except Exception:
             pass

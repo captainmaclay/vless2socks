@@ -62,6 +62,26 @@ class Numbers(unittest.TestCase):
             sp.set_logical(d, 1, 0)
 
 
+class ServiceNameAndPort(unittest.TestCase):
+    """profile_sid / port_of_profile moved here from the host's service_names.py / chrome_launch.py (stage 4)."""
+
+    def test_profile_sid(self):
+        self.assertEqual(sp.profile_sid({"id": 3}), "Profile-3")
+        self.assertTrue(sp.profile_sid({"id": "7"}).startswith(sp.PROFILE_PREFIX))
+
+    def test_port_of_profile_is_read_from_profiles(self):
+        import chrome_launch
+        d = sp.empty()
+        sp.create(d)
+        sp.create(d)
+        sp.get(d, 1)["pinned_port"] = 1015
+        self.assertEqual(sp.port_of_profile(1, d), 1015)
+        with self.assertRaises(chrome_launch.ChromeLaunchError):
+            sp.port_of_profile(2, d)
+        with self.assertRaises(SystemProfileError):
+            sp.port_of_profile(9, d)
+
+
 class Pinning(unittest.TestCase):
     def setUp(self):
         self.d = sp.empty()
@@ -213,6 +233,33 @@ class Shortcuts(unittest.TestCase):
         self.make("3_CLI.lnk")
         sp.rename_shortcuts({5: (3, 2)}, self.dirs + [Path(self.tmp.name) / "absent"])
         self.assertIn("2_CLI.lnk", self.names(self.dirs[0]))
+
+class RepinPrompt(unittest.TestCase):
+    def test_every_placeholder_of_the_real_template_is_filled(self):
+        p = {"id": 5, "logical": 1, "name": "", "pinned_port": 1019, "email": "", "email_manual": "", "manual_ip": ""}
+        text = sp.render_repin_prompt(sp.repin_values(p, "SystemProxy5 (порт 1019)"))
+        self.assertNotIn("{{", text)
+        self.assertNotIn("<!--", text)                                   # the template's comment stays out
+        self.assertTrue(text.startswith("Смени закреплённый SystemProxy"))
+
+    def test_every_placeholder_of_the_install_template_is_filled(self):
+        p = {"id": 5, "logical": 1, "name": "", "pinned_port": 1019, "email": "", "email_manual": "", "manual_ip": ""}
+        text = sp.render_install_prompt(sp.install_values(p, 'Proxy-19 "SystemProxy5" (порт 1019)'))
+        self.assertNotIn("{{", text)
+        self.assertNotIn("<!--", text)
+        self.assertTrue(text.startswith("Установи набор Vendor C"))
+        self.assertIn("Закреплённый SystemProxy: Proxy-19", text)
+        self.assertLess(len(text.splitlines()), 25)                      # compact
+
+    def test_install_values_need_a_pinned_profile(self):
+        p = {"id": 6, "logical": 2, "name": "", "pinned_port": None, "email": "", "email_manual": "", "manual_ip": ""}
+        with self.assertRaises(sp.SystemProfileError):
+            sp.install_values(p, "")
+
+    def test_unknown_placeholder_is_an_error(self):
+        with self.assertRaises(sp.SystemProfileError):
+            sp.render_repin_prompt({}, "x {{NOPE}}")
+
 
 if __name__ == "__main__":
     unittest.main()

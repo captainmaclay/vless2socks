@@ -16,11 +16,14 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import cards
 import gui
 import profile_delete
 import profile_tails
+import store as store_mod
 import system_profiles as sp
-from tests.test_system_profile_gui import _Base
+from tests import helpers
+from tests.gui_base import _Base
 
 
 def _data(*pinned_ports):
@@ -89,47 +92,43 @@ class WindowTest(unittest.TestCase):
             err.assert_called_once()
 
 
-class GuiTest(_Base):
+class ModActionsTest(_Base):
+    """The delete actions of mod "profiles": its card menu, the 🗑 of the selection, relayed IPC SP_DELETE."""
+
     def _profiles(self, *ports):
-        self.app.system_profiles_data = _data(*ports)
-        sp.save(self.app.system_profiles_data)
+        sp.save(_data(*ports))
+
+    def store(self, running=()):
+        return store_mod.Store(None, running=lambda pid: list(running), spawn=lambda fn, name="": None)
 
     def test_card_menu_opens_the_delete_window(self):
         self._profiles(None)
-        with mock.patch.object(gui.tk.Menu, "tk_popup", lambda *a, **k: None), \
-                mock.patch.object(profile_delete, "open_window") as open_window:
-            self.app._open_sp_context_menu(1, 0, 0)
-            menu = self.app._sp_context_menu
-            labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1) if menu.type(i) != "separator"]
-            self.assertEqual(labels[-1], gui.t("sp_ctx_delete_full"))
+        dlg = self.dialogs()
+        menu = dlg._context_menu(1, [], 0, 0)
+        labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1) if menu.type(i) != "separator"]
+        self.assertEqual(labels[-1], gui.t("sp_ctx_delete_full"))
+        with mock.patch.object(profile_delete, "open_window") as open_window:
             menu.invoke(menu.index("end"))
         self.assertEqual(open_window.call_args.args[1], [1])
 
     def test_trash_only_when_more_than_one_profile_is_checked(self):
-        bar = tk.Frame(self.app)
-        self.app.bulk_wsl_gui_btn = tk.Button(bar)
-        self.app.bulk_wsl_gui_btn.pack(side=tk.RIGHT)
-        self.app.bulk_sp_delete_btn = tk.Button(bar)
-        self.app._selection_mode = True
-        self.app._selected = set()
-        for chosen, shown in (({1}, False), ({1, 2}, True), ({2}, False), ({1, 2, 3}, True)):
-            self.app._selected_sp = set(chosen)
-            self.app._sync_selection_bar()
-            self.assertEqual(bool(self.app.bulk_sp_delete_btn.winfo_manager()), shown, chosen)
+        section = cards.build_cards({"profiles": _data(None, None, None)["profiles"]}, "ru", 1, sort_default=True,
+                                    installed=lambda p: {})["section"]
+        trash = next(b for b in section["bulk_actions"] if b["action"]["id"] == "bulk_delete")
+        self.assertEqual(trash["min_selected"], 2)
         self._profiles(None, None, None)
-        self.app._sp_visible_ids = [1, 2, 3]
         with mock.patch.object(profile_delete, "open_window") as open_window:
-            self.app.open_profile_delete(gui.VlessApp.selected_profiles(self.app))
+            self.assertTrue(self.dialogs().dispatch({"card": None, "id": "bulk_delete", "args": ["1", "2", "3"]}))
         self.assertEqual(open_window.call_args.args[1], [1, 2, 3])
 
     def test_ipc_sp_delete(self):
         self._profiles(1015, None)
-        with mock.patch.object(self.app, "_sp_tails_check", create=True) as tails, \
-                mock.patch.object(self.app, "_refresh_tails_panel", create=True):
-            pinned = json.loads(self.app._ipc_sp_apply("SP_DELETE", 1, []))
+        st = self.store()
+        with mock.patch.object(st, "tails_check") as tails:
+            pinned = json.loads(st.handle_ipc("SP_DELETE 1"))
             self.assertFalse(pinned["ok"])
             self.assertEqual(pinned["error"], "pinned")
-            done = json.loads(self.app._ipc_sp_apply("SP_DELETE", 2, []))
+            done = json.loads(st.handle_ipc("SP_DELETE 2"))
         self.assertTrue(done["ok"], done)
         self.assertEqual(done["state"], "cleaning")
         tails.assert_called_once_with(2, clean=True, reason="удаление профиля (промпт)")
@@ -139,15 +138,17 @@ class GuiTest(_Base):
 
     def test_ipc_sp_delete_refuses_a_running_set(self):
         self._profiles(None)
-        with mock.patch.object(sp, "running_set_processes", return_value=["Windows: CLI uses .claude-1"]):
-            r = json.loads(self.app._ipc_on_command("SP_DELETE", ["1"]))
+        r = json.loads(self.store(["Windows: CLI uses .claude-1"]).handle_ipc("SP_DELETE 1"))
         self.assertFalse(r["ok"])
         self.assertEqual(r["error"], "set is running")
         self.assertEqual([p["id"] for p in sp.load()["profiles"]], [1])
 
-    def test_ipc_knows_the_command(self):
+    def test_the_mod_lists_the_command_and_the_host_does_not_own_it(self):
         from vless2socks import ipc_server
-        self.assertIn("SP_DELETE", ipc_server.COMMANDS_WITH_ARGS)
+        manifest = json.loads((ROOT / "mods" / "profiles" / "manifest.json").read_text("utf-8"))
+        self.assertIn("SP_DELETE", manifest["ipc_commands"])
+        self.assertIn("SP_DELETE", store_mod.IPC_COMMANDS)
+        self.assertNotIn("SP_DELETE", ipc_server.COMMANDS_WITH_ARGS)
 
 
 class InventoryTest(unittest.TestCase):
@@ -176,15 +177,10 @@ class ConsoleTest(unittest.TestCase):
     def setUp(self):
         import profiles_console as pc
         self.pc = pc
-        patches = [mock.patch.object(pc.ProfilesConsole, "_start_server"),
-                   mock.patch.object(pc.ProfilesConsole, "_start_tray"),
-                   mock.patch.object(pc.ProfilesConsole, "refresh"),
-                   mock.patch.object(pc, "_set_app_id")]
-        for p in patches:
+        for p in helpers.console_patches(pc):
             p.start()
             self.addCleanup(p.stop)
-        self.app = pc.ProfilesConsole()
-        self.app.root.withdraw()
+        self.app = pc.ProfilesConsole(background=True)
         self.addCleanup(self.app.root.destroy)
         rows = [pc.row_of({"id": i, "logical": i, "name": ""}, live=False) for i in (1, 2, 3)]
         self.app._apply(rows, False, "")

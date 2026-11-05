@@ -6,6 +6,7 @@ temporary file instead of the real settings.json.
 """
 
 import gc
+import inspect
 import shutil
 import sys
 import tempfile
@@ -19,8 +20,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import gui
+import mod_cards
+import mod_nodes
 import proxy_groups
 import settings_manager
+from tests import helpers
 
 
 def _release_tk(test):
@@ -142,34 +146,29 @@ _BORROWED = [
     "add_selected_to_group", "_open_bulk_group_menu", "add_selected_to_new_group", "suggest_group_name",
     "_flash_selection_info", "_flush_card_updates",
     "_copy_tg_proxy_link", "_open_card_context_menu", "_app_tun_submenu", "_report_telegram_health",
-    "open_profile_delete", "_sp_node_text",
     "_rebuild_group_tabs", "open_group_tabs", "close_group_tab", "open_group_tab_picker",
     "_place_group_tabs", "_relayout", "_ui_scale", "current_layout", "_adaptive_rows", "_fit_notebook_tabs",
     "_count_variants", "_selected_variants", "_open_group_context_menu", "delete_proxies_flow",
-    "SP_CARD", "_sp_node", "_sp_installed", "_sp_card_model", "_sort_default", "_style_sort_default_btn", "toggle_sort_default", "_overview_ordered", "on_card_reorder", "show_service_names", "service_name_lines", "_copy_text", "_link_profile_sids", "_sp_open_component", "open_chrome_for", "open_chrome_for_profile", "_open_chrome", "_ensure_chrome_instances", "_sp_rows", "_sp_profile_of", "_sp_error",
-    "_sp_change", "_sp_create", "_sp_prompt_rename", "_sp_prompt_logical", "_sp_set_logical", "_sp_set_email", "_sp_set_manual_ip",
-    "_sp_delete", "_open_sp_context_menu", "_sp_title", "_sp_node_line", "_add_sp_node_menu", "_sp_pin",
-    "_sp_tails_check", "_sp_tails_done", "_sp_tails_recheck_all", "_build_advanced_options", "_refresh_tails_panel",
-    "_open_tails_log", "_copy_tails_prompt",
-    "_sp_unpin_flow", "_sp_lock_reason", "_sp_repin_candidates", "_sp_node_desc", "_sp_target_text", "_open_sp_picker", "_open_repin_modal",
-    "_ipc_on_refresh", "_sp_refresh_views", "_ipc_on_command", "_ipc_sp_apply", "_ipc_node_on_bridge", "_sp_stamp", "_sp_reload_from_disk", "manual_refresh_ui", "SP_WATCH_MS",
+    "_sort_default", "_style_sort_default_btn", "toggle_sort_default", "_overview_ordered", "on_card_reorder",
+    "show_service_names", "service_name_lines", "_copy_text", "open_chrome_for", "_open_chrome",
+    "_ensure_chrome_instances",
+    "_ipc_on_refresh", "_ipc_on_command", "_ipc_node_on_bridge", "manual_refresh_ui",
     "_bridge_ports", "_bridge_state", "_bridge_nodes", "_on_bridges_changed", "_set_on_bridge_many",
     "_set_bridge_many", "_migrate_bridge_ports", "_refresh_topology", "_topology_row",
     "restart_proxies_throttled", "_geo_text", "_globe_color", "_check_ip_many", "_toggle_host_ip", "_group_actions", "start_group", "stop_group", "_on_bridge_down", "_on_bridge_up", "BRIDGE_UP_RETRY_MS",
     "_ws_menu", "_ws_changed", "_ws_set_proxies", "_ws_set_group", "_ws_new", "_ws_submenu_for_proxies",
-    "_ws_submenu_for_group", "open_workspace_menu", "_ws_rename", "_ws_delete", "_on_sp_pin_top_toggled", "_on_vendor_desktop_toggled",
+    "_ws_submenu_for_group", "open_workspace_menu", "_ws_rename", "_ws_delete", "_on_pin_top_toggled",
     "_scope_instances", "_ws_remove_flow", "_visible_instances", "select_by_updated_today", "_ip_updated_today",
     "_open_select_filter_menu", "refresh_all_geo", "_ws_badge_variants", "set_current_workspace",
     "_sync_workspace_badge", "open_workspace_create_dialog",
     "_restart_failing_telegram", "_check_network_route", "_bound_to_other_ip", "copy_proxy_ip",
     "_on_group_tabs_reordered", "_telegram_self_check",
     "_ipc_ip_fields", "_bridge_instance", "open_bridge_setup",
-    # cards pushed by mods (MODS_CONTRACT.md Stage 3)
-    "_node_by_port", "_node_card_part", "PROFILES_MOD", "MOD_REFRESH_DEBOUNCE_MS", "MOD_CARDS_WATCH_MS",
-    "_mod_cards_store", "_mod_cards_live", "_ipc_mod_cards", "_mod_cards_watch", "_mod_card_key", "_mod_palette",
-    "_mod_button", "_mod_card_model", "_mod_sp_rows", "_sp_card_keys_for", "_sp_card_models_for", "_inst_port",
-    "_mod_control", "_mod_control_async", "_mod_notify_refresh", "_mod_card_action", "_mod_host_action",
+    # mods (MODS_CONTRACT.md Stages 3-4); everything named _BORROWED_PREFIXES comes along too
+    "_installed_mods", "_installed_mod", "_inst_port", "_refresh_views", "_on_mod_selected", "selected_mod_keys",
+    "_sync_mod_bulk_buttons", "_add_node_tag_menu", "_show_node", "_show_section", "_allow_foreground", "_relay_table", "_node_by_port",
 ]
+_BORROWED_PREFIXES = ("_mod_", "_node_", "_ipc_", "_tagged_", "_rotate_", "MOD_", "IPC_")
 
 
 class _GroupsTestApp(tk.Tk):
@@ -187,8 +186,10 @@ class _GroupsTestApp(tk.Tk):
         self.overview_view = gui.OverviewView(self.overview_canvas, gui.C)
         self.selection_count_lbl = tk.Label(self)
         self.bulk_group_btn = tk.Button(self)
-        self.system_profiles_data = gui.system_profiles.empty()
-        self.system_profiles_error = ""
+        # mod "profiles" is live with no profiles; no caches on disk: nothing carries over between tests
+        self._node_tags = mod_nodes.NodeTagsStore(None)
+        self._mod_cards = mod_cards.CardsStore(cache_root=None)
+        helpers.push_cards(self, {"profiles": []})
 
     def after(self, ms, func=None, *args):
         # Same contract as VlessApp.after: worker threads queue, the GUI thread schedules
@@ -219,8 +220,8 @@ class _GroupsTestApp(tk.Tk):
         pass
 
 
-for _name in _BORROWED:
-    setattr(_GroupsTestApp, _name, getattr(gui.VlessApp, _name))
+for _name in _BORROWED + [n for n in dir(gui.VlessApp) if n.startswith(_BORROWED_PREFIXES)]:
+    setattr(_GroupsTestApp, _name, inspect.getattr_static(gui.VlessApp, _name))     # staticmethods stay static
 
 
 def _texts(app):

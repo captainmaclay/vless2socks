@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
 
 import gui
 from vless2socks import telegram_proxy
-from tests.test_system_profile_gui import _Base
+from tests.gui_base import _Base
 
 
 class NetworkRouteTest(_Base):

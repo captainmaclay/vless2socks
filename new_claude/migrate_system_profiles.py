@@ -27,6 +27,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJ = os.path.dirname(HERE)
 sys.path.insert(0, PROJ)
+sys.path.insert(0, os.path.join(PROJ, "mods", "profiles"))  # moved modules (stage 4)
 import system_profiles as sp  # noqa: E402
 
 INSTANCES_FILE = os.path.join(PROJ, "instances.json")

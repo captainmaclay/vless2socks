@@ -14,7 +14,7 @@ import tkinter as tk
 import proxy_groups
 import tab_drag
 from macui import MacTabChip
-from tests.test_system_profile_gui import _Base
+from tests.gui_base import _Base
 
 
 class LayoutTest(unittest.TestCase):

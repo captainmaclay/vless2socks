@@ -22,6 +22,7 @@ from pathlib import Path
 
 PROJ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJ))
+sys.path.insert(0, str(PROJ / "mods" / "profiles"))
 
 import tests  # noqa: E402,F401  - temp data files for everything below
 import tkinter as tk  # noqa: E402
@@ -88,6 +89,7 @@ def shot_overview(out: Path) -> list:
     import gui
     import i18n
     import system_profiles as sp
+    from tests import helpers
     from tests.test_proxy_groups import _GroupsTestApp
     i18n.set_language("ru")
     app = _GroupsTestApp()
@@ -103,9 +105,9 @@ def shot_overview(out: Path) -> list:
     for pid in (1, 2, 3):
         sp.create(d, pid=pid, logical=pid)
     sp.save(d)
-    app.system_profiles_data = sp.load()
+    helpers.push_cards(app, sp.load(), lang="ru")     # what mod "profiles" would push
     app._selection_mode = True
-    app._selected_sp = {1, 3}
+    app._selected_mod = {"profiles": {"1", "3"}}
     hwnd = show_invisible(app, 1100, 640)
     app.refresh_overview()
     settle(app, 10)
@@ -119,6 +121,8 @@ def shot_console(out: Path) -> list:
     pc.ProfilesConsole._start_server = lambda self: None     # no port 10198, no tray, no live refresh
     pc.ProfilesConsole._start_tray = lambda self: None
     pc.ProfilesConsole.refresh = lambda self: None
+    pc.ProfilesConsole._start_workers = lambda self: None    # nothing reaches the running app (10199)
+    pc.CardsPusher.start = lambda self: self
     real_tk = tk.Tk
 
     def quiet_tk(*a, **k):

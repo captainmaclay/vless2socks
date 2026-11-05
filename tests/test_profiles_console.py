@@ -2,6 +2,9 @@
 and the window itself built off screen (withdrawn, no tray, no IPC port)."""
 
 import json
+import socket
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,14 +21,38 @@ def _profiles():
     return d
 
 
+class FakeHost:
+    """The host's IPC for the window: never the live 10199."""
+
+    def __init__(self, nodes=None):
+        self.nodes = nodes
+        self.calls = []
+
+    def node_list(self):
+        self.calls.append("NODE_LIST")
+        return self.nodes
+
+    def refresh(self):
+        self.calls.append("REFRESH")
+        return "OK"
+
+    def node_check_ip(self, port, bridge=False):
+        self.calls.append(("NODE_CHECK_IP", port, bridge))
+        return {"ok": True}
+
+    def services_restart(self, which):
+        self.calls.append(("SERVICES_RESTART", which))
+        return {"ok": True, "started": True}
+
+
+NODE = {"sid": "Proxy-3", "port": 1015, "listen": "127.0.0.1:1015", "name": "SystemProxy1", "running": True,
+        "healthy": True, "ip": "2.26.149.90", "country": "Finland", "system_proxy": True}
+
+
 class DataTest(unittest.TestCase):
     def test_rows_from_running_gui_carry_node_state(self):
         d = _profiles()
-        reply = {"ok": True, "profiles": [
-            {**sp.ordered(d)[0], "node": None},
-            {**sp.ordered(d)[1], "node": {"name": "SystemProxy1", "running": True, "healthy": True,
-                                         "ip": "2.26.149.90", "country": "Finland"}}]}
-        rows, live, err = pc.fetch_rows(ipc=lambda cmd: json.dumps(reply), load=lambda: d)
+        rows, live, err = pc.fetch_rows(nodes=lambda: [NODE], load=lambda: d)
         self.assertTrue(live)
         by_id = {r["id"]: r for r in rows}
         self.assertEqual(by_id[1]["ip"], "2.26.149.90")
@@ -36,7 +63,7 @@ class DataTest(unittest.TestCase):
 
     def test_without_gui_reads_the_file_and_says_so(self):
         d = _profiles()
-        rows, live, err = pc.fetch_rows(ipc=lambda cmd: None, load=lambda: d)
+        rows, live, err = pc.fetch_rows(nodes=lambda: None, load=lambda: d)
         self.assertFalse(live)
         self.assertEqual([r["logical"] for r in rows], [1, 2])     # ordered by logical number
         self.assertEqual(rows[1]["dot"], pc.C["muted"])             # pinned but state unknown
@@ -44,9 +71,83 @@ class DataTest(unittest.TestCase):
     def test_unreadable_file_gives_the_reason(self):
         def boom():
             raise sp.SystemProfileError("bad_json")
-        rows, live, err = pc.fetch_rows(ipc=lambda cmd: None, load=boom)
+        rows, live, err = pc.fetch_rows(nodes=lambda: None, load=boom)
         self.assertEqual(rows, [])
         self.assertTrue(err)
+
+    def test_check_ip_goes_to_the_pinned_node(self):
+        d, host = _profiles(), FakeHost()
+        self.assertEqual(pc.check_ip(1, True, host=host, load=lambda: d), "")
+        self.assertEqual(host.calls, [("NODE_CHECK_IP", 1015, True)])
+        self.assertEqual(pc.check_ip(5, host=host, load=lambda: d), "no pinned node")
+
+    def test_wsl_restart_by_the_host_else_here(self):
+        local = mock.Mock(return_value=(True, "here"))
+        host = FakeHost()
+        ok, msg = pc.restart_wsl_any(host, local)
+        self.assertTrue(ok)
+        self.assertEqual(host.calls, [("SERVICES_RESTART", "wsl")])
+        local.assert_not_called()
+        host.services_restart = lambda which: None                  # host not running
+        self.assertEqual(pc.restart_wsl_any(host, local), (True, "here"))
+        host.services_restart = lambda which: {"ok": False, "error": "restart in progress"}
+        ok, msg = pc.restart_wsl_any(host, local)
+        self.assertFalse(ok)
+        self.assertIn("restart in progress", msg)
+
+
+class MainTest(unittest.TestCase):
+    """main(): a second start shows the window; a second --background start does nothing."""
+
+    def _main(self, argv, running):
+        sent = []
+
+        def send(cmd, timeout=1.0):
+            sent.append(cmd)
+            return "OK" if running else None
+        app = mock.Mock()
+        with mock.patch.object(pc, "send_console", side_effect=send), \
+             mock.patch.object(pc, "ProfilesConsole", return_value=app) as cls, \
+             mock.patch("vless2socks.session_env.scrub_session_env"):
+            self.assertEqual(pc.main(argv), 0)
+        return sent, cls, app
+
+    def test_second_start_shows_the_running_one(self):
+        sent, cls, _ = self._main([], True)
+        self.assertEqual(sent, ["SHOW"])
+        cls.assert_not_called()
+
+    def test_second_background_start_does_nothing(self):
+        sent, cls, _ = self._main(["--background"], True)
+        self.assertEqual(sent, ["PING"])                            # no SHOW: no window pops up
+        cls.assert_not_called()
+
+    def test_first_starts(self):
+        _, cls, app = self._main([], False)
+        cls.assert_called_once_with(background=False)
+        app.root.mainloop.assert_called_once()
+        _, cls, _ = self._main(["--background"], False)
+        cls.assert_called_once_with(background=True)
+
+    def test_port_taken_while_starting(self):
+        sent = []
+        with mock.patch.object(pc, "send_console", side_effect=lambda c, timeout=1.0: sent.append(c)), \
+             mock.patch.object(pc, "ProfilesConsole", side_effect=OSError("taken")), \
+             mock.patch("vless2socks.session_env.scrub_session_env"):
+            self.assertEqual(pc.main(["--background"]), 0)
+        self.assertEqual(sent, ["PING"])
+
+
+class ManifestTest(unittest.TestCase):
+    def test_stage_4_manifest(self):
+        import mod_host
+        import store
+        m = mod_host.load_manifest(pc.MOD_DIR)
+        self.assertEqual(m.api, 2)
+        self.assertTrue(m.service)
+        self.assertEqual(m.control_port, pc.CONSOLE_PORT)
+        self.assertEqual(set(m.backup_files), {"system_profiles.json", "logs/profile_tails.log"})
+        self.assertEqual(set(m.ipc_commands), set(store.IPC_COMMANDS))
 
 
 class ActionsTest(unittest.TestCase):
@@ -64,7 +165,7 @@ class ActionsTest(unittest.TestCase):
                 pc.open_component({"logical": 1}, "wslcli")
 
     def test_chrome_uses_the_port_pinned_now(self):
-        with mock.patch.object(pc.chrome_launch, "port_of_profile", return_value=1017) as port, \
+        with mock.patch.object(pc.system_profiles, "port_of_profile", return_value=1017) as port, \
              mock.patch.object(pc.chrome_launch, "ensure_instance") as ensure, \
              mock.patch.object(pc.chrome_launch, "launch", return_value="ok") as launch:
             pc.open_chrome(3)
@@ -222,14 +323,17 @@ class WindowTest(unittest.TestCase):
         patches = [mock.patch.object(pc.ProfilesConsole, "_start_server"),
                    mock.patch.object(pc.ProfilesConsole, "_start_tray"),
                    mock.patch.object(pc.ProfilesConsole, "refresh"),
-                   mock.patch.object(pc.CardsPusher, "start"),          # no MOD_CARDS to the live host
+                   mock.patch.object(pc.ProfilesConsole, "_start_workers"),   # no NODE_LIST to the live host
+                   mock.patch.object(pc.CardsPusher, "start"),          # no MOD_CARDS / tags to the live host
+                   mock.patch.object(pc, "icon_path", return_value=None),
                    mock.patch.object(pc, "_set_app_id")]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
-        self.app = pc.ProfilesConsole()
-        self.app.root.withdraw()
+        self.host = FakeHost()
+        self.app = pc.ProfilesConsole(background=True, host=self.host)     # withdrawn from the first moment
         self.addCleanup(self.app.root.destroy)
+        self.addCleanup(lambda: self.app.root.after_cancel(self.app._jobs_after))
 
     def _labels(self):
         out = []
@@ -359,9 +463,132 @@ class WindowTest(unittest.TestCase):
 
     def test_cross_hides_to_tray(self):
         self.app._tray = mock.Mock()
-        self.app.root.deiconify()
         self.app.hide_to_tray()
         self.assertEqual(self.app.root.state(), "withdrawn")
+
+    def test_background_start_shows_no_window(self):
+        self.assertTrue(self.app.background)
+        self.assertEqual(self.app.root.state(), "withdrawn")
+
+    def test_rename_and_order_go_through_the_mods_store(self):
+        store = mock.Mock()
+        self.app.store = store
+        self.app.rows = [{**self._row(), "user_name": "", "sid": "Profile-1"}]
+        self.assertEqual(self.app.rename(1, "Work"), "")
+        store.set_name.assert_called_once_with(1, "Work")
+        self.assertEqual(self.app.rows[0]["name"], "Work")
+        with mock.patch.object(pc.threading, "Thread"):
+            self.assertEqual(self.app.drop_order([1]), "")
+        store.set_positions.assert_called_once_with([1])
+
+    def test_check_ip_default_asks_the_host(self):
+        rows = {"id": 1}
+        with mock.patch.object(pc, "check_ip", return_value="") as check, \
+             mock.patch.object(self.app.root, "after"):
+            done = []
+            with mock.patch.object(pc.threading, "Thread",
+                                   lambda target, **kw: mock.Mock(start=lambda: (target(), done.append(1)))):
+                self.app.check_ip(rows, True)
+        self.assertEqual(done, [1])
+        check.assert_called_once_with(1, True, host=self.host)
+
+    def test_settings_menu_toggles_desktop_shortcuts_and_opens_tails(self):
+        with mock.patch.object(pc.settings_manager, "get_setting", return_value=True), \
+             mock.patch.object(pc.settings_manager, "set_setting") as save:
+            menu = self.app.show_settings_menu(popup=False)
+            self.assertTrue(self.app.desktop_var.get())
+            self.app.desktop_var.set(False)
+            menu.invoke(0)                                          # the checkbutton flips it back on
+            save.assert_called_once_with(sp.DESKTOP_SHORTCUTS_KEY, True)
+        with mock.patch.object(self.app.dialogs, "open_tails") as tails:
+            self.app.show_settings_menu(popup=False)
+            self.app._settings_menu.invoke(2)
+        tails.assert_called_once()
+        self.assertEqual(self.app._settings_menu.entrycget(2, "label"), pc.texts.t("settings_tails"))
+
+    def test_gear_is_on_the_title_line(self):
+        self.assertIs(self.app.btn_gear.master, self.app.head_lines[0])
+
+    def test_quit_stops_both_pushers(self):
+        self.app.pusher.stop = mock.Mock()
+        self.app.tags_pusher.stop = mock.Mock()
+        with mock.patch.object(self.app.root, "after"):
+            self.app.quit()
+        self.app.pusher.stop.assert_called_once()
+        self.app.tags_pusher.stop.assert_called_once()
+
+    def test_queued_work_runs_on_the_tk_thread_one_event_each(self):
+        ran = []
+        self.app._ui(lambda: 1 / 0)                                 # a broken job does not stop the next
+        self.app._ui(lambda: ran.append("a"))
+        self.app._take_jobs()
+        self.app.root.update()
+        self.assertEqual(ran, ["a"])
+
+
+class BackgroundServiceTest(unittest.TestCase):
+    """The whole mod in --background: real control server (a free port, never 10198), Tk mainloop, workers and
+    pushers; only the host is fake. An ACTION sent before mainloop runs (the ensure_running start) is not lost."""
+
+    def test_service_round_trip(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        pushed = []
+        d = _profiles()
+        sp.save(d)
+        self.addCleanup(lambda: sp.STORE_FILE.unlink(missing_ok=True))
+        host = FakeHost([NODE])
+        with mock.patch.object(pc, "CONSOLE_PORT", port), mock.patch.object(pc, "_set_app_id"), \
+             mock.patch.object(pc, "_set_dpi_aware"), mock.patch.object(pc, "icon_path", return_value=None), \
+             mock.patch.object(pc.ProfilesConsole, "_start_tray"), \
+             mock.patch.object(pc, "_push", side_effect=lambda line: pushed.append(line) or True):
+            app = pc.ProfilesConsole(background=True, host=host)
+            self.assertEqual(app.root.state(), "withdrawn")
+            result = {}
+
+            def ask(line):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+                    c.settimeout(5)
+                    c.sendall(f"{line}\n".encode("utf-8"))
+                    buf = b""
+                    while not buf.endswith(b"\n"):
+                        chunk = c.recv(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                return buf.decode("utf-8").strip()
+
+            def client():
+                try:
+                    result["action"] = ask('ACTION {"card": null, "id": "create", "args": []}')
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline and not (
+                            len(sp.load()["profiles"]) == 3 and any(x.startswith("MOD_NODE_TAGS") for x in pushed)
+                            and any(x.startswith("MOD_CARDS") and "Profile-" in x for x in pushed)):
+                        time.sleep(0.05)
+                    result["ping"] = ask("PING")
+                    result["ipc"] = json.loads(ask("IPC GET_SYSTEM_PROFILES"))
+                    result["event"] = ask("EVENT backup_restored {}")
+                finally:
+                    result["quit"] = ask("QUIT")
+
+            threading.Thread(target=client, daemon=True).start()     # starts before mainloop
+            guard = app.root.after(15000, app.root.destroy)
+            app.root.mainloop()
+            del guard
+        self.assertEqual(result.get("action"), "OK")
+        self.assertEqual(result.get("ping"), "OK")
+        self.assertEqual(result.get("event"), "OK")
+        self.assertEqual(result.get("quit"), "OK")
+        self.assertEqual(len(sp.load()["profiles"]), 3)              # the early ACTION was carried out
+        by = {p["id"]: p for p in result["ipc"]["profiles"]}
+        self.assertEqual(by[1]["node"]["sid"], "Proxy-3")
+        tags = [json.loads(x.split(" ", 2)[2]) for x in pushed if x.startswith("MOD_NODE_TAGS")]
+        self.assertTrue(all(t["complete"] for t in tags))
+        self.assertIn("1015", tags[-1]["nodes"])
+        with self.assertRaises(OSError):                             # the port is released
+            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
 
 
 if __name__ == "__main__":
