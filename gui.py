@@ -11290,6 +11290,13 @@ class VlessApp(tk.Tk):
         self.update_tray_icon()
         self._update_header_stats()
 
+    def restart_all(self):
+        """IPC RESTART: hot restart of the running proxies (stopped ones stay stopped), throttled, without blocking GUI."""
+        running = [i for i in self.instances if i.running and not i.is_transitioning]
+        self._log(f"🔄 [IPC] RESTART: restarting {len(running)} running proxies")
+        if running:
+            self.restart_proxies_throttled(running)
+
     def stop_all(self):
         """Asynchronously stop all proxies that are running without blocking GUI."""
         for inst in self.instances:
