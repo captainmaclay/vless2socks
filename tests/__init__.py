@@ -28,6 +28,19 @@ _PROTECTED_DIRS = [os.path.normcase(p) for p in (
 # the real app's ports: the GUI IPC server and the profiles mod's control port (MODS_CONTRACT.md) -
 # a test never talks to the running app or its mods
 REAL_PORTS = frozenset({10198, 10199})
+
+
+def _private_ports() -> None:
+    """The test run and every process it starts get free ports of their own (V2S_IPC_PORT, V2S_MOD_PORT_*), set before
+    any app module is imported: a call a test forgot to fake finds nothing instead of the running app."""
+    import socket
+    for var in ("V2S_IPC_PORT", "V2S_MOD_PORT_PROFILES"):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            os.environ[var] = str(s.getsockname()[1])
+
+
+_private_ports()
 _WRITE_EVENTS = {"os.remove", "os.rename", "os.replace", "os.rmdir", "shutil.rmtree", "os.truncate",
                  "shutil.copyfile", "shutil.move"}
 

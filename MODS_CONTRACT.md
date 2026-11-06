@@ -331,6 +331,18 @@ execute_restart_services; `REFRESH` to reachable mods on ⟳ and on external IPC
 (resolved path under ROOT_DIR). system_profiles.json and logs/profile_tails.log stay at APP_DIR (no format change,
 no migration).
 
+## Ports (environment)
+`V2S_IPC_PORT` overrides the host IPC port (default 10199), `V2S_MOD_PORT_<ID>` the control port of a mod (`<ID>` = mod id
+in upper case, anything but A-Z 0-9 as `_`; `V2S_MOD_PORT_PROFILES`, default = manifest `control_port`). Read once at
+start by the host, the mods and the scripts; a mod started by the host inherits them. A bad value is an error, never a
+fall back to the default: a run meant to be isolated must not reach the running app. Bad `V2S_MOD_PORT_*` = invalid
+manifest. `tests/__init__.py` gives every test run free ports this way. With `V2S_IPC_PORT` set the app also leaves the
+shared Windows autostart entry alone (`autostart.apply`).
+An isolated run of the exe = a copy in an empty folder (its data is next to the exe) + both variables + a `settings.json`
+written beforehand: `force_port_takeover`, `autostart_proxies`, `wsl_watchdog_enabled`, `wsl_watchdog_auto_recover`,
+`profiles_console_autostart` false, `start_minimized_tray` true. Not fully isolated: the default "System Proxy" node on
+1015 is added to the copy's list (never start it), and C:\MyFiles\Proxy and WSL are shared with the working app.
+
 ## Host libraries mods may import
 vless2socks.* (paths, ipc_server, wsl_restart, session_env), settings_manager, i18n, ordering, service_names
 (shown_name only), chrome_launch, proxy_groups (constants), macui, tooltip, entry_clipboard. The host imports nothing from mods/.

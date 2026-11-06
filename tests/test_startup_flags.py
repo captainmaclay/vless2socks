@@ -8,6 +8,7 @@
 - a restore brings the checkboxes and the Run entry in line with the backup.
 """
 
+import os
 import json
 import shutil
 import sys
@@ -80,6 +81,10 @@ class _TempSettings(unittest.TestCase):
         patcher = patch.object(autostart, "winreg", self.reg)
         patcher.start()
         self.addCleanup(patcher.stop)
+        env = patch.dict(os.environ)                    # the test run's private port would read as an isolated run
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("V2S_IPC_PORT", None)
 
     def tearDown(self):
         settings_manager.SETTINGS_FILE = self._saved_sm
@@ -89,6 +94,14 @@ class _TempSettings(unittest.TestCase):
 
 
 class AutostartModuleTest(_TempSettings):
+    def test_isolated_run_leaves_the_entry_of_the_working_copy(self):
+        self.reg.values[autostart.VALUE_NAME] = "working copy"
+        with patch.dict(os.environ, {"V2S_IPC_PORT": "41199"}):
+            self.assertTrue(autostart.sync_from_settings())          # flag off: would delete the entry
+            settings_manager.set_setting("launch_at_startup", True)
+            self.assertTrue(autostart.sync_from_settings())          # flag on: would point it at this copy
+        self.assertEqual(self.reg.values[autostart.VALUE_NAME], "working copy")
+
     def test_defaults_are_off(self):
         self.assertIs(settings_manager.DEFAULT_SETTINGS["launch_at_startup"], False)
         self.assertIs(settings_manager.DEFAULT_SETTINGS["start_minimized_tray"], False)

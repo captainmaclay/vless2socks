@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional, Sequence
 
 import settings_manager
+from vless2socks.ipc_server import env_port, mod_port_var
 from vless2socks.paths import APP_DIR, BUNDLE_DIR, FROZEN
 
 __all__ = ["MOD_API_VERSION", "MODS_DIR_NAME", "DISABLED_KEY", "ModError", "ModManifest", "mods_dirs",
@@ -133,7 +134,10 @@ def load_manifest(mod_dir: Path) -> ModManifest:
     if not entry_file.is_file():
         raise ModError(f"entry '{entry}' not found")
 
-    port = data.get("control_port")
+    try:
+        port = env_port(mod_port_var(str(data.get("id"))), data.get("control_port"))
+    except ValueError as e:
+        raise ModError(str(e)) from e
     if port is not None and (isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535):
         raise ModError("'control_port' must be 1..65535")
     autostart = data.get("autostart_setting")

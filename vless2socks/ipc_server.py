@@ -6,6 +6,8 @@ to bring the existing window to the foreground, and detects/cleans up hung insta
 
 from __future__ import annotations
 
+import os
+import re
 import socket
 import sys
 import threading
@@ -16,7 +18,26 @@ from .logging_setup import get_logger
 
 log = get_logger("vless2socks.ipc")
 
-DEFAULT_IPC_PORT = 10199
+IPC_PORT_VAR = "V2S_IPC_PORT"
+
+
+def env_port(name: str, default: Optional[int]) -> Optional[int]:
+    """Port from environment variable ``name``, else ``default``. A bad value is an error, never the default: a run
+    meant to be isolated must not fall through to the ports of the running app."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    if not raw.isdigit() or not 1 <= int(raw) <= 65535:
+        raise ValueError(f"{name}={raw!r}: expected a port 1..65535")
+    return int(raw)
+
+
+def mod_port_var(mod_id: str) -> str:
+    """Variable that overrides a mod's control port: V2S_MOD_PORT_PROFILES for mod "profiles"."""
+    return "V2S_MOD_PORT_" + re.sub(r"[^A-Z0-9]", "_", mod_id.upper())
+
+
+DEFAULT_IPC_PORT = env_port(IPC_PORT_VAR, 10199)
 # NODE_SET_ON_BRIDGE <Proxy-n> <0|1> - On-Bridge of a node by its service name (REPIN_SPEC step 2, SPEC 15)
 # MOD_HELLO <id> <api>, MOD_LIST - mods ask the host's API / app version and the installed mods (MODS_CONTRACT.md)
 # MOD_CARDS <id> <json>, MOD_NODE_TAGS <id> <json> - a mod pushes its overview cards / node tags (MODS_CONTRACT.md

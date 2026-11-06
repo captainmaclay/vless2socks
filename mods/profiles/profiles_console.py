@@ -57,13 +57,13 @@ import profile_delete  # noqa: E402
 import host_api  # noqa: E402
 import store as store_mod  # noqa: E402
 import texts  # noqa: E402
-from vless2socks.ipc_server import DEFAULT_IPC_PORT, request_show_running_instance, send_ipc_request  # noqa: E402
+from vless2socks.ipc_server import DEFAULT_IPC_PORT, env_port, mod_port_var, request_show_running_instance, send_ipc_request  # noqa: E402
 
 HOST = host_api.HostAPI()                       # the host's IPC 10199 (tests pass fakes, never this one)
 WATCH_S = 2.0                                   # mtime poll of system_profiles.json (outside writes)
 
 APP_ID = "vless2socks.ProfilesConsole"          # its own taskbar group (the main window has none of its own)
-CONSOLE_PORT = 10198                            # single instance + SHOW for the console
+CONSOLE_PORT = env_port(mod_port_var("profiles"), 10198)     # single instance + SHOW for the console
 CONTROL_MAX = 64 * 1024                         # longest control line read (ACTION <json>)
 CONTROL_READ_S = 2.0                            # a client has this long to send its line
 CONTROL_SEND_S = 35.0                           # a relayed IPC reply may be big; the host waits up to 30 s

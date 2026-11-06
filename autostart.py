@@ -8,10 +8,12 @@ app folder that moved) always ends up with a correct command line.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 import settings_manager
+from vless2socks.ipc_server import IPC_PORT_VAR
 from vless2socks.paths import APP_DIR, FROZEN
 
 try:
@@ -57,9 +59,12 @@ def is_registered() -> bool:
 
 
 def apply(enabled: bool) -> bool:
-    """Create or remove the Run entry. Returns True on success."""
+    """Create or remove the Run entry. Returns True on success. An isolated run (own IPC port) leaves it alone:
+    the entry is shared by every copy of the app, and a copy's own flag would overwrite the working one's."""
     if winreg is None:
         return False
+    if os.environ.get(IPC_PORT_VAR, "").strip():
+        return True
     try:
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
