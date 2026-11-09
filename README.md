@@ -372,6 +372,13 @@ One service decides which proxies are kept up (it replaces the former Zapret2 Wa
 - **Pinned to one SystemProxy** by port: one proxy per profile, a pinned proxy cannot change port, lose its System_Proxy flag or be deleted; launching a set without a pinned proxy is blocked. Changing the pinned proxy is done by an agent from a prompt built in the **Change SystemProxy** window. A new vless link on a pinned proxy asks first: the exit IP of the profile changes.
 - SystemProxy health is checked end to end (a reply must come back through the server); a proxy without egress turns the profile card red with **no egress**.
 
+### New in 1.6.0
+- **Chains** (mod "Цепочки"): traffic goes through several proxies in turn, each chain has its own local port, its own Chrome and auto-pick of hops.
+- **Applications** (mod "Приложения"): the proxy or chain of a chosen program, with a fallback order.
+- **On-Bridge through chains**: an On-Bridge proxy rides a service chain with an auto-picked bridge and waits instead of going direct when no bridge is alive; existing ones are moved by "Перенести On-Bridge на цепочки…".
+- **Batch import of .conf files** and manual checks by a click on a globe.
+- **Update fix**: replacing the .exe no longer hangs while waiting for the program to exit. A version older than 1.6.0 still has that hang: if the update does not finish, download `vless2socks.exe` from the release page by hand.
+
 ### New in 1.5.0
 - **AmneziaWG** as a proxy source (`amneziawg://`): the tunnel is held by mihomo in userspace, no driver and no admin rights; it is served as a local SOCKS5 with UDP.
 - **App TUN** - traffic of chosen programs (TCP and UDP, e.g. Discord voice) goes into a chosen proxy through the `v2s-apps` TUN adapter (mihomo, `PROCESS-NAME` rules); everything else goes direct through the interface that was the main one before.

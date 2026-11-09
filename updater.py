@@ -216,7 +216,8 @@ def launch_swap(new_exe: str, target_exe: str, pid: Optional[int] = None) -> str
         f.write(swap_script(new_exe, target_exe, pid))
     flags = 0
     if sys.platform == "win32":
-        flags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        # a hidden console, not DETACHED_PROCESS: without a console `tasklist | find` in the script hangs in find.exe
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
     subprocess.Popen(["cmd.exe", "/c", script], creationflags=flags, close_fds=True,
                      cwd=os.path.dirname(target_exe) or None)
     return script

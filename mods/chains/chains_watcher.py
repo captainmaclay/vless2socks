@@ -760,7 +760,9 @@ class Watcher:
             apps = self.load_apps()
         except Exception:
             apps = None
-        port = self._repick_hop1(self.load(), chain, self.nodes or [], apps)
+        data = self.load()
+        self._remember(data)                           # _save_data merges over this base; without it the pick is lost
+        port = self._repick_hop1(data, chain, self.nodes or [], apps)
         if not port:
             return None
         data = self.load()
