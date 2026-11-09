@@ -402,6 +402,43 @@ One service decides which proxies are kept up (it replaces the former Zapret2 Wa
 `python setup_helpers\07_generate_chrome_instances.py --only-missing` creates a Chrome launcher (own profile, `--proxy-server=socks5://127.0.0.1:<port>`) and shortcuts only for proxies that do not have one yet.
 A proxy added in the GUI gets its Chrome instance at once. The "◎ Chrome" button on every proxy and SystemProfile card opens Chrome of the port the proxy holds now (a SystemProfile: its pinned SystemProxy) after an exit-IP check with a toast; the Chrome bats run the same check (`chrome_launch.py`, `SYSTEM_PROFILE_SPEC.md` 19).
 
+## ⛓ Chains (mod "Цепочки")
+
+A chain sends traffic through several proxies in turn: `PC -> bridge1 -> ... -> exit -> Internet`; sites see the IP
+of the exit. Typical use: the provider blocks WireGuard (or a foreign SOCKS5), so the first hop is a VLESS proxy
+(bridge1) and the blocked server is reached through it.
+
+- **Tab "Моды" -> "⛓ Цепочки"**: "+ Новая цепочка", then add hops with the `( + )` on the left (a new first hop)
+  or on the right (a new exit). Every hop shows a globe: green - the chain answers up to this hop, gray - not.
+  The globe in the header is the whole chain; below - the last ping in ms, the exit IP with its flag and the time
+  of the check.
+- **Names**: every chain has a service id (`chain-3`, never changes, shown in the tooltip of the name) and a user
+  name (auto: `discord.wireguard`; double click to rename). The same name is shown in "Приложения".
+- **Port**: every chain listens on its own local port (SOCKS5 `1900-1999`, HTTP `+10000`), any program or browser
+  can use it like a normal proxy.
+- **Hop 1** may be any running proxy (also OpenVPN / AmneziaWG) or an application's group (e.g. the VLESS proxies
+  of Discord, used in fallback order). **Hops 2..N**: VLESS, WireGuard or SOCKS5.
+- **"авто"** keeps the chain up; a chain used by an application is kept up by itself.
+- **"◎ Chrome"**: every chain has its own Chrome (profile `Chain<N>`, its own Google login and cookies) that goes
+  through the chain; the exit IP is checked first (toast). Also `proxys\Chrome_Chain_<N>.bat` and the shortcut
+  "Chrome Chain <N>". The profile follows the chain's service id, so changing its hops or port keeps it.
+- **Auto-pick of a hop**: right click on a hop -> "🔄 Автоподбор…" - switch it on and tick the proxies it may be
+  picked from. When the hop fails, the working proxy of that list with the lowest ping takes its place by itself.
+- **In "Приложения"**: the button `⛓ Цепочка` of an application opens a small chain editor right there (bridge1 =
+  the app's VLESS group, pick the exit, e.g. WireGuard); the chain goes first in the app's fallback order.
+  "Расширенно…" opens the same chain in the mod "Цепочки".
+- **On-Bridge for WireGuard (fix)**: a WireGuard proxy with On-Bridge now really goes through the bridge (before it
+  went direct and failed where WireGuard is blocked).
+- **On-Bridge through chains (stage 2)**: an On-Bridge proxy now gets its own service chain "On-Bridge · <name>":
+  hop 1 is a bridge auto-picked from the group 🌉 Bridge (the bridge you chose goes first; when it fails the one
+  with the lowest ping takes over), hop 2 is the proxy itself on its own socket, so its exit IP stays the same. No
+  live bridge - the proxy waits, it never goes direct. Overview: right click on a proxy -> "⛓ On-Bridge через
+  цепочку", "🌉 Настройка bridge…" picks the preferred bridge and the bridges not to use. A new 🌉 Bridge joins all
+  such chains by itself. AmneziaWG / OpenVPN stay on the classic On-Bridge. Existing On-Bridge proxies are moved by
+  "Перенести On-Bridge на цепочки…" (list first, backup of `instances.json` and `settings.json` to
+  `backups\onbridge_<time>\`); `python onbridge_migrate.py --plan` prints the list without changing anything,
+  `--rollback <dir>` (GUI closed) puts the backup back.
+
 ## 🚀 Antigravity Agent Skills Suite
 
 vless2socks comes integrated with custom autonomous skills designed for Google DeepMind **Antigravity** and **Gemini AI** coding agents.
@@ -775,6 +812,43 @@ GUI поднимает каждый прокси отдельным процес
 
 ---
 
+## ⛓ Цепочки (мод "Цепочки")
+
+Цепочка пускает трафик через несколько прокси по очереди: `ПК -> bridge1 -> ... -> выход -> интернет`; сайты видят
+IP выхода. Типичный случай: провайдер блокирует WireGuard (или зарубежный SOCKS5), поэтому первым звеном ставится
+VLESS-прокси (bridge1), и до заблокированного сервера трафик идёт через него.
+
+- **Вкладка "Моды" -> "⛓ Цепочки"**: "+ Новая цепочка", дальше звенья добавляются `( + )` слева (новое первое
+  звено) или справа (новый выход). У каждого звена глобус: зелёный - цепочка отвечает до этого звена, серый - нет.
+  Глобус в заголовке - вся цепочка целиком; ниже - пинг последней проверки в мс, выходной IP с флагом и время
+  проверки.
+- **Имена**: у цепочки есть служебный id (`chain-3`, не меняется, виден в подсказке к имени) и пользовательское имя
+  (автоматически `discord.wireguard`; двойной щелчок - переименовать). Это же имя видно в моде "Приложения".
+- **Порт**: каждая цепочка слушает свой локальный порт (SOCKS5 `1900-1999`, HTTP `+10000`), им может пользоваться
+  любая программа или браузер, как обычным прокси.
+- **Звено 1** - любой запущенный прокси (в том числе OpenVPN / AmneziaWG) или группа приложения (например,
+  VLESS-прокси Discord по порядку резерва). **Звенья 2..N**: VLESS, WireGuard или SOCKS5.
+- **"авто"** держит цепочку поднятой; цепочку, которой пользуется приложение, мод держит поднятой сам.
+- **"◎ Chrome"**: у каждой цепочки свой Chrome (профиль `Chain<N>`, свой вход Google и куки), который ходит через
+  цепочку; перед запуском проверяется выходной IP (тост). Есть и `proxys\Chrome_Chain_<N>.bat`, и ярлык
+  "Chrome Chain <N>". Профиль привязан к служебному id цепочки, поэтому смена звеньев или порта его не меняет.
+- **Автоподбор звена**: ПКМ по звену -> "🔄 Автоподбор…" - включить и отметить прокси, из которых его можно
+  подбирать. Когда звено падает, его место само занимает рабочий прокси из этого списка с наименьшим пингом.
+- **В моде "Приложения"**: кнопка `⛓ Цепочка` у приложения открывает прямо там маленький редактор цепочки
+  (bridge1 = VLESS-группа приложения, выбрать выход, например WireGuard); цепочка встаёт первой в порядке резерва
+  приложения. "Расширенно…" открывает ту же цепочку в моде "Цепочки".
+- **On-Bridge для WireGuard (исправление)**: WireGuard-прокси с флагом On-Bridge теперь действительно идёт через
+  мост (раньше шёл напрямую и не подключался там, где WireGuard заблокирован).
+- **On-Bridge через цепочки (этап 2)**: у On-Bridge-прокси теперь своя служебная цепочка "On-Bridge · <имя>":
+  звено 1 - мост с автоподбором из группы 🌉 Bridge (выбранный мост первым; при падении его место занимает мост с
+  наименьшим пингом), звено 2 - сам прокси на своём сокете, поэтому выходной IP тот же. Нет живого моста - прокси
+  ждёт и напрямую не ходит. Обзор: ПКМ по прокси -> "⛓ On-Bridge через цепочку", "🌉 Настройка bridge…" - выбрать
+  предпочтительный мост и отметить, какие мосты не брать. Новый 🌉 Bridge сам попадает во все такие цепочки.
+  AmneziaWG / OpenVPN остаются на классическом On-Bridge. Существующие On-Bridge-прокси переносятся пунктом
+  "Перенести On-Bridge на цепочки…" (сначала список, бэкап `instances.json` и `settings.json` в
+  `backups\onbridge_<время>\`); `python onbridge_migrate.py --plan` печатает список, ничего не меняя,
+  `--rollback <папка>` (при закрытом GUI) возвращает бэкап.
+
 ## 🚀 Набор скиллов для агентов Antigravity / Gemini
 
 Кодовая база vless2socks стандартизирована для взаимодействия с автономными AI-агентами Google DeepMind Antigravity и Gemini с помощью набора специализированных скиллов:
@@ -893,6 +967,10 @@ GUI поднимает каждый прокси отдельным процес
   - Жизненный цикл процесса: зомби при закрытии крестиком, Singleton locks, lockfile от двойного запуска, ретраи старта, общая шина DBus.
   - WSLg `[WARN:COPY MODE]` (сломанная общая память → пустые окна): причина, детект, самолечение `wsl --shutdown`, `instanceIdleTimeout=-1`.
   - Runbook диагностики; шаблоны (`template_claude_gui.sh`, `template_run_gui.vbs`, `wslg_health.sh`) — единственный источник истины, переразвёртывание через `update_launchers.py`.
+
+## 🧪 Тесты
+
+Полный прогон - всегда параллельно, через сабагентов, каждый модуль в своём процессе: порядок в [TESTING.md](TESTING.md), скрипт `tools/test_shards.py` (split / run / summary). Одна команда `run_tests.py --all` в одном процессе медленная и может зависнуть.
 
 ## Лицензия
 

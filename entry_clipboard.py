@@ -12,6 +12,14 @@ from typing import Optional
 from i18n import t
 
 
+def clipboard_text(widget: tk.Misc) -> str:
+    """The clipboard as text (tk.TclError when there is none). Use this, not widget.clipboard_get(): while this very
+    process owns the clipboard, `clipboard get` of Tk 8.6 decodes it in 4000-byte portions (ClipboardGetProc in
+    tkClipboard.c), so a non-ASCII letter cut by a portion border turns into two Latin-1 ones. `selection get` joins
+    the bytes first; text owned by another program comes the same way through both."""
+    return widget.selection_get(selection="CLIPBOARD")
+
+
 def attach_clipboard_and_context_menu(widget: tk.Entry, palette: Optional[dict[str, str]] = None) -> None:
     """Enable Ctrl+V/C/X/A (EN/RU layout) and a right-click Paste/Copy/Cut menu.
 
@@ -39,7 +47,7 @@ def attach_clipboard_and_context_menu(widget: tk.Entry, palette: Optional[dict[s
 
     def do_paste():
         try:
-            text = widget.clipboard_get()
+            text = clipboard_text(widget)
             if text:
                 try:
                     widget.delete(tk.SEL_FIRST, tk.SEL_LAST)

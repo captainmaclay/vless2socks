@@ -424,19 +424,24 @@ class BridgeGuiTest(_Base):
         self.assertEqual(self.app._bridge_ports(), [1191, 1192, 1193])
         self.assertIn(" 🌉 Bridge ", [b[0] for b in self.app._card_model(free, 0, None).badges])
 
+        # stage 2: "⛓ On-Bridge через цепочку" makes the node's service chain (the classic "↪ On-Bridge" is gone)
         plain = self.add_proxy(1180, "plain", system=False)
+        for n, inst in enumerate((self.b1, self.b2, free, plain), start=1):
+            inst.cfg["sid"] = f"Proxy-{n}"
         with mock.patch.object(gui.tk.Menu, "tk_popup", lambda *a, **k: None):
             self.app._open_card_context_menu(plain, 0, 0)
         menu = self.app._card_context_menu
-        menu.invoke(self._menu_index(menu, f"↪ {gui.t('ctx_on_bridge')}"))
-        self.assertTrue(plain.is_on_bridge())
-        self.assertIn(" ↪ On-Bridge ", [b[0] for b in self.app._card_model(plain, 0, None).badges])
+        with mock.patch.object(gui.mod_host, "send_control", return_value="OK"):
+            menu.invoke(self._menu_index(menu, f"⛓ {gui.t('ctx_onbridge_chain')}"))
+        self.assertFalse(plain.is_on_bridge())
+        self.assertTrue(plain.has_onbridge_chain())
+        self.assertIn(" ⛓ On-Bridge · SWEDEN 3 :1191 ", [b[0] for b in self.app._card_model(plain, 0, None).badges])
 
     def test_on_bridge_item_is_off_for_a_bridge(self):
         with mock.patch.object(gui.tk.Menu, "tk_popup", lambda *a, **k: None):
             self.app._open_card_context_menu(self.b1, 0, 0)
         menu = self.app._card_context_menu
-        idx = self._menu_index(menu, f"↪ {gui.t('ctx_on_bridge')}")
+        idx = self._menu_index(menu, f"⛓ {gui.t('ctx_onbridge_chain')}")
         self.assertEqual(str(menu.entrycget(idx, "state")), "disabled")
 
     def test_proxy_tab_has_bridge_and_on_bridge(self):
@@ -458,7 +463,7 @@ class BridgeGuiTest(_Base):
         self.node.cfg["sid"] = "Proxy-5"
         dlg = self.dialogs()                               # the mod's menu: NODE_SET_ON_BRIDGE by the node's sid
         menu = dlg._context_menu(5, self.node_list(), 0, 0)
-        menu.invoke(self._menu_index(menu, f"↪ {gui.t('sp_ctx_on_bridge', port=1019)}"))
+        menu.invoke(self._menu_index(menu, f"⛓ {gui.t('sp_ctx_on_bridge', port=1019)}"))
         dlg.host.node_set_on_bridge.assert_called_once_with("Proxy-5", True)
 
     def test_selection_menu(self):

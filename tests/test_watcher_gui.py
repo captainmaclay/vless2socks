@@ -4,6 +4,7 @@ All / flags / groups, status pills, startup and revive decisions.
 Starting a proxy is only recorded by the sandbox (start_attempts), never launched."""
 
 import ctypes
+import re
 import sys
 import tkinter as tk
 import unittest
@@ -105,7 +106,10 @@ class WatcherGuiTest(unittest.TestCase):
 
     def test_menu_closes_on_outside_click_and_escape(self):
         self.open_menu()
-        self.app.event_generate("<Escape>")
+        # the bind_all handler itself: a generated key reaches only a window with the real keyboard focus, which the
+        # second Tk root of a run does not get (and a background test must not take)
+        script = self.app.tk.call("bind", "all", "<Escape>")
+        self.app.tk.eval(re.sub(r"%(.)", lambda m: "." if m[1] == "W" else "0", script))
         self.sb.settle(5)
         self.assertFalse(self.app._watcher_menu_open)
         self.open_menu()

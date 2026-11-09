@@ -309,8 +309,10 @@ class NoSystemChangesTest(unittest.TestCase):
     #: DPI awareness of its own process, PrintWindow); no system or network settings.
     WINAPI_READERS = {"power_watcher.py", "wsl_watchdog.py", "ui_shot.py"}
     #: Единственное осознанное исключение: "TUN для приложений" (app_tun.py) создаёт адаптер и маршруты.
-    #: Только по кнопке пользователя, с запросом UAC, и откатывается сам при выходе из GUI.
-    #: Что он не запускается сам по себе, сторожит test_app_tun_only_on_user_action.
+    #: Поднимает его только Watcher мода "Приложения" (mods/apps), который включает сам пользователь кнопкой;
+    #: права администратора - через задачу планировщика, которую пользователь ставит один раз через UAC.
+    #: TUN откатывается сам при выходе vless2socks (помощник следит за PID). Что он не поднимается мимо
+    #: Watcher, сторожит test_app_tun_only_on_user_action.
     OPT_IN_SYSTEM = {"app_tun.py"}
 
     def test_no_system_wide_configuration_is_touched(self):
@@ -336,28 +338,41 @@ class NoSystemChangesTest(unittest.TestCase):
             "прокси обязан оставаться изолированным:\n" + "\n".join(offenders),
         )
 
+    #: Как в коде выглядит подъём TUN (start у менеджера app_tun)
+    TUN_START_CALLS = ("mgr.start(", "manager().start(", "self.tun.start(")
+
     def test_app_tun_only_on_user_action(self):
-        """TUN включается только из обработчика кнопки на вкладке прокси, нигде больше."""
+        """TUN поднимает только Watcher мода "Приложения" (Watcher.step), и только когда пользователь включил
+        Watcher кнопкой (data["watcher"]); ни GUI, ни main, ни прочие модули и моды TUN не поднимают."""
         root = Path(__file__).resolve().parent.parent
+        paths = [root / "gui.py", root / "main.py", *(root / "vless2socks").rglob("*.py"),
+                 *(root / "mods").rglob("*.py")]
         callers = []
-        for path in [root / "gui.py", root / "main.py", *(root / "vless2socks").rglob("*.py")]:
-            if path.name == "app_tun.py":
+        step_lines: list[str] = []
+        for path in paths:
+            if path.name == "app_tun.py" or not path.is_file():
                 continue
-            text = path.read_text(encoding="utf-8")
-            if "app_tun" not in text:
-                continue
+            rel = path.relative_to(root).as_posix()
             current = ""
-            for line in text.splitlines():
+            body: list[str] = []
+            for line in path.read_text(encoding="utf-8").splitlines():
                 stripped = line.strip()
-                if stripped.startswith("def "):
-                    current = stripped.split("(")[0][4:]
-                if "mgr.start(" in line or "manager().start(" in line:
-                    callers.append(f"{path.name}:{current}")
-        self.assertEqual(callers, ["gui.py:worker"], "TUN для приложений запускается не только по кнопке")
-        gui_text = (root / "gui.py").read_text(encoding="utf-8")
-        toggle = gui_text[gui_text.index("    def toggle_app_tun(self)"):]
-        toggle = toggle[:toggle.index("\n    def ", 10)]
-        self.assertIn("mgr.start(rules)", toggle)
+                if stripped.startswith(("def ", "async def ")):
+                    current = stripped.split("(")[0].split()[-1]
+                    body = []
+                body.append(line)
+                if stripped.startswith("#"):
+                    continue
+                if any(call in line for call in self.TUN_START_CALLS):
+                    callers.append(f"{rel}:{current}")
+                    if rel == "mods/apps/apps_watcher.py" and current == "step":
+                        step_lines = list(body)
+        self.assertEqual(callers, ["mods/apps/apps_watcher.py:step"],
+                         "TUN для приложений поднимается не только Watcher мода \"Приложения\"")
+        before_call = "\n".join(step_lines)
+        self.assertTrue(re.search(r"""data\[["']watcher["']\]|data\.get\(\s*["']watcher["']""", before_call),
+                        "Watcher.step поднимает TUN без проверки, что пользователь включил Watcher "
+                        "(data[\"watcher\"])")
 
     def test_main_does_not_touch_system_either(self):
         root = Path(__file__).resolve().parent.parent

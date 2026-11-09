@@ -55,6 +55,8 @@ def create_shortcut_dirs() -> list[Path]:
 CLI_BAT_DIR = Path(r"C:\MyFiles\Proxy")
 GUI_VBS_DIR = Path(r"C:\MyFiles\herdrCenter")
 USER_HOME = Path(os.environ.get("USERPROFILE") or Path.home())
+# root of the Windows CLI work folders Cli-Profile-N (09.11.2026: was %USERPROFILE%\Downloads); tests replace it
+CLI_WORKDIR_ROOT = Path(r"C:\Vendor-C-Profiles")
 # Change of the pinned SystemProxy: done by an agent only (SYSTEM_PROFILE_REPIN_SPEC.md), the GUI gives the prompt
 REPIN_SPEC = APP_DIR / "SYSTEM_PROFILE_REPIN_SPEC.md"
 REPIN_TEMPLATE = APP_DIR / "new_claude" / "prompts" / "system_profile_repin_prompt.md"
@@ -452,6 +454,11 @@ def validate(data: dict[str, Any], nodes: Optional[Iterable[dict[str, Any]]] = N
 
 # ── install parameters of a SystemProfile (add_vendor_c_*_instance.py --profile N, SYSTEM_PROFILE_SPEC.md 5, 7.2) ──
 
+def cli_workdir(pid: int) -> Path:
+    """Work folder of the Windows CLI of SystemProfile N: CLI_WORKDIR_ROOT/Cli-Profile-N (by id, not logical)."""
+    return CLI_WORKDIR_ROOT / f"Cli-Profile-{int(pid)}"
+
+
 def set_params(pid: int, data: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """id, pinned port and names of the Vendor C set of SystemProfile N. A set is installed only for a pinned
     profile (I2): an unpinned one is an error."""
@@ -467,7 +474,7 @@ def set_params(pid: int, data: Optional[dict[str, Any]] = None) -> dict[str, Any
         "cli_shortcut": shortcut_name("cli", logical, pid)[:-4],
         "gui_shortcut": shortcut_name("gui", logical, pid)[:-4],
         "wslcli_shortcut": shortcut_name("wslcli", logical, pid)[:-4],
-        "workdir": str(USER_HOME / "Downloads" / f"Cli-Profile-{pid}"),
+        "workdir": str(cli_workdir(pid)),
     }
 
 

@@ -45,7 +45,7 @@ WSL_ENABLED = True                 # tests switch WSL off
 KINDS = {
     "running": "процессы набора N запущены",
     "win_profile": "профиль CLI Windows (%USERPROFILE%\\.claude-N: токены, история, сессии)",
-    "win_workdir": "рабочая папка CLI (Downloads\\Cli-Profile-N)",
+    "win_workdir": "рабочая папка CLI (C:\\Vendor-C-Profiles\\Cli-Profile-N)",
     "credential": "токен в Диспетчере учётных данных Windows (Claude Code-credentials-*)",
     "bat": "батник набора N (C:\\MyFiles\\Proxy, proxys)",
     "vbs": "VBS-лаунчер GUI N (C:\\MyFiles\\herdrCenter)",
@@ -111,7 +111,7 @@ def quick_scan(pid: int) -> list[dict[str, Any]]:
     pid = int(pid)
     out = []
     for kind, path in (("win_profile", sp.USER_HOME / f".claude-{pid}"),
-                       ("win_workdir", sp.USER_HOME / "Downloads" / f"Cli-Profile-{pid}"),
+                       ("win_workdir", sp.cli_workdir(pid)),
                        ("vbs", sp.GUI_VBS_DIR / f"run_claude_gui_{pid}.vbs")):
         if path.exists():
             out.append(_tail(kind, path))

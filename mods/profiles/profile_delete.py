@@ -45,7 +45,7 @@ def profile_line(p: dict, node_text: Optional[Callable[[dict], str]] = None) -> 
     return (f"- Profile-{pid} {{{p['logical']}}}" + (f" \"{name}\"" if name else "")
             + f": почта {system_profiles.shown_email(p) or 'не авторизован'}; SystemProxy {node}; установлено: {marks}\n"
             + f"  профиль CLI {system_profiles.USER_HOME / f'.claude-{pid}'}, "
-            + f"рабочая папка {system_profiles.USER_HOME / 'Downloads' / f'Cli-Profile-{pid}'}, "
+            + f"рабочая папка {system_profiles.cli_workdir(pid)}, "
             + f"дом WSL /home/{wsl_user}/.claude-{pid}")
 
 
@@ -117,7 +117,7 @@ def open_window(master, pids, colors: Optional[dict] = None, data: Optional[dict
     text.pack(fill=tk.BOTH, expand=True, padx=14, pady=(10, 0))
     text.insert("1.0", prompt)
     text.config(state=tk.DISABLED)
-    tk.Label(win, text=("Удаляются: профиль в vless2socks, %USERPROFILE%\\.claude-N, Downloads\\Cli-Profile-N, "
+    tk.Label(win, text=("Удаляются: профиль в vless2socks, %USERPROFILE%\\.claude-N, C:\\Vendor-C-Profiles\\Cli-Profile-N, "
                         "лаунчеры и ярлыки набора, ключ Claude Code, WSL: claude-gui-N / claude-cli-N и дом "
                         "/home/<user>/.claude-N. Прокси (SystemProxy) остаётся."),
              font=("Segoe UI", 9), fg=c["peach"], bg=c["bg"], justify=tk.LEFT, anchor="w", wraplength=760).pack(

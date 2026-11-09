@@ -1,4 +1,5 @@
-"""TUN для приложений (vless2socks/app_tun.py): правила, конфиг mihomo, статус, помощник."""
+"""TUN для приложений (vless2socks/app_tun.py): правила, группы fallback мода "Приложения", конфиг mihomo,
+статус, помощник, задача планировщика (только моки: настоящие TUN, UAC и schtasks не вызываются)."""
 
 import json
 import os
@@ -152,63 +153,325 @@ class HelperTest(unittest.TestCase):
             self.assertIn("denied", st.msg.lower())
 
 
-class OverviewContextMenuTest(unittest.TestCase):
-    """ПКМ по карточке в «Обзоре» -> «Приложения через TUN» (без открытой вкладки прокси)."""
+class FallbackGroupTest(unittest.TestCase):
+    """Мод "Приложения": у группы приложения несколько прокси - группа fallback "app-<group>" по порядку."""
+
+    def test_several_ports_make_fallback_group(self):
+        rule = A.AppRule(["Discord.exe", "Update"], ports=[1309, 1015, 1310], group="discord1", label="Приложение1")
+        self.assertEqual(rule.port, 1309)
+        self.assertEqual(rule.target, "app-discord1")
+        cfg = A.build_tun_config([rule, A.AppRule(["Telegram.exe"], 1015)], "eth")
+        self.assertEqual(cfg["rules"], [
+            "PROCESS-NAME,Discord.exe,app-discord1",
+            "PROCESS-NAME,Update.exe,app-discord1",
+            "PROCESS-NAME,Telegram.exe,socks-1015",
+            "MATCH,out",
+        ])
+        self.assertEqual(cfg["proxy-groups"], [{
+            "name": "app-discord1", "type": "fallback", "proxies": ["socks-1309", "socks-1015", "socks-1310"],
+            "url": A.FALLBACK_URL, "interval": A.FALLBACK_INTERVAL, "lazy": False}])
+        # прокси одного порта - один на весь конфиг, даже если он и в группе, и в отдельном правиле
+        names = [p["name"] for p in cfg["proxies"]]
+        self.assertEqual(names, ["socks-1309", "socks-1015", "socks-1310", "out"])
+        group_names = {g["name"] for g in cfg["proxy-groups"]}
+        for line in cfg["rules"]:
+            target = line.rsplit(",", 1)[1]
+            self.assertTrue(target in names or target in group_names, line)
+
+    def test_two_groups(self):
+        cfg = A.build_tun_config([A.AppRule(["a.exe"], ports=[1, 2], group="a1"),
+                                  A.AppRule(["b.exe"], ports=[2, 3], group="b1")])
+        self.assertEqual([g["name"] for g in cfg["proxy-groups"]], ["app-a1", "app-b1"])
+        self.assertEqual(cfg["proxy-groups"][1]["proxies"], ["socks-2", "socks-3"])
+        self.assertEqual([p["name"] for p in cfg["proxies"]], ["socks-1", "socks-2", "socks-3", "out"])
+
+    def test_one_port_as_before(self):
+        for rule in (A.AppRule(["Discord.exe"], 1309), A.AppRule(["Discord.exe"], ports=[1309], group="discord1")):
+            self.assertEqual(rule.ports, [1309])
+            self.assertEqual(rule.target, "socks-1309")
+            cfg = A.build_tun_config([rule], "")
+            self.assertNotIn("proxy-groups", cfg)
+            self.assertEqual(cfg["rules"], ["PROCESS-NAME,Discord.exe,socks-1309", "MATCH,out"])
+
+    def test_mihomo_accepts_group_config(self):
+        from vless2socks.amneziawg import find_mihomo
+        exe = find_mihomo()
+        if not exe:
+            self.skipTest("mihomo не установлен")
+        rules = [A.AppRule(["Discord.exe"], ports=[1309, 1015], group="discord1"), A.AppRule(["Telegram.exe"], 1310)]
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "c.yaml"
+            conf.write_text(json.dumps(A.build_tun_config(rules, "x")), encoding="utf-8")
+            r = subprocess.run([str(exe), "-t", "-d", tmp, "-f", str(conf)], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", creationflags=0x08000000)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_traffic_by_group_name(self):
+        log = "\n".join([
+            'time="2026-11-06T10:00:01.000000000+03:00" level=info msg="[TCP] 172.19.0.1:1(Discord.exe) --> gateway.discord.gg:443 match ProcessName(Discord.exe) using app-discord1[socks-1309]"',
+            'time="2026-11-06T10:00:02.000000000+03:00" level=info msg="[UDP] 172.19.0.1:2(Discord.exe) --> 66.22.196.3:50001 match ProcessName(Discord.exe) using app-discord1[socks-1015]"',
+            'time="2026-11-06T10:00:03.000000000+03:00" level=info msg="[TCP] 172.19.0.1:3(Discord.exe) --> x:443 match ProcessName(Discord.exe) using app-discord10[socks-1310]"',
+            'time="2026-11-06T10:00:04.000000000+03:00" level=info msg="[TCP] 172.19.0.1:4(chrome.exe) --> y:443 match Match using out"',
+        ])
+        rep = A.parse_traffic(log, "app-discord1")
+        self.assertEqual((rep.tcp, rep.udp, rep.other), (1, 1, 1))   # app-discord10 - чужая группа
+        self.assertEqual(rep.recent[1], "10:00:02 [UDP] Discord.exe -> 66.22.196.3:50001")
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "mihomo.log").write_text(log, encoding="utf-8")
+            rep = A.AppTunManager(Path(tmp)).traffic_report(1309, name="app-discord1")
+        self.assertEqual(rep.total, 2)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows only")
+class TaskModeTest(unittest.TestCase):
+    """AppTunManager(use_task=True): подъём через задачу планировщика. Настоящие schtasks и UAC не вызываются."""
 
     def setUp(self):
-        import tkinter as tk
-        try:
-            self.root = tk.Tk()
-            self.root.withdraw()
-        except Exception:
-            self.skipTest("Tkinter display not available")
-        for name in ("save_all", "refresh_current_page_tabs", "refresh_overview", "update_tray_icon"):
-            setattr(self.root, name, lambda *a, **k: None)
-        self.root.instances = []
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp2 = tempfile.TemporaryDirectory()
+        self.base, self.inbox = Path(self.tmp.name), Path(self.tmp2.name) / "in"
+        self.m = A.AppTunManager(base_dir=self.base, use_task=True, in_dir=self.inbox)
+        self.rules = [A.AppRule(["Discord.exe"], ports=[1309, 1015], group="discord1")]
 
     def tearDown(self):
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
+        self.tmp.cleanup()
+        self.tmp2.cleanup()
 
-    def _labels(self, menu):
-        return [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
-                if menu.type(i) != "separator"]
+    def _patches(self, state="ok", rc=0):
+        return (mock.patch.object(A, "task_state", return_value=state),
+                mock.patch.object(A, "_schtasks", return_value=rc),
+                mock.patch.object(A, "previous_egress", return_value="eth"))
 
-    def test_submenu_off_and_on(self):
-        import tkinter as tk
-        import gui
-        inst = gui.ProxyInstance(self.root, {"url": "", "listen": "127.0.0.1:1309", "appTun": "Discord"}, 0)
-        self.root.instances = [inst]
-        self.assertEqual(inst.app_tun_apps(), ["Discord.exe"])  # вкладка не построена - из cfg
-        parent = tk.Menu(self.root)
+    def test_dirs(self):
+        self.assertTrue(self.m.use_task)
+        self.assertEqual((self.m.dir, self.m.in_dir), (self.base, self.inbox))
 
-        with mock.patch.object(A.AppTunManager, "status", return_value=A.TunStatus("stopped")):
-            sub = gui.VlessApp._app_tun_submenu(self.root, parent, inst)
-            labels = self._labels(sub)
-            self.assertIn("Discord.exe", labels[0])
-            self.assertIn(gui.t("btn_app_tun_on"), labels)
-            with mock.patch.object(inst, "toggle_app_tun") as toggle:
-                sub.invoke(labels.index(gui.t("btn_app_tun_on")) + 1)  # +1: separator after the header
-                toggle.assert_called_once()
+    def test_stop_writes_to_in_dir(self):
+        (self.base / "status.json").write_text(json.dumps(
+            {"state": "running", "msg": "", "pid": 1, "ts": time.time() * 1000}), encoding="utf-8")
+        with mock.patch.object(A.time, "sleep"):
+            self.m.stop(wait=0.01)
+        self.assertEqual((self.inbox / "stop").read_text(encoding="utf-8"), "stop")
+        self.assertFalse((self.base / "stop").exists())   # в защищённую папку пользователь не пишет
 
-        mgr = A.manager()
-        mgr.rules = [A.AppRule(["Discord.exe"], 1309)]
-        try:
-            with mock.patch.object(A.AppTunManager, "status", return_value=A.TunStatus("running")):
-                self.assertEqual(inst.app_tun_state(), "running")
-                labels = self._labels(gui.VlessApp._app_tun_submenu(self.root, parent, inst))
-                self.assertIn(gui.t("btn_app_tun_off"), labels)
-                self.assertTrue(labels[0].startswith(gui.t("ctx_app_tun_on")))
-        finally:
-            mgr.rules = []
+    def test_start_without_task_refused(self):
+        for state, word in (("missing", "не установлена"), ("outdated", "устарела")):
+            ts, sch, eg = self._patches(state)
+            with ts, sch as run, eg:
+                with self.assertRaises(A.AppTunError) as ctx:
+                    self.m.start(self.rules)
+                run.assert_not_called()
+            self.assertIn(word, str(ctx.exception))
+            self.assertFalse((self.inbox / "config.yaml").exists())
 
-    def test_edit_programs_saves_cfg(self):
-        import gui
-        inst = gui.ProxyInstance(self.root, {"url": "", "listen": "127.0.0.1:1309"}, 0)
-        self.assertEqual(inst.set_app_tun_apps("discord, Telegram.exe"), ["discord.exe", "Telegram.exe"])
-        self.assertEqual(inst.cfg["appTun"], "discord.exe, Telegram.exe")
+    def test_old_mihomo_still_starts_through_the_task(self):
+        ts, sch, eg = self._patches("mihomo_old")
+        with ts, sch as run, eg:
+            self.m.start(self.rules)
+        run.assert_called_once_with("/Run", "/TN", A.TASK_NAME)
+        self.assertTrue((self.inbox / "config.yaml").exists())
+
+    def test_start_writes_request_and_runs_task(self):
+        self.inbox.mkdir(parents=True)
+        (self.inbox / "stop").write_text("stop", encoding="utf-8")   # старый stop не должен погасить новый запуск
+        ts, sch, eg = self._patches("ok")
+        with ts, sch as run, eg:
+            self.m.start(self.rules)
+        run.assert_called_once_with("/Run", "/TN", A.TASK_NAME)
+        cfg = json.loads((self.inbox / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["rules"][0], "PROCESS-NAME,Discord.exe,app-discord1")
+        self.assertEqual(cfg["proxy-groups"][0]["proxies"], ["socks-1309", "socks-1015"])
+        self.assertEqual([p for p in cfg["proxies"] if p["name"] == "out"][0]["interface-name"], "eth")
+        req = json.loads((self.inbox / "request.json").read_text(encoding="utf-8"))
+        self.assertEqual(req, {"pid": os.getpid(), "egress": "eth"})
+        self.assertFalse((self.inbox / "stop").exists())
+        self.assertFalse((self.base / "config.yaml").exists())
+        self.assertEqual(self.m.status().state, "starting")
+        self.assertEqual(self.m.rules, self.rules)
+
+    def test_schtasks_run_failed(self):
+        ts, sch, eg = self._patches("ok", rc=1)
+        with ts, sch, eg:
+            with self.assertRaises(A.AppTunError):
+                self.m.start(self.rules)
+        self.assertEqual(self.m._starting_since, 0.0)
+        self.assertEqual(self.m.status().state, "stopped")
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows only")
+class TaskStateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.sd = mock.patch.object(A, "secure_dir", return_value=self.d)
+        self.sd.start()
+
+    def tearDown(self):
+        self.sd.stop()
+        self.tmp.cleanup()
+
+    def _no_own_mihomo(self):
+        patcher = mock.patch("vless2socks.amneziawg.find_mihomo", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _install(self, task=A.TASK_PS1, helper=A.HELPER_PS1):
+        self._no_own_mihomo()
+        # так же, как _run_setup: текстовый режим (CRLF) и BOM
+        (self.d / "task.ps1").write_text(task, encoding="utf-8-sig")
+        (self.d / "helper.ps1").write_text(helper, encoding="utf-8-sig")
+        (self.d / "mihomo.exe").write_bytes(b"MZ")
+
+    def test_missing_without_files(self):
+        with mock.patch.object(A, "_schtasks", return_value=0) as run:
+            self.assertEqual(A.task_state(), "missing")
+        run.assert_not_called()
+
+    def test_missing_without_task(self):
+        self._install()
+        with mock.patch.object(A, "_schtasks", return_value=1) as run:
+            self.assertEqual(A.task_state(), "missing")
+        run.assert_called_once_with("/Query", "/TN", A.TASK_NAME)
+
+    def test_outdated_scripts(self):
+        self._install(helper=A.HELPER_PS1 + "# старая версия\n")
+        with mock.patch.object(A, "_schtasks", return_value=0):
+            self.assertEqual(A.task_state(), "outdated")
+        self._install(task="# old\n")
+        with mock.patch.object(A, "_schtasks", return_value=0):
+            self.assertEqual(A.task_state(), "outdated")
+
+    def test_ok_when_same(self):
+        self._install()
+        with mock.patch.object(A, "_schtasks", return_value=0):
+            self.assertEqual(A.task_state(), "ok")
+
+    def test_mihomo_of_the_program_is_compared(self):
+        self._install()
+        own = self.d / "own_mihomo.exe"
+        with mock.patch.object(A, "_schtasks", return_value=0), \
+                mock.patch("vless2socks.amneziawg.find_mihomo", return_value=own):
+            own.write_bytes(b"MZ")
+            self.assertEqual(A.task_state(), "ok")
+            own.write_bytes(b"MY")                               # same size, another build
+            self.assertEqual(A.task_state(), "mihomo_old")       # the old copy works on: no UAC, the window offers
+
+    def test_other_scripts_win_over_other_mihomo(self):
+        self._install(helper=A.HELPER_PS1 + "# старая версия\n")
+        own = self.d / "own_mihomo.exe"
+        own.write_bytes(b"MY")
+        with mock.patch.object(A, "_schtasks", return_value=0), \
+                mock.patch("vless2socks.amneziawg.find_mihomo", return_value=own):
+            self.assertEqual(A.task_state(), "outdated")
+
+    def test_mihomo_that_cannot_be_compared_keeps_the_task(self):
+        self._install()
+        with mock.patch.object(A, "_schtasks", return_value=0), \
+                mock.patch.object(A, "_same_mihomo", side_effect=OSError("busy")):
+            self.assertEqual(A.task_state(), "mihomo_old")
+
+    def test_usable_states(self):
+        self.assertEqual(set(A.TASK_USABLE), {"ok", "mihomo_old"})
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows only")
+class SetupOrderTest(unittest.TestCase):
+    """SETUP_PS1: the busy mihomo.exe goes first, so a failed copy leaves the old scripts with the old exe. Only the copy
+    lines of the script run here (temp folders, a file held open): no UAC, no task, no ProgramData."""
+
+    HARNESS = """param([string]$Src, [string]$d, [string]$Result, [switch]$Busy)
+$ErrorActionPreference = 'Stop'
+$lock = $null
+if ($Busy) { $lock = [IO.File]::Open((Join-Path $d 'mihomo.exe'), 'Open', 'Read', 'None') }
+try {
+%s
+    'ok' | Set-Content -Encoding UTF8 $Result
+} catch {
+    ('error: ' + $_.Exception.Message) | Set-Content -Encoding UTF8 $Result
+} finally {
+    if ($lock) { $lock.Close() }
+}
+"""
+
+    def copy_lines(self):
+        lines = A.SETUP_PS1.splitlines()
+        hits = [i for i, x in enumerate(lines) if "Copy-Item" in x]
+        return "\n".join(lines[hits[0]:hits[-1] + 1])
+
+    def run_copy(self, busy):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "src", Path(tmp) / "dst"
+            src.mkdir()
+            dst.mkdir()
+            for name in ("mihomo.exe", "helper.ps1", "task.ps1"):
+                (src / name).write_text("new", encoding="utf-8")
+                (dst / name).write_text("old", encoding="utf-8")
+            script, result = Path(tmp) / "copy.ps1", Path(tmp) / "result.txt"
+            script.write_text(self.HARNESS % self.copy_lines(), encoding="utf-8-sig")
+            args = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                    "-Src", str(src), "-d", str(dst), "-Result", str(result)] + (["-Busy"] if busy else [])
+            subprocess.run(args, capture_output=True, timeout=60, creationflags=0x08000000)
+            return (result.read_text(encoding="utf-8-sig").strip(),
+                    {n: (dst / n).read_text(encoding="utf-8") for n in ("mihomo.exe", "helper.ps1", "task.ps1")})
+
+    def test_mihomo_is_copied_before_the_scripts(self):
+        self.assertLess(A.SETUP_PS1.index("'mihomo.exe') -ErrorAction Stop"), A.SETUP_PS1.index("'helper.ps1', 'task.ps1'"))
+        self.assertNotIn("'task.ps1', 'mihomo.exe'", A.SETUP_PS1)
+
+    def test_busy_exe_leaves_the_old_scripts(self):
+        text, files = self.run_copy(busy=True)
+        self.assertTrue(text.startswith("error: не удалось заменить mihomo.exe"), text)
+        self.assertIn("TUN ещё работает", text)
+        self.assertEqual(set(files.values()), {"old"})
+
+    def test_free_exe_replaces_everything(self):
+        text, files = self.run_copy(busy=False)
+        self.assertEqual(text, "ok")
+        self.assertEqual(set(files.values()), {"new"})
+
+    def test_error_of_the_script_reaches_the_user_without_its_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "m.exe"
+            exe.write_bytes(b"MZ")
+
+            def uac(*args):
+                (Path(tmp) / "runtime" / "app-tun-setup" / "result.txt").write_text("error: занято", encoding="utf-8-sig")
+                return 42
+            shell = mock.Mock()
+            shell.windll.shell32.ShellExecuteW.side_effect = uac
+            with mock.patch.object(A, "ctypes", shell), mock.patch.object(A, "APP_DIR", Path(tmp)), \
+                    mock.patch("vless2socks.amneziawg.ensure_mihomo", return_value=exe):
+                with self.assertRaises(A.AppTunError) as ctx:
+                    A.install_task()
+        self.assertEqual(str(ctx.exception), "занято")
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows only")
+class PowerShellSyntaxTest(unittest.TestCase):
+    """Скрипты задачи разбираются парсером PowerShell без выполнения: синтаксических ошибок 0."""
+
+    PARSE = ("$ErrorActionPreference = 'Stop'; "
+             "foreach ($p in ($env:V2S_PS_FILES -split '\\|')) { "
+             "$t = [IO.File]::ReadAllText($p); $tk = $null; $e = $null; "
+             "[void][System.Management.Automation.Language.Parser]::ParseInput($t, [ref]$tk, [ref]$e); "
+             "Write-Output ('{0}={1}' -f [IO.Path]::GetFileName($p), $e.Count); "
+             "foreach ($x in $e) { Write-Output ('  ' + $x.Extent.StartLineNumber + ': ' + $x.Message) } }")
+
+    def test_scripts_parse(self):
+        scripts = {"task.ps1": A.TASK_PS1, "setup.ps1": A.SETUP_PS1, "helper.ps1": A.HELPER_PS1}
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for name, text in scripts.items():
+                path = Path(tmp) / name
+                path.write_text(text, encoding="utf-8-sig")
+                paths.append(str(path))
+            env = dict(os.environ, V2S_PS_FILES="|".join(paths))
+            r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", self.PARSE],
+                               capture_output=True, timeout=60, env=env, creationflags=0x08000000)
+        out = r.stdout.decode("utf-8", "replace") + r.stderr.decode("cp866", "replace")
+        self.assertEqual(r.returncode, 0, out)
+        for name in scripts:
+            self.assertIn(f"{name}=0", out, out)
 
 
 if __name__ == "__main__":

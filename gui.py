@@ -35,12 +35,16 @@ from collections import deque
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 from typing import Any, Callable, Iterable, Optional
+from urllib.parse import quote
 
 import autostart
 import backup_manager
 import geo_ip
+import globe_check                    # manual reachability check by a click on a globe (08.11.2026)
+import onbridge_dialog                # On-Bridge via chains (stage 2): bridge setup and move windows
 import ipaddress
 import proxy_groups
+import apps_model                    # mod "Приложения": data model (settings.json "apps"), no tkinter
 import chrome_launch
 import ordering
 from tooltip import Tooltip
@@ -61,7 +65,7 @@ import responsive
 from responsive import Adaptive, AdaptiveRow, variants
 from overview_view import Button as OverviewButton, CardModel, HeaderModel, HintModel, OverviewView, TopologyModel
 from i18n import get_current_language, load_language_preference, save_language_preference, t
-from entry_clipboard import attach_clipboard_and_context_menu as _attach_clipboard
+from entry_clipboard import attach_clipboard_and_context_menu as _attach_clipboard, clipboard_text
 from openvpn_dialog import open_openvpn_dialog, profile_dir as openvpn_profile_dir, summary as openvpn_summary
 from vless2socks.paths import APP_DIR, FROZEN, bundled, instance_config_path, migrate_instance_configs, unpack_bundled_bin
 from vless2socks.power_watcher import PowerBroadcastWatcher
@@ -640,6 +644,12 @@ def load_base_config() -> dict:
         return {"url": "", "listen": "127.0.0.1:1081"}
 
 
+def _url_with_remark(url: str, name: str) -> str:
+    """The link with `name` as its remark, as the WireGuard editor saves it: the proxy tab shows the remark. Only the
+    fragment changes: conf_batch wrote the rest (to_url() alone loses the brackets of an IPv6 server)."""
+    return f"{url.partition('#')[0]}#{quote(name, safe='')}"
+
+
 def format_order(val: Any) -> str:
     """Format numeric order cleanly: integer as '0', '1'; float as '1.5', '2.25'."""
     try:
@@ -886,10 +896,6 @@ class ProxyInstance:
         self.wireguard_summary_lbl: Optional[tk.Label] = None
         self.amneziawg_container: Optional[tk.Frame] = None
         self.amneziawg_summary_lbl: Optional[tk.Label] = None
-        # TUN for applications (vless2socks/app_tun.py)
-        self.app_tun_entry: Optional[tk.Entry] = None
-        self.app_tun_btn: Optional[tk.Button] = None
-        self.app_tun_lbl: Optional[tk.Label] = None
         self.openvpn_container: Optional[tk.Frame] = None
         self.openvpn_summary_lbl: Optional[tk.Label] = None
 
@@ -936,6 +942,7 @@ class ProxyInstance:
         self.telegram_proxy_var: Optional[tk.BooleanVar] = None
         self.bridge_node_var: Optional[tk.BooleanVar] = None
         self.on_bridge_var: Optional[tk.BooleanVar] = None
+        self.onbridge_chain_var: Optional[tk.BooleanVar] = None
 
 
         # Ensure port 1015 / 1016 / 1030 defaults
@@ -1413,8 +1420,12 @@ class ProxyInstance:
         # IP history line (16): globe (green - confirmed in this run), last confirmed IP, date, stable days
         ip_row = tk.Frame(geo_left, bg=C["card"])
         ip_row.pack(anchor="w", pady=(2, 0))
-        self.ip_globe_label = tk.Label(ip_row, text="🌐", font=("Segoe UI", 10), bg=C["card"])
+        # click on the globe: the manual check of this node (globe_check.py; wheel while it runs, red 2 s on failure)
+        self.ip_globe_label = globe_check.GlobeCanvas(ip_row, bg=C["card"], fg=C["muted"], font=("Segoe UI", 10),
+                                                      spin_color=C["blue"],
+                                                      on_click=lambda: self.app._globe_check_node(self))
         self.ip_globe_label.pack(side=tk.LEFT)
+        Tooltip(self.ip_globe_label.widget, t("globe_check_tip"))
         self.ip_history_label = tk.Label(ip_row, text="", font=("Segoe UI", 9), fg=C["subtext"], bg=C["card"],
                                          cursor="hand2")
         self.ip_history_label.pack(side=tk.LEFT, padx=(4, 0))
@@ -1544,13 +1555,22 @@ class ProxyInstance:
             selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
             command=lambda: self.set_bridge_node(bool(self.bridge_node_var.get())),
         ).pack(side=tk.LEFT, padx=(0, 12))
-        self.on_bridge_var = tk.BooleanVar(value=self.is_on_bridge())
+        # On-Bridge via the node's own service chain (stage 2); the classic "↪ On-Bridge" (set_on_bridge) stays in
+        # the code for a roll back, not in the UI
+        self.onbridge_chain_var = tk.BooleanVar(value=self.has_onbridge_chain())
         tk.Checkbutton(
-            flags_frame, text=f" ↪ {t('lbl_on_bridge')}", variable=self.on_bridge_var,
+            flags_frame, text=f" ⛓ {t('lbl_onbridge_chain')}", variable=self.onbridge_chain_var,
             font=("Segoe UI", 9, "bold"), fg=C["blue"], bg=bg,
             selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
-            command=lambda: self.set_on_bridge(bool(self.on_bridge_var.get())),
+            command=lambda: self.app._onbridge_set_many([self], bool(self.onbridge_chain_var.get())),
         ).pack(side=tk.LEFT, padx=(0, 12))
+        # the node rides a chain (exit node of the mod "Цепочки"): "⛓ On-Bridge · <chain>", a click opens it;
+        # its service chain: "→ <bridge now> :<port>", a click opens the bridge setup
+        self.chain_bridge_label = tk.Label(flags_frame, text="", font=("Segoe UI", 9, "bold"), fg=C["blue"],
+                                           bg=bg, cursor="hand2")
+        self.chain_bridge_label.bind("<Button-1>", lambda _e: self._open_my_chain())
+        self._chain_bridge_tip = Tooltip(self.chain_bridge_label, "")
+        self.refresh_chain_bridge_label()
 
         # 3.7. Group membership
         group_frame = tk.Frame(self.frame, bg=bg)
@@ -1575,36 +1595,6 @@ class ProxyInstance:
         self.group_menu_btn.config(menu=self.group_menu)
         self.group_menu_btn.pack(side=tk.LEFT)
         self._sync_group_selector()
-
-        # 3.8. TUN for applications: these programs (TCP and UDP - e.g. Discord voice) go through this proxy
-        tun_frame = tk.Frame(self.frame, bg=bg)
-        tun_frame.pack(fill=tk.X, padx=px, pady=(2, 4))
-        tk.Label(
-            tun_frame, text=t("lbl_app_tun"), font=("Segoe UI", 9, "bold"),
-            fg=C["subtext"], bg=bg
-        ).pack(side=tk.LEFT, padx=(0, 8))
-        self.app_tun_entry = tk.Entry(
-            tun_frame, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=26,
-        )
-        self.app_tun_entry.insert(0, str(self.cfg.get("appTun", "") or ""))
-        self.app_tun_entry.pack(side=tk.LEFT)
-        attach_clipboard_and_context_menu(self.app_tun_entry)
-        self.app_tun_btn = tk.Button(
-            tun_frame, text=t("btn_app_tun_on"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"],
-            relief=tk.FLAT, padx=10, pady=3, cursor="hand2", command=self.toggle_app_tun,
-        )
-        self.app_tun_btn.pack(side=tk.LEFT, padx=(6, 4))
-        tk.Button(
-            tun_frame, text="🔍", font=("Segoe UI", 9), bg=C["overlay"], fg=C["text"],
-            activebackground=C["hover"], relief=tk.FLAT, padx=6, pady=2, cursor="hand2",
-            command=self.show_app_tun_report,
-        ).pack(side=tk.LEFT, padx=(0, 8))
-        self.app_tun_lbl = tk.Label(tun_frame, text="", font=("Segoe UI", 8), fg=C["muted"], bg=bg,
-                                    anchor="w", justify=tk.LEFT, wraplength=420)
-        self.app_tun_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self._refresh_app_tun_ui()
 
         # 4. Upstream Protocol & Server Configuration
         proto_frame = tk.Frame(self.frame, bg=bg)
@@ -2040,159 +2030,6 @@ class ProxyInstance:
         self.app.refresh_overview()
         self._log(f"Configured OpenVPN: {srv.describe()}")
 
-    # ── TUN for applications ───────────────────────────────────
-    def _app_tun_port(self) -> int:
-        try:
-            return int(self.get_listen()[1])
-        except ValueError:
-            return 0
-
-    def _refresh_app_tun_ui(self, schedule: bool = True) -> None:
-        """Button and status of the app TUN for this proxy; re-checks every 2 s while the tab exists."""
-        btn, lbl = self.app_tun_btn, self.app_tun_lbl
-        try:
-            if not btn or not btn.winfo_exists():
-                return
-        except tk.TclError:
-            return
-        from vless2socks.app_tun import manager
-        mgr = manager()
-        st = mgr.status()
-        port = self._app_tun_port()
-        mine = [r for r in mgr.rules if r.port == port]
-        apps = ", ".join(a for r in mine for a in r.apps)
-        if mine and st.state == "running":
-            btn.config(text=t("btn_app_tun_off"), state=tk.NORMAL)
-            lbl.config(text=t("app_tun_running").format(apps=apps, iface=mgr.egress or "auto"), fg=C["green"])
-        elif mine and st.state == "starting":
-            btn.config(text=t("btn_app_tun_off"), state=tk.DISABLED)
-            lbl.config(text=st.msg, fg=C["yellow"])
-        else:
-            btn.config(text=t("btn_app_tun_on"), state=tk.NORMAL)
-            if mine and st.msg and st.msg != "остановлен":
-                lbl.config(text=f"TUN: {st.msg}", fg=C["red"])
-            else:
-                lbl.config(text=t("app_tun_hint"), fg=C["muted"])
-        if schedule:
-            try:
-                btn.after(2000, self._refresh_app_tun_ui)
-            except tk.TclError:
-                pass
-
-    def _app_tun_entry_alive(self) -> bool:
-        try:
-            return bool(self.app_tun_entry) and bool(self.app_tun_entry.winfo_exists())
-        except tk.TclError:
-            return False
-
-    def app_tun_apps(self) -> list[str]:
-        """Programs for the app TUN: the tab field if the tab is built, else the saved cfg."""
-        from vless2socks.app_tun import parse_apps
-        text = self.app_tun_entry.get() if self._app_tun_entry_alive() else self.cfg.get("appTun", "")
-        return parse_apps(text)
-
-    def set_app_tun_apps(self, text: str) -> list[str]:
-        """Save the program list (Overview context menu / tab field) and show it in the tab field."""
-        from vless2socks.app_tun import parse_apps
-        apps = parse_apps(text)
-        self.cfg["appTun"] = ", ".join(apps)
-        if self._app_tun_entry_alive():
-            self.app_tun_entry.delete(0, tk.END)
-            self.app_tun_entry.insert(0, self.cfg["appTun"])
-        self.app.save_all()
-        return apps
-
-    def app_tun_state(self) -> str:
-        """"running" / "starting" if the app TUN currently has a rule for this proxy, else "off"."""
-        from vless2socks.app_tun import manager
-        mgr = manager()
-        st = mgr.status()
-        if st.state in ("running", "starting") and any(r.port == self._app_tun_port() for r in mgr.rules):
-            return st.state
-        return "off"
-
-    def app_tun_report_text(self) -> str:
-        """What the app TUN sent into this proxy (from the mihomo log) - the answer to "does Discord go through it?"."""
-        from vless2socks.app_tun import manager
-        mgr = manager()
-        port = self._app_tun_port()
-        state = self.app_tun_state()
-        apps = ", ".join(self.app_tun_apps()) or t("ctx_app_tun_no_apps")
-        rep = mgr.traffic_report(port)
-        lines = [t("app_tun_report_head").format(apps=apps, port=port,
-                 state={"running": t("ctx_app_tun_on"), "starting": t("ctx_app_tun_starting")}.get(state, t("ctx_app_tun_off")))]
-        if state == "off":
-            lines.append(t("app_tun_report_off"))
-        lines.append(t("app_tun_report_counts").format(tcp=rep.tcp, udp=rep.udp))
-        if rep.other:
-            lines.append(t("app_tun_report_other").format(n=rep.other))
-        if state != "off" and not rep.total:
-            lines.append(t("app_tun_report_none"))
-        if rep.recent:
-            lines.append("")
-            lines.append(t("app_tun_report_recent"))
-            lines.extend("  " + r for r in rep.recent)
-        return "\n".join(lines)
-
-    def show_app_tun_report(self) -> None:
-        messagebox.showinfo(t("lbl_app_tun").rstrip(":"), self.app_tun_report_text())
-
-    def toggle_app_tun(self) -> None:
-        """Turn the app TUN on/off for this proxy (one UAC prompt; rules of other proxies are kept)."""
-        from vless2socks.app_tun import AppRule, AppTunError, manager
-        mgr = manager()
-        port = self._app_tun_port()
-        apps = self.set_app_tun_apps(", ".join(self.app_tun_apps()))
-
-        st = mgr.status()
-        active = st.state in ("running", "starting")
-        others = [r for r in mgr.rules if r.port != port] if active else []
-        mine_on = active and any(r.port == port for r in mgr.rules)
-        if mine_on:
-            rules = others
-        else:
-            if not apps:
-                messagebox.showwarning(t("lbl_app_tun"), t("msg_app_tun_no_apps"))
-                return
-            if not self.running and not messagebox.askyesno(t("lbl_app_tun"), t("msg_app_tun_proxy_stopped")):
-                return
-            rules = others + [AppRule(apps, port, label=str(self.cfg.get("name", "")))]
-
-        def worker():
-            err = ""
-            try:
-                if rules:
-                    mgr.start(rules)
-                    res = mgr.wait_started()
-                    if res.state != "running":
-                        err = res.msg
-                else:
-                    mgr.stop()
-            except AppTunError as exc:
-                err = str(exc)
-            except Exception as exc:  # noqa: BLE001
-                err = f"{type(exc).__name__}: {exc}"
-
-            def done():
-                if err:
-                    self._log(f"TUN для приложений: {err}")
-                    messagebox.showerror(t("lbl_app_tun"), err)
-                elif rules:
-                    self._log("TUN для приложений включён: " + "; ".join(
-                        f"{', '.join(r.apps)} -> {r.host}:{r.port}" for r in rules))
-                else:
-                    self._log("TUN для приложений выключен")
-                for inst in getattr(self.app, "instances", []) or [self]:
-                    if hasattr(inst, "_refresh_app_tun_ui"):
-                        inst._refresh_app_tun_ui(schedule=False)
-            self._dispatch_ui(done)
-
-        if self.app_tun_btn:
-            self.app_tun_btn.config(state=tk.DISABLED)
-        if self.app_tun_lbl:
-            self.app_tun_lbl.config(text=t("app_tun_uac"), fg=C["yellow"])
-        threading.Thread(target=worker, daemon=True).start()
-
     def _show_proto_container(self, val: str) -> None:
         """Show only the upstream card of protocol `val`."""
         boxes = {
@@ -2355,7 +2192,7 @@ class ProxyInstance:
         # a socks link already on the clipboard is offered right away
         clip = ""
         try:
-            clip = self.app.clipboard_get().strip()
+            clip = clipboard_text(self.app).strip()
         except Exception:
             pass
         if clip.lower().startswith(("socks5://", "socks5h://", "socks://")) and "\n" not in clip:
@@ -2859,7 +2696,7 @@ class ProxyInstance:
 
         def paste_conf():
             try:
-                raw_text = dlg.clipboard_get().strip()
+                raw_text = clipboard_text(dlg).strip()
             except Exception:
                 messagebox.showwarning(dlg_name, "Буфер обмена пуст или недоступен", parent=dlg)
                 return
@@ -3034,7 +2871,7 @@ class ProxyInstance:
         """Perform live IP and Geo probe. with_bridge (15.4): also check the IP of the bridge this On-Bridge
         proxy rides now; None - only when it rides one (after a start, "Refresh all geo")."""
         if with_bridge is None:
-            with_bridge = self._bridge_route_active() and bool(getattr(self, "_bridge_port", None))
+            with_bridge = self._bridge_via_active() and bool(getattr(self, "_bridge_port", None))
         if with_bridge and self.running:
             self.check_bridge_ip_now()
         host, port_str = self.get_listen()
@@ -3143,10 +2980,16 @@ class ProxyInstance:
             return
         try:
             v = self.ip_view()
-            globe.config(fg=C["green"] if v["confirmed"] else C["muted"])
+            state = self.app._globe_state(self) if hasattr(self.app, "_globe_state") else "idle"
+            idle = C["green"] if v["confirmed"] else C["muted"]
+            if hasattr(globe, "show"):
+                globe.show(state, C, idle)               # wheel while a manual check runs, red after a failure
+            else:
+                globe.config(fg=globe_check.color_of(state, C, idle))
             lbl.config(text=t("ip_line", summary=self.ip_summary()) if v["ip"] else t("ip_never_confirmed"))
         except tk.TclError:
             pass
+        self.refresh_chain_bridge_label()       # the chain may have been renamed in the mod
 
     def _dispatch_ui(self, fn):
         """Safely schedule a function on the main thread, or invoke directly if not in Tk mainloop or test environment."""
@@ -3165,7 +3008,7 @@ class ProxyInstance:
         if blocking:
             if self.running or (self.process and self.process.poll() is None):
                 self.stop(blocking=True)
-            else:
+            elif not self._tell_reserved():
                 self.start(blocking=True)
         else:
             self.toggle_async()
@@ -3175,7 +3018,7 @@ class ProxyInstance:
             return
         if self.running or (self.process and self.process.poll() is None):
             self.stop_async()
-        else:
+        elif not self._tell_reserved():          # reserved by a chain: the reason, no start
             self.start_async()
 
     def free_port(self):
@@ -3207,6 +3050,8 @@ class ProxyInstance:
         self._start_internal()
 
     def _start_internal(self):
+        if self._refuse_reserved():               # reserved exit of a chain: never started
+            return
         self._manual_stop = False
         self._cancel_reconnect()
 
@@ -3306,6 +3151,8 @@ class ProxyInstance:
         if self.is_transitioning:
             return
         if self.process and self.process.poll() is None:
+            return
+        if self._refuse_reserved(callback):       # reserved exit of a chain: never started
             return
 
         self._manual_stop = False
@@ -3417,6 +3264,9 @@ class ProxyInstance:
                 callback(True)
             except Exception:
                 pass
+        if self.is_reserved():                    # reserved while this start was on its way: down again
+            self._log(f"🔒 [Reserve] {self.reserve_reason()} - остановка")
+            self.stop_async()
 
     def _on_start_failed(self, err, callback=None):
         self.is_transitioning = False
@@ -3636,6 +3486,11 @@ class ProxyInstance:
 
     def restart_async(self, callback: callable = None):
         """Asynchronously and cleanly restart this proxy instance."""
+        if self.is_reserved():                    # reserved exit of a chain: stopped, never started again
+            if self.running or (self.process and self.process.poll() is None):
+                self.stop_async()
+            self._refuse_reserved(callback)
+            return
         url = self.cfg.get("url", "").strip()
         if not url and self.url_entry:
             try:
@@ -3794,7 +3649,7 @@ class ProxyInstance:
                 return True
 
             # On-Bridge proxies are probed twice as often: a dead route is noticed in ~20 s
-            probe_every = BRIDGE_PROBE_INTERVAL_S if self._bridge_route_active() else 20.0
+            probe_every = BRIDGE_PROBE_INTERVAL_S if self._bridge_via_active() else 20.0
             if now - getattr(self, "_last_tunnel_probe", 0.0) >= probe_every:
                 self._last_tunnel_probe = now
                 try:
@@ -3922,8 +3777,8 @@ class ProxyInstance:
                     changed = True
         else:
             if alive:
-                if self._manual_stop:
-                    # User stopped proxy, but an orphan process is still holding the port
+                if self._manual_stop or self.is_reserved():
+                    # User stopped proxy (or a chain reserved it), but an orphan process is still holding the port
                     h, port_str = self.get_listen()
                     try:
                         p = int(port_str)
@@ -4146,8 +4001,269 @@ class ProxyInstance:
         self.app.update_overview_card(self)
 
     def _bridge_route_active(self) -> bool:
-        """On-Bridge, not a bridge itself, and not yet fallen back to direct."""
-        return self.is_on_bridge() and not self.is_bridge_node() and not getattr(self, "_bridge_direct", False)
+        """On-Bridge, not a bridge itself, and not yet fallen back to direct. A node that rides a chain is not
+        on this route: the bridge choice, quick pick, rotation and the fall back to direct leave it alone."""
+        return (self.is_on_bridge() and not self.is_bridge_node() and not getattr(self, "_bridge_direct", False)
+                and not self.rides_chain())
+
+    def _bridge_via_active(self) -> bool:
+        """Goes through a local bridge port now: a bridge node (On-Bridge) or the bridge port of a chain."""
+        return self.rides_chain() or self._bridge_route_active()
+
+    # ── exit node of a chain (MODS_CONTRACT.md "Exit node: a busy WireGuard exit rides the chain") ──
+    def chain_bridge(self) -> Optional[dict]:
+        """{"chain": "chain-N", "port": <bridge port>} when the node rides a chain, else None (bad data too)."""
+        return valid_chain_bridge(self.cfg.get("chain_bridge"))
+
+    def rides_chain(self) -> bool:
+        return self.chain_bridge() is not None
+
+    # ── On-Bridge via a chain (stage 2): the node's own service chain "On-Bridge · <name>" ──
+    def onbridge_chain(self) -> Optional[dict]:
+        """The service chain of this node (settings.json "chains", service "on_bridge", node = its sid), or None."""
+        sid = self.cfg.get("sid", "")
+        return onbridge_chains()[0].get(sid) if sid else None
+
+    def has_onbridge_chain(self) -> bool:
+        return self.onbridge_chain() is not None
+
+    def set_chain_bridge(self, cid: str = "", port: int = 0) -> bool:
+        """IPC NODE_CHAIN_BRIDGE: ride the chain `cid` through its bridge port (strict, never direct); an empty
+        cid clears it. Saved in instances.json; a running node restarts when it changed. True: restarting."""
+        new = valid_chain_bridge({"chain": cid, "port": port}) if cid else None
+        if cid and new is None:
+            raise ValueError("bad arguments")
+        old = self.chain_bridge()
+        if new is None:
+            self.cfg.pop("chain_bridge", None)
+        else:
+            self.cfg["chain_bridge"] = new
+        changed = new != old
+        if changed:
+            self._bridge_failed = set()
+            self._bridge_direct = False
+            self._bridge_direct_wait = False
+            self._bridge_auto_port = None
+            self._bridge_ip_confirmed = None
+        self.app.save_all()
+        restart = bool(changed and self.running and not self.is_transitioning)
+        if changed:
+            what = f"через цепочку {new['chain']} :{new['port']}" if new else "больше не едет по цепочке"
+            self._log(f"⛓ [Chain] {what}" + (" - перезапуск" if restart else ""))
+        if restart:
+            self.restart(blocking=False)
+        elif changed and self.is_transitioning:
+            self._chain_bridge_recheck()
+        self.app.update_overview_card(self)
+        self.refresh_chain_bridge_label()
+        return restart
+
+    CHAIN_RECHECK_MS = 3000
+
+    def _chain_bridge_recheck(self, tries: int = 20) -> None:
+        """Changed while starting / stopping: once settled, a running node whose runtime config used another
+        bridge port than the one saved now is restarted (the start may have read the old cfg)."""
+        def check(n=tries):
+            if self not in getattr(self.app, "instances", ()):
+                return
+            if self.is_transitioning:
+                if n > 0:
+                    self.app.after(self.CHAIN_RECHECK_MS, lambda: check(n - 1))
+                return
+            cb = self.chain_bridge()
+            if self.running and getattr(self, "_chain_bridge_applied", None) != (cb["port"] if cb else None):
+                self.restart(blocking=False)
+        try:
+            self.app.after(self.CHAIN_RECHECK_MS, check)
+        except Exception:
+            pass
+
+    def chain_bridge_badge(self) -> str:
+        """" ⛓ On-Bridge · discord.wireguard " - the On-Bridge badge of a node that rides a chain; of a node with
+        its service chain (stage 2): " ⛓ On-Bridge · <bridge now> :<port> " ("" when neither)."""
+        ob = self.onbridge_chain()
+        if ob is not None:
+            return f" {onbridge_text(self.app, ob)} "
+        cb = self.chain_bridge()
+        return f" {chain_bridge_text(cb, self.app)} " if cb else ""
+
+    def _open_my_chain(self) -> None:
+        """Click on the On-Bridge badge / label: the service chain -> its bridge setup; another chain -> the mod."""
+        if self.has_onbridge_chain() and hasattr(self.app, "_onbridge_open_dialog"):
+            self.app._onbridge_open_dialog(self)
+            return
+        cb = self.chain_bridge()
+        if cb and hasattr(self.app, "open_chains_mod"):
+            self.app.open_chains_mod(cb["chain"])
+
+    def refresh_chain_bridge_label(self) -> None:
+        """Proxy tab: the "⛓ On-Bridge · <chain>" label is shown only while the node rides a chain."""
+        lbl = getattr(self, "chain_bridge_label", None)
+        if lbl is None:
+            return
+        cb = self.chain_bridge()
+        ob = self.onbridge_chain()
+        var = getattr(self, "onbridge_chain_var", None)
+        if var is not None:
+            try:
+                var.set(ob is not None)
+            except tk.TclError:
+                pass
+        try:
+            if cb is None and ob is None:
+                lbl.pack_forget()
+                return
+            tip = getattr(self, "_chain_bridge_tip", None)
+            if ob is not None:
+                text = onbridge_text(self.app, ob)
+                lbl.config(text=text.replace("⛓ On-Bridge · ", "→ ", 1))
+                if tip is not None:
+                    tip.text = t("onbridge_tip", name=ob.get("name") or ob.get("id", ""),
+                                 bridge=text.replace("⛓ On-Bridge · ", "", 1))
+            else:
+                lbl.config(text=chain_bridge_text(cb, self.app))
+                if tip is not None:
+                    tip.text = t("chain_bridge_tip", name=chain_name_of(cb["chain"]) or cb["chain"], port=cb["port"])
+            if not lbl.winfo_ismapped():
+                lbl.pack(side=tk.LEFT, padx=(0, 12))
+        except tk.TclError:
+            pass
+
+    # ── reserved exit of a chain (MODS_CONTRACT.md "Fastest favorites with reserved exits") ──
+    # The chain runs private copies of this WireGuard / AmneziaWG tunnel (one key = one session): while the
+    # reserve holds, the node itself is stopped and no start path may bring it up (button, autostart, Watcher,
+    # reconnect, power recovery, IPC NODE_START / NODE_RESTART of the mods).
+    RESERVE_PROTOS = ("wireguard", "amneziawg")
+
+    def chain_reserve(self) -> Optional[dict]:
+        """{"chain": "chain-N", "name": ...} while a chain reserves this node, else None (bad data too)."""
+        return valid_chain_reserve(self.cfg.get("chain_reserve"))
+
+    def is_reserved(self) -> bool:
+        return self.chain_reserve() is not None
+
+    def reserve_reason(self) -> str:
+        """"зарезервирован цепочкой <name>" while reserved, else ""."""
+        res = self.chain_reserve()
+        return f"зарезервирован цепочкой {chain_reserve_name(res)}" if res else ""
+
+    def reserve_refusal(self, cid: str) -> str:
+        """Why the chain `cid` may not reserve this node ("" = it may)."""
+        if self.is_system_proxy():
+            return "System_Proxy не может быть зарезервирован цепочкой"
+        if self.is_work_proxy():
+            return "Work_Proxy не может быть зарезервирован цепочкой"
+        if self.is_telegram_proxy():
+            return "Telegram proxy не может быть зарезервирован цепочкой"
+        if self.has_onbridge_chain():
+            return "у прокси свой On-Bridge (служебная цепочка) - резерв невозможен"
+        cb = self.chain_bridge()
+        if cb is not None:                      # rides a chain as its exit (decision of the user 09.11.2026)
+            return f"узел едет по цепочке {chain_name_of(cb['chain']) or cb['chain']} - резерв невозможен"
+        proto = apps_model.proto_of_url(self.cfg.get("url"))
+        if proto not in self.RESERVE_PROTOS:
+            return "резерв возможен только для WireGuard / AmneziaWG"
+        res = self.chain_reserve()
+        if res is not None and res["chain"] != cid:
+            return f"уже {self.reserve_reason()}"
+        return ""
+
+    def set_chain_reserve(self, cid: str = "", name: str = "") -> bool:
+        """IPC NODE_RESERVE: reserve the node for the chain `cid` (a running node is stopped) or, with an empty
+        cid, release it (the node is not started by itself). Saved in instances.json. True: a stop was begun.
+        ValueError with the reason (in Russian) when the node may not be reserved."""
+        if not cid:
+            old = self.chain_reserve()
+            self.cfg.pop("chain_reserve", None)
+            if old is not None:
+                self._log(f"🔒 [Reserve] Резерв цепочки {chain_reserve_name(old)} снят")
+            self.app.save_all()
+            self.app.update_overview_card(self)
+            return False
+        why = self.reserve_refusal(cid)
+        if why:
+            raise ValueError(why)
+        new = valid_chain_reserve({"chain": cid, "name": name})
+        if new is None:
+            raise ValueError("bad arguments")
+        old = self.chain_reserve()
+        if old is not None and not new["name"]:
+            new["name"] = old.get("name", "")
+        self.cfg["chain_reserve"] = new
+        self._should_run = False
+        self._cancel_reconnect()
+        self.app.save_all()
+        busy = bool(self.running or self.is_transitioning or (self.process and self.process.poll() is None))
+        if old != new:
+            self._log(f"🔒 [Reserve] Зарезервирован цепочкой {chain_reserve_name(new)}"
+                      + (" - остановка" if busy else ""))
+        if busy:
+            if self.is_transitioning:
+                self._reserve_recheck()
+            else:
+                self.stop_async()
+        self.app.update_overview_card(self)
+        return busy
+
+    RESERVE_RECHECK_MS = 1000
+
+    def _reserve_recheck(self, tries: int = 60) -> None:
+        """Reserved while starting / stopping: once settled, a node still running is stopped."""
+        def check(n=tries):
+            if self not in getattr(self.app, "instances", ()) or not self.is_reserved():
+                return
+            if self.is_transitioning:
+                if n > 0:
+                    self.app.after(self.RESERVE_RECHECK_MS, lambda: check(n - 1))
+                return
+            if self.running or (self.process and self.process.poll() is None):
+                self.stop_async()
+        try:
+            self.app.after(self.RESERVE_RECHECK_MS, check)
+        except Exception:
+            pass
+
+    def _refuse_reserved(self, callback=None) -> bool:
+        """Every start path: a reserved node is not started; the reason goes to the log and the status line.
+        True: refused (callback(False) called)."""
+        why = self.reserve_reason()
+        if not why:
+            return False
+        self._should_run = False
+        self._cancel_reconnect()
+        self._log(f"🔒 [Reserve] Не запущен: {why}")
+        if threading.current_thread() is threading.main_thread():
+            try:
+                if self.status_label and self.status_label.winfo_exists():
+                    self.status_label.config(text=f"🔒 {why}")
+            except Exception:
+                pass
+        if callback:
+            try:
+                callback(False)
+            except Exception:
+                pass
+        return True
+
+    def _tell_reserved(self) -> bool:
+        """Start button / menu (a user's click): the reason in a dialog. True: the node is reserved."""
+        why = self.reserve_reason()
+        if not why:
+            return False
+        self._refuse_reserved()
+        messagebox.showinfo("vless2socks", f"{self.get_display_name()}: {why}.\n"
+                            "Пока цепочка держит этот выход, прокси нельзя запустить.")
+        return True
+
+    def reserve_badge(self) -> str:
+        """" 🔒 резерв цепочки <name> " while reserved, else ""."""
+        res = self.chain_reserve()
+        return f" 🔒 резерв цепочки {chain_reserve_name(res)} " if res else ""
+
+    def _open_reserving_chain(self) -> None:
+        res = self.chain_reserve()
+        if res and hasattr(self.app, "open_chains_mod"):
+            self.app.open_chains_mod(res["chain"])
 
     # ── bridge choice and bridge IP (SYSTEM_PROFILE_SPEC.md 15.4) ──
     def bridge_choice(self) -> tuple:
@@ -4208,12 +4324,14 @@ class ProxyInstance:
         address the proxy's VLESS server sees. Fresh (no geo cache), in the background; the result goes to
         the proxy's IP history (bridge part). False when the proxy rides no bridge now (stopped, direct)."""
         via = getattr(self, "_bridge_port", None)
-        if not (self.running and via and self._bridge_route_active()):
+        if not (self.running and via and self._bridge_via_active()):
             self._log("🌉 [Bridge IP] not checked: the proxy does not go through a bridge now")
             return False
         via = int(via)
         bridge_inst = self.app._bridge_instance(via) if hasattr(self.app, "_bridge_instance") else None
         bridge_name = bridge_inst.get_display_name() if bridge_inst is not None else ""
+        if bridge_inst is None and self.rides_chain():             # the bridge port of a chain: its name
+            bridge_name = chain_bridge_text(self.chain_bridge(), self.app)
 
         def work():
             try:
@@ -4329,7 +4447,7 @@ class ProxyInstance:
 
     def _deep_probe(self) -> bool:
         """End-to-end probe (8.5): SystemProfile nodes, On-Bridge nodes and the bridges themselves."""
-        return self.is_system_proxy() or self.is_on_bridge() or self.is_bridge_node()
+        return self.is_system_proxy() or self.is_on_bridge() or self.is_bridge_node() or self.rides_chain()
 
     def _runtime_cfg(self) -> dict:
         """What goes into instances/.instance_<id>.json for main.py: the saved cfg, plus "bridgeVia"
@@ -4338,6 +4456,17 @@ class ProxyInstance:
         cfg = dict(self.cfg)
         cfg.pop("bridgeVia", None)
         self._bridge_port = None
+        cb = self.chain_bridge()
+        self._chain_bridge_applied = cb["port"] if cb else None
+        if cb is not None:
+            # exit node of a chain: always through the chain's bridge port - no pick, no quick pick, no rotation
+            # and no fall back to direct (direct is what the provider blocks), MODS_CONTRACT.md "Exit node"
+            self._bridge_direct = False
+            self._bridge_direct_wait = False
+            self._bridge_port = cb["port"]
+            cfg["bridgeVia"] = bridge.via_value(cb["port"])
+            self._safe_log(f"⛓ [Chain] через цепочку {cb['chain']} :{cb['port']}")
+            return cfg
         if self._bridge_route_active():
             try:
                 own = int(self.get_listen()[1])
@@ -4393,9 +4522,215 @@ def globe_color_of(inst: "ProxyInstance") -> str:
     return C["green"] if inst.ip_view()["confirmed"] else C["muted"]
 
 
+GLOBE_PROBE_HOST, GLOBE_PROBE_PATH = "www.gstatic.com", "/generate_204"
+
+
+def globe_probe(port: int, timeout: float = 8.0) -> bool:
+    """The manual check of a node (click on its globe): GET http://www.gstatic.com/generate_204 through its SOCKS5
+    on 127.0.0.1:port answers 204 within ``timeout``. Blocking - call it from a worker thread."""
+    import asyncio
+    from vless2socks.socks_client import http_get_via_socks5
+
+    async def run():
+        return await asyncio.wait_for(
+            http_get_via_socks5("127.0.0.1", int(port), host=GLOBE_PROBE_HOST, port=80, path=GLOBE_PROBE_PATH,
+                                timeout=timeout), timeout + 1.0)
+
+    loop = asyncio.new_event_loop()
+    try:
+        status, _body = loop.run_until_complete(run())
+    except Exception:
+        return False
+    finally:
+        loop.close()
+    parts = str(status).split()
+    return len(parts) >= 2 and parts[1] == "204"
+
+
 def shows_bridge(inst: Optional["ProxyInstance"]) -> bool:
-    """On-Bridge proxies (not bridges themselves) show the bridge part on their cards (15.4)."""
-    return inst is not None and inst.is_on_bridge() and not inst.is_bridge_node()
+    """On-Bridge proxies (not bridges themselves) show the bridge part on their cards (15.4); a node that rides
+    a chain counts as On-Bridge too (its bridge is the chain's bridge port)."""
+    if inst is None:
+        return False
+    if (inst.is_on_bridge() and not inst.is_bridge_node()) or inst.rides_chain():
+        return True
+    has = getattr(inst, "has_onbridge_chain", None)          # service chain made, the mod not applied it yet
+    return bool(has()) if has is not None else False
+
+
+# ── exit node of a chain (mod "Цепочки", MODS_CONTRACT.md "Exit node") ──
+#: bridge ports of the chains (chains_model.BRIDGE_PORTS)
+CHAIN_BRIDGE_PORTS = range(2000, 2100)
+
+
+def valid_chain_bridge(raw) -> Optional[dict]:
+    """{"chain": "chain-N", "port": 2000..2099} normalized, None for anything else."""
+    if not isinstance(raw, dict):
+        return None
+    cid = str(raw.get("chain") or "")
+    try:
+        port = int(raw.get("port"))
+    except (TypeError, ValueError):
+        return None
+    if not (cid.startswith("chain-") and cid[6:].isdigit() and int(cid[6:]) > 0) or port not in CHAIN_BRIDGE_PORTS:
+        return None
+    return {"chain": cid, "port": port}
+
+
+def parse_chain_bridge_args(args) -> Optional[tuple]:
+    """NODE_CHAIN_BRIDGE arguments -> (sid, chain id, port); (sid, "", 0) clears; None: bad arguments."""
+    if not isinstance(args, (list, tuple)) or len(args) != 3 or not str(args[0]).strip():
+        return None
+    sid, cid, raw = str(args[0]), str(args[1]), str(args[2])
+    if cid == "-" and raw == "0":
+        return sid, "", 0
+    cb = valid_chain_bridge({"chain": cid, "port": raw if raw.isdigit() else None})
+    return (sid, cb["chain"], cb["port"]) if cb else None
+
+
+# ── reserved exit of a chain (MODS_CONTRACT.md "Fastest favorites with reserved exits") ──
+def valid_chain_reserve(raw) -> Optional[dict]:
+    """{"chain": "chain-N", "name": "<chain name at reserve time>"} normalized, None for anything else."""
+    if not isinstance(raw, dict):
+        return None
+    cid = str(raw.get("chain") or "").strip()
+    if not (cid.startswith("chain-") and cid[6:].isdigit() and int(cid[6:]) > 0):
+        return None
+    return {"chain": cid, "name": str(raw.get("name") or "").strip()[:120]}
+
+
+def parse_node_reserve_args(args) -> Optional[tuple]:
+    """NODE_RESERVE arguments ([sid, chain id, name] - the name is the rest of the line) -> (sid, chain id, name);
+    "<sid> - 0" / "<sid> - -" / "<sid> -" -> (sid, "", "") = release; None: bad arguments."""
+    if not isinstance(args, (list, tuple)) or len(args) not in (2, 3) or not str(args[0]).strip():
+        return None
+    sid, cid = str(args[0]).strip(), str(args[1]).strip()
+    rest = str(args[2]).strip() if len(args) > 2 else ""
+    if cid == "-":
+        return (sid, "", "") if rest in ("", "0", "-") else None
+    res = valid_chain_reserve({"chain": cid, "name": rest})
+    return (sid, res["chain"], res["name"]) if res else None
+
+
+def node_reserved(inst) -> bool:
+    """A node a chain reserved (ProxyInstance.is_reserved); anything without it (fakes of tests) - False."""
+    fn = getattr(inst, "is_reserved", None)
+    try:
+        return callable(fn) and fn() is True
+    except Exception:
+        return False
+
+
+def chain_reserve_name(res: Optional[dict]) -> str:
+    """The user name of the reserving chain now (renamed in the mod), else the name given at reserve time, else id."""
+    if not res:
+        return ""
+    return chain_name_of(res["chain"]) or res.get("name") or res["chain"]
+
+
+#: (stamp of settings.json, {chain id: user name}) - the names are read again only when the file changed
+_chain_names_cache: Optional[tuple] = None
+
+
+def chain_names() -> dict:
+    """{chain id: user name} of settings.json "chains" (chains_model); {} when it cannot be read."""
+    global _chain_names_cache
+    try:
+        st = Path(settings_manager.SETTINGS_FILE).stat()
+        stamp = (str(settings_manager.SETTINGS_FILE), st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = None
+    if stamp is not None and _chain_names_cache is not None and _chain_names_cache[0] == stamp:
+        return _chain_names_cache[1]
+    try:
+        import chains_model
+        names = {c.get("id"): str(c.get("name") or "") for c in chains_model.load().get("chains", [])}
+    except Exception:
+        names = {}
+    if stamp is not None:
+        _chain_names_cache = (stamp, names)
+    return names
+
+
+def chain_name_of(cid: str) -> str:
+    return chain_names().get(cid, "")
+
+
+def chain_bridge_text(cb: dict, app=None) -> str:
+    """"⛓ On-Bridge · discord.wireguard" (the chain id when the chain has no name / is unknown); the service chain
+    of an On-Bridge node (stage 2): "⛓ On-Bridge · <bridge now> :<its port>" when `app` is given."""
+    chain = onbridge_chains()[1].get(cb["chain"]) if app is not None else None
+    if chain is not None:
+        return onbridge_text(app, chain)
+    return f"⛓ On-Bridge · {chain_name_of(cb['chain']) or cb['chain']}"
+
+
+# ── On-Bridge via chains (stage 2, build/onbridge_chains_brief.md) ──
+#: (stamp of settings.json, {node sid: service chain}, {chain id: service chain})
+_onbridge_cache: Optional[tuple] = None
+
+
+def _is_service_chain(chain: dict) -> bool:
+    import chains_model
+    is_service = getattr(chains_model, "is_service", None)
+    if is_service is not None:
+        try:
+            return bool(is_service(chain))
+        except Exception:
+            return False
+    return chain.get("service") == getattr(chains_model, "SERVICE_ONBRIDGE", "on_bridge")
+
+
+def onbridge_chains() -> tuple:
+    """({node sid: service chain "On-Bridge · <node>"}, {chain id: that chain}) of settings.json "chains"; read
+    again only when the file changed (every card asks at every redraw)."""
+    global _onbridge_cache
+    try:
+        st = Path(settings_manager.SETTINGS_FILE).stat()
+        stamp = (str(settings_manager.SETTINGS_FILE), st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = None
+    if stamp is not None and _onbridge_cache is not None and _onbridge_cache[0] == stamp:
+        return _onbridge_cache[1], _onbridge_cache[2]
+    by_node, by_id = {}, {}
+    try:
+        import chains_model
+        for c in chains_model.load().get("chains", []):
+            if _is_service_chain(c) and c.get("node"):
+                by_node.setdefault(str(c["node"]), c)
+                by_id[c.get("id")] = c
+    except Exception:
+        by_node, by_id = {}, {}
+    if stamp is not None:
+        _onbridge_cache = (stamp, by_node, by_id)
+    return by_node, by_id
+
+
+def onbridge_reset_cache() -> None:
+    global _onbridge_cache, _chain_names_cache
+    _onbridge_cache = None
+    _chain_names_cache = None
+
+
+def onbridge_bridge_of(app, chain: dict):
+    """(bridge sid now = ref of hop 1, the bridge proxy or None) of a service chain."""
+    hops = (chain or {}).get("hops") or [{}]
+    sid = str((hops[0] or {}).get("ref") or "")
+    inst = next((i for i in getattr(app, "instances", ()) if sid and i.cfg.get("sid", "") == sid), None)
+    return sid, inst
+
+
+def onbridge_text(app, chain: dict) -> str:
+    """"⛓ On-Bridge · SWEDEN 3 :1191" - the bridge now of a service chain (its sid when the proxy is gone;
+    "waits for a bridge" when there is none)."""
+    sid, inst = onbridge_bridge_of(app, chain)
+    if inst is not None:
+        try:
+            port = inst.get_listen()[1]
+        except Exception:
+            port = ""
+        return f"⛓ On-Bridge · {inst.get_display_name()} :{port}"
+    return f"⛓ On-Bridge · {sid or t('onbridge_waiting')}"
 
 
 def bridge_color_of(inst: "ProxyInstance") -> str:
@@ -4976,6 +5311,12 @@ class GroupTabPickerDialog(tk.Toplevel):
             fg=C["subtext"], bg=bg,
         ).pack(anchor="w", pady=(0, 2))
         for cat in proxy_groups.SYSTEM_CATEGORIES:
+            if cat is proxy_groups.TYPE_CATEGORIES[0]:
+                # the proxy types (08.11.2026): every proxy is in the category of its link type
+                tk.Label(
+                    self.rows_frame, text=t("pick_type_categories").upper(), font=("Segoe UI", 7, "bold"),
+                    fg=C["subtext"], bg=bg,
+                ).pack(anchor="w", pady=(8, 2))
             if cat["id"] == proxy_groups.PROFILE_CATEGORY_ID:
                 count = self.app._mod_section_count(cat["id"])         # the mods' cards of that section
             else:
@@ -5028,6 +5369,11 @@ class GroupTabPickerDialog(tk.Toplevel):
             row, text=t("group_proxy_count", count=count), font=("Segoe UI", 9),
             fg=C["subtext"], bg=C["card"], width=11, anchor="w",
         ).pack(side=tk.LEFT, padx=(0, 10))
+        if gid == proxy_groups.APPS_CATEGORY_ID:
+            # right click: the applications of the mod "Приложения" (the menu belongs to this dialog: its grab)
+            for w in (row, *row.winfo_children()):
+                w.bind("<Button-3>", lambda e: self.app._apps_open_category_menu(e.x_root, e.y_root, parent=self),
+                       add="+")
 
     def _toggle(self, gid: str):
         if self._vars[gid].get():
@@ -5750,6 +6096,29 @@ class VlessApp(tk.Tk):
         if sids_added:
             self.save_all()
         self._migrate_bridge_ports()
+        self._apps_migrate_legacy()
+
+    def _apps_migrate_legacy(self) -> int:
+        """Once: the proxy tab's former "TUN для приложений" (cfg "appTun") moves to the mod "Приложения"
+        (apps_model.migrate_legacy: an instance per proxy with programs). The key is dropped from instances.json,
+        so a second start finds nothing. Returns the number of proxies that had the key."""
+        cfgs = [inst.cfg for inst in self.instances]
+        if not any(apps_model.LEGACY_CFG_KEY in cfg for cfg in cfgs):
+            return 0
+        try:
+            data = apps_model.load()
+            before = sum(len(i["apps"]) for i in data["instances"])
+            touched = apps_model.migrate_legacy(data, cfgs)
+            data = apps_model.save(data)
+            moved = sum(len(i["apps"]) for i in data["instances"]) - before
+            for cfg in touched:
+                cfg.pop(apps_model.LEGACY_CFG_KEY, None)
+            self.save_all()
+        except Exception as err:            # keep "appTun": the move is retried next start
+            self._log(f"⚠️ [Apps] could not move «TUN для приложений» to the mod: {err}")
+            return 0
+        self._log(t("apps_migrated_log", n=len(touched), apps=moved))
+        return len(touched)
 
     def manual_refresh_ui(self) -> None:
         """⟳ in the header: redraw the Overview, mod cards and route locks; the live mods get REFRESH (they
@@ -5784,6 +6153,13 @@ class VlessApp(tk.Tk):
             self.top_bar, text=t("btn_new_tab"), variant="success", command=self.add_new_instance,
         )
         self.add_proxy_btn.pack(side=tk.RIGHT, padx=(4, 10), pady=8)
+
+        # Batch add of .conf: WireGuard, AirVPN, AmneziaWG (conf_batch_dialog.py)
+        self.add_conf_btn = MacButton(
+            self.top_bar, text=t("btn_conf_batch"), variant="success", command=self.open_conf_batch_dialog,
+        )
+        self.add_conf_btn.pack(side=tk.RIGHT, padx=(0, 2), pady=8)
+        Tooltip(self.add_conf_btn, lambda: t("cb_tip"))
 
         # RestartServices split button (directly adjacent to Add Button)
         self.restart_container = tk.Frame(self.top_bar, bg=C["surface"])
@@ -6458,6 +6834,12 @@ class VlessApp(tk.Tk):
             rows.append(self._topology_row())
         if tab_gid == proxy_groups.PROFILE_CATEGORY_ID:
             rows.extend(self._mod_section_rows(first=True, standalone=True, key=tab_gid))
+        elif tab_gid == proxy_groups.APPS_CATEGORY_ID:
+            apps_rows = self._apps_section_rows(pool, index, first=True, standalone=True)
+            if not apps_rows:
+                rows.append(self._header_model(system_tab, [], first=True, system=True))
+                rows.append(HintModel(t("apps_empty_hint")))
+            rows.extend(apps_rows)
         elif system_tab is not None:
             members = [inst for inst in pool if proxy_groups.in_system_category(tab_gid, inst)]
             rows.append(self._header_model(system_tab, members, first=True, system=True))
@@ -6488,6 +6870,8 @@ class VlessApp(tk.Tk):
                 if group is not None and not members:
                     rows.append(HintModel(t("group_empty_hint")))
                 rows.extend(self._card_model(inst, index[inst], None) for inst in members)
+            # the applications of the mod "Приложения" after the user's groups: their subgroups with proxies
+            rows.extend(self._apps_section_rows(pool, index, first=False, standalone=False))
         else:
             if sp_on_top:
                 rows.extend(self._mod_section_rows(first=True, standalone=False))
@@ -6532,6 +6916,63 @@ class VlessApp(tk.Tk):
     def _globe_color(self, inst: ProxyInstance) -> str:
         return globe_color_of(inst)
 
+    # ── manual check by a click on a globe (globe_check.py, decision of 08.11.2026) ──
+    #: red after a failed check, then gray again (ms); tests make it shorter
+    _globe_fail_ms = globe_check.FAIL_MS
+    #: how the check runs: None - a daemon thread; tests pass ``lambda fn: fn()``
+    _globe_thread = None
+
+    def _globe_state(self, inst) -> str:
+        """The manual check of this node: "checking" while it runs, "fail" for FAIL_MS after it failed, else "idle"."""
+        port = self._inst_port(inst)
+        return (getattr(self, "_globe_checks", None) or {}).get(port, "idle")
+
+    def _globe_fg(self, inst) -> str:
+        """The globe color of a node: red for FAIL_MS after a failed manual check, else as globe_color_of (green -
+        an IP check or a manual check passed in this run, gray - not); while a check runs - the color it had."""
+        return globe_check.color_of(self._globe_state(inst), C, idle=globe_color_of(inst))
+
+    def _globe_click_of(self, inst) -> Optional[Callable[[], Any]]:
+        if inst is None or self._inst_port(inst) is None:
+            return None
+        return lambda i=inst: self._globe_check_node(i)
+
+    def _globe_check_node(self, inst) -> bool:
+        """Click on a globe: generate_204 through the node's SOCKS5 (in a thread, ~8 s at most). A stopped node fails
+        at once. Success - green (the IP counts as confirmed in this run); failure - red for 2 s, then gray.
+        False: a check of this node runs already."""
+        port = self._inst_port(inst)
+        if port is None:
+            return False
+
+        def check() -> bool:
+            if not inst.running or inst.is_transitioning:
+                return False
+            return globe_probe(port)
+
+        return globe_check.run_check(self, check, lambda state: self._globe_show(inst, port, state),
+                                     key=("globe", port), fail_ms=self._globe_fail_ms, thread=self._globe_thread)
+
+    def _globe_show(self, inst, port: int, state: str) -> None:
+        checks = self.__dict__.setdefault("_globe_checks", {})
+        if state in ("checking", "fail"):
+            checks[port] = state
+        else:
+            checks.pop(port, None)
+        if state == "ok":
+            if inst.running:
+                inst._ip_confirmed_at = time.time()      # stays green until the node stops (a new run)
+            self._log(f"🌐 [{t('globe_check_log')}] {inst.get_display_name()} :{port}: {t('globe_check_ok')}")
+        elif state == "fail":
+            inst._ip_confirmed_at = 0.0                  # not reachable now: gray after the red, never the old green
+            why = t("globe_check_fail") if inst.running else t("globe_check_stopped")
+            self._log(f"🌐 [{t('globe_check_log')}] {inst.get_display_name()} :{port}: {why}")
+        self.update_overview_card(inst)
+        try:
+            inst.refresh_ip_labels()
+        except Exception:
+            pass
+
     def _card_model(self, inst: ProxyInstance, idx: int, group_badge: Optional[str]) -> CardModel:
         """Everything one proxy card shows, as data."""
         h, port = inst.get_listen()
@@ -6564,7 +7005,13 @@ class VlessApp(tk.Tk):
         if inst.is_telegram_proxy():
             badges.append((f" {t('badge_telegram_proxy')} ", C["peach"]))
         # Bridge (15): a bridge for others / On-Bridge (goes through one)
-        if inst.is_bridge_node():
+        badge_clicks = {}
+        if inst.rides_chain() or inst.has_onbridge_chain():
+            # exit node of a chain: the chain is its bridge; the node's service chain (stage 2): its bridge now,
+            # a click opens the bridge setup
+            badge_clicks[len(badges)] = lambda i=inst: i._open_my_chain()
+            badges.append((inst.chain_bridge_badge(), C["blue"]))
+        elif inst.is_bridge_node():
             badges.append((" 🌉 Bridge ", C["blue"]))
         elif inst.is_on_bridge():
             via = getattr(inst, "_bridge_port", None)
@@ -6574,6 +7021,10 @@ class VlessApp(tk.Tk):
                 badges.append((f" ↪ On-Bridge → :{via} ", C["blue"]))
             else:
                 badges.append((" ↪ On-Bridge ", C["blue"]))
+        if inst.is_reserved():
+            # reserved exit of a chain: the node is kept stopped; a click opens the mod chains on that chain
+            badge_clicks[len(badges)] = lambda i=inst: i._open_reserving_chain()
+            badges.append((inst.reserve_badge(), C["peach"]))
         if group_badge:
             badges.append((f" 📁 {group_badge} ", C["blue"]))
 
@@ -6619,14 +7070,17 @@ class VlessApp(tk.Tk):
             ports=ports_text,
             geo=geo_text_of(inst),
             geo_fg=C["yellow"] if inst.ip_view()["country"] != "Unknown" else C["muted"],
-            globe=globe_color_of(inst),
+            globe=self._globe_fg(inst),
+            on_globe_click=self._globe_click_of(inst),
+            globe_spin=self._globe_state(inst) == "checking",
             on_geo_click=(lambda i=inst: self.copy_proxy_ip(i)) if inst.ip_view()["ip"] else None,
             bridge=bridge_color_of(inst) if shows_bridge(inst) else None,
             bridge_text=inst.bridge_summary() if shows_bridge(inst) else "",
-            on_bridge_click=(lambda i=inst: self.open_bridge_setup(i)) if shows_bridge(inst) else None,
+            on_bridge_click=self._bridge_click_of(inst),
             on_order=lambda i=inst: self.prompt_reorder_proxy(i),
             on_rename=lambda i=inst: self.prompt_rename_proxy(i),
             badges=badges,
+            badge_clicks=badge_clicks,
             buttons=buttons,
             checked=(inst in self._selected) if selecting else None,
             on_check=(lambda value, i=inst: self._on_card_selected(i, value)) if selecting else None,
@@ -6670,11 +7124,15 @@ class VlessApp(tk.Tk):
             else:
                 dot = C["red"]
             node_text = f"{node.get_display_name()} :{port}"
-            if node.is_on_bridge() and not node.is_bridge_node():
+            if node.rides_chain() or node.has_onbridge_chain():
+                node_text += f" ·{node.chain_bridge_badge().rstrip()}"
+            elif node.is_on_bridge() and not node.is_bridge_node():
                 via = getattr(node, "_bridge_port", None)
                 node_text += (f" · ↪ :{via}" if via and node.running
                               else (f" · ↪ {t('topo_fallback_direct', n='').strip(': ')}"
                                     if getattr(node, "_bridge_direct", False) else " · ↪ On-Bridge"))
+            if node.is_reserved():                   # a mod card pinned to a node a chain reserved
+                node_text += f" ·{node.reserve_badge().rstrip()}"
             if no_egress:
                 node_text += f" · {t('sp_no_egress')}"
             geo = geo_text_of(node)
@@ -6684,12 +7142,23 @@ class VlessApp(tk.Tk):
             ports=f"{label}: {node_text}",
             geo=geo,
             geo_fg=geo_fg,
-            globe=globe_color_of(node) if node is not None else None,
+            globe=self._globe_fg(node) if node is not None else None,
+            on_globe_click=self._globe_click_of(node),
+            globe_spin=node is not None and self._globe_state(node) == "checking",
             on_geo_click=(lambda n=node: self.copy_proxy_ip(n)) if node is not None and node.ip_view()["ip"] else None,
             bridge=bridge_color_of(node) if shows_bridge(node) else None,
             bridge_text=node.bridge_summary() if shows_bridge(node) else "",
-            on_bridge_click=(lambda n=node: self.open_bridge_setup(n)) if shows_bridge(node) else None,
+            on_bridge_click=self._bridge_click_of(node),
         )
+
+    def _bridge_click_of(self, inst) -> Optional[Callable[[], Any]]:
+        """Click on the bridge part of a card: a node riding a chain opens the chain (mod "Цепочки"), another
+        On-Bridge node - "Bridge setup"; None when the card has no bridge part."""
+        if not shows_bridge(inst):
+            return None
+        if inst.rides_chain() or inst.has_onbridge_chain():
+            return lambda i=inst: i._open_my_chain()
+        return lambda i=inst: self.open_bridge_setup(i)
 
     # ── Service names (service_names.py, SYSTEM_PROFILE_SPEC.md 21) ──
     def service_name_lines(self, inst) -> list:
@@ -6814,7 +7283,7 @@ class VlessApp(tk.Tk):
             port = int(inst.get_listen()[1])
         except ValueError:
             port = None
-        users = [i for i in self.instances if i.is_on_bridge() and i is not inst]
+        users = [i for i in self.instances if i.is_on_bridge() and i is not inst and not i.rides_chain()]
         if added:
             affected = [i for i in users if getattr(i, "_bridge_direct", False)]
         else:
@@ -6826,6 +7295,8 @@ class VlessApp(tk.Tk):
         if running:
             self._log(f"🌉 [Bridge] :{port} {'added' if added else 'removed'}: restarting {len(running)} On-Bridge proxies")
             self.restart_proxies_throttled(running)
+        if onbridge_chains()[0]:          # the pools of the service chains follow the 🌉 Bridge flag (stage 2)
+            self._onbridge_refresh_mod()
         if hasattr(self, "watcher_refresh"):
             self.watcher_refresh()
         self.refresh_overview()
@@ -6860,9 +7331,13 @@ class VlessApp(tk.Tk):
         return None
 
     def open_bridge_setup(self, inst: "ProxyInstance", show: bool = True) -> Optional["BridgeSetupDialog"]:
-        """Right click -> "Bridge setup" (proxy card, or a profile card whose pinned node is On-Bridge)."""
+        """Right click -> "Bridge setup" (proxy card, or a profile card whose pinned node is On-Bridge). A node with
+        its service chain (stage 2) gets the chain's bridge setup (onbridge_dialog.OnBridgeDialog); the classic
+        dialog is left for the nodes still On-Bridge the old way (not moved yet / rolled back)."""
         if inst not in self.instances or not shows_bridge(inst):
             return None
+        if inst.has_onbridge_chain():
+            return self._onbridge_open_dialog(inst, show=show)
         return BridgeSetupDialog(self, inst, show=show)
 
     BRIDGE_UP_RETRY_MS = 5000
@@ -6876,7 +7351,7 @@ class VlessApp(tk.Tk):
             return 0
         port = int(bridge_inst.get_listen()[1])
         waiting = [i for i in self.instances
-                   if i is not bridge_inst and i.is_on_bridge() and not i.is_bridge_node()
+                   if i is not bridge_inst and i.is_on_bridge() and not i.is_bridge_node() and not i.rides_chain()
                    and getattr(i, "_bridge_direct", False) and getattr(i, "_bridge_direct_wait", False)
                    and port in i._bridge_candidates() and port not in getattr(i, "_bridge_failed", set())]
         ready = [i for i in waiting if not i.is_transitioning]
@@ -6921,6 +7396,301 @@ class VlessApp(tk.Tk):
         for inst in instances:
             inst.set_bridge_node(on)
         self.refresh_overview()
+
+    # ── On-Bridge via chains (stage 2, build/onbridge_chains_brief.md) ──
+    # Each On-Bridge node has its own service chain "On-Bridge · <node>" in settings.json "chains" (chains_model):
+    # hop 1 - a bridge auto-picked from the group 🌉 Bridge, hop 2 - the node itself (node hop). The host only edits
+    # the data and sends REFRESH to the mod chains (in the background); the mod's Watcher puts the node on the
+    # chain's bridge port (NODE_CHAIN_BRIDGE) and restarts it. The host never imports mods/.
+    def _onbridge_nodes(self) -> list:
+        """NODE_LIST-like dicts for chains_model / onbridge_migrate (light: no geo, no WorkSpaces)."""
+        out = []
+        for i in list(self.instances):
+            cb = i.chain_bridge()
+            out.append({"sid": i.cfg.get("sid", ""), "name": i.get_display_name(), "port": self._inst_port(i),
+                        "listen": str(i.cfg.get("listen", "")), "proto": apps_model.proto_of_url(i.cfg.get("url")),
+                        "running": bool(i.running), "bridge": i.is_bridge_node(), "on_bridge": i.is_on_bridge(),
+                        "chain_bridge": dict(cb, name="") if cb else None,
+                        "reserved": ({"chain": i.chain_reserve()["chain"], "name": chain_reserve_name(i.chain_reserve())}
+                                     if i.is_reserved() else None)})
+        return out
+
+    def _onbridge_pref_of(self, inst) -> str:
+        """The classic bridge choice (bridge_pref = port of a bridge) as the sid of that bridge, "" for none."""
+        pref, _strict = inst.bridge_choice()
+        if pref is None:
+            return ""
+        found = self._bridge_instance(pref)
+        return found.cfg.get("sid", "") if found is not None else ""
+
+    def _onbridge_saved(self, data: dict, what: str, removed: Iterable = ()) -> None:
+        """After an edit of the service chains: settings "chains" saved, caches dropped, the cards redrawn, REFRESH
+        to the mod chains in the background. `removed`: (node, chain id) of chains switched off."""
+        import chains_model
+        chains_model.save(data)
+        onbridge_reset_cache()
+        self._log(f"⛓ [On-Bridge] {what}")
+        for inst in list(self.instances):
+            var = getattr(inst, "onbridge_chain_var", None)
+            if var is not None:
+                try:
+                    var.set(inst.has_onbridge_chain())
+                except tk.TclError:
+                    pass
+            if hasattr(inst, "refresh_chain_bridge_label"):
+                inst.refresh_chain_bridge_label()
+        self._onbridge_refresh_mod(removed)
+        self.refresh_overview()
+
+    # ── SystemProfile chains: no Russian / Belarusian IPs (chains_model.GEO_BLOCK_KEY, 08.11.2026) ──
+    def _chains_geo_block_on(self) -> bool:
+        return settings_manager.get_setting("sp_chain_geo_block", True) is not False
+
+    def _on_chains_geo_block_toggled(self, ask=None) -> bool:
+        """The Options checkbox: switching ON saves at once; switching OFF only after the warning (Yes) - else the
+        box goes back on. The mod chains is told (REFRESH) so its Watcher applies the rule at once."""
+        var = getattr(self, "chains_geo_block_var", None)
+        want = bool(var.get()) if var is not None else not self._chains_geo_block_on()
+        if not want:
+            ask = ask or (lambda: messagebox.askyesno(t("sp_geo_block_warn_title"), t("sp_geo_block_warn"),
+                                                       icon="warning", default="no", parent=self))
+            if not ask():
+                if var is not None:
+                    var.set(True)
+                return False
+        settings_manager.set_setting("sp_chain_geo_block", bool(want))
+        self._log(f"🛡 [Chains] {t('sp_geo_block_log_on' if want else 'sp_geo_block_log_off')}")
+        try:
+            self._onbridge_refresh_mod()
+        except Exception as e:
+            self._log(f"⚠️ [Chains] REFRESH: {e}")
+        return True
+
+    def _onbridge_refresh_mod(self, removed: Iterable = ()) -> None:
+        """REFRESH to the mod chains - in a background thread (chains_model.notify is not used: from the GUI thread
+        it would send IPC to this very host). The mod not installed / not answering: a line in the log, and the
+        nodes whose chain was switched off leave its bridge port here (no Watcher to do it)."""
+        # (node sid, chain id): the worker holds no proxy (a proxy holds the app - see _run_bg)
+        removed = [(inst.cfg.get("sid", ""), cid) for inst, cid in removed]
+        m = self._installed_mod(self.CHAINS_MOD_ID)
+
+        def unride(app):
+            for sid, cid in removed:
+                for inst in [i for i in app.instances if sid and i.cfg.get("sid", "") == sid]:
+                    cb = inst.chain_bridge()
+                    if cb and cb["chain"] == cid and not inst.has_onbridge_chain():
+                        inst.set_chain_bridge("", 0)
+        if m is None:
+            self._log(f"⛓ [On-Bridge] {t('chains_mod_missing')}")
+            unride(self)
+            return
+        timeout = self.MOD_CONTROL_TIMEOUT_S
+        ref = weakref.ref(self)
+
+        def work(say):
+            try:
+                answer = mod_host.send_control(m, "REFRESH", timeout=timeout)
+            except Exception:
+                answer = None
+            if answer is None:
+                say(f"⛓ [On-Bridge] {t('onbridge_mod_down')}")
+                app = ref()
+                if app is not None and removed:
+                    try:
+                        app.after(0, lambda: unride(ref()) if ref() is not None else None)
+                    except Exception:
+                        pass
+                del app
+        self._run_bg("onbridge-refresh", work)
+
+    def _onbridge_set_many(self, instances: list, on: bool) -> dict:
+        """"⛓ On-Bridge через цепочку" (card menu, selection, proxy tab, SystemProfile card via NODE_SET_ON_BRIDGE):
+        on - the node's service chain is made (chains_model.make_onbridge_chain; the classic bridge choice becomes
+        its preferred bridge, the classic On-Bridge flag goes off - nothing is restarted here, the mod's Watcher
+        moves a running node), off - the chain is removed. Bridges are skipped. Returns {"changed": [insts],
+        "errors": [(inst, reason)]}."""
+        import chains_model
+        data = chains_model.load()
+        nodes = self._onbridge_nodes()
+        changed, errors, removed, classic_off = [], [], [], False
+        for inst in instances:
+            if inst not in self.instances:
+                continue
+            sid = inst.cfg.get("sid", "")
+            if not sid:
+                errors.append((inst, "нет служебного имени Proxy-N"))
+                continue
+            if on:
+                if inst.is_bridge_node():
+                    continue
+                if chains_model.onbridge_chain(data, sid) is None:
+                    try:
+                        chains_model.make_onbridge_chain(data, sid, nodes, pref=self._onbridge_pref_of(inst))
+                    except ValueError as err:
+                        errors.append((inst, str(err)))
+                        continue
+                    changed.append(inst)
+                if inst.cfg.get("on_bridge"):            # the classic route is replaced, its choice kept for a roll back
+                    inst.cfg["on_bridge"] = False
+                    if inst.on_bridge_var is not None:
+                        inst.on_bridge_var.set(False)
+                    classic_off = True
+            else:
+                chain = chains_model.onbridge_chain(data, sid)
+                if chain is not None and chains_model.remove_onbridge_chain(data, sid):
+                    changed.append(inst)
+                    removed.append((inst, chain.get("id", "")))
+        if classic_off:
+            self.save_all()
+        for inst, why in errors:
+            self._log(f"⛓ [On-Bridge] {inst.get_display_name()}: {why}")
+        if errors and len(instances) == 1:
+            try:
+                if getattr(self, "status_bar", None):
+                    self.status_bar.set_status(f"⛓ {errors[0][0].get_display_name()}: {errors[0][1]}", temp_sec=8)
+            except Exception:
+                pass
+        if changed:
+            names = ", ".join(i.get_display_name() for i in changed[:5]) + (" …" if len(changed) > 5 else "")
+            self._onbridge_saved(data, f"{'ON' if on else 'OFF'}: {names}", removed)
+        else:
+            for inst in instances:                      # a refused tick goes back
+                var = getattr(inst, "onbridge_chain_var", None)
+                if var is not None:
+                    try:
+                        var.set(inst.has_onbridge_chain())
+                    except tk.TclError:
+                        pass
+            self.refresh_overview()
+        return {"changed": changed, "errors": errors}
+
+    def _onbridge_set_pool(self, inst, pref: str = "", exclude: Iterable = ()) -> Optional[dict]:
+        """Bridge setup of a service chain saved: preferred bridge / bridges left out (chains_model.set_onbridge_pool)."""
+        import chains_model
+        sid = inst.cfg.get("sid", "")
+        exclude = list(exclude)
+        data = chains_model.load()
+        if not sid or chains_model.onbridge_chain(data, sid) is None:
+            return None
+        try:
+            chain = chains_model.set_onbridge_pool(data, sid, pref=pref or "", exclude=exclude)
+        except (ValueError, KeyError) as err:
+            self._log(f"⛓ [On-Bridge] {inst.get_display_name()}: {err}")
+            return None
+        self._onbridge_saved(data, f"{inst.get_display_name()}: bridge first {pref or 'auto'}, "
+                                   f"left out {len(exclude)}")
+        return chain
+
+    def _onbridge_bridges(self, inst) -> list:
+        """The group 🌉 Bridge for the setup window (chains_model.bridge_sids order), without the node itself."""
+        import chains_model
+        own = inst.cfg.get("sid", "")
+        by_sid = {i.cfg.get("sid", ""): i for i in self.instances if i.cfg.get("sid", "")}
+        out = []
+        for sid in chains_model.bridge_sids(self._onbridge_nodes()):
+            b = by_sid.get(sid)
+            if b is None or sid == own:
+                continue
+            port = self._inst_port(b)
+            out.append({"sid": sid, "name": b.get_display_name(), "port": port if port is not None else "",
+                        "state": self._bridge_state(port) if port is not None else "down",
+                        "ip": ip_history.entry(port).get("last_ip", "") if port is not None else ""})
+        return out
+
+    def _onbridge_open_dialog(self, inst, show: bool = True):
+        """"🌉 Настройка bridge…" of a node with its service chain: onbridge_dialog.OnBridgeDialog (modal)."""
+        chain = inst.onbridge_chain() if inst in self.instances else None
+        if chain is None:
+            return None
+        cid = chain.get("id", "")
+        return onbridge_dialog.OnBridgeDialog(
+            self, inst.get_display_name(), self._inst_port(inst) or "", chain, self._onbridge_bridges(inst),
+            on_save=lambda pref, exclude, i=inst: self._onbridge_set_pool(i, pref, exclude),
+            on_advanced=lambda: self.open_chains_mod(cid), colors=C, family=ui_font(self).cget("family"), show=show)
+
+    # ── moving the classic On-Bridge to the service chains (onbridge_migrate.py) ──
+    def _onbridge_classic_count(self) -> int:
+        """Proxies still On-Bridge the classic way (no service chain yet): what the move would take."""
+        return sum(1 for i in self.instances
+                   if i.is_on_bridge() and not i.is_bridge_node() and not i.has_onbridge_chain())
+
+    def _onbridge_plan(self) -> list:
+        import chains_model
+        import onbridge_migrate
+        return onbridge_migrate.plan([i.cfg for i in self.instances], chains_model.load(), self._onbridge_nodes())
+
+    def _onbridge_migrate_flow(self, show: bool = True):
+        """Menu "Перенести On-Bridge на цепочки…": the plan in a confirmation window, then _onbridge_migrate."""
+        try:
+            plan = self._onbridge_plan()
+        except Exception as err:
+            self._log(f"⚠️ [On-Bridge] plan: {err}")
+            return None
+        names = {i.cfg.get("sid", ""): i.get_display_name() for i in self.instances}
+        return onbridge_dialog.MigrateDialog(self, plan, on_confirm=lambda: self._onbridge_migrate(),
+                                             names=names, colors=C, family=ui_font(self).cget("family"), show=show)
+
+    def _onbridge_migrate(self, dry_run: bool = False) -> dict:
+        """onbridge_migrate.migrate with the LIVE cfgs of the nodes: backup of instances.json and settings.json first,
+        then instances.json through save_all (the GUI holds it in memory), settings "chains", REFRESH to the mod.
+        Nothing is restarted here. {"ok", "dry_run", "plan", "backup", "done", "skip", "errors"}."""
+        import chains_model
+        import onbridge_migrate
+        cfgs = [i.cfg for i in self.instances]
+        nodes = self._onbridge_nodes()
+        data = chains_model.load()
+        if dry_run:
+            plan = onbridge_migrate.plan(cfgs, data, nodes)
+            return {"ok": True, "dry_run": True, "plan": plan, "backup": "",
+                    "chain": sum(1 for p in plan if p.get("action") == "chain"),
+                    "skip": sum(1 for p in plan if p.get("action") != "chain")}
+        plan = onbridge_migrate.plan(cfgs, data, nodes)
+        if not any(p.get("action") == "chain" for p in plan):
+            self._log(f"⛓ [On-Bridge] {t('onbridge_migrate_nothing')}")
+            return {"ok": True, "dry_run": False, "plan": plan, "backup": "", "done": 0,
+                    "skip": len(plan), "errors": 0}
+        try:
+            backup = str(onbridge_migrate.backup(INSTANCES_FILE, settings_manager.SETTINGS_FILE))
+        except Exception as err:
+            self._log(f"⚠️ [On-Bridge] backup failed, nothing moved: {err}")
+            return {"ok": False, "error": f"backup failed: {err}"}
+        result = onbridge_migrate.migrate(cfgs, data, nodes)
+        done = [r for r in result if r.get("result") == "done"]
+        errors = [r for r in result if str(r.get("result", "")).startswith("error")]
+        skip = len(result) - len(done) - len(errors)
+        if done:
+            for inst in self.instances:
+                if inst.on_bridge_var is not None:
+                    inst.on_bridge_var.set(inst.is_on_bridge())
+            self.save_all()
+        text = t("onbridge_migrate_done", done=len(done), skip=skip, err=len(errors))
+        for r in errors:
+            self._log(f"⛓ [On-Bridge] {r.get('name') or r.get('sid')}: {r.get('result')}")
+        if done:
+            self._onbridge_saved(data, f"{text} · backup {backup}")
+        else:
+            self._log(f"⛓ [On-Bridge] {text} · backup {backup}")
+        try:
+            if getattr(self, "status_bar", None):
+                self.status_bar.set_status(f"⛓ {text}", temp_sec=10)
+        except Exception:
+            pass
+        return {"ok": True, "dry_run": False, "plan": result, "backup": backup, "done": len(done), "skip": skip,
+                "errors": len(errors)}
+
+    def _ipc_onbridge_migrate(self, args: list) -> str:
+        """ONBRIDGE_MIGRATE [--dry-run] (host IPC): the move without the confirmation window (the caller asks for it
+        explicitly; --dry-run shows the plan only). One line of JSON."""
+        if args not in ([], ["--dry-run"]):
+            return json.dumps({"ok": False, "error": "bad arguments"})
+        dry = args == ["--dry-run"]
+
+        def run():
+            try:
+                return json.dumps(self._onbridge_migrate(dry_run=dry), ensure_ascii=False, default=str)
+            except Exception as err:
+                return json.dumps({"ok": False, "error": str(err)}, ensure_ascii=False)
+        return self._ipc_on_gui(run)
 
     def _migrate_bridge_ports(self) -> None:
         """Once: the former Options list "bridge_ports" (02.11.2026) becomes the Bridge flag of those proxies."""
@@ -6984,18 +7754,21 @@ class VlessApp(tk.Tk):
 
         bridges = self._bridge_nodes()
         up = [b for b in bridges if self._bridge_state(int(b.get_listen()[1])) == "up"]
-        flagged = [i for i in self.instances if i.is_on_bridge() and not i.is_bridge_node()]
+        # On-Bridge nodes: their service chains (stage 2) count as "via bridge" (strict: never direct); the classic
+        # ones (not moved yet) as before
+        chained = [i for i in self.instances if i.has_onbridge_chain()]
+        flagged = [i for i in self.instances if i.is_on_bridge() and not i.is_bridge_node() and i not in chained]
         via = [i for i in flagged if i.running and getattr(i, "_bridge_port", None) and not i._bridge_direct]
         direct = [i for i in flagged if i.running and getattr(i, "_bridge_direct", False)]
         value = f"{len(up)}/{len(self._bridge_ports())}"
-        if flagged:
-            value += f" · {t('topo_bridge_via', n=len(via))}"
+        if flagged or chained:
+            value += f" · {t('topo_bridge_via', n=len(via) + len(chained))}"
         if direct:
             value += f" · {t('topo_fallback_direct', n=len(direct))}"
         if not self._bridge_ports():
             color = C["muted"]
         elif not up:
-            color = C["red"] if flagged else C["muted"]
+            color = C["red"] if flagged or chained else C["muted"]
         else:
             color = C["yellow"] if direct or len(up) < len(self._bridge_ports()) else C["green"]
         stages.append(("🌉 Bridge", value, color))
@@ -7660,9 +8433,23 @@ class VlessApp(tk.Tk):
             "telegram_proxy": inst.is_telegram_proxy(), "bridge": inst.is_bridge_node(),
             "bridge_node": inst.is_bridge_node(), "on_bridge": inst.is_on_bridge(),
             "ip": geo.get("ip", ""), "country": geo.get("country", ""), "flag": geo.get("flag", ""),
+            # mod "Приложения" filters its proxy pickers by these: the type of the link, the groups and the
+            # WorkSpaces the proxy is in (directly or through a group, exclusions honoured - workspaces.contains)
+            "proto": apps_model.proto_of_url(inst.cfg.get("url")),
+            "groups": inst.get_group_ids(),
+            "workspaces": [w["id"] for w in workspaces.load() if workspaces.contains(w, inst.cfg)],
         }
         # the IP part (ip_shown, ip_at, ip_confirmed; for On-Bridge nodes "on_bridge" and the "bridge" part)
         out.update(self._ipc_ip_fields(inst))
+        # exit node of a chain (MODS_CONTRACT.md "Exit node"): the chain, its bridge port and user name
+        cb = inst.chain_bridge()
+        out["chain_bridge"] = dict(cb, name=chain_name_of(cb["chain"])) if cb else None
+        # On-Bridge via the node's own service chain (stage 2): its chain id, or null
+        ob = inst.onbridge_chain()
+        out["onbridge_chain"] = ob.get("id") if ob else None
+        # reserved exit of a chain (MODS_CONTRACT.md "Fastest favorites with reserved exits"): the chain and its name
+        res = inst.chain_reserve()
+        out["reserved"] = {"chain": res["chain"], "name": chain_reserve_name(res)} if res else None
         return out
 
     def _ipc_node_command(self, name: str, args: list) -> str:
@@ -7677,6 +8464,10 @@ class VlessApp(tk.Tk):
             if len(args) != 1 or which not in ("wsl", "work", "system", "telegram"):
                 return reply(False, error="bad arguments")
             return self._ipc_on_gui(lambda: self._ipc_services_restart(which))
+        if name == "NODE_CONF":
+            if len(args) != 1:
+                return reply(False, error="bad arguments")
+            return self._ipc_on_gui(lambda: self._ipc_node_conf(args[0]))
         try:
             port = int(args[0])
             if name == "NODE_CHECK_IP" and len(args) > 1 and args[1].lower() != "bridge":
@@ -7704,6 +8495,8 @@ class VlessApp(tk.Tk):
                 self._do_show()
                 self.open_bridge_setup(node)
                 return reply(True)
+            if name in ("NODE_START", "NODE_RESTART") and node.is_reserved():
+                return reply(False, error=node.reserve_reason(), port=port)
             if name == "NODE_START":
                 if not node.running and not node.is_transitioning:
                     node.start_async()
@@ -7717,6 +8510,18 @@ class VlessApp(tk.Tk):
                 return reply(False, error="unknown command")
             return reply(True, running=bool(node.running))
         return self._ipc_on_gui(run)
+
+    def _ipc_node_conf(self, sid: str) -> str:
+        """NODE_CONF <Proxy-n> (mod "Цепочки", MODS_CONTRACT.md "Mod chains", Host): the proxy link of a node by its
+        service name, exactly one; the chains mod dials hops 2..N from it. The link holds secrets: never logged."""
+        found = [i for i in self.instances if i.cfg.get("sid", "") == sid]
+        if len(found) != 1:
+            return json.dumps({"ok": False, "error": "no such node" if not found else "sid is not unique",
+                               "sid": sid}, ensure_ascii=False)
+        node = found[0]
+        url = str(node.cfg.get("url") or "")
+        return json.dumps({"ok": True, "sid": sid, "name": node.get_display_name(),
+                           "proto": apps_model.proto_of_url(url), "url": url}, ensure_ascii=False)
 
     def _ipc_services_restart(self, which: str) -> str:
         if getattr(self, "_restart_services_busy", False):
@@ -7840,7 +8645,9 @@ class VlessApp(tk.Tk):
 
     # ── Watcher ───────────────────────────────────────────────
     def watcher_allows(self, inst) -> bool:
-        """May this proxy be started / revived automatically?"""
+        """May this proxy be started / revived automatically? Never a node reserved by a chain."""
+        if node_reserved(inst):
+            return False
         return bool(self.watcher_enabled) and proxy_watcher.is_watched(inst, self.watcher_targets)
 
     def watcher_initial_start(self):
@@ -7866,7 +8673,8 @@ class VlessApp(tk.Tk):
         """After every health sweep: bring watched proxies that are down back up (with
         pauses), keep the TelegramProxy dispatcher running when it is watched."""
         due = [i for i in self.watcher_reviver.due(self.instances, self.watcher_targets, self.watcher_enabled)
-               if getattr(i, "_reconnect_timer_id", None) is None]      # its own reconnect is pending
+               if getattr(i, "_reconnect_timer_id", None) is None       # its own reconnect is pending
+               and not node_reserved(i)]                                # reserved exit of a chain
         if due:
             for inst in due:
                 self._log(f"👁 [Watcher] Bringing up {inst.get_display_name()} "
@@ -8196,8 +9004,11 @@ class VlessApp(tk.Tk):
                     Adaptive(self.count_label, self._count_variants()),
                     Adaptive(self.btn_restart_services, variants(f"🔄 {t('btn_restart_services')}", t("short_restart"))),
                     Adaptive(self.add_proxy_btn, variants(t("btn_new_tab"), t("short_new_tab"), "＋")),
+                    # the last level: only when nothing else helps (narrowest window with the update button out)
+                    Adaptive(self.add_conf_btn, variants(t("btn_conf_batch"), t("short_conf_batch")), hide_at=3),
                 ],
-                fixed=[self.ws_add_btn, self.btn_restart_arrow, self.btn_update_version, self.btn_refresh_ui], gap=int(60 * s))
+                fixed=[self.ws_add_btn, self.btn_restart_arrow, self.btn_update_version, self.btn_refresh_ui],
+                gap=int(62 * s), levels=4)
         if hasattr(self, "start_all_btn"):
             rows["header"] = AdaptiveRow(
                 items=[
@@ -8480,7 +9291,7 @@ class VlessApp(tk.Tk):
         self._group_tab_picker = GroupTabPickerDialog(self)
 
     def _header_model(self, group: Optional[dict], members: list, first: bool,
-                      system: bool = False) -> HeaderModel:
+                      system: bool = False, note: str = "", fixed_order: bool = False) -> HeaderModel:
         """Section header: a real group gets inline rename (a system category does not);
         in selection mode a non-empty section gets a select/unselect button."""
         select_button = None
@@ -8514,11 +9325,12 @@ class VlessApp(tk.Tk):
             key=group["id"] if group is not None else None,
             icon=group.get("icon", "📁") if group is not None else "📂",
             name=group["name"] if group is not None else t("group_unsorted"),
-            count_text=f"({len(members)})",
+            count_text=f"({len(members)})" + (f"   {note}" if note else ""),
             first=first,
             on_rename=on_rename,
             select_button=select_button,
             actions=self._group_actions(members),
+            fixed_order=fixed_order,
         )
 
     def _group_actions(self, members: list) -> list:
@@ -8738,10 +9550,13 @@ class VlessApp(tk.Tk):
                          command=lambda c=list(chosen): self._set_bridge_many(c, True))
         menu.add_command(label=f"🌉 {t('ctx_bridge_off_many', n=len(chosen))}",
                          command=lambda c=list(chosen): self._set_bridge_many(c, False))
-        menu.add_command(label=f"↪ {t('ctx_on_bridge_on_many', n=len(chosen))}",
-                         command=lambda c=list(chosen): self._set_on_bridge_many(c, True))
-        menu.add_command(label=f"↪ {t('ctx_on_bridge_off_many', n=len(chosen))}",
-                         command=lambda c=list(chosen): self._set_on_bridge_many(c, False))
+        menu.add_command(label=f"⛓ {t('ctx_onbridge_chain_on_many', n=len(chosen))}",
+                         command=lambda c=list(chosen): self._onbridge_set_many(c, True))
+        menu.add_command(label=f"⛓ {t('ctx_onbridge_chain_off_many', n=len(chosen))}",
+                         command=lambda c=list(chosen): self._onbridge_set_many(c, False))
+        classic = self._onbridge_classic_count()
+        if classic:
+            menu.add_command(label=f"⛓ {t('onbridge_migrate_btn', n=classic)}", command=self._onbridge_migrate_flow)
         menu.add_separator()
         menu.add_command(label=f"🌐 {t('ctx_check_ip_many', n=len(chosen))}",
                          command=lambda c=list(chosen): self._check_ip_many(c))
@@ -8767,39 +9582,151 @@ class VlessApp(tk.Tk):
             self.add_selected_to_group(group["id"])
         return group
 
-    def _app_tun_submenu(self, parent: tk.Menu, inst: ProxyInstance) -> tk.Menu:
-        """Overview right click -> "Apps via TUN": status, on/off, edit the program list (same as the tab row)."""
-        sub = tk.Menu(parent, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
-                      activeforeground=C["blue"], font=("Segoe UI", 9))
-        apps = inst.app_tun_apps()
-        state = inst.app_tun_state()
-        apps_text = ", ".join(apps) or t("ctx_app_tun_no_apps")
-        status = {"running": t("ctx_app_tun_on"), "starting": t("ctx_app_tun_starting")}.get(state, t("ctx_app_tun_off"))
-        sub.add_command(label=f"{status}: {apps_text}", state=tk.DISABLED)
-        sub.add_separator()
+    # ── mod "Приложения" (apps_model.py): Overview category, card menu, opening the mod ──
+    APPS_MOD_ID = "apps"
+    APPS_FOCUS_TRIES = 30              # FOCUS after open_mod: a mod just started needs a moment for its port
+    APPS_FOCUS_PAUSE_S = 0.3
 
-        def edit_apps() -> bool:
-            res = simpledialog.askstring(t("lbl_app_tun").rstrip(":"), t("ctx_app_tun_prompt"),
-                                         initialvalue=", ".join(inst.app_tun_apps()) or "Discord.exe", parent=self)
-            if res is None:
-                return False
-            inst.set_app_tun_apps(res)
-            inst._refresh_app_tun_ui(schedule=False)
-            return True
+    def _apps_data(self) -> dict:
+        try:
+            return apps_model.load()
+        except Exception:
+            return apps_model.empty()
 
-        def turn_on():
-            if not inst.app_tun_apps() and not edit_apps():
-                return
-            inst.toggle_app_tun()
+    def _apps_section_rows(self, pool: list, index: dict, first: bool, standalone: bool,
+                           data: Optional[dict] = None) -> list:
+        """Rows of the applications: per subgroup (apps_model.subgroups order) a header with the user's names
+        ("Приложение1 › Discord · VLESS"), its service name and auto flag in small, then the cards of its
+        proxies in the subgroup's order (from `pool`, the shown WorkSpace). standalone (the category tab): every
+        subgroup; in the groups view only the subgroups that have proxies shown."""
+        data = self._apps_data() if data is None else data
+        by_sid = {str(inst.cfg.get("sid") or ""): inst for inst in pool}
+        icon = proxy_groups.system_category(proxy_groups.APPS_CATEGORY_ID)["icon"]
+        rows: list = []
+        for sub in apps_model.subgroups(data):
+            members = [by_sid[sid] for sid in sub.sids if sid in by_sid]
+            if not members and not standalone:
+                continue
+            note = f"{sub.sys} · {t('apps_sub_auto') if sub.auto else t('apps_sub_manual')}"
+            group = {"id": f"apps:{sub.sys}", "name": sub.title, "icon": icon}
+            # the cards stand in the subgroup's fallback order, set in the mod: not moved here
+            rows.append(self._header_model(group, members, first=first and not rows, system=True, note=note,
+                                           fixed_order=True))
+            rows.extend(self._card_model(inst, index[inst], None) for inst in members)
+        return rows
 
-        if state == "off":
-            sub.add_command(label=t("btn_app_tun_on"), command=turn_on)
-        else:
-            sub.add_command(label=t("btn_app_tun_off"), command=inst.toggle_app_tun,
-                            state=tk.NORMAL if state == "running" else tk.DISABLED)
-        sub.add_command(label=f"✎ {t('ctx_app_tun_edit')}", command=edit_apps)
-        sub.add_command(label=f"🔍 {t('ctx_app_tun_report')}", command=inst.show_app_tun_report)
+    def _apps_menu(self, parent: tk.Misc) -> tk.Menu:
+        return tk.Menu(parent, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
+                       activeforeground=C["blue"], font=("Segoe UI", 9))
+
+    def _apps_submenu_for_proxy(self, parent: tk.Menu, inst: ProxyInstance) -> tk.Menu:
+        """Proxy card menu -> "📦 Приложения ›": where the proxy is (one line per subgroup, its place in the
+        fallback order) - a click opens the mod on that application; then "Открыть «Приложения»"."""
+        sub = self._apps_menu(parent)
+        sid = str(inst.cfg.get("sid") or "")
+        found = apps_model.memberships(self._apps_data()).get(sid, []) if sid else []
+        if not found:
+            sub.add_command(label=t("ctx_apps_not_member"), state=tk.DISABLED)
+        for m in found:
+            sub.add_command(label=t("ctx_apps_item", title=m.title, position=m.position),
+                            command=lambda a=m.app_sys: self.open_apps_mod(a))
+        if found:
+            sub.add_separator()
+        sub.add_command(label=t("ctx_apps_open_mod"), command=lambda: self.open_apps_mod())
         return sub
+
+    def _apps_category_menu(self, parent: tk.Misc) -> tk.Menu:
+        """The category "📦 Приложения" (tab chip, picker row, section headers): every application
+        ("instance › application (proxies)") with its subgroups below it; a click opens the mod on it."""
+        menu = self._apps_menu(parent)
+        data = self._apps_data()
+        cat = proxy_groups.system_category(proxy_groups.APPS_CATEGORY_ID)
+        menu.add_command(label=f"{cat['icon']} {t('ctx_apps')}", state=tk.DISABLED)
+        menu.add_separator()
+        apps = [(inst, app) for inst in data["instances"] for app in inst["apps"]]
+        if not apps:
+            menu.add_command(label=t("ctx_apps_none"), state=tk.DISABLED)
+        for inst, app in apps:
+            n = sum(len(s["proxies"]) for s in app["subs"])
+            menu.add_command(label=t("ctx_apps_app_line", instance=inst["name"], app=app["name"], n=n),
+                             command=lambda a=app["sys"]: self.open_apps_mod(a))
+            for s in app["subs"]:
+                menu.add_command(label="      " + t("ctx_apps_sub_line", proto=apps_model.proto_title(s["proto"]),
+                                                    n=len(s["proxies"])),
+                                 command=lambda a=app["sys"]: self.open_apps_mod(a))
+        menu.add_separator()
+        menu.add_command(label=t("ctx_apps_open_mod"), command=lambda: self.open_apps_mod())
+        return menu
+
+    def _apps_open_category_menu(self, x_root: int, y_root: int, parent: Optional[tk.Misc] = None) -> None:
+        menu = self._apps_category_menu(parent or self)
+        self._apps_context_menu = menu
+        try:
+            menu.tk_popup(x_root, y_root)
+        finally:
+            menu.grab_release()
+
+    def open_apps_mod(self, app_sys: str = "") -> bool:
+        """Open the mod "Приложения" (mod_host.open_mod), then FOCUS on the application `app_sys`.
+        All in a background thread: the Tk thread never waits for a mod. False: the mod is not installed."""
+        m = self._installed_mod(self.APPS_MOD_ID)
+        if m is None:
+            msg = f"📦 [Apps] {t('apps_mod_missing')}"
+            self._log(msg)
+            try:
+                if getattr(self, "status_bar", None):
+                    self.status_bar.set_status(msg, temp_sec=5)
+            except Exception:
+                pass
+            return False
+        tries, pause = self.APPS_FOCUS_TRIES, self.APPS_FOCUS_PAUSE_S
+
+        def work(say):
+            try:
+                say(f"{m.icon} [{m.id}] {mod_host.open_mod(m)}")
+                if app_sys:
+                    for _ in range(tries):
+                        if mod_host.send_control(m, f"FOCUS {app_sys}") is not None:
+                            break
+                        time.sleep(pause)
+                    else:
+                        say(f"{m.icon} [{m.id}] FOCUS {app_sys}: no answer")
+            except Exception as e:
+                say(f"{m.icon} [{m.id}] {e}")
+        self._run_bg(f"mod-{m.id}-focus", work)
+        return True
+
+    CHAINS_MOD_ID = "chains"
+
+    def open_chains_mod(self, chain_id: str = "") -> bool:
+        """Open the mod "Цепочки" (mod_host.open_mod), then FOCUS on the chain `chain_id` (the On-Bridge badge
+        of a node that rides a chain). In a background thread. False: the mod is not installed."""
+        m = self._installed_mod(self.CHAINS_MOD_ID)
+        if m is None:
+            msg = f"⛓ [Chains] {t('chains_mod_missing')}"
+            self._log(msg)
+            try:
+                if getattr(self, "status_bar", None):
+                    self.status_bar.set_status(msg, temp_sec=5)
+            except Exception:
+                pass
+            return False
+        tries, pause = self.APPS_FOCUS_TRIES, self.APPS_FOCUS_PAUSE_S
+
+        def work(say):
+            try:
+                say(f"{m.icon} [{m.id}] {mod_host.open_mod(m)}")
+                if chain_id:
+                    for _ in range(tries):
+                        if mod_host.send_control(m, f"FOCUS {chain_id}") is not None:
+                            break
+                        time.sleep(pause)
+                    else:
+                        say(f"{m.icon} [{m.id}] FOCUS {chain_id}: no answer")
+            except Exception as e:
+                say(f"{m.icon} [{m.id}] {e}")
+        self._run_bg(f"mod-{m.id}-focus", work)
+        return True
 
     def _open_card_context_menu(self, inst: ProxyInstance, x_root: int, y_root: int):
         """Right click on a proxy card: Killswitch, the system categories (the proxy's flags),
@@ -8824,19 +9751,24 @@ class VlessApp(tk.Tk):
         menu.add_separator()
         menu.add_checkbutton(label=f"🛡️ {t('ctx_killswitch')}", variable=ks_var,
                              command=lambda: inst.set_killswitch(bool(ks_var.get())))
-        # On-Bridge (SYSTEM_PROFILE_SPEC.md 15): go through a bridge; being a bridge is the 🌉 Bridge
-        # flag among the system categories below
-        on_bridge_var = tk.BooleanVar(value=inst.is_on_bridge())
+        # On-Bridge via the node's own service chain (stage 2, SYSTEM_PROFILE_SPEC.md 15): ticked = the chain
+        # exists; being a bridge is the 🌉 Bridge flag among the system categories below. The classic
+        # "↪ On-Bridge" (_set_on_bridge_many) stays in the code for a roll back, not in the menu.
+        on_bridge_var = tk.BooleanVar(value=inst.has_onbridge_chain())
         menu._vars.append(on_bridge_var)
-        menu.add_checkbutton(label=f"↪ {t('ctx_on_bridge')}", variable=on_bridge_var,
+        menu.add_checkbutton(label=f"⛓ {t('ctx_onbridge_chain')}", variable=on_bridge_var,
                              state=tk.DISABLED if inst.is_bridge_node() else tk.NORMAL,
-                             command=lambda: self._set_on_bridge_many([inst], bool(on_bridge_var.get())))
+                             command=lambda: self._onbridge_set_many([inst], bool(on_bridge_var.get())))
         menu.add_command(label=f"🌐 {t('ctx_check_ip')}", command=lambda: self._check_ip_many([inst]))
-        menu.add_cascade(label=f"🔀 {t('lbl_app_tun').rstrip(':')}", menu=self._app_tun_submenu(menu, inst))
+        menu.add_cascade(label=f"📦 {t('ctx_apps')}", menu=self._apps_submenu_for_proxy(menu, inst))
         if shows_bridge(inst):
             menu.add_command(label=f"🌐🌉 {t('ctx_check_ip_bridge')}",
                              command=lambda: self._check_ip_many([inst], with_bridge=True))
             menu.add_command(label=f"🌉 {t('ctx_bridge_setup')}", command=lambda: self.open_bridge_setup(inst))
+        if inst.is_on_bridge() and not inst.is_bridge_node() and not inst.has_onbridge_chain():
+            # still On-Bridge the classic way: the move of all such proxies to their service chains (stage 2)
+            menu.add_command(label=f"⛓ {t('onbridge_migrate_btn', n=self._onbridge_classic_count())}",
+                             command=self._onbridge_migrate_flow)
         menu.add_cascade(label=t("ctx_workspace"), menu=self._ws_submenu_for_proxies(menu, [inst]))
 
         def after_flag_change():
@@ -9070,7 +10002,10 @@ class VlessApp(tk.Tk):
 
     def _open_group_context_menu(self, group_id, x_root: int, y_root: int):
         """Right click on a section header or a group tab: rename / delete a user group
-        (system categories and Unsorted have no menu)."""
+        (system categories and Unsorted have no menu; "📦 Приложения" and its subgroups: the applications)."""
+        if group_id == proxy_groups.APPS_CATEGORY_ID or (isinstance(group_id, str) and group_id.startswith("apps:")):
+            self._apps_open_category_menu(x_root, y_root)
+            return
         group = proxy_groups.get_group(group_id)
         if group is None:
             return
@@ -9995,6 +10930,26 @@ class VlessApp(tk.Tk):
                        command=self._on_pin_top_toggled, wraplength=640, justify=tk.LEFT,
                        ).pack(anchor="w", padx=32, pady=(0, 2))
         tk.Label(card_view, text=t("opt_sp_pin_top_desc"), font=(family, 8), fg=C["subtext"], bg=C["card"],
+                 wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 10))
+
+        # 0.45. On-Bridge via chains (stage 2): move the classic On-Bridge proxies to their service chains
+        card_onbridge = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
+        card_onbridge.pack(fill=tk.X, pady=6, padx=2)
+        tk.Label(card_onbridge, text=f"  ⛓ {t('opt_onbridge_title')}", font=(family, 10, "bold"),
+                 fg=C["text"], bg=C["card"]).pack(anchor="w", padx=12, pady=(10, 2))
+        tk.Label(card_onbridge, text=t("opt_onbridge_desc"), font=(family, 8), fg=C["subtext"], bg=C["card"],
+                 wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 6))
+        self.onbridge_migrate_btn = MacButton(card_onbridge, text=f"⛓ {t('onbridge_migrate_menu')}",
+                                              variant="secondary", command=self._onbridge_migrate_flow,
+                                              font=ui_font(self, 9, False))
+        self.onbridge_migrate_btn.pack(anchor="w", padx=36, pady=(0, 6))
+        # SystemProfile chains never through Russian / Belarusian IPs (on by default; off only after a warning)
+        self.chains_geo_block_var = tk.BooleanVar(value=VlessApp._chains_geo_block_on(self))
+        tk.Checkbutton(card_onbridge, text=t("opt_sp_geo_block"), variable=self.chains_geo_block_var,
+                       font=(family, 9, "bold"), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
+                       activebackground=C["card"], activeforeground=C["blue"], wraplength=640, justify=tk.LEFT,
+                       command=lambda: VlessApp._on_chains_geo_block_toggled(self)).pack(anchor="w", padx=32, pady=(0, 2))
+        tk.Label(card_onbridge, text=t("opt_sp_geo_block_desc"), font=(family, 8), fg=C["subtext"], bg=C["card"],
                  wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 10))
 
         # 0.5. Start port for new proxies (manual "Add" and subscriptions)
@@ -11151,6 +12106,68 @@ class VlessApp(tk.Tk):
         if tab_idx_on_page < len(self.sub_notebook.tabs()):
             self.sub_notebook.select(tab_idx_on_page)
 
+    # ── Batch add of .conf (conf_batch_dialog.py) ─────────────
+    def open_conf_batch_dialog(self):
+        """One window per application: a second call raises it."""
+        dlg = getattr(self, "_conf_batch_dialog", None)
+        if dlg is not None and dlg.alive():
+            dlg.raise_window()
+            return dlg
+        from conf_batch_dialog import ConfBatchDialog
+        self._conf_batch_dialog = ConfBatchDialog(self, self.add_conf_batch, existing=self._conf_batch_existing,
+                                                  colors=C, scale=self._ui_scale())
+        return self._conf_batch_dialog
+
+    def _conf_batch_existing(self) -> list[tuple[str, str]]:
+        return [(inst.get_display_name(), str(inst.cfg.get("url", ""))) for inst in self.instances]
+
+    def add_conf_batch(self, items) -> list:
+        """Stopped proxies from conf_batch.ConfItem: what the WireGuard / AmneziaWG editor saves is the link and the
+        name, the type follows from the link. Ports are allocated before anything is created, so a shortage changes
+        nothing. Written once; explicit flags keep a proxy on 1030 or named "...worproxy..." a plain one."""
+        import conf_batch
+        items = [item for item in items if item.url and not item.error]
+        if not items:
+            return []
+        used_ports: set[int] = set()
+        for inst in self.instances:
+            try:
+                used_ports.add(int(inst.get_listen()[1]))
+            except ValueError:
+                pass
+        try:
+            ports = subscriptions.allocate_ports(len(items), subscriptions.get_start_port(), used_ports, is_port_free)
+        except subscriptions.SubscriptionError:
+            ports = []
+            for _ in items:
+                ports.append(find_free_port(subscriptions.get_start_port(), exclude=used_ports | set(ports)))
+
+        conf_batch.unique_names(items, [inst.get_display_name() for inst in self.instances])
+        base = load_base_config()
+        first_order = float(int(max((inst.get_order() for inst in self.instances), default=0.0))) + 1.0
+        cfgs = []
+        for offset, (item, port) in enumerate(zip(items, ports)):
+            cfg = subscriptions.build_proxy_config(base, _url_with_remark(item.url, item.name), port,
+                                                   first_order + offset, None, "")
+            cfg.pop(subscriptions.SUB_CFG_KEY, None)
+            cfg["name"] = item.name
+            cfgs.append(cfg)
+        self._join_shown_workspace(cfgs)                    # SPEC 17.1: a new proxy joins the shown WorkSpace
+        created = []
+        for cfg in cfgs:
+            inst = ProxyInstance(self, cfg, self._next_global_id())
+            self.instances.append(inst)
+            created.append(inst)
+
+        self.sort_instances()
+        self.save_all()
+        self._ensure_chrome_instances(ports)                # SPEC 19.3: every new proxy gets its Chrome
+        self.refresh_current_page_tabs()
+        self.refresh_overview()
+        self._update_header_stats()
+        self._log(t("cb_log_added", n=len(created), ports=", ".join(map(str, ports))))
+        return created
+
     # ── Subscriptions ─────────────────────────────────────────
     def open_subscription_dialog(self):
         dlg = getattr(self, "_subscription_dialog", None)
@@ -11241,8 +12258,14 @@ class VlessApp(tk.Tk):
     def start_proxies_throttled(self, instances: list) -> int:
         """Start proxies at most START_CONCURRENCY at a time, the next one as soon as a
         start finishes. Launching dozens together started every launcher, xray and
-        helper tool in the same instant. Returns how many were queued."""
-        pending = deque(inst for inst in instances if not inst.running and not inst.is_transitioning)
+        helper tool in the same instant. Returns how many were queued. Nodes reserved by a chain are left out
+        (Start all, a group's start, autostart, the Watcher): one log line names them."""
+        reserved = [i for i in instances if not i.running and node_reserved(i)]
+        if reserved:
+            self._log("🔒 [Reserve] Не запускаются (резерв цепочки): "
+                      + ", ".join(f"{i.get_display_name()} ({i.reserve_reason()})" for i in reserved))
+        pending = deque(inst for inst in instances
+                        if not inst.running and not inst.is_transitioning and not node_reserved(inst))
         queued = len(pending)
         lock = threading.Lock()
         state = {"active": 0}
@@ -12052,7 +13075,44 @@ class VlessApp(tk.Tk):
             if len(args) != 2 or args[1] not in ("0", "1"):
                 return json.dumps({"ok": False, "error": "bad arguments"})
             return self._ipc_on_gui(lambda: self._ipc_node_on_bridge(args[0], args[1] == "1"))
+        if name == "ONBRIDGE_MIGRATE":
+            return self._ipc_onbridge_migrate(list(args))
+        if name == "NODE_CHAIN_BRIDGE":
+            parsed = parse_chain_bridge_args(args)
+            if parsed is None:
+                return json.dumps({"ok": False, "error": "bad arguments"})
+            return self._ipc_on_gui(lambda: self._ipc_node_chain_bridge(*parsed))
+        if name == "NODE_RESERVE":
+            parsed = parse_node_reserve_args(args)
+            if parsed is None:
+                return json.dumps({"ok": False, "error": "bad arguments"})
+            return self._ipc_on_gui(lambda: self._ipc_node_reserve(*parsed))
         return self._ipc_node_command(name, args)
+
+    def _ipc_node_reserve(self, sid: str, cid: str, name: str = "") -> str:
+        """NODE_RESERVE <Proxy-n> <chain-N> [<chain name>] | <Proxy-n> - 0 (mod "Цепочки", MODS_CONTRACT.md
+        "Fastest favorites with reserved exits"): the chain reserves the node for its exit (a running node is
+        stopped, no start path brings it up) / releases it (the node is not started by itself).
+        Reply: {"ok": true, "stopped": bool} | {"ok": false, "error": "<reason>"}."""
+        found = [i for i in self.instances if i.cfg.get("sid", "") == sid]
+        if len(found) != 1:
+            return json.dumps({"ok": False, "error": "no such node" if not found else "sid is not unique",
+                               "sid": sid}, ensure_ascii=False)
+        try:
+            stopped = found[0].set_chain_reserve(cid, name)
+        except ValueError as err:
+            return json.dumps({"ok": False, "error": str(err), "sid": sid}, ensure_ascii=False)
+        return json.dumps({"ok": True, "sid": sid, "stopped": bool(stopped)}, ensure_ascii=False)
+
+    def _ipc_node_chain_bridge(self, sid: str, cid: str, port: int) -> str:
+        """NODE_CHAIN_BRIDGE <Proxy-n> <chain-N> <port> | <Proxy-n> - 0 (mod "Цепочки", MODS_CONTRACT.md "Exit node"):
+        the node rides the chain through its bridge port / no longer. Reply: ok, sid, restarted."""
+        found = [i for i in self.instances if i.cfg.get("sid", "") == sid]
+        if len(found) != 1:
+            return json.dumps({"ok": False, "error": "no such node" if not found else "sid is not unique",
+                               "sid": sid}, ensure_ascii=False)
+        restarted = found[0].set_chain_bridge(cid, port)
+        return json.dumps({"ok": True, "sid": sid, "restarted": bool(restarted)}, ensure_ascii=False)
 
     def _ipc_ip_fields(self, node: "ProxyInstance") -> dict:
         """IP part of a node for the Пульт (15.4, 16): the IP shown (checked now or last confirmed), when it was
@@ -12068,9 +13128,11 @@ class VlessApp(tk.Tk):
         return out
 
     def _ipc_node_on_bridge(self, sid: str, on: bool) -> str:
-        """NODE_SET_ON_BRIDGE <Proxy-n> <0|1>: the same as "↪ On-Bridge" in the card menu (set_on_bridge: save,
-        history event, restart of a running node). The node is found only by its service name (21.5), exactly
-        one; a bridge itself cannot be On-Bridge (15). Reply: sid, port, on_bridge, running, restarting."""
+        """NODE_SET_ON_BRIDGE <Proxy-n> <0|1> (the SystemProfile card's On-Bridge item): since stage 2 the same as
+        "⛓ On-Bridge через цепочку" in the card menu - the node's service chain is made / removed
+        (_onbridge_set_many; nothing restarts here, the mod chains moves the node). The node is found only by its
+        service name (21.5), exactly one; a bridge itself cannot be On-Bridge (15). Reply: sid, port, on_bridge
+        (= has its service chain), chain (its id or ""), running, restarting (always false)."""
         def reply(ok: bool, **extra) -> str:
             return json.dumps({"ok": ok, **extra}, ensure_ascii=False)
 
@@ -12080,10 +13142,12 @@ class VlessApp(tk.Tk):
         node = found[0]
         if on and node.is_bridge_node():
             return reply(False, error="node is a bridge", sid=sid)
-        restarting = bool(on != node.is_on_bridge() and node.running and not node.is_transitioning)
-        node.set_on_bridge(on)
-        return reply(True, sid=sid, port=node.cfg.get("listen", ""), on_bridge=node.is_on_bridge(),
-                     running=bool(node.running), restarting=restarting)
+        res = self._onbridge_set_many([node], on)
+        if res["errors"]:
+            return reply(False, error=res["errors"][0][1], sid=sid)
+        ob = node.onbridge_chain()
+        return reply(True, sid=sid, port=node.cfg.get("listen", ""), on_bridge=ob is not None,
+                     chain=(ob or {}).get("id", ""), running=bool(node.running), restarting=False)
 
     def _on_power_resume(self):
         self._log("⚡ [PowerWatcher] System resumed from sleep. Scheduling self-recovery in 2.5s...")

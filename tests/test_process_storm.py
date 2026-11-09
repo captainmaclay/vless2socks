@@ -56,6 +56,19 @@ def _descendants(pid: int) -> set[int]:
     return found
 
 
+def _settled_tree(pid: int, quiet: float = 1.0, timeout: float = 10.0) -> set[int]:
+    """`pid` and its descendants, once the set has not changed for `quiet` seconds."""
+    tree, since, end = None, time.monotonic(), time.monotonic() + timeout
+    while time.monotonic() < end:
+        now = {pid} | _descendants(pid)
+        if now != tree:
+            tree, since = now, time.monotonic()
+        elif time.monotonic() - since >= quiet:
+            break
+        time.sleep(0.05)
+    return tree
+
+
 def _alive(pid: int) -> bool:
     return pid in gui._process_table() if WIN else os.path.exists(f"/proc/{pid}")
 
@@ -122,7 +135,7 @@ class TestKillProcessTrees(unittest.TestCase):
         try:
             # the sleeper's own child is at least two levels down when python is a venv launcher
             self.assertTrue(_wait_until(lambda: len(_descendants(parent.pid)) >= 2), "child did not start")
-            tree = {parent.pid} | _descendants(parent.pid)
+            tree = _settled_tree(parent.pid)                    # the last level may still be starting
             with mock.patch.object(gui.subprocess, "run") as run:
                 killed = gui.kill_process_trees([parent.pid])
             run.assert_not_called()  # no taskkill.exe per kill
@@ -405,6 +418,14 @@ class TestHealthSweep(unittest.TestCase):
         _SlowProxy.active = _SlowProxy.peak = 0
 
     def tearDown(self):
+        # a sweep still running (its slow checks) must not run into the next test's counters
+        end = time.monotonic() + 15
+        while time.monotonic() < end and (getattr(self.app, "_poll_sweep_running", False) or _SlowProxy.active):
+            try:
+                self.app.update()
+            except Exception:
+                break
+            time.sleep(0.01)
         self.app.destroy()
         _release(self)
 

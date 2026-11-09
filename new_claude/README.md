@@ -33,7 +33,7 @@ python C:\MyFiles\vless2socks\new_claude\add_vendor_c_cli_instance.py --profile 
 python C:\MyFiles\vless2socks\new_claude\add_vendor_c_gui_instance.py --profile 6 --color green
 python C:\MyFiles\vless2socks\new_claude\add_vendor_c_wslcli_instance.py --profile 6
 ```
-Три компонента SystemProfile 6: **Claude Code CLI 6** (Windows), **WSL GUI Claude 6**, **WSL CLI Claude 6** (Claude Code в WSL, тот же HOME `/home/<user>/.claude-6`, лаунчер `/usr/local/bin/claude-cli-6`, Claude Code ставится в этот HOME через узел профиля). Номер и порт берутся из SystemProfile 6 (он должен быть закреплён за SystemProxy), ярлыки - `{L}_CLI` / `{L}_GUI` / `{L}_WSL_CLI`, рабочие папки - `Downloads\Cli-Profile-6` и `/home/<user>/WslCli-Profile-6`, проверка IP с тостом при запуске - с `--profile 6` у всех трёх. Подробно: `howToCreate.md` 5, `SYSTEM_PROFILE_SPEC.md` 18.
+Три компонента SystemProfile 6: **Claude Code CLI 6** (Windows), **WSL GUI Claude 6**, **WSL CLI Claude 6** (Claude Code в WSL, тот же HOME `/home/<user>/.claude-6`, лаунчер `/usr/local/bin/claude-cli-6`, Claude Code ставится в этот HOME через узел профиля). Номер и порт берутся из SystemProfile 6 (он должен быть закреплён за SystemProxy), ярлыки - `{L}_CLI` / `{L}_GUI` / `{L}_WSL_CLI`, рабочие папки - `C:\Vendor-C-Profiles\Cli-Profile-6` (с 09.11.2026, было `Downloads\Cli-Profile-6`) и `/home/<user>/WslCli-Profile-6`, проверка IP с тостом при запуске - с `--profile 6` у всех трёх. Подробно: `howToCreate.md` 5, `SYSTEM_PROFILE_SPEC.md` 18.
 
 ### Смена SystemProxy у SystemProfile (только агентом, `SYSTEM_PROFILE_REPIN_SPEC.md`):
 ```cmd

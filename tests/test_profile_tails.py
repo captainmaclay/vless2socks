@@ -31,9 +31,11 @@ class _TailsDirs(unittest.TestCase):
         self.home = self.tmp / "home"
         self.proxy = self.tmp / "Proxy"
         self.herdr = self.tmp / "herdr"
-        for d in (self.home / "Downloads", self.proxy, self.herdr):
+        self.workroot = self.tmp / "Vendor-C-Profiles"       # CLI_WORKDIR_ROOT (real: C:/Vendor-C-Profiles)
+        for d in (self.home, self.workroot, self.proxy, self.herdr):
             d.mkdir(parents=True)
         for p in (mock.patch.object(sp, "USER_HOME", self.home), mock.patch.object(sp, "GUI_VBS_DIR", self.herdr),
+                  mock.patch.object(sp, "CLI_WORKDIR_ROOT", self.workroot),
                   mock.patch.object(pt, "PROXY_DIRS", (self.proxy,)),
                   mock.patch.object(pt, "BACKUP_ROOT", self.tmp / "backup"),
                   mock.patch.object(pt, "TAILS_LOG", self.tmp / "logs" / "profile_tails.log"),
@@ -44,9 +46,9 @@ class _TailsDirs(unittest.TestCase):
     def make_set(self, pid, port):
         (self.home / f".claude-{pid}").mkdir()
         (self.home / f".claude-{pid}" / ".credentials.json").write_text("{}")
-        (self.home / "Downloads" / f"Cli-Profile-{pid}").mkdir()
+        sp.cli_workdir(pid).mkdir()
         (self.proxy / f"Vendor_C_Socket_{port}.bat").write_text(
-            f'set CLAUDE_CONFIG_DIR=%USERPROFILE%\\.claude-{pid}\ncd /d "%USERPROFILE%\\Downloads\\Cli-Profile-{pid}"')
+            f'set CLAUDE_CONFIG_DIR=%USERPROFILE%\\.claude-{pid}\ncd /d "{sp.cli_workdir(pid)}"')
         (self.proxy / f"Vendor_C_WslCli_{pid}.bat").write_text("x")
         (self.herdr / f"run_claude_gui_{pid}.vbs").write_text("x")
 
@@ -202,7 +204,7 @@ class ModDeleteAndTails(_Base):
     def test_tails_window_shows_locked_numbers_log_and_prompt(self):
         import tkinter as tk
         d = sp.empty()
-        sp.lock_id(d, 7, "stuck", [pt._tail("win_workdir", "C:/Users/x/Downloads/Cli-Profile-7", "занят")])
+        sp.lock_id(d, 7, "stuck", [pt._tail("win_workdir", "C:/Vendor-C-Profiles/Cli-Profile-7", "занят")])
         sp.save(d)
         dlg = self.dialogs(store=self.store)
         win = dlg.open_tails()

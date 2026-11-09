@@ -27,20 +27,63 @@ _PROTECTED_DIRS = [os.path.normcase(p) for p in (
     r"C:\MyFiles\herdrCenter")]
 # the real app's ports: the GUI IPC server and the profiles mod's control port (MODS_CONTRACT.md) -
 # a test never talks to the running app or its mods
-REAL_PORTS = frozenset({10198, 10199})
+REAL_PORTS = frozenset({10196, 10197, 10198, 10199})   # + mods "apps" (mods/apps) and "chains" (mods/chains)
 
 
 def _private_ports() -> None:
     """The test run and every process it starts get free ports of their own (V2S_IPC_PORT, V2S_MOD_PORT_*), set before
     any app module is imported: a call a test forgot to fake finds nothing instead of the running app."""
     import socket
-    for var in ("V2S_IPC_PORT", "V2S_MOD_PORT_PROFILES"):
+    for var in ("V2S_IPC_PORT", "V2S_MOD_PORT_PROFILES", "V2S_MOD_PORT_APPS", "V2S_MOD_PORT_CHAINS"):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             os.environ[var] = str(s.getsockname()[1])
 
 
 _private_ports()
+
+
+def _one_dpi_mode() -> None:
+    """Per-monitor DPI for every run. Some test modules set it on import, and it holds for the whole process: without
+    this a test sees one scale alone and another in the full run (at 200% its pixels are half as wide)."""
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+
+
+_one_dpi_mode()
+
+
+def _private_clipboard() -> None:
+    """The clipboard of a test run lives in memory: the real one is the user's, and a test that copies something would
+    silently replace what the user has copied. Tests that need more mock these methods on top of this."""
+    import tkinter as tk
+    memory = {"text": ""}
+    selection_get = tk.Misc.selection_get
+
+    def read():
+        if not memory["text"]:
+            raise tk.TclError('CLIPBOARD selection doesn\'t exist or form "STRING" not defined')
+        return memory["text"]
+
+    def clear(self, **kw):
+        memory["text"] = ""
+
+    def append(self, string, **kw):
+        memory["text"] += str(string)
+
+    def get_selection(self, **kw):
+        return read() if kw.get("selection") == "CLIPBOARD" else selection_get(self, **kw)
+
+    tk.Misc.clipboard_clear = clear
+    tk.Misc.clipboard_append = append
+    tk.Misc.clipboard_get = lambda self, **kw: read()
+    tk.Misc.selection_get = get_selection
+
+
+_private_clipboard()
 _WRITE_EVENTS = {"os.remove", "os.rename", "os.replace", "os.rmdir", "shutil.rmtree", "os.truncate",
                  "shutil.copyfile", "shutil.move"}
 
@@ -95,6 +138,12 @@ def _isolate_data_files() -> None:
     profiles_mod = os.path.join(app_dir, "mods", "profiles")    # mod "profiles": `import profiles_console`
     if profiles_mod not in sys.path:
         sys.path.append(profiles_mod)
+    apps_mod = os.path.join(app_dir, "mods", "apps")            # mod "apps": `import apps_console`
+    if apps_mod not in sys.path:
+        sys.path.append(apps_mod)
+    chains_mod = os.path.join(app_dir, "mods", "chains")        # mod "chains": `import chains_console`
+    if chains_mod not in sys.path:
+        sys.path.append(chains_mod)
     tmp = Path(tempfile.mkdtemp(prefix="v2s_tests_data_"))
     atexit.register(shutil.rmtree, tmp, True)
     (tmp / "backups").mkdir()
@@ -121,7 +170,8 @@ def _isolate_data_files() -> None:
     # modules of mod "profiles" (mods/profiles/, on sys.path above): their data files point into tmp too
     import system_profiles
     system_profiles.STORE_FILE = tmp / "system_profiles.json"
-    system_profiles.USER_HOME = tmp / "home"          # .claude-N, Downloads\Cli-Profile-N of tests
+    system_profiles.USER_HOME = tmp / "home"          # .claude-N of tests
+    system_profiles.CLI_WORKDIR_ROOT = tmp / "Vendor-C-Profiles"   # Cli-Profile-N of tests (real: C:\Vendor-C-Profiles)
     import profile_tails                  # tails of deleted SystemProfiles (SPEC 23): nothing real is scanned
     profile_tails.TAILS_LOG = tmp / "logs" / "profile_tails.log"
     profile_tails.BACKUP_ROOT = tmp / "VlessBackups" / "profiles"

@@ -66,3 +66,36 @@ class Tooltip:
             except tk.TclError:
                 pass
             self._tip = None
+
+
+class MenuTips(Tooltip):
+    """Tooltips of tk.Menu entries: {entry label: text}; shown next to the pointer while the entry is active
+    (<<MenuSelect>>), hidden when another entry is active or the menu closes."""
+
+    def __init__(self, menu: tk.Menu, tips: dict, **kw):
+        self.menu = menu
+        self.tips = {str(k): v for k, v in tips.items() if v}
+        self.label = ""
+        super().__init__(menu, "", **kw)
+        menu.bind("<<MenuSelect>>", self._select, add="+")
+        menu.bind("<Unmap>", self.hide, add="+")
+
+    def entry_tip(self, label: str) -> str:
+        tip = self.tips.get(str(label), "")
+        return tip() if callable(tip) else str(tip or "")
+
+    def _select(self, _e=None) -> None:
+        try:
+            idx = self.menu.index("active")
+            label = self.menu.entrycget(idx, "label") if idx is not None else ""
+        except tk.TclError:
+            label = ""
+        if label == self.label and self._tip is not None:
+            return
+        self.hide()
+        self.label = str(label or "")
+        if self.entry_tip(self.label):
+            self._schedule()
+
+    def current_text(self) -> str:
+        return self.entry_tip(self.label)

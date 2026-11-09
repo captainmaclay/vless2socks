@@ -247,8 +247,9 @@ class UpdateUiTest(unittest.TestCase):
         from tests.layout_audit import audit
         self.app._on_update_result(self.result(True))
         try:
+            s = float(self.app.winfo_fpixels("1i")) / 96.0     # the widths are at 100%: same room at any DPI
             for w in (1100, 900):
-                self.app.geometry(f"{w}x800")
+                self.app.geometry(f"{int(w * s)}x{int(800 * s)}")
                 self.sb.settle(25)
                 self.assertEqual(audit(self.app), [], f"width {w}")
         finally:

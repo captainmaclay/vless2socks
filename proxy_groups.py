@@ -35,6 +35,7 @@ SYSTEM_PREFIX = "sys:"
 # SystemProfile (SYSTEM_PROFILE_SPEC.md 8.2) is a category of its own entities, not of proxies: it has no
 # flag ("check" is empty), its members are the SystemProfiles. FLAG_CATEGORIES are the ones a proxy can carry.
 PROFILE_CATEGORY_ID = "sys:profile"
+APPS_CATEGORY_ID = "sys:apps"
 SYSTEM_CATEGORIES: tuple[dict[str, str], ...] = (
     # Shown as "Профили (SystemProfile)" (user, 02.11.2026); in code and specs it is SystemProfile
     {"id": PROFILE_CATEGORY_ID, "name": "Профили (SystemProfile)", "icon": "🧩", "check": ""},
@@ -43,7 +44,21 @@ SYSTEM_CATEGORIES: tuple[dict[str, str], ...] = (
     {"id": "sys:work", "name": "WorkProxy", "icon": "💼", "check": "is_work_proxy"},
     # Bridges: proxies others go through when they have On-Bridge (vless2socks/bridge.py)
     {"id": "sys:bridge", "name": "Bridge", "icon": "🌉", "check": "is_bridge_node"},
+    # Mod "Приложения" (apps_model.py): like SystemProfile it has no flag; its members are the proxies chosen in
+    # the subgroups of the applications (settings.json "apps")
+    {"id": APPS_CATEGORY_ID, "name": "Приложения", "icon": "📦", "check": ""},
 )
+# Proxy types (user, 08.11.2026: "в обзоре прокси тоже сортировались по их типам"): a category per proto, its
+# members are the proxies whose link is of that type - a new proxy lands in its type at once, no flag, no group.
+TYPE_PREFIX = "sys:type-"
+TYPE_CATEGORIES: tuple[dict[str, str], ...] = (
+    {"id": TYPE_PREFIX + "vless", "name": "VLESS", "icon": "🔷", "check": "", "proto": "vless"},
+    {"id": TYPE_PREFIX + "wireguard", "name": "WireGuard", "icon": "🐉", "check": "", "proto": "wireguard"},
+    {"id": TYPE_PREFIX + "amneziawg", "name": "AmneziaWG", "icon": "🛡", "check": "", "proto": "amneziawg"},
+    {"id": TYPE_PREFIX + "socks5", "name": "SOCKS5", "icon": "🧦", "check": "", "proto": "socks5"},
+    {"id": TYPE_PREFIX + "openvpn", "name": "OpenVPN", "icon": "🔐", "check": "", "proto": "openvpn"},
+)
+SYSTEM_CATEGORIES = SYSTEM_CATEGORIES + TYPE_CATEGORIES
 SYSTEM_IDS = tuple(c["id"] for c in SYSTEM_CATEGORIES)
 FLAG_CATEGORIES = tuple(c for c in SYSTEM_CATEGORIES if c["check"])
 
@@ -56,8 +71,51 @@ def system_category(group_id: Optional[str]) -> Optional[dict[str, str]]:
     return next((c for c in SYSTEM_CATEGORIES if c["id"] == group_id), None)
 
 
+#: apps_model.member_sids of settings.json "apps", reused while the file is unchanged: (stamp, sids)
+_apps_cache: Optional[tuple[Any, frozenset]] = None
+
+
+def apps_member_sids() -> frozenset:
+    """Service names (cfg "sid") of the proxies in any subgroup of the mod "Приложения"."""
+    global _apps_cache
+    try:
+        st = settings_manager.SETTINGS_FILE.stat()
+        stamp: Any = (str(settings_manager.SETTINGS_FILE), st.st_mtime_ns, st.st_size)
+    except (OSError, AttributeError):
+        stamp = None
+    if stamp is not None and _apps_cache is not None and _apps_cache[0] == stamp:
+        return _apps_cache[1]
+    import apps_model
+    sids = frozenset(apps_model.member_sids(apps_model.load()))
+    _apps_cache = (stamp, sids) if stamp is not None else None
+    return sids
+
+
+def is_type_category(group_id: Optional[str]) -> bool:
+    return bool(group_id) and str(group_id).startswith(TYPE_PREFIX) and system_category(group_id) is not None
+
+
+def proto_of_cfg(cfg: Any) -> str:
+    """The type of a proxy by its link (apps_model.proto_of_url); a raw WireGuard .conf -> wireguard, with the
+    AmneziaWG fields (Jc, S1, H1...) -> amneziawg; "" - unknown."""
+    import apps_model
+    url = str((cfg or {}).get("url") or "") if isinstance(cfg, dict) else ""
+    proto = apps_model.proto_of_url(url)
+    if proto or "[interface]" not in url.lower():
+        return proto
+    import re
+    return "amneziawg" if re.search(r"(?im)^\s*(jc|jmin|jmax|s1|s2|h1)\s*=", url) else "wireguard"
+
+
 def in_system_category(group_id: str, inst: Any) -> bool:
-    """Does the proxy carry the flag of this system category?"""
+    """Does the proxy carry the flag of this system category (for "sys:apps": is it in an application; for a
+    type category: is its link of that type)?"""
+    if is_type_category(group_id):
+        return proto_of_cfg(getattr(inst, "cfg", None)) == system_category(group_id).get("proto")
+    if group_id == APPS_CATEGORY_ID:
+        cfg = getattr(inst, "cfg", None)
+        sid = str(cfg.get("sid") or "") if isinstance(cfg, dict) else ""
+        return bool(sid) and sid in apps_member_sids()
     cat = system_category(group_id)
     check = getattr(inst, cat["check"], None) if cat else None
     return bool(check()) if callable(check) else False

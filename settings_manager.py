@@ -20,6 +20,9 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +36,8 @@ DEFAULT_RECONNECT_INTERVALS = "10, 15, 30, 60, 120, 180, 30"
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "language": "en",
+    # chains of SystemProfile nodes never go through Russian / Belarusian IPs (chains_model.GEO_BLOCK_KEY, 08.11.2026)
+    "sp_chain_geo_block": True,
     "force_port_takeover": True,
     "autostart_proxies": True,
     "force_restart": True,
@@ -118,15 +123,37 @@ def load_settings() -> dict[str, Any]:
     return cfg
 
 
+#: os.replace onto settings.json can meet a reader holding the file open (another process: the host and a mod
+#: both write it); Windows then refuses with PermissionError for a moment - retried this many times.
+_REPLACE_TRIES = 6
+_REPLACE_PAUSE = 0.05
+
+
 def save_settings(settings: dict[str, Any]) -> None:
-    """Save full settings dict to settings.json."""
+    """Save full settings dict to settings.json.
+
+    Atomic: written to a temporary file next to it, then os.replace - a reader in another process (the host
+    and a mod both write settings.json) sees either the old or the new file, never half of one."""
     global _cache
+    path = Path(SETTINGS_FILE)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(settings, f, indent=2, ensure_ascii=False)
             f.write("\n")
+        for attempt in range(_REPLACE_TRIES):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == _REPLACE_TRIES - 1:
+                    raise
+                time.sleep(_REPLACE_PAUSE)
     except Exception:
-        pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
     _cache = None
 
 

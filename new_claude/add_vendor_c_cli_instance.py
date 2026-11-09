@@ -250,7 +250,7 @@ def main():
     parser.add_argument("--color", help="Icon color theme (gold, purple, blue, cyan, green, red, orange, pink, black)")
     parser.add_argument("--interactive", action="store_true", help="Prompt for parameters interactively")
     parser.add_argument("--profile", type=int,
-                        help="SystemProfile N: id, pinned port, shortcut {L}_CLI and work folder Cli-Profile-N from it")
+                        help="SystemProfile N: id, pinned port, shortcut {L}_CLI and work folder C:\\Vendor-C-Profiles\\Cli-Profile-N from it")
 
     args = parser.parse_args()
     work_dir = None

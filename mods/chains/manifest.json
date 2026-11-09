@@ -1,0 +1,16 @@
+{
+  "id": "chains",
+  "api": 2,
+  "version": "1.0.0",
+  "name": {"ru": "Цепочки", "en": "Chains"},
+  "description": {
+    "ru": "Цепочки прокси: ПК -> bridge1 -> ... -> выход -> интернет. Своя локальная пара SOCKS5/HTTP у каждой цепочки, глобус и пинг у каждого звена, выходной IP; Watcher держит нужные цепочки поднятыми.",
+    "en": "Proxy chains: PC -> bridge1 -> ... -> exit -> Internet. Every chain has its own local SOCKS5/HTTP pair, a globe and a ping per hop, the exit IP; the Watcher keeps the chains in use up."
+  },
+  "icon": "⛓",
+  "entry": "main.py",
+  "control_port": 10196,
+  "service": true,
+  "backup_files": [],
+  "ipc_commands": []
+}

@@ -145,7 +145,7 @@ _BORROWED = [
     "clear_proxy_selection", "toggle_group_selection", "_sync_selection_ui", "selected_proxies",
     "add_selected_to_group", "_open_bulk_group_menu", "add_selected_to_new_group", "suggest_group_name",
     "_flash_selection_info", "_flush_card_updates",
-    "_copy_tg_proxy_link", "_open_card_context_menu", "_app_tun_submenu", "_report_telegram_health",
+    "_copy_tg_proxy_link", "_open_card_context_menu", "open_apps_mod", "_report_telegram_health",
     "_rebuild_group_tabs", "open_group_tabs", "close_group_tab", "open_group_tab_picker",
     "_place_group_tabs", "_relayout", "_ui_scale", "current_layout", "_adaptive_rows", "_fit_notebook_tabs",
     "_count_variants", "_selected_variants", "_open_group_context_menu", "delete_proxies_flow",
@@ -163,12 +163,14 @@ _BORROWED = [
     "_sync_workspace_badge", "open_workspace_create_dialog",
     "_restart_failing_telegram", "_check_network_route", "_bound_to_other_ip", "copy_proxy_ip",
     "_on_group_tabs_reordered", "_telegram_self_check",
-    "_ipc_ip_fields", "_bridge_instance", "open_bridge_setup",
+    "_ipc_ip_fields", "_bridge_instance", "open_bridge_setup", "_bridge_click_of", "open_chains_mod", "CHAINS_MOD_ID",
     # mods (MODS_CONTRACT.md Stages 3-4); everything named _BORROWED_PREFIXES comes along too
     "_installed_mods", "_installed_mod", "_inst_port", "_refresh_views", "_on_mod_selected", "selected_mod_keys",
     "_sync_mod_bulk_buttons", "_add_node_tag_menu", "_show_node", "_show_section", "_allow_foreground", "_relay_table", "_node_by_port",
+    "_run_bg",
 ]
-_BORROWED_PREFIXES = ("_mod_", "_node_", "_ipc_", "_tagged_", "_rotate_", "MOD_", "IPC_")
+_BORROWED_PREFIXES = ("_mod_", "_node_", "_ipc_", "_tagged_", "_rotate_", "_apps_", "_globe_", "_onbridge_", "MOD_", "IPC_",
+                      "APPS_")
 
 
 class _GroupsTestApp(tk.Tk):
@@ -730,6 +732,25 @@ class TestGroupTabsStorage(_TempSettingsMixin, unittest.TestCase):
         self.assertEqual(proxy_groups.get_view_mode(), proxy_groups.VIEW_LIST)
 
 
+class TestTypeCategories(_TempSettingsMixin, unittest.TestCase):
+    """08.11.2026: Overview categories by proxy type - a new proxy lands in its type at once."""
+
+    def test_members_by_link_type(self):
+        inst = lambda url: type("I", (), {"cfg": {"url": url}})()
+        cat = lambda proto: proxy_groups.TYPE_PREFIX + proto
+        self.assertTrue(proxy_groups.in_system_category(cat("amneziawg"), inst("amneziawg://k@h:1#x")))
+        self.assertTrue(proxy_groups.in_system_category(cat("amneziawg"), inst("awg://k@h:1#x")))
+        self.assertFalse(proxy_groups.in_system_category(cat("wireguard"), inst("amneziawg://k@h:1#x")))
+        self.assertTrue(proxy_groups.in_system_category(cat("vless"), inst("vless://u@h:443#x")))
+        self.assertTrue(proxy_groups.in_system_category(cat("socks5"), inst("socks5://h:1080")))
+        raw_awg = "\n".join(("[Interface]", "PrivateKey = x", "Jc = 4", "[Peer]", "Endpoint = h:1", ""))
+        self.assertTrue(proxy_groups.in_system_category(cat("amneziawg"), inst(raw_awg)))
+        self.assertTrue(proxy_groups.in_system_category(cat("wireguard"), inst(raw_awg.replace("Jc = 4", "MTU = 1"))))
+        self.assertTrue(proxy_groups.is_system_category(cat("openvpn")))
+        self.assertNotIn(cat("vless"), [c["id"] for c in proxy_groups.FLAG_CATEGORIES])   # no flag to set
+        self.assertEqual(proxy_groups.open_group_tabs([cat("amneziawg")]), [cat("amneziawg")])
+
+
 class TestGroupTabsGui(_TempSettingsMixin, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -826,7 +847,8 @@ class TestGroupTabsGui(_TempSettingsMixin, unittest.TestCase):
             proxy_groups.delete_group(g["id"])
         dlg = self._picker()
         labels = [str(b.cget("text")).strip() for b in self._all_boxes(dlg)]
-        self.assertEqual(labels, ["🧩 Профили (SystemProfile)", "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy", "🌉 Bridge"])
+        self.assertEqual(labels, ["🧩 Профили (SystemProfile)", "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy", "🌉 Bridge",
+                                  "📦 Приложения", "🔷 VLESS", "🐉 WireGuard", "🛡 AmneziaWG", "🧦 SOCKS5", "🔐 OpenVPN"])
         # a 1-px line sets them apart from the (empty) user groups below
         lines = [w for w in dlg.rows_frame.winfo_children()
                  if isinstance(w, tk.Frame) and int(w.cget("height")) == 1]
@@ -845,8 +867,8 @@ class TestGroupTabsGui(_TempSettingsMixin, unittest.TestCase):
         menu = self.app._card_context_menu
         labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
                   if menu.type(i) != "separator"]
-        self.assertEqual(labels[2:6], [f"↪ {gui.t('ctx_on_bridge')}", f"🌐 {gui.t('ctx_check_ip')}",
-                                       f"🔀 {gui.t('lbl_app_tun').rstrip(':')}", gui.t("ctx_workspace")])
+        self.assertEqual(labels[2:6], [f"⛓ {gui.t('ctx_onbridge_chain')}", f"🌐 {gui.t('ctx_check_ip')}",
+                                       f"📦 {gui.t('ctx_apps')}", gui.t("ctx_workspace")])
         self.assertEqual(labels[6:11], [gui.t("pick_system_categories"), "⚙ SystemProxy", "✈ TelegramProxy", "💼 WorkProxy",
                                         "🌉 Bridge"])
         self.assertEqual(labels[11:14], [gui.t("pick_user_groups"), "📁 Alpha", "📁 Beta"])

@@ -12,6 +12,12 @@ proxy port is reported and the launch is refused (Chrome would only open a windo
 
     python chrome_launch.py --port 1030 [-- URL...]
     python chrome_launch.py --ensure 1234        # create Chrome_Socket_1234.bat + shortcuts if missing
+    python chrome_launch.py --chain chain-2 [-- URL...]     # Chrome of a chain (mod "Цепочки", SPEC 19.5)
+    python chrome_launch.py --ensure-chain chain-2          # create Chrome_Chain_2.bat + shortcuts if missing
+
+A chain has its OWN Chrome instance (SYSTEM_PROFILE_SPEC.md 19.5): keyed by the chain's service id (chain-N, never
+changes or is reused), not by its port - user-data-dir %LOCALAPPDATA%\\Google\\Chrome\\Chain<N>; the chain's port
+is read from settings.json "chains" at launch time.
 """
 
 from __future__ import annotations
@@ -111,8 +117,8 @@ def work_proxy_ports(path: Path = INSTANCES) -> set:
     return out
 
 
-def chrome_args(exe: str, port: int, extra: Optional[list] = None) -> list:
-    return [exe, f"--proxy-server=socks5://127.0.0.1:{int(port)}", f"--user-data-dir={user_data_dir(port)}",
+def chrome_args(exe: str, port: int, extra: Optional[list] = None, udd: Optional[str] = None) -> list:
+    return [exe, f"--proxy-server=socks5://127.0.0.1:{int(port)}", f"--user-data-dir={udd or user_data_dir(port)}",
             # WebRTC: only proxied UDP - otherwise STUN reveals the real address past the SOCKS proxy
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--no-first-run", "--no-default-browser-check", *(extra or [])]
@@ -184,6 +190,92 @@ def launch(port: int, profile_id: Optional[int] = None, extra: Optional[list] = 
                      creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
     return (f"Chrome :{port}" + (" (WorkProxy, без проверки IP)" if work and not check_ip else "")
             + (" (уже открыт - новое окно)" if other == port else ""))
+
+
+# ── Chrome of a chain (mod "Цепочки", SPEC 19.5) ──
+_CHAIN_RE = re.compile(r"chain-(\d+)")
+
+
+def chain_number(cid: str) -> int:
+    m = _CHAIN_RE.fullmatch(str(cid or "").strip())
+    if not m:
+        raise ChromeLaunchError(f"не id цепочки: {cid!r} (нужно chain-N)")
+    return int(m.group(1))
+
+
+def chain_user_data_dir(cid: str) -> str:
+    return os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser(r"~\AppData\Local")),
+                        "Google", "Chrome", f"Chain{chain_number(cid)}")
+
+
+def chain_of(cid: str, load=None) -> dict:
+    """The chain record from settings.json "chains" (chains_model.load); refused when there is none / no port."""
+    chain_number(cid)
+    import chains_model
+    chain = chains_model.find((load or chains_model.load)(), cid)
+    if chain is None:
+        raise ChromeLaunchError(f"нет цепочки {cid} в vless2socks")
+    if not chain.get("port"):
+        raise ChromeLaunchError(f"у цепочки {chain.get('name') or cid} ещё нет порта - запустите её")
+    return chain
+
+
+def launch_chain(cid: str, extra: Optional[list] = None, check_ip: bool = True, label: str = "", load=None) -> str:
+    """Check, then start the Chrome instance of the chain `cid` through its port (read now). Returns a short status;
+    raises ChromeLaunchError when refused (no chain / port, the instance open with another proxy, IP check)."""
+    chain = chain_of(cid, load)
+    port = int(chain["port"])
+    name = label or f"Chrome ⛓ {chain.get('name') or cid}"
+    exe = chrome_exe()
+    udd = chain_user_data_dir(cid)
+    other = running_proxy_port(udd)
+    if other is not None and other != port:
+        raise ChromeLaunchError(f"Chrome {os.path.basename(udd)} уже открыт с прокси :{other or 'без прокси'}"
+                                f" - закройте его окна")
+    if check_ip and not verify(port, name):
+        raise ChromeLaunchError(f"проверка IP через цепочку :{port} не пройдена - Chrome не запущен")
+    subprocess.Popen(chrome_args(exe, port, extra, udd=udd), env=clean_env(), close_fds=True,
+                     creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+    return f"{name} :{port}" + (" (уже открыт - новое окно)" if other == port else "")
+
+
+def chain_bat_content(cid: str) -> str:
+    n = chain_number(cid)
+    return ("@echo off\r\n"
+            "chcp 65001 >nul\r\n"
+            f":: Google Chrome of the chain chain-{n} (its port is read at launch) - IP check + toast first\r\n"
+            f'start "" pythonw "C:\\MyFiles\\vless2socks\\chrome_launch.py" --chain chain-{n} -- %*\r\n')
+
+
+def ensure_chain_instance(cid: str, force_bat: bool = False) -> list:
+    """Create what is missing of the Chrome instance of the chain: Chrome_Chain_<N>.bat in both bat folders,
+    "Chrome Chain <N>.lnk" in the shortcut folders (icon chrome_<theme>.ico, theme by N). Returns created paths."""
+    n = chain_number(cid)
+    made = []
+    bat_name = f"Chrome_Chain_{n}.bat"
+    for d in BAT_DIRS:
+        bat = d / bat_name
+        if force_bat or not bat.exists():
+            d.mkdir(parents=True, exist_ok=True)
+            bat.write_text(chain_bat_content(cid), encoding="utf-8", newline="")
+            made.append(str(bat))
+    theme = ROTATION_THEMES[n % len(ROTATION_THEMES)]
+    lnks = []
+    for d in INK_DIRS:
+        lnk = d / f"Chrome Chain {n}.lnk"
+        if lnk.exists():
+            continue
+        base = d.parent if d.name == "ink" else d
+        ico = base / "ico" / f"chrome_{theme}.ico"
+        if not ico.exists():
+            _make_icon(theme, ico)
+        lnks.append((lnk, base / bat_name, base, ico))
+    if lnks:
+        from vless2socks.ink.shortcuts import create_or_update_shortcut
+        for lnk, bat, wd, ico in lnks:
+            if create_or_update_shortcut(lnk, bat, working_dir=wd, icon_path=ico if ico.exists() else None):
+                made.append(str(lnk))
+    return made
 
 
 # ── Chrome instance files of a port: bat + shortcuts (SPEC 19.3) ──
@@ -262,6 +354,8 @@ def main() -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--port", type=int)
     g.add_argument("--ensure", type=int, metavar="PORT", help="create the Chrome instance files of PORT if missing")
+    g.add_argument("--chain", metavar="CHAIN_ID", help="Chrome of a chain (chain-N) through its port")
+    g.add_argument("--ensure-chain", metavar="CHAIN_ID", help="create the Chrome instance files of a chain if missing")
     g.add_argument("--rewrite-bats", action="store_true",
                    help="rewrite every existing Chrome_Socket_<port>.bat to the checked template (old ones -> backup)")
     ap.add_argument("--no-check", action="store_true", help=argparse.SUPPRESS)
@@ -276,12 +370,19 @@ def main() -> int:
             made = ensure_instance(a.ensure)
             print("\n".join(made) or f"[=] Chrome instance :{a.ensure} already exists")
             return 0
+        if a.ensure_chain:
+            made = ensure_chain_instance(a.ensure_chain)
+            print("\n".join(made) or f"[=] Chrome instance of {a.ensure_chain} already exists")
+            return 0
+        if a.chain:
+            print("[+] " + launch_chain(a.chain, a.extra, check_ip=not a.no_check))
+            return 0
         print("[+] " + launch(a.port, None, a.extra, check_ip=False if a.no_check else None))
         return 0
     except ChromeLaunchError as e:
         print(f"[BLOCKED] {e}")
         if "проверка IP" not in str(e):               # IP failure is toasted already
-            toast_failure(f"Chrome :{a.port}", str(e))
+            toast_failure(f"Chrome ⛓ {a.chain}" if a.chain else f"Chrome :{a.port}", str(e))
         return 1
 
 

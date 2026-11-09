@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import cards
+import entry_clipboard
 import gui
 import profile_delete
 import profile_tails
@@ -79,8 +80,11 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(win.pd_pids, [1, 2])
         self.assertIn("Profile-2", win.pd_text.get("1.0", "end"))
         self.assertEqual(str(win.pd_text.cget("state")), "disabled")        # read-only
-        win.pd_copy.invoke()
-        self.assertEqual(self.root.clipboard_get(), win.pd_prompt)
+        # the real clipboard is the user's: it is never written here, only what the button hands to it is checked
+        with mock.patch.object(win, "clipboard_clear") as clear, mock.patch.object(win, "clipboard_append") as append:
+            win.pd_copy.invoke()
+        clear.assert_called_once_with()
+        append.assert_called_once_with(win.pd_prompt)
         self.assertIn("скопирован", win.pd_copy.cget("text"))
 
     def test_no_profiles_or_bad_profile_opens_nothing(self):
@@ -90,6 +94,36 @@ class WindowTest(unittest.TestCase):
         with mock.patch("tkinter.messagebox.showerror") as err:
             self.assertIsNone(profile_delete.open_window(self.root, [5], data=_data(1015), show=False))
             err.assert_called_once()
+
+
+class ClipboardReadTest(unittest.TestCase):
+    """Long text this process itself copied: Tk's `clipboard get` decodes it in 4000-byte portions and a letter cut by a
+    portion border comes out as two Latin-1 ones, so the program reads through `selection get` (entry_clipboard)."""
+
+    def setUp(self):
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+        for name in ("clipboard_clear", "clipboard_append", "clipboard_get"):
+            p = mock.patch.object(tk.Misc, name, side_effect=AssertionError(f"{name}: not the user's clipboard"))
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_clipboard_text_reads_the_selection(self):
+        widget = mock.Mock()
+        widget.selection_get.return_value = "способы"
+        self.assertEqual(entry_clipboard.clipboard_text(widget), "способы")
+        widget.selection_get.assert_called_once_with(selection="CLIPBOARD")
+        widget.clipboard_get.assert_not_called()
+
+    def test_entry_menu_pastes_through_it(self):
+        entry = tk.Entry(self.root)
+        entry_clipboard.attach_clipboard_and_context_menu(entry)
+        menu = next(c for c in entry.winfo_children() if isinstance(c, tk.Menu))
+        with mock.patch.object(entry, "selection_get", return_value="способы") as read:
+            menu.invoke(0)
+        read.assert_called_once_with(selection="CLIPBOARD")
+        self.assertEqual(entry.get(), "способы")
 
 
 class ModActionsTest(_Base):

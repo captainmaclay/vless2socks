@@ -125,8 +125,14 @@ def amnezia_option(awg: dict[str, str]) -> dict[str, Any]:
     return opt
 
 
-def build_mihomo_config(server, socks_port: int, *, host: str = "127.0.0.1") -> dict[str, Any]:
+BRIDGE_PROXY_NAME = "bridge-hop"
+
+
+def build_mihomo_config(server, socks_port: int, *, host: str = "127.0.0.1", via: str = "") -> dict[str, Any]:
     """Конфиг mihomo: один WireGuard/AmneziaWG-прокси, SOCKS5 (TCP+UDP) на socks_port, всё в него.
+
+    via = "127.0.0.1:<порт>" (bridgeVia: мост On-Bridge или порт моста цепочки, узел-звено): к своему серверу
+    AmneziaWG подключается через этот локальный SOCKS5 (dialer-proxy, UDP через UDP ASSOCIATE), а не напрямую.
 
     YAML - надмножество JSON, поэтому пишем JSON: без зависимостей и без экранирования.
     """
@@ -161,6 +167,13 @@ def build_mihomo_config(server, socks_port: int, *, host: str = "127.0.0.1") -> 
     awg = getattr(server, "awg", None) or {}
     if awg:
         proxy["amnezia-wg-option"] = amnezia_option(awg)
+    proxies = [proxy]
+    via = str(via or "").strip()
+    if via:
+        v_host, _, v_port = via.rpartition(":")
+        proxy["dialer-proxy"] = BRIDGE_PROXY_NAME
+        proxies.append({"name": BRIDGE_PROXY_NAME, "type": "socks5", "server": v_host or "127.0.0.1",
+                        "port": int(v_port), "udp": True})
 
     return {
         "socks-port": int(socks_port),
@@ -171,7 +184,7 @@ def build_mihomo_config(server, socks_port: int, *, host: str = "127.0.0.1") -> 
         "log-level": "info",
         "geo-auto-update": False,
         "profile": {"store-selected": False, "store-fake-ip": False},
-        "proxies": [proxy],
+        "proxies": proxies,
         "rules": [f"MATCH,{PROXY_NAME}"],
     }
 
@@ -187,8 +200,10 @@ def _free_port(host: str = "127.0.0.1") -> int:
 class AmneziaWGTunnel:
     """Процесс mihomo с AmneziaWG и SOCKS5 (TCP+UDP) на свободном локальном порту."""
 
-    def __init__(self, server, *, runtime_dir: Path | None = None, exe: str = "", timeout: float = START_TIMEOUT):
+    def __init__(self, server, *, runtime_dir: Path | None = None, exe: str = "", timeout: float = START_TIMEOUT,
+                 via: str = ""):
         self.server = server
+        self.via = str(via or "").strip()
         self.runtime_dir = Path(runtime_dir or (APP_DIR / "runtime"))
         self.exe = exe
         self.timeout = timeout
@@ -210,10 +225,11 @@ class AmneziaWGTunnel:
         self.work_dir = self.runtime_dir / f"mihomo-awg-{os.getpid()}"
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.runtime_dir / f"amneziawg-{os.getpid()}-{self.port}.yaml"
-        data = build_mihomo_config(self.server, self.port, host=self.host)
+        data = build_mihomo_config(self.server, self.port, host=self.host, via=self.via)
         self.config_path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        log.info("AmneziaWG: %s:%s через %s, SOCKS5 %s:%d (TCP+UDP)",
-                 self.server.address, self.server.port, exe.name, self.host, self.port)
+        log.info("AmneziaWG: %s:%s через %s, SOCKS5 %s:%d (TCP+UDP)%s",
+                 self.server.address, self.server.port, exe.name, self.host, self.port,
+                 f", к серверу через мост {self.via}" if self.via else "")
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 str(exe), "-d", str(self.work_dir), "-f", str(self.config_path),

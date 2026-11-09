@@ -16,7 +16,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Callable, Optional
 
-from entry_clipboard import attach_clipboard_and_context_menu
+from entry_clipboard import attach_clipboard_and_context_menu, clipboard_text
 from i18n import t
 from vless2socks.openvpn import OpenVPNError, build_profile, find_openvpn, parse_ovpn
 from vless2socks.url import OpenVPNServer, parse_openvpn_url
@@ -181,7 +181,7 @@ def open_openvpn_dialog(app: tk.Misc, C: dict[str, str], cfg: dict, dest_dir: Pa
 
     def paste_clip():
         try:
-            clip = dlg.clipboard_get()
+            clip = clipboard_text(dlg)
         except tk.TclError:
             return
         text_box.delete("1.0", tk.END)

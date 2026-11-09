@@ -8,7 +8,8 @@ and the Vendor C Desktop GUI instance in WSL (GUI_<port>) together with its Goog
 Removes only what add_vendor_c_cli_instance.py / add_vendor_c_gui_instance.py created for this socket.
 Never touches shared parts (wsl-browser-open, claude-desktop handler, Chrome policy, icons),
 the vless2socks node of the socket itself, Chrome_Socket_<port> (Windows Chrome) or the CLI work folder
-(Downloads\\Vendor_C_<port>, kept unless --purge-workdir).
+(the cd /d folder of its launcher: C:\\Vendor-C-Profiles\\Cli-Profile-N for a SystemProfile set,
+Downloads\\Vendor_C_<port> otherwise; kept unless --purge-workdir).
 
 Usage:
     python remove_vendor_c_socket.py --port 1019 --dry-run      # inventory and plan only
@@ -424,7 +425,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="show inventory and plan, change nothing")
     ap.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     ap.add_argument("--no-backup", action="store_true", help="skip backup to Documents\\VlessBackups\\sockets")
-    ap.add_argument("--purge-workdir", action="store_true", help="also remove the CLI work folder Downloads\\Vendor_C_<port>")
+    ap.add_argument("--purge-workdir", action="store_true", help="also remove the CLI work folder (cd /d of the launcher: Cli-Profile-N or Downloads\\Vendor_C_<port>)")
     ap.add_argument("--force-current", action="store_true", help="allow removing the profile of the running Claude session")
     a = ap.parse_args()
 

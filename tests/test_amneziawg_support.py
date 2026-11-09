@@ -114,6 +114,20 @@ class AmneziaWGEngineTest(unittest.TestCase):
         self.assertNotIn("sendThrough", out)  # с физического IP до 127.0.0.1 не достучаться
         self.assertNotIn("wireguard", [o["protocol"] for o in data["outbounds"]])
 
+    def test_mihomo_dials_through_the_bridge(self):
+        """08.11.2026: bridgeVia (the chain's bridge port, AmneziaWG as a node hop) -> dialer-proxy via a SOCKS5."""
+        from vless2socks.amneziawg import BRIDGE_PROXY_NAME, AmneziaWGTunnel, build_mihomo_config
+        plain = build_mihomo_config(parse_proxy_url(AWG_CONF), 40001)
+        self.assertEqual(len(plain["proxies"]), 1)
+        self.assertNotIn("dialer-proxy", plain["proxies"][0])
+        data = build_mihomo_config(parse_proxy_url(AWG_CONF), 40001, via="127.0.0.1:2003")
+        wg, hop = data["proxies"]
+        self.assertEqual(wg["dialer-proxy"], BRIDGE_PROXY_NAME)
+        self.assertEqual(hop, {"name": BRIDGE_PROXY_NAME, "type": "socks5", "server": "127.0.0.1", "port": 2003,
+                               "udp": True})
+        self.assertEqual(data["rules"], ["MATCH,proxy"] if wg["name"] == "proxy" else [f"MATCH,{wg['name']}"])
+        self.assertEqual(AmneziaWGTunnel(parse_proxy_url(AWG_CONF), via=" 127.0.0.1:2003 ").via, "127.0.0.1:2003")
+
     def test_xray_config_requires_started_tunnel(self):
         with self.assertRaises(ValueError):
             build_xray_config(self._config())

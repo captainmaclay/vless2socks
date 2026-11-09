@@ -40,6 +40,7 @@ class TestTunnelProbe(unittest.TestCase):
                 while True:
                     conn, _ = server.accept()
                     with conn:
+                        conn.recv(16)     # a close with the greeting unread is a RST: the reply would be lost
                         conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
             except Exception:
                 pass

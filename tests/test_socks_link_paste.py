@@ -68,8 +68,8 @@ class SocksChoiceWindowTest(unittest.TestCase):
             pass
 
     def open(self, clipboard=None):
-        side = (lambda: clipboard) if clipboard is not None else mock.Mock(side_effect=tk.TclError("empty"))
-        with mock.patch.object(self.root, "clipboard_get", side_effect=side):
+        side = (lambda **kw: clipboard) if clipboard is not None else mock.Mock(side_effect=tk.TclError("empty"))
+        with mock.patch.object(self.root, "selection_get", side_effect=side):
             self.inst.open_socks_dialog()
         dlg = self.inst._socks_choice_dlg
         self.root.deiconify()                  # Tk does not deliver mouse events to hidden windows

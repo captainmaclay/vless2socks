@@ -455,7 +455,7 @@ class Dialogs:
             menu._vars = [via_var]
             menu.add_separator()
             sid = node.get("sid") or ""
-            menu.add_checkbutton(label=f"↪ {t('sp_ctx_on_bridge', port=port)}", variable=via_var,
+            menu.add_checkbutton(label=f"⛓ {t('sp_ctx_on_bridge', port=port)}", variable=via_var,
                                  state=tk.DISABLED if (is_bridge_node(node) or not sid) else tk.NORMAL,
                                  command=lambda: self._on_bridge(sid, bool(via_var.get())))
             menu.add_command(label=f"🌐 {t('sp_ctx_check_ip', port=port)}", command=lambda: self.check_ip(port))

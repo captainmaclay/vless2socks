@@ -65,6 +65,27 @@ MOD_IMPORTS = [
     'node_tags',
     'dialogs',
     'texts',
+    # mod "apps" (mods/apps/): the window, its Watcher, the proxy picker, host IPC client, texts; apps_model is
+    # the host's module (root of the project) - listed here too, the mod imports it
+    'apps_console',
+    'apps_watcher',
+    'apps_picker',
+    'apps_host',
+    'apps_texts',
+    'apps_model',
+    # mod "chains" (mods/chains/): the window, its Watcher, the hop picker, host IPC client, texts; chains_model,
+    # chain_strip (the chain picture, also used by the mod "apps") and vless2socks.chain_runtime are the host's
+    # modules (root / package of the project) - listed here too, the mods import them
+    'chains_console',
+    'chains_watcher',
+    'chains_host',
+    'chains_picker',
+    'chains_texts',
+    'chains_model',
+    'chain_strip',
+    'vless2socks.chain_runtime',
+    'vless2socks.chain_awg',
+    'globe_check',               # manual check by a click on a globe (08.11.2026): host, mods chains and apps
     'runpy',
 ]
 

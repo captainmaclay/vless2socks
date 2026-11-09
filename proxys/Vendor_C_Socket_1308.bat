@@ -27,7 +27,7 @@ if not exist "%CLAUDE_CONFIG_DIR%" mkdir "%CLAUDE_CONFIG_DIR%"
 REM 3. Synchronize Vendor C profile metadata with vless2socks
 python "C:\MyFiles\vless2socks\vendor_c_sync.py" --port 1308 --quiet
 
-cd /d "C:\Users\Admin\Downloads\Cli-Profile-7"
+cd /d "C:\Vendor-C-Profiles\Cli-Profile-7"
 call "C:\MyFiles\vless2socks\new_claude\ensure_claude_cli.bat" || exit /b 1
 call "C:\MyFiles\vless2socks\new_claude\fresh_claude_session.bat"
 "C:\Users\Admin\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe" --dangerously-skip-permissions %*

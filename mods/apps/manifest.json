@@ -1,0 +1,16 @@
+{
+  "id": "apps",
+  "api": 2,
+  "version": "1.0.0",
+  "name": {"ru": "Приложения", "en": "Applications"},
+  "description": {
+    "ru": "TUN для приложений: трафик выбранных программ (TCP и UDP) идёт через группы прокси с резервом по порядку; Watcher сам поднимает и переподнимает TUN.",
+    "en": "TUN for applications: the traffic of the chosen programs (TCP and UDP) goes through proxy groups with fallback in order; the Watcher brings the TUN up and keeps it up."
+  },
+  "icon": "📦",
+  "entry": "main.py",
+  "control_port": 10197,
+  "service": true,
+  "backup_files": [],
+  "ipc_commands": []
+}

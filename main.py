@@ -175,7 +175,7 @@ async def openvpn_tunnel(config: AppConfig):
     if isinstance(config.server, AmneziaWGServer):
         from vless2socks.amneziawg import AmneziaWGTunnel
 
-        awg = AmneziaWGTunnel(config.server)
+        awg = AmneziaWGTunnel(config.server, via=getattr(config, "bridge_via", "") or "")
         await awg.start()
         try:
             yield awg

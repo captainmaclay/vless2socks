@@ -44,15 +44,25 @@ DEFAULT_IPC_PORT = env_port(IPC_PORT_VAR, 10199)
 # Stage 3, MODS_STAGE4_PLAN.md 5.0); the JSON has spaces: args = [id, the whole rest of the line]
 # NODE_LIST, NODE_CHECK_IP <port> [bridge], NODE_SHOW|NODE_BRIDGE_SETUP|NODE_START|NODE_STOP|NODE_RESTART <port>,
 # SERVICES_RESTART <wsl|work|system|telegram> - the node API mods use (MODS_STAGE4_PLAN.md 5.0)
+# NODE_CONF <Proxy-n> - the proxy link of a node by its service name (mod "chains": hops 2..N); the reply holds
+# secrets, so the command is QUIET and the link is never logged (MODS_CONTRACT.md "Mod chains", Host)
+# NODE_CHAIN_BRIDGE <Proxy-n> <chain-N> <port> | <Proxy-n> - 0 - the node rides a chain on its own socket (exit
+# node of the mod "chains": bridgeVia = 127.0.0.1:<port>, strict); "- 0" clears it (MODS_CONTRACT.md "Exit node")
+# NODE_RESERVE <Proxy-n> <chain-N> [<chain name>] | <Proxy-n> - 0 - the chain reserves the WireGuard / AmneziaWG node
+# for its exit: the node is stopped and may not be started by anyone until "- 0" releases it (MODS_CONTRACT.md
+# "Fastest favorites with reserved exits"); the chain name is the rest of the line (spaces kept)
+# ONBRIDGE_MIGRATE [--dry-run] - move the classic On-Bridge proxies to their service chains (stage 2, onbridge_migrate.py;
+# backup first, instances.json saved by the GUI); --dry-run - the plan only. The reply is JSON (use send_ipc_request)
 # Any other command goes to on_other(name, raw line): the host relays the names mods list in their manifests
 # ("ipc_commands", e.g. GET_SYSTEM_PROFILES / SP_* of mod "profiles") to the mod; None -> UNKNOWN.
 COMMANDS_WITH_ARGS = ("NODE_SET_ON_BRIDGE", "MOD_HELLO", "MOD_LIST", "MOD_CARDS", "MOD_NODE_TAGS",
                       "NODE_LIST", "NODE_CHECK_IP", "NODE_SHOW", "NODE_BRIDGE_SETUP", "NODE_START", "NODE_STOP",
-                      "NODE_RESTART", "SERVICES_RESTART")
+                      "NODE_RESTART", "SERVICES_RESTART", "NODE_CONF", "NODE_CHAIN_BRIDGE",
+                      "NODE_RESERVE", "ONBRIDGE_MIGRATE")
 # commands whose last argument is the rest of the line (spaces kept): name -> number of args
-REST_OF_LINE = {"MOD_CARDS": 2, "MOD_NODE_TAGS": 2}
-# pushed every 15 s by the mods: not worth a log line each
-QUIET_COMMANDS = ("MOD_CARDS", "MOD_NODE_TAGS", "NODE_LIST")
+REST_OF_LINE = {"MOD_CARDS": 2, "MOD_NODE_TAGS": 2, "NODE_RESERVE": 3}
+# pushed every 15 s by the mods: not worth a log line each; NODE_CONF - its reply holds the proxy link (secrets)
+QUIET_COMMANDS = ("MOD_CARDS", "MOD_NODE_TAGS", "NODE_LIST", "NODE_CONF")
 # a client has this long to send its line; the reply may take longer: a relayed command waits for the mod up
 # to 30 s, then the reply (up to 4 MB) still has to be written
 READ_TIMEOUT_S = 2.0

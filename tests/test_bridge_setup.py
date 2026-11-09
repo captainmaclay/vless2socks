@@ -251,19 +251,26 @@ class BridgeSetupGuiTest(_Base):
         return json.loads(box["r"])
 
     def test_ipc_node_set_on_bridge_by_service_name(self):
+        """Stage 2 (On-Bridge via chains): NODE_SET_ON_BRIDGE - the SystemProfile card's item - makes / removes the
+        node's service chain; nothing restarts here (the mod chains moves the node)."""
         n = self.node
         n.cfg["on_bridge"] = False
         n.cfg["sid"], self.b1.cfg["sid"], self.b2.cfg["sid"] = "Proxy-237", "Proxy-121", "Proxy-122"
         n.running = True
-        with mock.patch.object(n, "restart") as restart:
+        with mock.patch.object(n, "restart") as restart, \
+                mock.patch.object(gui.mod_host, "send_control", return_value="OK"):
             r = self._command("NODE_SET_ON_BRIDGE", "Proxy-237", "1")
             self.assertTrue(r["ok"], r)
-            self.assertEqual((r["on_bridge"], r["restarting"]), (True, True))
-            restart.assert_called_once()                              # a running node restarts through the bridge
+            self.assertEqual((r["on_bridge"], r["restarting"]), (True, False))
+            self.assertTrue(r["chain"].startswith("chain-"))
             r = self._command("NODE_SET_ON_BRIDGE", "Proxy-237", "1")
-            self.assertEqual((r["ok"], r["restarting"]), (True, False))   # already on: nothing to do
-            restart.assert_called_once()
-        self.assertTrue(n.get_config()["on_bridge"])
+            self.assertEqual((r["ok"], r["on_bridge"]), (True, True))      # already on: the same chain
+            restart.assert_not_called()
+            self.assertTrue(n.has_onbridge_chain())
+            r = self._command("NODE_SET_ON_BRIDGE", "Proxy-237", "0")
+            self.assertEqual((r["ok"], r["on_bridge"]), (True, False))
+        self.assertFalse(n.has_onbridge_chain())
+        self.assertFalse(n.get_config().get("on_bridge"))
         bad = lambda *a: self._command("NODE_SET_ON_BRIDGE", *a)
         self.assertEqual(bad("Proxy-999", "1")["error"], "no such node")
         self.assertEqual(bad("Proxy-121", "1")["error"], "node is a bridge")

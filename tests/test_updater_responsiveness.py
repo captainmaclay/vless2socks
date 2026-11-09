@@ -118,7 +118,8 @@ class ResponsivenessTest(unittest.TestCase):
             self.app._on_update_result(result(available))
             self.app.update_idletasks()
             times.append((time.perf_counter() - t0) * 1000)
-        self.assertLess(max(times), 100, f"a button toggle took {max(times):.0f} ms")
+        s = float(self.app.winfo_fpixels("1i")) / 96.0         # 100 ms at 100%: the pixels to draw grow as s * s
+        self.assertLess(max(times), 100 * s * s, f"a button toggle took {max(times):.0f} ms")
 
     def test_download_does_not_use_the_shared_pool(self):
         self.app._on_update_result(result(True))

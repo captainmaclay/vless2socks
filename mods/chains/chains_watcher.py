@@ -1,0 +1,1464 @@
+"""Watcher of mod "chains": keeps the chains up and checks them (MODS_CONTRACT.md "# Mod chains", Watcher).
+
+One step (`step()`, every INTERVAL s in its own thread and at once on `wake()`):
+1. settings.json "chains" + "apps" -> the chains to keep up = chains_model.needed (auto ones + the ones in a
+   subgroup of an apps application with auto while the apps Watcher is on) + the ones started by hand in the
+   window, minus the ones stopped by hand (until a hand start or the mod exits). A running chain not to be kept up
+   (or deleted) is stopped.
+2. NODE_LIST of the host. None (the host does not answer) -> nothing else changes.
+3. Per chain: the stopped hop-1 nodes are started with NODE_START (once per START_GAP s per node); `via` = the
+   first candidate of chains_model.hop1_candidates whose local port answers a probe (the last `via` is tried
+   first); the URLs of hops 2..N come from NODE_CONF; the chain gets a port (chains_model.allocate_port, saved);
+   the chain process (chain_runtime.ChainProcess) is started when it is not running or the signature (hops, via,
+   port, URLs hash) changed.
+4. The check: a probe through the chain port (generate_204, ms); when it answers every hop answered, else every
+   probe port (one per hop) is probed to tell which hop is broken. The exit IP is asked after a (re)start and
+   every EXIT_IP_EVERY s. The result goes to state.json (chains_model.save_state).
+5. A failure (no live bridge1, no URL, a start error, the chain does not answer) backs off BACKOFF s (30, 60, 120,
+   300) per chain; the process of a chain that did not answer is restarted after the back-off.
+6. Exit-node mode (chains_model.decide_exit_mode, set by chains_model.refresh every step): the chain gets a bridge
+   port (chains_model.allocate_bridge_port, saved); when NODE_LIST "chain_bridge" of the exit node is not (this
+   chain, bridge port) the host is told NODE_CHAIN_BRIDGE <sid> <chain id> <port>; a stopped exit node is started
+   (NODE_START, once per START_GAP s); the config is built with exit_port = the node's port. A node whose
+   chain_bridge points to a chain that is deleted, stopped by hand, or no longer has it as its exit-node exit gets
+   NODE_CHAIN_BRIDGE <sid> - 0. The mod exiting does not clear it (the service comes back).
+   After EVERY (re)start of the chain process in exit-node mode the running exit node is restarted (NODE_RESTART
+   <node port>, after it settles - NODE_LIST "transitioning"): its WireGuard UDP session to the bridge port died
+   with the old chain process and the node does not come back by itself (seen live 08.11.2026). No chain restart -
+   no node restart.
+7. The full probe through the chain port is tried twice before it counts as failed; when the probe of the LAST hop
+   (probe-N, the same way out as the chain port) answers, the chain answers: the result and the error always agree
+   (never "hops all true" with "выход не отвечает").
+8. check_hop(cid, index) - the manual check of one globe (a click; any thread but Tk): -1 the chain port, 0 the
+   local port of the hop-1 node (via, else the running candidates), k the probe port of hop k of the running chain
+   (a stopped chain: False). The result of a running chain goes to its state (no contradiction with the totals).
+9. Hop auto-pick (decision of the user 08.11.2026; hop "auto" + "pool", chains_model.pool_candidates): hop 1 - when
+   its proxy does not answer, the running pool proxies are probed through their local ports and the one with the
+   lowest ping becomes the hop (written to "ref", saved). Hops 2..N - the chain config carries every usable pool
+   candidate as an extra outbound with a probe inbound (chain_runtime candidates); when the check names that hop as
+   broken, the candidates are probed and the live one with the lowest ping becomes the hop; the chain restarts at
+   once (no back-off). Busy WireGuard keys and the node hop are never auto-picked.
+10. On-Bridge via chains (stage 2, chains_model.is_service): the service chain of a node runs as any chain in node
+   mode (node_hop 1: NODE_CHAIN_BRIDGE, NODE_START, NODE_RESTART after a chain restart). Its hop 1 pool is dynamic
+   (chains_model.effective_pool: the NODE_LIST bridges, pref first, minus the excluded; the last one is stored in
+   hop 1 "pool"); the bridge is auto-picked by the lowest ping when it fails and at once when it left the pool (the
+   flag Bridge taken off / excluded). No live bridge - the node still rides the chain bridge and waits (strict, the
+   decision of the user: never direct), the error says "нет живого моста".
+11. Socket hops (decision of the user 09.11.2026, chains_model.hop_socket; the clone of a service chain has its node
+   as one): a RUNNING node of a socket hop 2..N goes to the config as its own socket (chain_runtime socket_ports, no
+   URL, no NODE_CHAIN_BRIDGE - the node keeps its own route, e.g. its service chain, which is never touched); a
+   stopped one of CHAIN_PROTOS is dialled by its URL; a stopped AmneziaWG / OpenVPN is started (NODE_START, once
+   per START_GAP s) and the chain waits with "<role>: узел не запущен - запускается" and the usual back-off.
+   Auto-pick of a socket hop: a running pool node is a candidate through its socket ("socket:<port>"), a stopped
+   one (CHAIN_PROTOS) through its URL; the probes and the choice are as for any hop (the "socket" flag stays).
+12. Fastest pick (decision of the user 09.11.2026, hop "fast", chains_model.hop_fast): every step the live
+   candidates of a fast hop are measured in parallel - hop 1: the local ports of the running pool nodes and the
+   current `via`; hops 2..N (after a check that passed): the probe inbound of the hop and its candidates
+   (cand-*) - and the hop switches to a candidate faster by more than FAST_GAIN_PCT AND FAST_GAIN_MS, at most
+   every FAST_HOLD_S per hop; a failure switches at once (auto-pick above). The pick is written only through
+   _set_hop_ref (🔒 / a changed hop is left alone) and _save_data (merge). The measures go to the state
+   ("cands": {"<hop index>": [{"sid", "ok", "ms"}]}).
+13. Reserved hops (hop "reserve", chains_model.hop_reserve): for the chains kept up every proxy of
+   chains_model.reserved_sids is reserved on the host (NODE_RESERVE <sid> <chain id>; the host stops the node
+   and refuses to start it); a proxy no longer to be reserved (removed from the pool, the hop / chain changed or
+   deleted, stopped by hand, reserve off) is released (NODE_RESERVE <sid> - 0). A host without the command ->
+   "vless2socks старый: нет NODE_RESERVE": nothing is reserved, the chain with a reserved hop is not run. Only
+   reserved proxies are used: the current one not reserved -> another reserved one of the pool, else the error.
+   The chain runs PRIVATE copies: WireGuard - dialled by its URL (candidates as usual); AmneziaWG - one private
+   mihomo per proxy (vless2socks.chain_awg, "socket:<port>" in xray) reaching its server through `bridge-in` of
+   the chain (-> the hop before); they are started with the chain process and stopped / restarted with it; a
+   private mihomo that died restarts the chain.
+
+The runtime (vless2socks.chain_runtime), host, loaders, clock and the state store are injectable: the tests run
+step() with fakes. NODE_CONF URLs are never logged.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import chains_model
+
+INTERVAL = 20.0
+START_GAP = 60.0
+BACKOFF = (30.0, 60.0, 120.0, 300.0)
+EXIT_IP_EVERY = 600.0
+BAD_BRIDGE_S = 600.0                              # a bridge that did not carry the node: skipped for this chain
+VIA_PROBE_S = 5.0
+PROBE_S = 8.0
+PROBE_RETRY_PAUSE_S = 1.0                         # between the tries of a failed probe
+PROBE_TRIES = 3                                   # a probe: up to 3 tries in all (decision of the user 09.11.2026:
+PROBE_BUDGET_S = 15.0                             # lost packets) - every try of one probe within 15 s
+NODE_SETTLE_S = 15.0                              # wait for the exit node to settle (before / after NODE_RESTART)
+NODE_POLL_S = 0.5
+SOCKET_SCHEME = "socket:"                         # == chain_runtime.SOCKET_SCHEME: a candidate = a node's own socket
+FAST_GAIN_PCT = chains_model.FAST_GAIN_PCT        # "fast": faster by more than 30 %
+FAST_GAIN_MS = chains_model.FAST_GAIN_MS          # ... and by more than 100 ms
+FAST_HOLD_S = chains_model.FAST_HOLD_S            # ... at most every 300 s per hop (a failure: at once)
+PROBE_WORKERS = 16
+
+
+def _runtime():
+    from vless2socks import chain_runtime
+    return chain_runtime
+
+
+def _apps_load() -> dict:
+    import apps_model
+    return apps_model.load()
+
+
+def _runtime_dir() -> Path:
+    import mod_host
+    return mod_host.runtime_dir(chains_model.MOD_ID)
+
+
+def _awg_factory(chain_dir: Path, name: str):
+    """A private AmneziaWG copy of a reserved hop (vless2socks.chain_awg.PrivateAWG)."""
+    from vless2socks import chain_awg
+    return chain_awg.PrivateAWG(chain_dir, name)
+
+
+def _now_text() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+class Watcher:
+    def __init__(self, host, load: Callable[[], dict] = chains_model.load,
+                 load_apps: Callable[[], dict] = _apps_load, rt: Any = None,
+                 runtime_dir: Optional[Callable[[], Path]] = None,
+                 save: Callable[[dict], Any] = chains_model.save,
+                 save_state: Callable[[dict], Any] = chains_model.save_state,
+                 load_state: Callable[[], dict] = chains_model.load_state,
+                 notify: Callable[[str], Any] = chains_model.notify,
+                 clock: Callable[[], float] = time.monotonic, now_text: Callable[[], str] = _now_text,
+                 on_change: Optional[Callable[[], Any]] = None, log: Optional[Callable[[str], Any]] = None,
+                 port_free: Optional[Callable[[int], bool]] = None,
+                 sleep: Callable[[float], Any] = time.sleep,
+                 awg_factory: Optional[Callable[[Path, str], Any]] = None) -> None:
+        self.host = host
+        self.awg_factory = awg_factory or _awg_factory
+        self.sleep = sleep
+        self.port_free = port_free               # chains_model.allocate_port is_free (None: really bind)
+        self.load = load
+        self.load_apps = load_apps
+        self._rt = rt
+        self.runtime_dir = runtime_dir or _runtime_dir
+        self.save = save
+        self.save_state = save_state
+        self.notify = notify
+        self.clock = clock
+        self.now_text = now_text
+        self.on_change = on_change
+        self.log = log or (lambda msg: None)
+        self._step_lock = threading.RLock()      # one step / hand start-stop at a time (they may wait on probes)
+        self._lock = threading.RLock()           # the state the window reads: never held while waiting
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.procs: dict[str, Any] = {}          # chain id -> ChainProcess
+        self.sigs: dict[str, str] = {}
+        self.probe_ports: dict[str, list[int]] = {}
+        self.via: dict[str, int] = {}
+        self.started_hops: dict[str, str] = {}   # chain id -> the hops the running process was built for
+        self.cand_ports: dict[str, dict] = {}     # chain id -> {hop index: [(sid, probe port), ...]} (auto-pick)
+        self._bad_bridges: dict[str, dict] = {}   # chain id -> {bridge sid: clock} - alive, but did not carry the node
+        self.manual: set[str] = set()            # started by hand: kept up although not needed
+        self.held: set[str] = set()              # stopped by hand: not kept up until a hand start
+        self._fails: dict[str, int] = {}
+        self._retry_at: dict[str, float] = {}
+        self._ip_at: dict[str, float] = {}
+        self._started_at: dict[str, float] = {}  # node sid -> clock of the last NODE_START
+        self._bridged: dict[str, tuple] = {}     # node sid -> (chain id, bridge port, clock) of the last set
+        self._cleared_at: dict[str, float] = {}  # node sid -> clock of the last clear
+        self._force: set[str] = set()
+        self._bases: dict = {}                   # id(data) -> (data, what was loaded): merge base of _save_data
+        self._pool_left: set[str] = set()        # service chains whose bridge left the pool (repicked at once)
+        self.privates: dict[str, list] = {}       # chain id -> the private AmneziaWG copies (chain_awg.PrivateAWG)
+        self._reserved: dict[str, str] = {}       # sid -> chain id: reserved on the host (confirmed this step)
+        self._reserve_errs: dict[str, str] = {}   # sid -> why it is not reserved
+        self._reserve_try: dict[str, tuple] = {}  # sid -> (chain id, clock, error) of the last NODE_RESERVE
+        self._released_at: dict[str, float] = {}  # sid -> clock of the last release
+        self._reserve_old: Optional[float] = None  # clock when the host answered UNKNOWN to NODE_RESERVE
+        self._fast_at: dict[tuple, float] = {}     # (chain id, hop index) -> clock of the last switch
+        try:
+            loaded = load_state()
+        except Exception:
+            loaded = {}
+        self.chain_state: dict[str, dict] = {k: dict(v) for k, v in (loaded or {}).items() if isinstance(v, dict)}
+        for st in self.chain_state.values():
+            st["running"] = False                # nothing of a past run is up (kill_orphans)
+        self.result = ""
+        self.host_up: Optional[bool] = None
+        self.nodes: Optional[list] = None
+
+    @property
+    def rt(self):
+        if self._rt is None:
+            self._rt = _runtime()
+        return self._rt
+
+    # ── state for the window ──
+    def snapshot(self) -> dict:
+        with self._lock:
+            now = self.clock()
+            out = {cid: dict(st) for cid, st in self.chain_state.items()}
+            for cid, st in out.items():
+                st["retry_in"] = max(0, int(round(self._retry_at.get(cid, 0) - now))) if st.get("error") else 0
+            return {"chains": out, "result": self.result, "host": self.host_up}
+
+    def state_of(self, cid: str) -> dict:
+        with self._lock:
+            return dict(self.chain_state.get(cid) or {})
+
+    def _changed(self) -> None:
+        if self.on_change:
+            try:
+                self.on_change()
+            except Exception:
+                pass
+
+    def _put(self, cid: str, **kw) -> None:
+        with self._lock:
+            self.chain_state.setdefault(cid, {}).update(kw)
+
+    def _store(self) -> None:
+        with self._lock:
+            data = {cid: {k: v for k, v in st.items() if k != "retry_in"} for cid, st in self.chain_state.items()}
+        try:
+            self.save_state(data)
+        except Exception as e:
+            self.log(f"state: {e}")
+        self._changed()
+
+    # ── hand start / stop / check (window, control port) ──
+    def manual_start(self, cid: str) -> None:
+        with self._lock:
+            self.manual.add(cid)
+            self.held.discard(cid)
+            self._fails.pop(cid, None)
+            self._retry_at.pop(cid, None)
+        self.wake()
+
+    def manual_stop(self, cid: str) -> None:
+        """Stops at once (call from a thread, not Tk): the chain stays down until a hand start or the mod exits."""
+        with self._lock:
+            self.manual.discard(cid)
+            self.held.add(cid)
+        with self._step_lock:
+            self._stop_chain(cid)
+            self._put(cid, running=False, ok=None, error="")
+            try:
+                service = chains_model.is_service(chains_model.find(self.load(), cid) or {})
+            except Exception:
+                service = False
+            # a SERVICE chain (On-Bridge of a node) keeps its node on the chain bridge: it waits, never direct
+            sids = set() if service else {sid for sid, b in self._bridged.items() if b[0] == cid}
+            for node in [] if service else list(self.nodes or []):
+                cb = chains_model.chain_bridge_of(node)
+                if cb and cb.get("chain") == cid:
+                    sids.add(str(node.get("sid") or ""))
+            for sid in sorted(sids):                 # the exit node no longer rides the stopped chain
+                self._clear_bridge(sid, force=True)
+            self._release_chain(cid)                 # its reserved proxies may start again
+        self._store()
+
+    def check(self, cid: Optional[str] = None) -> None:
+        """Check now (one chain or all): the back-off is skipped, the exit IP is asked again."""
+        with self._lock:
+            ids = [cid] if cid else list(self.chain_state) + list(self.procs)
+            for c in ids:
+                self._retry_at.pop(c, None)
+                self._ip_at.pop(c, None)
+                self._force.add(c)
+        self.wake()
+
+    def is_running(self, cid: str) -> bool:
+        proc = self.procs.get(cid)
+        try:
+            return bool(proc is not None and proc.running())
+        except Exception:
+            return False
+
+    # ── one step ──
+    def _stop_chain(self, cid: str) -> None:
+        proc = self.procs.pop(cid, None)
+        self.sigs.pop(cid, None)
+        self.probe_ports.pop(cid, None)
+        self.started_hops.pop(cid, None)
+        self.cand_ports.pop(cid, None)
+        self._stop_privates(cid)
+        if proc is not None:
+            try:
+                proc.stop()
+                self.log(f"{cid}: stopped")
+            except Exception as e:
+                self.log(f"{cid}: stop: {e}")
+
+    def stop_all(self) -> None:
+        with self._step_lock:
+            for cid in list(self.procs):
+                self._stop_chain(cid)
+                self._put(cid, running=False)
+        self._store()
+
+    def wanted(self, data: dict, apps: dict) -> list[str]:
+        try:
+            need = list(chains_model.needed(data, apps))
+        except Exception as e:
+            self.log(f"needed: {e}")
+            need = []
+        with self._lock:
+            manual, held = set(self.manual), set(self.held)
+        ids = [c["id"] for c in data.get("chains", [])]
+        return [cid for cid in ids if (cid in need or cid in manual) and cid not in held]
+
+    def step(self) -> str:
+        """One pass; returns: error, host_down, idle, done."""
+        with self._step_lock:
+            try:
+                data = self.load()
+            except Exception as e:
+                self.log(f"load: {e}")
+                return "error"
+            self._bases = {}                               # a new step: the old bases go
+            self._remember(data)                           # what this step loaded (_save_data merges over it)
+            try:
+                apps = self.load_apps()
+            except Exception:
+                apps = None
+            keep = self.wanted(data, apps)
+            ids = {c["id"] for c in data.get("chains", [])}
+            nodes = self.host.node_list()
+            if nodes is None:
+                self.host_up = False
+                self.result = "host_down"
+                self._changed()
+                return "host_down"
+            self.host_up = True
+            self.nodes = nodes
+            try:                                       # auto names + exit-node mode (chains_model.refresh)
+                if chains_model.refresh(data, nodes, apps):
+                    self._save_data(data)
+                    self._notify()
+            except Exception as e:
+                self.log(f"refresh: {e}")
+            try:
+                self._sync_bridges(data, nodes)
+            except Exception as e:
+                self.log(f"chain_bridge: {e}")
+            try:
+                self._sync_reserves(data, nodes, apps, keep)
+            except Exception as e:
+                self.log(f"reserve: {type(e).__name__}: {e}")
+            for cid in list(self.procs):
+                if cid not in keep:
+                    self._stop_chain(cid)
+                    self._put(cid, running=False)
+            with self._lock:
+                for cid in [c for c in self.chain_state if c not in ids]:
+                    del self.chain_state[cid]
+            for cid in keep:
+                chain = chains_model.find(data, cid)
+                if chain is not None:
+                    try:
+                        self._keep_up(data, chain, nodes, apps)
+                    except Exception as e:             # one chain never stops the others
+                        self.log(f"{cid}: {type(e).__name__}: {e}")
+                        self._failed(cid, str(e) or type(e).__name__)
+            self.result = "done" if keep else "idle"
+            self._store()
+            return self.result
+
+    @staticmethod
+    def _hops_key(chain: dict) -> str:
+        return json.dumps([chain.get("hops") or [], chains_model.node_index(chain)], sort_keys=True,
+                          ensure_ascii=False)
+
+    def _drop_stale(self, cid: str, chain: dict) -> None:
+        """The chain cannot be (re)started now (no live bridge1, the exit node or a URL missing): a process built
+        for OTHER hops is stopped - it routed the chain port to the old exit (live 08.11.2026: bridge1 and the exit
+        were replaced, the new bridge1 was dead, :1901 kept going to the old exit node and never answered). A
+        process of the same hops stays (its via may come back)."""
+        if self.is_running(cid) and self.started_hops.get(cid) not in (None, self._hops_key(chain)):
+            self.log(f"{cid}: the hops changed and the chain cannot start - the old process is stopped")
+            self._stop_chain(cid)
+
+    def _keep_up(self, data: dict, chain: dict, nodes: list, apps) -> None:
+        cid = chain["id"]
+        with self._lock:
+            forced = cid in self._force
+            self._force.discard(cid)
+        service = chains_model.is_service(chain)
+        left = False
+        if service:                                    # On-Bridge of a node: the bridge pool follows NODE_LIST
+            chain = self._sync_pool(data, chain, nodes)
+        candidates = list(chains_model.hop1_candidates(chain, nodes, apps) or [])
+        if service and chain["hops"][0].get("ref") not in self._pool(chain, nodes):
+            candidates, left = [], True                # the bridge left the pool: not used, not started, repick now
+        self._start_stopped(chain, candidates, nodes, apps)
+        now = self.clock()
+        first_left = left and cid not in self._pool_left        # once: not again on every step while it waits
+        if left:
+            self._pool_left.add(cid)
+        else:
+            self._pool_left.discard(cid)
+        if not forced and not first_left and now < self._retry_at.get(cid, 0.0):
+            self._put(cid, running=self.is_running(cid))
+            return
+        if not chain.get("port"):
+            node_ports = [p for p in (_port(n) for n in nodes) if p]
+            chains_model.allocate_port(data, cid, node_ports, self.port_free)
+            self._save_data(data)
+            self._notify()
+            chain = chains_model.find(data, cid) or chain
+        via = self._pick_via(cid, [c for c in candidates if c[2]])
+        blocked = chains_model.geo_blocked_hops(chain, nodes, apps)
+        for i, why in blocked:                         # SystemProfile chain through a Russian / Belarusian IP
+            h = chain["hops"][i]
+            if i == 0 and chains_model.hop_auto(h):
+                continue                               # hop 1 auto: repicked below from the allowed pool
+            if i >= 1 and chains_model.hop_auto(h) and self._geo_repick(data, chain, i, nodes, apps):
+                chain = chains_model.find(data, cid) or chain
+                continue
+            role = chains_model.role(i, len(chain["hops"]))
+            if self.is_running(cid):
+                self.log(f"{cid}: {role} - {why}: the chain is stopped")
+            self._stop_chain(cid)
+            self._put(cid, ok=False, running=False, at=self.now_text(), ping_ms=None)
+            self._failed(cid, f"{role}: {why}")
+            return
+        if via and blocked and blocked[0][0] == 0:
+            via = None                                 # the current bridge is forbidden: take an allowed one
+        if not via and chains_model.hop_auto((chain.get("hops") or [{}])[0]):
+            via = self._repick_hop1(data, chain, nodes, apps)
+            chain = chains_model.find(data, cid) or chain
+        if not via:
+            self._put(cid, ok=False, hops=[False] + [None] * (len(chain["hops"]) - 1), via=None,
+                      running=self.is_running(cid), at=self.now_text(), ping_ms=None)
+            dead = [p for _s, p, r in candidates if r]
+            self._drop_stale(cid, chain)
+            if blocked and blocked[0][0] == 0 and self.is_running(cid):
+                self.log(f"{cid}: bridge1 - {blocked[0][1]}, no allowed bridge: the chain is stopped")
+                self._stop_chain(cid)                  # never on through a forbidden bridge
+            self._put(cid, running=self.is_running(cid))
+            geo = (f"bridge1: {blocked[0][1]} - нет разрешённого живого моста"
+                   if blocked and blocked[0][0] == 0 else "")
+            if service:                                # strict: the node waits on the chain bridge, never direct
+                why = geo or self._no_bridge(chain, nodes, apps, dead, left)
+                got = self._exit_node(data, chain, nodes, start=False)
+                if isinstance(got, str):
+                    why += f"; {got}"
+                self._failed(cid, why)
+                return
+            self._failed(cid, geo or chains_model.hop1_problem(chain, nodes, apps, dead))
+            return
+        if chains_model.hop_fast(chain["hops"][0]):    # fastest pick of hop 1 (09.11.2026)
+            via = self._fast_hop1(data, chain, nodes, apps, via)
+            chain = chains_model.find(data, cid) or chain
+        why = self._reserve_gate(data, chain, nodes, apps)
+        chain = chains_model.find(data, cid) or chain
+        if why:                                        # a reserved hop cannot run: not on a key held by a node
+            if self.is_running(cid):
+                self.log(f"{cid}: {why}: the chain is stopped")
+            self._stop_chain(cid)
+            self._put(cid, ok=False, via=via, running=False, at=self.now_text(), ping_ms=None, reserved=[])
+            self._failed(cid, why)
+            return
+        exit_p = bridge = None
+        ni = 0
+        dialled = list(enumerate(chain["hops"]))[1:]
+        if chains_model.node_index(chain):
+            got = self._exit_node(data, chain, nodes)
+            if isinstance(got, str):
+                self._drop_stale(cid, chain)
+                self._put(cid, ok=False, via=via, running=self.is_running(cid), at=self.now_text(), ping_ms=None)
+                self._failed(cid, got)
+                return
+            exit_p, bridge = got
+            chain = chains_model.find(data, cid) or chain
+            ni = chains_model.node_index(chain)
+            dialled = [(i, h) for i, h in enumerate(chain["hops"]) if i >= 1 and i != ni]   # the node hop: its socket
+        urls = []
+        socket_ports: dict = {}
+        private_cur: dict = {}                         # hop index -> (sid, url): a reserved AmneziaWG hop itself
+        for i, hop in dialled:
+            if chains_model.hop_reserve(hop) and _proto(nodes, hop.get("ref")) == "amneziawg":
+                conf = self.host.node_conf(hop.get("ref", ""))
+                url = (conf or {}).get("url") if (conf or {}).get("ok") else None
+                if not url:
+                    role = chains_model.role(i, len(chain["hops"]))
+                    self._drop_stale(cid, chain)
+                    self._put(cid, ok=False, via=via, running=self.is_running(cid), at=self.now_text(),
+                              ping_ms=None)
+                    self._failed(cid, f"{role}: нет в vless2socks" if conf
+                                 else f"{role}: нет данных прокси от vless2socks")
+                    return
+                private_cur[i] = (str(hop.get("ref") or ""), url)   # its private mihomo: a socket hop at start
+                continue
+            if chains_model.hop_socket(hop):           # through the node's own socket (09.11.2026)
+                sp = chains_model.socket_port(hop, nodes)
+                if sp:                                 # the node runs: its socket, no URL
+                    socket_ports[i] = sp
+                    continue
+                waiting = self._start_socket_node(hop, nodes)
+                if waiting:                            # its own process (AmneziaWG, OpenVPN): only through it
+                    role = chains_model.role(i, len(chain["hops"]))
+                    self._drop_stale(cid, chain)
+                    self._put(cid, ok=False, via=via, running=self.is_running(cid), at=self.now_text(),
+                              ping_ms=None)
+                    self._failed(cid, f"{role}: {waiting}")
+                    return
+                # a stopped proxy of CHAIN_PROTOS: dialled by the chain through the previous hop as usual
+            conf = self.host.node_conf(hop.get("ref", "")) if hop.get("kind") == "proxy" else None
+            url = (conf or {}).get("url") if (conf or {}).get("ok") else None
+            if not url:
+                role = chains_model.role(i, len(chain["hops"]))
+                self._drop_stale(cid, chain)
+                self._put(cid, ok=False, via=via, running=self.is_running(cid), at=self.now_text(), ping_ms=None)
+                self._failed(cid, f"{role}: нет в vless2socks" if conf else f"{role}: нет данных прокси от vless2socks")
+                return
+            urls.append(url)
+        cands = self._auto_candidates(chain, nodes, apps, ni, data)
+        cand_urls = [u for items in cands.values() for _sid, u in items]
+        # private AmneziaWG copies of reserved hops: the hop itself and its AmneziaWG candidates
+        private_cand = {(i, j) for i, items in cands.items() if chains_model.hop_reserve(chain["hops"][i])
+                        for j, (sid, _u) in enumerate(items) if _proto(nodes, sid) == "amneziawg"}
+        extra = {"socket_ports": dict(socket_ports)} if socket_ports else {}   # only when used (older runtimes)
+        if private_cur:
+            extra["private"] = [f"{i}:{u}" for i, (_s, u) in sorted(private_cur.items())]
+        sig = self.rt.signature(chain, via, urls, exit_port=exit_p, bridge_port=bridge, node_hop=ni or None,
+                                candidate_urls=cand_urls, **extra)
+        restarted = False
+        if self._privates_dead(cid):                  # a private mihomo died: the chain starts again with it
+            self.log(f"{cid}: a private AmneziaWG copy exited - restart")
+            self.sigs.pop(cid, None)
+        if not self.is_running(cid) or self.sigs.get(cid) != sig:
+            self._stop_chain(cid)
+            probe_ports = [self.rt.free_port() for _ in chain["hops"]]
+            cand_ports = {i: [(sid, self.rt.free_port()) for sid, _u in items] for i, items in cands.items()}
+            run_sockets = dict(socket_ports)
+            launch: list = []                          # (hop index, name, url, port) of the private copies
+            for i, (sid, url) in sorted(private_cur.items()):
+                port = self.rt.free_port()
+                run_sockets[i] = port
+                launch.append((i, f"{i + 1}-0", url, port, True))
+            run_cands = {}
+            for i, items in cands.items():
+                row = []
+                for j, (sid, url) in enumerate(items):
+                    port = cand_ports[i][j][1]
+                    if (i, j) in private_cand:
+                        mport = self.rt.free_port()
+                        launch.append((i, f"{i + 1}-{j + 1}", url, mport, False))
+                        url = f"{SOCKET_SCHEME}{mport}"
+                    row.append((url, port))
+                run_cands[i] = row
+            rbridges: dict = {}
+            for i in sorted({x[0] for x in launch}):
+                if not ni and not rbridges and len({x[0] for x in launch}) == 1:
+                    before = chain.get("bridge_port")
+                    rbridges[i] = chains_model.allocate_bridge_port(data, cid, self.port_free)
+                    if rbridges[i] != before:
+                        self._save_data(data)
+                        chain = chains_model.find(data, cid) or chain
+                else:
+                    rbridges[i] = self.rt.free_port()
+            kw = {k: v for k, v in extra.items() if k != "private"}
+            if run_sockets:
+                kw["socket_ports"] = run_sockets
+            if rbridges:
+                kw["reserve_bridges"] = rbridges
+            try:
+                config = self.rt.build_chain_config(
+                    chain, via, urls, probe_ports, exit_port=exit_p, bridge_port=bridge, node_hop=ni or None,
+                    candidates=run_cands or None, **kw)
+                proc = self.rt.ChainProcess(cid, Path(self.runtime_dir()))
+                proc.start(config)
+            except Exception as e:
+                self._put(cid, ok=False, via=via, running=False, at=self.now_text(), ping_ms=None)
+                self._failed(cid, str(e) or type(e).__name__)
+                return
+            self.procs[cid], self.sigs[cid], self.probe_ports[cid] = proc, sig, probe_ports
+            self.started_hops[cid] = self._hops_key(chain)
+            self.cand_ports[cid] = cand_ports
+            self.via[cid] = via
+            if launch:
+                why = self._start_privates(cid, launch, rbridges, len(chain["hops"]))
+                if why:
+                    self._stop_chain(cid)
+                    self._put(cid, ok=False, via=via, running=False, at=self.now_text(), ping_ms=None)
+                    self._failed(cid, why)
+                    return
+            restarted = True
+            self._ip_at.pop(cid, None)
+            self.log(f"{cid}: started via :{via} on :{chain['port']}"
+                     + (f", node hop {ni + 1} :{exit_p}, bridge :{bridge}" if exit_p else "")
+                     + "".join(f", socket hop {i + 1} :{p}" for i, p in sorted(socket_ports.items()))
+                     + (f", private AmneziaWG: {len(launch)}" if launch else ""))
+            if exit_p:                                  # its WireGuard session died with the old chain process
+                self._restart_exit_node(str(chain["hops"][ni].get("ref") or ""), int(exit_p))
+        self._put(cid, reserved=sorted(s for s, c in self._reserved.items() if c == cid))
+        self._check(cid, chain, via, restarted)
+
+    def _start_socket_node(self, hop: dict, nodes: list) -> str:
+        """A socket hop whose node is stopped: a proxy of CHAIN_PROTOS is dialled by the chain ("" - go on with its
+        URL); a node of its own process (AmneziaWG, OpenVPN) is usable only through its socket - it is started
+        (NODE_START, once per START_GAP s) and the text of the wait is returned."""
+        sid = str(hop.get("ref") or "")
+        node = next((x for x in nodes if str(x.get("sid") or "") == sid), None)
+        if node is None or str(node.get("proto") or "") in chains_model.CHAIN_PROTOS:
+            return ""
+        port = _port(node)
+        if not port:
+            return "у узла нет порта"
+        if not node.get("transitioning"):
+            now = self.clock()
+            last = self._started_at.get(sid)
+            if last is None or now - last >= START_GAP:
+                self._started_at[sid] = now
+                try:
+                    self.host.node_start(int(port))
+                    self.log(f"NODE_START {sid} :{port} (socket hop)")
+                except Exception as e:
+                    self.log(f"NODE_START {sid}: {e}")
+        return "узел не запущен - запускается"
+
+    # ── hop auto-pick ──
+    def _auto_candidates(self, chain: dict, nodes: list, apps, ni: int, data: Optional[dict] = None) -> dict:
+        """{hop index: [(sid, url), ...]} - the usable pool candidates of every auto hop 2..N (not the node hop, not
+        the proxy the hop has now), with their URLs from NODE_CONF (a proxy without one is skipped). A socket hop:
+        a running candidate is its own socket ("socket:<port>", chain_runtime.socket_url - no NODE_CONF), a stopped
+        one (CHAIN_PROTOS only, chains_model.pool_candidates) its URL. A reserved hop: only the proxies reserved for
+        this chain on the host, by their URLs (an AmneziaWG one becomes a private mihomo at start)."""
+        out: dict = {}
+        cid = str(chain.get("id") or "")
+        for i, h in enumerate(chain.get("hops") or []):
+            if i == 0 or i == ni or not chains_model.hop_auto(h):
+                continue
+            items = []
+            sock = chains_model.hop_socket(h)
+            reserve = chains_model.hop_reserve(h)
+            for c in chains_model.pool_candidates(chain, i, nodes=nodes, apps_data=apps, data=data):
+                if c["why"] or c["sid"] == h.get("ref"):
+                    continue
+                if reserve and self._reserved.get(c["sid"]) != cid:
+                    continue
+                if sock and c["running"] and c["port"]:
+                    items.append((c["sid"], f"{SOCKET_SCHEME}{int(c['port'])}"))
+                    continue
+                conf = self.host.node_conf(c["sid"])
+                url = (conf or {}).get("url") if (conf or {}).get("ok") else None
+                if url:
+                    items.append((c["sid"], url))
+            if items:
+                out[i] = items
+        return out
+
+    # ── On-Bridge via chains (service chains) ──
+    @staticmethod
+    def _pool(chain: dict, nodes: list) -> list:
+        return chains_model.effective_pool((chain.get("hops") or [{}])[0], nodes, str(chain.get("node") or ""))
+
+    def _sync_pool(self, data: dict, chain: dict, nodes: list) -> dict:
+        """The bridge pool of a service chain is dynamic (every NODE_LIST "bridge": true, pref first, minus the
+        excluded and the node): the last computed one is stored in hop 1 "pool" (for the windows)."""
+        pool = self._pool(chain, nodes)
+        first = chain["hops"][0]
+        if pool != list(first.get("pool") or []):
+            first["pool"] = pool
+            self._save_data(data)
+            self._notify()
+            self.log(f"{chain['id']}: bridge pool: {len(pool)}")
+        return chains_model.find(data, chain["id"]) or chain
+
+    def _no_bridge(self, chain: dict, nodes: list, apps, dead: list, left: bool) -> str:
+        """The error of a service chain without a live bridge (the node waits for one)."""
+        pool = self._pool(chain, nodes)
+        if not pool:
+            return "bridge1: нет живого моста - в пуле нет мостов (отметьте прокси флагом 🌉 Bridge)"
+        if left:
+            return f"bridge1: нет живого моста - ни один из мостов пула ({len(pool)}) не отвечает"
+        detail = chains_model.hop1_problem(chain, nodes, apps, dead)
+        if detail.startswith("bridge1: "):
+            detail = detail[len("bridge1: "):]
+        if len(pool) > 1:
+            detail += ", другие мосты пула не отвечают"
+        return f"bridge1: нет живого моста - {detail}"
+
+    def _set_hop_ref(self, cid: str, index: int, sid: str, data: Optional[dict] = None) -> bool:
+        if data is None:
+            data = self.load()
+            self._remember(data)
+        chain = chains_model.find(data, cid)
+        if chain is None or not 0 <= index < len(chain.get("hops") or []):
+            return False
+        old = chain["hops"][index].get("ref")
+        # the hop as it is stored NOW (fix 09.11.2026): pinned (🔒) or changed by the user since this step loaded it -
+        # the auto-pick leaves it alone (it used to write its old snapshot back: the user's hop and lock were lost)
+        try:
+            now = chains_model.find(self.load(), cid)
+        except Exception:
+            now = None
+        hop_now = (now or {}).get("hops") or []
+        if now is None or not 0 <= index < len(hop_now) or hop_now[index].get("lock") \
+                or hop_now[index].get("ref") != old or hop_now[index].get("kind") != "proxy":
+            self.log(f"{cid}: auto-pick hop {index + 1}: the hop was pinned / changed meanwhile - left as it is")
+            return False
+        chain["hops"][index]["ref"] = sid
+        self._save_data(data)
+        self._notify()
+        self.log(f"{cid}: auto-pick hop {index + 1}: {old} -> {sid}")
+        return True
+
+    def _repick_hop1(self, data: dict, chain: dict, nodes: list, apps) -> Optional[int]:
+        """Hop 1 (auto) does not answer: the running pool proxies are probed through their local ports, the lowest
+        ping wins and becomes the hop (saved). Returns its port, None when none answers."""
+        best = None
+        current = chain["hops"][0].get("ref")
+        bad = self._bad(chain["id"])
+        for c in chains_model.pool_candidates(chain, 0, nodes=nodes, apps_data=apps, data=data):
+            if c["why"] or not c["running"] or c["sid"] == current or c["sid"] in bad:
+                continue
+            ok, ms = self._probe(c["port"], VIA_PROBE_S)
+            if ok and (best is None or (ms or 0) < best[0]):
+                best = (ms or 0, c["sid"], c["port"])
+        if best is None:
+            return None
+        self._set_hop_ref(chain["id"], 0, best[1], data)
+        return int(best[2])
+
+    def _geo_repick(self, data: dict, chain: dict, index: int, nodes: list, apps) -> bool:
+        """A forbidden hop 2..N with auto-pick: the first allowed pool proxy takes its place (no probe: the chain
+        restarts with it and the usual check / auto-pick follow)."""
+        for c in chains_model.pool_candidates(chain, index, nodes=nodes, apps_data=apps, data=data):
+            if not c["why"] and c["sid"] != chain["hops"][index].get("ref"):
+                return self._set_hop_ref(chain["id"], index, c["sid"], data)
+        return False
+
+    def _bad(self, cid: str) -> set:
+        now = self.clock()
+        marks = self._bad_bridges.get(cid) or {}
+        for sid in [s for s, at in marks.items() if now - at >= BAD_BRIDGE_S]:
+            del marks[sid]
+        return set(marks)
+
+    def _rotate_bridge(self, cid: str, chain: dict) -> Optional[str]:
+        """The node hop (hop 2) does not answer while bridge1 does: this bridge does not carry the node (e.g. the
+        provider of that bridge blocks WireGuard; live 08.11.2026 - the WG nodes worked through GERMANY 5 and died
+        on 02-Russia). The bridge is marked for BAD_BRIDGE_S for this chain and the live pool bridge with the lowest
+        ping (not marked) takes its place; the chain restarts at once. As the classic On-Bridge quick pick did."""
+        current = str(chain["hops"][0].get("ref") or "")
+        self._bad_bridges.setdefault(cid, {})[current] = self.clock()
+        try:
+            apps = self.load_apps()
+        except Exception:
+            apps = None
+        port = self._repick_hop1(self.load(), chain, self.nodes or [], apps)
+        if not port:
+            return None
+        data = self.load()
+        new = str((chains_model.find(data, cid) or {}).get("hops", [{}])[0].get("ref") or "")
+        with self._lock:
+            self._force.add(cid)
+        self._retry_at.pop(cid, None)
+        self._fails.pop(cid, None)
+        self.wake()
+        return new or None
+
+    def _repick_hop(self, cid: str, index: int) -> Optional[str]:
+        """Hop `index` (2..N, auto) is broken: its candidates are probed through their probe inbounds, the live one
+        with the lowest ping becomes the hop (saved) and the chain is restarted at once. Returns the new sid."""
+        best = None
+        items = (self.cand_ports.get(cid) or {}).get(index, [])
+        res = self._probe_many([p for _s, p in items])
+        for sid, port in items:
+            ok, ms = res.get(port, (False, None))
+            if ok and (best is None or (ms or 0) < best[0]):
+                best = (ms or 0, sid)
+        if best is None or not self._set_hop_ref(cid, index, best[1]):
+            return None
+        self._fast_at[(cid, index)] = self.clock()     # a failure switch also starts the hold of "fast"
+        with self._lock:
+            self._force.add(cid)
+        self._retry_at.pop(cid, None)
+        self._fails.pop(cid, None)
+        self.wake()
+        return best[1]
+
+    def _probe(self, port: int, timeout: float = PROBE_S) -> tuple:
+        """Up to PROBE_TRIES tries (a lost packet is not "down"), all of them - with the pauses - within
+        PROBE_BUDGET_S: each try gets at most `timeout` and its share of what is left of the budget."""
+        start = self.clock()
+        for k in range(PROBE_TRIES):
+            left_tries = PROBE_TRIES - k
+            left = PROBE_BUDGET_S - (self.clock() - start) - PROBE_RETRY_PAUSE_S * (left_tries - 1)
+            if k and left < 0.5:
+                break
+            try:
+                ok, ms = self.rt.probe(int(port), max(0.5, min(float(timeout), left / left_tries)))
+            except Exception:
+                ok, ms = False, None
+            if ok:
+                return True, ms
+            if k < PROBE_TRIES - 1:
+                self.sleep(PROBE_RETRY_PAUSE_S)
+        return False, None
+
+    def _check(self, cid: str, chain: dict, via: int, restarted: bool) -> None:
+        n = len(chain["hops"])
+        port = int(chain["port"])
+        ok, ms = self._probe(port)                   # one timeout is not "the chain is down": _probe tries again
+        if ok:
+            hops: list = [True] * n
+            error = ""
+        else:
+            hops = []
+            ports = list(self.probe_ports.get(cid, []))
+            for k, p in enumerate(ports):
+                h_ok, h_ms = self._probe(p)
+                hops.append(h_ok)
+                if k == n - 1 and h_ok:              # probe-N leaves the same way as the chain port: it works
+                    ok, ms = True, h_ms
+            if ok:
+                hops, error = [True] * n, ""
+            else:
+                bad = next((k for k, h in enumerate(hops) if not h), n - 1)
+                if len(hops) < n:
+                    hops += [None] * (n - len(hops))
+                hops[bad] = False
+                error = f"{chains_model.role(bad, n)} не отвечает"
+                if bad >= 1 and chains_model.hop_auto(chain["hops"][bad]):
+                    new = self._repick_hop(cid, bad)
+                    if new:
+                        error += f" - автоподбор: {new}, перезапуск"
+                    elif (self.cand_ports.get(cid) or {}).get(bad):
+                        error += " - автоподбор: ни один прокси пула не отвечает"
+                elif (bad == 1 and hops[0] and chains_model.node_index(chain) == 1
+                      and chains_model.hop_auto(chain["hops"][0])):
+                    new = self._rotate_bridge(cid, chain)        # the bridge is alive but does not carry the node
+                    if new:
+                        error += f" - мост не довозит узел, другой мост: {new}, перезапуск"
+                    else:
+                        error += " - ни один другой живой мост пула (довозящий узел) не найден"
+        upd: dict[str, Any] = dict(ok=bool(ok), ping_ms=ms if ok else None, hops=hops, via=via, error=error,
+                                   running=True, at=self.now_text(), port=chain.get("port"))
+        now = self.clock()
+        if ok and (restarted or now - self._ip_at.get(cid, -1e18) >= EXIT_IP_EVERY):
+            try:
+                geo = self.rt.exit_ip(int(chain["port"])) or {}
+            except Exception:
+                geo = {}
+            self._ip_at[cid] = now
+            if geo.get("ip"):
+                upd.update(ip=geo.get("ip"), country=geo.get("country", ""), flag=geo.get("flag", ""))
+        self._put(cid, **upd)
+        if ok:
+            self._fails.pop(cid, None)
+            self._retry_at.pop(cid, None)
+            try:
+                self._fast_hops(cid, chain)
+            except Exception as e:
+                self.log(f"{cid}: fast: {type(e).__name__}: {e}")
+        else:
+            self.sigs.pop(cid, None)              # after the back-off: started again
+            with self._lock:
+                repicked = cid in self._force
+            if repicked:                          # auto-pick chose another proxy: no back-off, restart now
+                self._put(cid, error=error)
+            else:
+                self._failed(cid, error)
+
+    # ── fastest pick (decision of the user 09.11.2026) ──
+    def _probe_many(self, ports: list, timeout: float = PROBE_S) -> dict:
+        """{port: (ok, ms)} - the ports probed in parallel."""
+        ports = [int(p) for p in dict.fromkeys(ports) if p]
+        if not ports:
+            return {}
+        if len(ports) == 1:
+            return {ports[0]: self._probe(ports[0], timeout)}
+        with ThreadPoolExecutor(max_workers=min(PROBE_WORKERS, len(ports))) as ex:
+            res = list(ex.map(lambda p: self._probe(p, timeout), ports))
+        return dict(zip(ports, res))
+
+    def _fast_switch(self, cid: str, index: int, cur_ms, best_ms) -> bool:
+        """Switch hop `index` to the best candidate? The current one fails - at once; else only when the best is
+        faster by more than FAST_GAIN_PCT and FAST_GAIN_MS and the last switch of the hop was FAST_HOLD_S ago."""
+        if best_ms is None:
+            return False
+        if cur_ms is None:
+            return True
+        gain = float(cur_ms) - float(best_ms)
+        if gain <= FAST_GAIN_MS or gain <= float(cur_ms) * FAST_GAIN_PCT:
+            return False
+        last = self._fast_at.get((cid, index))
+        return last is None or self.clock() - last >= FAST_HOLD_S
+
+    def _put_cands(self, cid: str, index: int, rows: list) -> None:
+        with self._lock:
+            st = self.chain_state.setdefault(cid, {})
+            cands = dict(st.get("cands") or {}) if isinstance(st.get("cands"), dict) else {}
+            cands[str(index)] = rows
+            st["cands"] = cands
+
+    def _fast_hop1(self, data: dict, chain: dict, nodes: list, apps, via: int) -> int:
+        """Hop 1 "fast": the current `via` and the running pool proxies are measured through their local ports in
+        parallel; the best one takes the place by _fast_switch. Returns the port to use."""
+        cid = chain["id"]
+        current = str(chain["hops"][0].get("ref") or "")
+        bad = self._bad(cid)
+        items = [(c["sid"], int(c["port"])) for c in chains_model.pool_candidates(chain, 0, nodes=nodes,
+                                                                                  apps_data=apps, data=data)
+                 if not c["why"] and c["running"] and c["port"] and c["sid"] != current and c["sid"] not in bad
+                 and int(c["port"]) != int(via)]
+        if not items:
+            return via
+        res = self._probe_many([via] + [p for _s, p in items], VIA_PROBE_S)
+        cur_ok, cur_ms = res.get(int(via), (False, None))   # _probe already tried it up to PROBE_TRIES times
+        rows = [{"sid": current, "ok": bool(cur_ok), "ms": cur_ms if cur_ok else None}]
+        best = None
+        for sid, port in items:
+            ok, ms = res.get(port, (False, None))
+            rows.append({"sid": sid, "ok": bool(ok), "ms": ms if ok else None})
+            if ok and (best is None or (ms or 0) < best[0]):
+                best = (ms or 0, sid, port)
+        self._put_cands(cid, 0, rows)
+        if best is None or not self._fast_switch(cid, 0, cur_ms if cur_ok else None, best[0]):
+            return via
+        if not self._set_hop_ref(cid, 0, best[1], data):
+            return via
+        self._fast_at[(cid, 0)] = self.clock()
+        self.log(f"{cid}: fast hop 1: {cur_ms if cur_ok else '-'} ms -> {best[0]} ms")
+        return int(best[2])
+
+    def _fast_hops(self, cid: str, chain: dict) -> Optional[str]:
+        """Hops 2..N "fast" of a running chain that answers: the probe inbound of the hop and its candidates
+        (cand-*) are measured in parallel (both go through the hop before); the best candidate takes the place by
+        _fast_switch, the chain restarts at once. One switch per step. Returns the new sid."""
+        probes = self.probe_ports.get(cid) or []
+        for i, h in enumerate(chain.get("hops") or []):
+            if i == 0 or not chains_model.hop_fast(h) or i >= len(probes):
+                continue
+            items = (self.cand_ports.get(cid) or {}).get(i) or []
+            if not items:
+                continue
+            res = self._probe_many([probes[i]] + [p for _s, p in items])
+            cur_ok, cur_ms = res.get(int(probes[i]), (False, None))
+            if not cur_ok:
+                cur_ok, cur_ms = self._probe(probes[i])
+            rows = [{"sid": str(h.get("ref") or ""), "ok": bool(cur_ok), "ms": cur_ms if cur_ok else None}]
+            best = None
+            for sid, port in items:
+                ok, ms = res.get(int(port), (False, None))
+                rows.append({"sid": sid, "ok": bool(ok), "ms": ms if ok else None})
+                if ok and (best is None or (ms or 0) < best[0]):
+                    best = (ms or 0, sid)
+            self._put_cands(cid, i, rows)
+            if best is None or not self._fast_switch(cid, i, cur_ms if cur_ok else None, best[0]):
+                continue
+            if not self._set_hop_ref(cid, i, best[1]):
+                continue
+            self._fast_at[(cid, i)] = self.clock()
+            self.log(f"{cid}: fast hop {i + 1}: {cur_ms if cur_ok else '-'} ms -> {best[0]} ms, restart")
+            with self._lock:
+                self._force.add(cid)
+            self.sigs.pop(cid, None)
+            self.wake()
+            return best[1]
+        return None
+
+    # ── reserved hops (decision of the user 09.11.2026) ──
+    def _sync_reserves(self, data: dict, nodes: list, apps, keep: list) -> None:
+        """NODE_RESERVE for every proxy the kept chains hold in reserve (chains_model.reserved_sids), release of
+        the nodes reserved by a chain that no longer holds them. Confirmed reserves -> self._reserved."""
+        want = chains_model.reserved_sids(data, nodes, apps, ids=keep)
+        by_sid = {str(n.get("sid") or ""): n for n in nodes}
+        reserved: dict[str, str] = {}
+        errs: dict[str, str] = {}
+        for sid, node in by_sid.items():
+            r = chains_model.reserved_of(node)
+            if r and sid not in want:
+                self._release(sid)
+            elif r and want.get(sid) == r.get("chain"):
+                reserved[sid] = want[sid]
+        now = self.clock()
+        if self._reserve_old is not None and now - self._reserve_old < START_GAP:
+            self._reserved, self._reserve_errs = reserved, {s: chains_model.OLD_HOST_RESERVE for s in want}
+            return
+        self._reserve_old = None
+        for sid, cid in want.items():
+            if sid in reserved:
+                continue
+            last = self._reserve_try.get(sid)
+            if last and last[0] == cid and last[2] and now - last[1] < START_GAP:
+                errs[sid] = last[2]
+                continue
+            reply = self.host.node_reserve(sid, cid)
+            if reply is None:
+                err = "vless2socks не ответил на NODE_RESERVE"
+            elif reply.get("old"):
+                self._reserve_old = now
+                self._reserve_try.clear()
+                self._reserved = reserved
+                self._reserve_errs = {s: chains_model.OLD_HOST_RESERVE for s in want}
+                self.log(chains_model.OLD_HOST_RESERVE)
+                return
+            elif not reply.get("ok"):
+                err = str(reply.get("error") or "NODE_RESERVE не прошёл")[:200]
+            else:
+                err = ""
+            self._reserve_try[sid] = (cid, now, err)
+            if err:
+                errs[sid] = err
+                self.log(f"NODE_RESERVE {sid} {cid}: {err}")
+                continue
+            reserved[sid] = cid
+            self._released_at.pop(sid, None)
+            self.log(f"NODE_RESERVE {sid} {cid}")
+            if (by_sid.get(sid) or {}).get("running"):   # the host stops it: the key must be free first
+                self._wait_node(sid, lambda x: not x.get("running"))
+        self._reserved, self._reserve_errs = reserved, errs
+
+    def _release(self, sid: str, force: bool = False) -> None:
+        if not sid:
+            return
+        now = self.clock()
+        last = self._released_at.get(sid)
+        if not force and last is not None and now - last < START_GAP:
+            return
+        self._released_at[sid] = now
+        self._reserved.pop(sid, None)
+        self._reserve_try.pop(sid, None)
+        try:
+            reply = self.host.node_reserve(sid, "-")
+            self.log(f"NODE_RESERVE {sid} - 0: {'ok' if (reply or {}).get('ok') else reply}")
+        except Exception as e:
+            self.log(f"NODE_RESERVE {sid} - 0: {e}")
+
+    def _release_chain(self, cid: str) -> None:
+        """A chain stopped by hand: every proxy reserved by it is released (NODE_LIST and what this mod set)."""
+        sids = {sid for sid, c in self._reserved.items() if c == cid}
+        for node in list(self.nodes or []):
+            r = chains_model.reserved_of(node)
+            if r and r.get("chain") == cid:
+                sids.add(str(node.get("sid") or ""))
+        for sid in sorted(sids):
+            self._release(sid, force=True)
+
+    def _reserve_gate(self, data: dict, chain: dict, nodes: list, apps) -> str:
+        """The reserved hops of the chain use only proxies reserved for it on the host: a current one that is not
+        -> another reserved one of the pool (auto-pick), else the reason ("" - fine)."""
+        cid = chain["id"]
+        n = len(chain.get("hops") or [])
+        for i in range(1, n):
+            h = chain["hops"][i]
+            if not chains_model.hop_reserve(h):
+                continue
+            if self._reserve_old is not None:
+                return chains_model.OLD_HOST_RESERVE
+            sid = str(h.get("ref") or "")
+            if self._reserved.get(sid) == cid:
+                continue
+            role = chains_model.role(i, n)
+            if chains_model.hop_auto(h):
+                alt = next((s for s in chains_model.reserve_pool(h) if s != sid and self._reserved.get(s) == cid),
+                           None)
+                if alt and self._set_hop_ref(cid, i, alt, data):
+                    chain = chains_model.find(data, cid) or chain
+                    continue
+            why = (self._reserve_errs.get(sid) or chains_model.reserve_problem(sid, nodes, apps, data, cid)
+                   or "не зарезервирован")
+            return f"{role}: {why}"
+        return ""
+
+    def _start_privates(self, cid: str, launch: list, rbridges: dict, n: int) -> str:
+        """Start the private AmneziaWG copies of the reserved hops (after the chain xray: their bridge-in is up);
+        "" - fine, else the error (the hop itself did not start). A candidate that did not start only drops out."""
+        chain_dir = Path(self.runtime_dir()) / cid
+        procs = []
+        for i, name, url, port, own in launch:
+            p = self.awg_factory(chain_dir, name)
+            try:
+                p.launch(url, rbridges[i], port)
+            except Exception as e:
+                if own:
+                    self.privates[cid] = procs
+                    return f"{chains_model.role(i, n)}: AmneziaWG: {str(e)[:160]}"
+                self.log(f"{cid}: private AmneziaWG hop {i + 1}: {str(e)[:160]}")
+                continue
+            procs.append((p, i, own))
+        self.privates[cid] = [p for p, _i, _o in procs]
+        for p, i, own in procs:
+            try:
+                p.wait()
+            except Exception as e:
+                if own:
+                    return f"{chains_model.role(i, n)}: AmneziaWG: {str(e)[:160]}"
+                self.log(f"{cid}: private AmneziaWG hop {i + 1}: {str(e)[:160]}")
+        self.privates[cid] = [p for p, _i, _o in procs if _alive(p)]
+        return ""
+
+    def _stop_privates(self, cid: str) -> None:
+        for p in self.privates.pop(cid, None) or []:
+            try:
+                p.stop()
+            except Exception as e:
+                self.log(f"{cid}: private AmneziaWG stop: {e}")
+
+    def _privates_dead(self, cid: str) -> bool:
+        return any(not _alive(p) for p in self.privates.get(cid) or [])
+
+    # ── manual check (a click on a globe) ──
+    def check_hop(self, cid: str, index: int) -> bool:
+        """The manual check of one globe (any thread but Tk; it waits for the probe): index -1 - the chain port,
+        0 - the local port of the hop-1 node, k - the probe port of hop k of the running chain. A stopped chain: hop
+        1 is probed through its node, the others are False at once. The result of a running chain is stored."""
+        try:
+            data = self.load()
+        except Exception:
+            return False
+        chain = chains_model.find(data, cid)
+        if chain is None:
+            return False
+        hops = chain.get("hops") or []
+        n = len(hops)
+        index = int(index)
+        if index >= n or n == 0:
+            return False
+        running = self.is_running(cid)
+        ms = None
+        if index < 0:
+            if not running or not chain.get("port"):
+                return False
+            ok, ms = self._probe(int(chain["port"]))
+        elif index == 0:
+            ok = False
+            for port in self._hop1_ports(cid, chain, running):
+                ok, ms = self._probe(port, VIA_PROBE_S)
+                if ok:
+                    break
+        else:
+            ports = self.probe_ports.get(cid) or []
+            if not running or index >= len(ports):
+                return False
+            ok, ms = self._probe(ports[index])
+        if running:
+            self._record_check(cid, n, index, ok, ms)
+        return ok
+
+    def _hop1_ports(self, cid: str, chain: dict, running: bool) -> list:
+        ports: list = []
+        if running and self.via.get(cid):
+            ports.append(int(self.via[cid]))
+        nodes = self.nodes
+        if nodes is None:
+            try:
+                nodes = self.host.node_list()
+            except Exception:
+                nodes = None
+        try:
+            apps = self.load_apps()
+        except Exception:
+            apps = None
+        for _sid, port, up in chains_model.hop1_candidates(chain, nodes or [], apps) or []:
+            if up and port and int(port) not in ports:
+                ports.append(int(port))
+        return ports
+
+    def _record_check(self, cid: str, n: int, index: int, ok: bool, ms) -> None:
+        """A manual result of a running chain into its state, so that the totals and the hops agree."""
+        with self._lock:
+            st = self.chain_state.setdefault(cid, {})
+            hops = list(st.get("hops") or []) if isinstance(st.get("hops"), list) else []
+            hops = (hops + [None] * n)[:n]
+            if index < 0:
+                if ok:
+                    hops = [True] * n
+                    st.update(ok=True, ping_ms=ms, error="")
+                else:
+                    st.update(ok=False, ping_ms=None, error=st.get("error") or "цепочка не отвечает")
+            elif ok:
+                for k in range(index + 1):           # hop k answers: every hop before it does too
+                    hops[k] = True
+                if index == n - 1:                   # probe-N leaves the same way as the chain port
+                    hops = [True] * n
+                    st.update(ok=True, ping_ms=ms, error="")
+            else:
+                hops[index] = False
+                bad = next(k for k, h in enumerate(hops) if h is False)
+                st.update(ok=False, ping_ms=None, error=f"{chains_model.role(bad, n)} не отвечает")
+            if st.get("ok") is False and all(h is True for h in hops):
+                hops[n - 1] = None                   # never "every hop answers" with a dead chain
+            st.update(hops=hops, at=self.now_text(), running=True)
+        self._store()
+
+    # ── exit-node mode ──
+    def _node_now(self, sid: str) -> Optional[dict]:
+        try:
+            nodes = self.host.node_list()
+        except Exception:
+            nodes = None
+        return next((x for x in nodes or [] if str(x.get("sid") or "") == sid), None)
+
+    def _wait_node(self, sid: str, ready: Callable[[dict], bool]) -> Optional[dict]:
+        """NODE_LIST until the node of `sid` is `ready` (up to NODE_SETTLE_S); the last seen node or None."""
+        node = None
+        for _ in range(max(1, int(NODE_SETTLE_S / NODE_POLL_S))):
+            node = self._node_now(sid)
+            if node is None or ready(node):
+                return node
+            self.sleep(NODE_POLL_S)
+        return node
+
+    def _restart_exit_node(self, sid: str, port: int) -> bool:
+        """After a (re)start of the chain: the running exit node is restarted (NODE_RESTART) and waited for, so that
+        its WireGuard session goes through the new chain process. A stopped node is left alone (NODE_START starts it
+        on the running chain)."""
+        node = self._wait_node(sid, lambda x: not x.get("transitioning"))
+        if node is None or not node.get("running") or node.get("transitioning"):
+            return False
+        try:
+            reply = self.host.node_restart(int(port))
+        except Exception as e:
+            self.log(f"NODE_RESTART {sid}: {e}")
+            return False
+        done = bool((reply or {}).get("ok"))
+        self.log(f"NODE_RESTART {sid} :{port} (exit node, the chain was restarted): {'ok' if done else reply}")
+        if not done:
+            return False
+        self.sleep(NODE_POLL_S)
+        self._wait_node(sid, lambda x: bool(x.get("running")) and not x.get("transitioning"))
+        return True
+
+    def _save_data(self, data: dict) -> None:
+        """Store the Watcher's change of "chains" MERGED over what is stored now (chains_model.merge3 with what this
+        step loaded): a step lasts minutes (probes, nodes settling), and storing its snapshot whole reverted every
+        edit the user made meanwhile (live 09.11.2026: a hop replaced and locked came back as the old proxy, the
+        lock gone). On a conflict the stored (the user's) value wins. `data` becomes the merged result."""
+        entry = self._bases.get(id(data))
+        base = entry[1] if entry is not None and entry[0] is data else None
+        try:
+            fresh = self.load()
+        except Exception as e:
+            self.log(f"load: {e}")
+            return
+        if base is None:
+            # never the whole snapshot (fix 09.11.2026: a repick in the middle of a step dropped the step's base and
+            # the next store wrote the step's old snapshot whole - a service chain just made in the Overview and
+            # the chains counter were reverted): without a base our change is not known - nothing is stored
+            self.log("chains: a store without its base is skipped (the stored data is kept)")
+            data.clear()
+            data.update(copy.deepcopy(fresh))
+            self._remember(data)
+            return
+        merged = chains_model.merge3(base, data, fresh, prefer="theirs")
+        stored = self.save(merged)
+        stored = stored if isinstance(stored, dict) else merged
+        if stored is not data:
+            data.clear()
+            data.update(copy.deepcopy(stored))
+        self._remember(data)
+
+    def _remember(self, data: dict) -> None:
+        """`data` as it is now is the merge base of its next store (the object itself is kept with it: its id is
+        never taken by another dict while the entry lives)."""
+        self._bases[id(data)] = (data, copy.deepcopy(data))
+
+    def _exit_node(self, data: dict, chain: dict, nodes: list, start: bool = True):
+        """The node of the node hop (node mode; the exit or a hop in the middle) is made to ride the chain: (node
+        port, bridge port), or the error text. start=False - a stopped node is not started (a service chain without
+        a live bridge: the node only waits on the chain bridge)."""
+        cid = chain["id"]
+        n = len(chain["hops"])
+        ni = chains_model.node_index(chain) or n - 1
+        role = chains_model.role(ni, n)
+        sid = str(chain["hops"][ni].get("ref") or "")
+        node = next((x for x in nodes if str(x.get("sid") or "") == sid), None)
+        if node is None:
+            return f"{role}: нет в vless2socks"
+        port = _port(node)
+        if not port:
+            return f"{role}: у узла нет порта"
+        cb = chains_model.chain_bridge_of(node)
+        if cb and cb.get("chain") != cid:
+            other = chains_model.find(data, str(cb.get("chain")))
+            if other is not None and str(cb.get("chain")) not in self.held:
+                return f"{role}: узел уже едет по цепочке {other.get('name') or cb.get('chain')}"
+        before = chain.get("bridge_port")
+        bridge = chains_model.allocate_bridge_port(data, cid, self.port_free)
+        if bridge != before:
+            self._save_data(data)
+            self._notify()
+        now = self.clock()
+        if not cb or cb.get("chain") != cid or _int(cb.get("port")) != bridge:
+            last = self._bridged.get(sid)
+            if not last or last[:2] != (cid, bridge) or now - last[2] >= START_GAP:
+                reply = self.host.node_chain_bridge(sid, cid, bridge)
+                if reply is None:
+                    return f"{role}: vless2socks не ответил на NODE_CHAIN_BRIDGE"
+                if reply.get("old"):
+                    return "vless2socks старый: нет NODE_CHAIN_BRIDGE"
+                if not reply.get("ok"):
+                    return f"{role}: {reply.get('error') or 'NODE_CHAIN_BRIDGE не прошёл'}"
+                self._bridged[sid] = (cid, bridge, now)
+                self._cleared_at.pop(sid, None)
+                self.log(f"NODE_CHAIN_BRIDGE {sid} {cid} :{bridge}")
+        if start and not node.get("running") and not node.get("transitioning"):
+            last = self._started_at.get(sid)
+            if last is None or now - last >= START_GAP:
+                self._started_at[sid] = now
+                try:
+                    self.host.node_start(int(port))
+                    self.log(f"NODE_START {sid} :{port} (exit node)")
+                except Exception as e:
+                    self.log(f"NODE_START {sid}: {e}")
+        return port, bridge
+
+    def _sync_bridges(self, data: dict, nodes: list) -> None:
+        """Clear chain_bridge of the nodes whose chain is deleted, stopped by hand, or no longer has the node as
+        its exit-node exit."""
+        with self._lock:
+            held = set(self.held)
+        for node in nodes:
+            cb = chains_model.chain_bridge_of(node)
+            if not cb:
+                continue
+            sid = str(node.get("sid") or "")
+            ccid = str(cb.get("chain"))
+            chain = chains_model.find(data, ccid)
+            hops = (chain or {}).get("hops") or []
+            ni = chains_model.node_index(chain) if chain is not None else 0
+            # a SERVICE chain stopped by hand keeps its node on the chain bridge: the node waits (On-Bridge is
+            # strict - never direct, decision of the user 08.11.2026); an ordinary chain stopped by hand lets it go
+            kept = ccid not in held or chains_model.is_service(chain or {})
+            fine = (chain is not None and kept and bool(ni)
+                    and hops[ni].get("kind") == "proxy" and hops[ni].get("ref") == sid)
+            if not fine:
+                self._clear_bridge(sid)
+
+    def _clear_bridge(self, sid: str, force: bool = False) -> None:
+        if not sid:
+            return
+        now = self.clock()
+        last = self._cleared_at.get(sid)
+        if not force and last is not None and now - last < START_GAP:
+            return
+        self._cleared_at[sid] = now
+        self._bridged.pop(sid, None)
+        try:
+            reply = self.host.clear_chain_bridge(sid)
+            self.log(f"NODE_CHAIN_BRIDGE {sid} - 0: {'ok' if (reply or {}).get('ok') else reply}")
+        except Exception as e:
+            self.log(f"NODE_CHAIN_BRIDGE {sid} - 0: {e}")
+
+    def _pick_via(self, cid: str, running: list) -> Optional[int]:
+        """The first running hop-1 candidate whose local port answers; the last `via` first."""
+        ports = [int(p) for _, p, _ in running if p]
+        last = self.via.get(cid)
+        if last in ports:
+            ports.remove(last)
+            ports.insert(0, last)
+        for port in ports:
+            ok, _ = self._probe(port, VIA_PROBE_S)
+            if ok:
+                return port
+        return None
+
+    def _failed(self, cid: str, error: str) -> None:
+        n = self._fails.get(cid, 0)
+        delay = BACKOFF[min(n, len(BACKOFF) - 1)]
+        self._fails[cid] = n + 1
+        self._retry_at[cid] = self.clock() + delay
+        self.log(f"{cid}: {error} - retry in {int(delay)} s")
+        self._put(cid, error=error)
+
+    def _start_stopped(self, chain: dict, candidates: list, nodes: list, apps) -> None:
+        by_sid = {str(n.get("sid") or ""): n for n in nodes}
+        now = self.clock()
+        for sid, port, running in candidates:
+            node = by_sid.get(sid)
+            if running or not node or node.get("transitioning"):
+                continue
+            last = self._started_at.get(sid)
+            if last is not None and now - last < START_GAP:
+                continue
+            self._started_at[sid] = now
+            try:
+                self.host.node_start(int(port))
+                self.log(f"NODE_START {sid} :{port}")
+            except Exception as e:
+                self.log(f"NODE_START {sid}: {e}")
+
+    def _notify(self) -> None:
+        try:
+            threading.Thread(target=lambda: self.notify("chains"), daemon=True, name="chains-notify").start()
+        except Exception:
+            pass
+
+    # ── the loop ──
+    def wake(self) -> None:
+        self._wake.set()
+
+    def run_loop(self) -> None:
+        try:
+            killed = self.rt.kill_orphans(Path(self.runtime_dir()))
+            if killed:
+                self.log(f"killed {killed} xray of a past run")
+        except Exception as e:
+            self.log(f"kill_orphans: {e}")
+        while not self._stop.is_set():
+            try:
+                self.step()
+            except Exception as e:                  # one broken step never stops the Watcher
+                self.log(f"step: {type(e).__name__}: {e}")
+            if self._stop.is_set():
+                break
+            self._wake.wait(INTERVAL)
+            self._wake.clear()
+
+    def start(self) -> "Watcher":
+        if self._thread is None or not self._thread.is_alive():
+            self._stop.clear()
+            self._thread = threading.Thread(target=self.run_loop, daemon=True, name="chains-watcher")
+            self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        """The loop ends and every chain process of this mod is stopped."""
+        self._stop.set()
+        self._wake.set()
+        self.stop_all()
+
+
+def _int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _alive(p) -> bool:
+    try:
+        return bool(p.running())
+    except Exception:
+        return False
+
+
+def _proto(nodes, sid) -> str:
+    node = next((x for x in nodes or [] if str(x.get("sid") or "") == str(sid or "")), None)
+    return str((node or {}).get("proto") or "")
+
+
+def _port(node: dict) -> Optional[int]:
+    try:
+        if node.get("port") not in (None, ""):
+            return int(node["port"])
+        return int(str(node.get("listen", "")).rsplit(":", 1)[1])
+    except (IndexError, ValueError, TypeError):
+        return None

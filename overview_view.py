@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Hashable, Optional
 
 from entry_clipboard import attach_clipboard_and_context_menu
+from globe_check import CanvasSpinner
 from macui import MAC, draw_rounded, lighten, set_rounded_fill
 
 
@@ -72,6 +73,11 @@ class CardModel:
     # IP globe before the geo text (SYSTEM_PROFILE_SPEC.md 16): its color - green when this run of
     # the proxy confirmed the IP, gray when not; None: no globe
     globe: Optional[str] = None
+    # click on the globe itself: the manual reachability check of the node (globe_check.py, decision of 08.11.2026);
+    # None: the globe is not clickable. globe_spin: a check is running - the wheel turns around the globe (kept
+    # turning across redraws: its angle is remembered per card key)
+    on_globe_click: Optional[Callable[[], Any]] = None
+    globe_spin: bool = False
     # click on the geo line (flag, country, IP...): copy the IP (SYSTEM_PROFILE_SPEC.md 16); None: not clickable
     on_geo_click: Optional[Callable[[], Any]] = None
     # click on a badge: badge index -> action (SystemProfile CLI / GUI / WSL-CLI open their shortcuts)
@@ -97,6 +103,8 @@ class HeaderModel:
     select_button: Optional[Button] = None
     # group actions after the count: ▶ start / ■ stop the whole group (left to right)
     actions: list[Button] = field(default_factory=list)
+    # the cards below stand in an order set elsewhere (an application's fallback order): no drag and drop
+    fixed_order: bool = False
 
 
 @dataclass
@@ -160,6 +168,9 @@ class OverviewView:
         self._hovered: Optional[str] = None
         self._measure_cache: dict[tuple[int, str], int] = {}
         self._fit_cache: dict[tuple[int, str, int], str] = {}
+        # the wheels of running globe checks: card tag -> CanvasSpinner; the angle per card key survives redraws
+        self._spinners: dict[str, CanvasSpinner] = {}
+        self._spin_angle: dict[Hashable, int] = {}
         canvas.bind("<Configure>", self._on_resize, add="+")
         # One handler each for the whole canvas: binding every drawn button separately
         # cost thousands of tag_bind calls per redraw
@@ -177,6 +188,7 @@ class OverviewView:
         self.on_card_reorder: Optional[Callable[[list], Any]] = None
         self._sections: list[list[tuple[Hashable, int, str]]] = []   # cards between headers: [(key, y, tag)]
         self._card_section: dict[str, int] = {}                       # card tag -> its section index
+        self._fixed_sections: set[int] = set()                        # sections under a fixed_order header
         self._drag: Optional[dict[str, Any]] = None
         canvas.bind("<ButtonPress-1>", self._drag_press, add="+")
         canvas.bind("<B1-Motion>", self._drag_motion, add="+")
@@ -197,6 +209,7 @@ class OverviewView:
         cv = self.canvas
         self.density = self._pick_density(rows, self._current_width())
         self.CARD_H = self.BASE_CARD_H + (self.STACK_EXTRA if self.density[1] else 0)
+        self._stop_spinners()
         cv.delete("all")
         self._commands.clear()
         self._button_index.clear()
@@ -212,6 +225,7 @@ class OverviewView:
         self._drag = None
         self._sections = [[]]
         self._card_section = {}
+        self._fixed_sections = set()
         width = self._current_width()
         y = 0
         for row in rows:
@@ -231,6 +245,8 @@ class OverviewView:
             if isinstance(row, (HeaderModel, TopologyModel)) and self._sections[-1]:
                 self._sections.append([])     # a header starts a new section: cards never move across it
             if isinstance(row, HeaderModel):
+                # a header with no cards leaves its section to the next header
+                (self._fixed_sections.add if row.fixed_order else self._fixed_sections.discard)(len(self._sections) - 1)
                 y += self.FIRST_HEADER_GAP if row.first else self.HEADER_GAP
                 tag = self._new_tag("head")
                 self._draw_header(row, y, width, tag)
@@ -283,6 +299,7 @@ class OverviewView:
         first = m.buttons[0] if m.buttons else None
         return (
             m.checked, m.order_text, m.name, m.ports, m.geo, m.geo_fg, m.globe, m.on_geo_click is None,
+            m.globe_spin, m.on_globe_click is None,
             m.bridge, m.bridge_text, m.on_bridge_click is None,
             tuple(m.badges), m.on_rename is None, tuple(sorted(m.badge_clicks)),
             tuple((b.name, b.label, b.bg, b.fg, b.enabled) for b in m.buttons[1:]),
@@ -464,7 +481,24 @@ class OverviewView:
         self._uid += 1
         return f"{prefix}{self._uid}"
 
+    def _stop_spinners(self, owner_tag: Optional[str] = None) -> None:
+        """Stop the globe wheels (of one card, or all), remembering where each one was turned to."""
+        for tg in ([owner_tag] if owner_tag is not None else list(self._spinners)):
+            sp = self._spinners.pop(tg, None)
+            if sp is None:
+                continue
+            key = self._card_owner.get(tg)
+            if key is not None:
+                self._spin_angle[key] = sp.angle
+            sp.stop()
+            self.canvas.delete(f"{tg}spintrack")
+
+    def spinning(self, key: Hashable) -> bool:
+        """A globe wheel turns on a card of this key (tests, screenshots)."""
+        return any(self._card_owner.get(tg) == key and sp.running for tg, sp in self._spinners.items())
+
     def _forget_commands(self, owner_tag: str) -> None:
+        self._stop_spinners(owner_tag)
         for tg in self._owner_buttons.pop(owner_tag, []):
             self._commands.pop(tg, None)
             self._button_index.pop(tg, None)
@@ -572,7 +606,7 @@ class OverviewView:
         """A button, a clickable badge or the IP under the pointer: a press there is a click, never a drag."""
         for item in self.canvas.find_overlapping(x, y, x, y):
             for tg in self.canvas.gettags(item):
-                if tg in self._commands or "badge" in tg or tg.endswith("geo"):
+                if tg in self._commands or "badge" in tg or tg.endswith(("geo", "globe")):
                     return True
         return False
 
@@ -585,7 +619,7 @@ class OverviewView:
         if tag is None or self._on_active_part(x, y):
             return
         sec = self._sections[self._card_section[tag]]
-        if len(sec) < 2:
+        if len(sec) < 2 or self._card_section[tag] in self._fixed_sections:
             return                                    # nothing to reorder in this section
         self._drag = {"tag": tag, "key": self._card_owner[tag], "section": self._card_section[tag],
                       "y0": y, "last": y, "active": False, "index": None, "line": None}
@@ -836,7 +870,28 @@ class OverviewView:
         gx = x + self._w(self.f_mono, ports) + px(12)
         globe_w = self._w(self.f_small_b, GLOBE) + px(4)
         if m.globe and gx + globe_w <= limit:          # narrow card: no room, no globe (never clipped)
-            cv.create_text(gx, dy, text=GLOBE, font=self.f_small_b, fill=m.globe, anchor="w", tags=(tag, f"{tag}globe"))
+            globe_tag = f"{tag}globe"
+            cv.create_text(gx, dy, text=GLOBE, font=self.f_small_b, fill=m.globe, anchor="w", tags=(tag, globe_tag))
+            if m.on_globe_click is not None:
+                on_globe = m.on_globe_click
+                cv.tag_bind(globe_tag, "<Button-1>", lambda ev, f=on_globe: f())
+                cv.tag_bind(globe_tag, "<Enter>", lambda ev: cv.config(cursor="hand2"))
+                cv.tag_bind(globe_tag, "<Leave>", lambda ev: cv.config(cursor=""))
+            self._card_owner.setdefault(tag, m.key)
+            if m.globe_spin:
+                gw = self._w(self.f_small_b, GLOBE)
+                # the emoji is drawn ~0.72 of its advance wide: the wheel hugs the drawn globe, not the advance
+                r, lw = gw * 0.36 + px(3), max(1.5, px(1.6))
+                # a faint full ring under the turning arc: the wheel reads as centered on the globe
+                cv.create_oval(gx + gw / 2 - r, dy - r, gx + gw / 2 + r, dy + r, outline=C.get("hover", "#45475a"),
+                               width=lw, tags=(tag, f"{tag}spintrack"))
+                sp = CanvasSpinner(cv, gx + gw / 2, dy, r, color=C["blue"], width=lw, tag=f"{tag}spin")
+                sp.angle = self._spin_angle.get(m.key, 0)
+                self._spinners[tag] = sp
+                sp.start()
+                cv.addtag_withtag(tag, sp.item)          # part of the card: moves and goes with it
+            else:
+                self._spin_angle.pop(m.key, None)
             gx += globe_w
         # On-Bridge: the bridge part after the geo text; when both do not fit, the geo text keeps at least half
         gap = px(12)

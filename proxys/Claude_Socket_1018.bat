@@ -3,7 +3,7 @@ chcp 65001 >nul
 title Vendor C Code (Instance 4 - Socket 1018)
 
 REM 1. Pre-launch IP Verification with Mac UI floating notification (Research Sandbox)
-python "C:\MyFiles\vless2socks\new_claude\verify_and_notify.py" --port 1018 --app "Vendor C CLI"
+python "C:\MyFiles\vless2socks\new_claude\verify_and_notify.py" --port 1018 --app "Vendor C CLI" --profile 4
 if errorlevel 1 (
     echo [BLOCKED] IP verification failed. Launch aborted to prevent leak!
     timeout /t 3 >nul
@@ -27,7 +27,7 @@ if not exist "%CLAUDE_CONFIG_DIR%" mkdir "%CLAUDE_CONFIG_DIR%"
 REM 3. Synchronize Vendor C profile metadata with vless2socks
 python "C:\MyFiles\vless2socks\vendor_c_sync.py" --port 1018 --quiet
 
-cd /d "C:\Users\Admin\Downloads\Vendor_C_1018"
+cd /d "C:\Vendor-C-Profiles\Cli-Profile-4"
 call "C:\MyFiles\vless2socks\new_claude\ensure_claude_cli.bat" || exit /b 1
 call "C:\MyFiles\vless2socks\new_claude\fresh_claude_session.bat"
 "C:\Users\Admin\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe" --dangerously-skip-permissions %*

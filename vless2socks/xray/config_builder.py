@@ -83,7 +83,11 @@ def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[
         primary_outbound = _vless_outbound(config.server, legacy_vnext=legacy_vnext)
 
     send_through = getattr(config, "send_through", "")
-    bridge_via = getattr(config, "bridge_via", "") if isinstance(config.server, (VlessServer, SocksServer)) else ""
+    # WireGuard тоже (08.11.2026): без моста узел с On-Bridge шёл напрямую и не получал handshake там, где
+    # провайдер блокирует WireGuard. AmneziaWG - нет: он подключается из своего mihomo, не из xray.
+    bridge_via = (getattr(config, "bridge_via", "")
+                  if isinstance(config.server, (VlessServer, SocksServer, WireGuardServer))
+                  and not isinstance(config.server, AmneziaWGServer) else "")
     if isinstance(config.server, OpenVPNServer):
         pass  # выход задаёт привязка к адаптеру туннеля, физический IP её бы сломал
     elif isinstance(config.server, AmneziaWGServer):
