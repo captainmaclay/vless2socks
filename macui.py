@@ -130,11 +130,15 @@ _PHOTO_CACHE: dict[tuple, Any] = {}
 
 
 def rounded_photo(master: tk.Misc, w: int, h: int, fill: str, radius: int,
-                  border: str = "", gloss: bool = True):
-    """Anti-aliased rounded rectangle as a Tk image (cached). None without Pillow."""
+                  border: str = "", gloss: bool = True, under: str = ""):
+    """Anti-aliased rounded rectangle as a Tk image (cached). None without Pillow.
+
+    ``under``: the solid color the image is always drawn on (e.g. a card). The smooth edges are then blended
+    with it in advance and the image is opaque: Tk draws an image with semi-transparent pixels by reading the
+    screen back and blending pixel by pixel on every redraw (scroll, hover), an opaque one is a plain copy."""
     if not HAS_PIL or w < 2 or h < 2:
         return None
-    key = (id(master.tk), w, h, fill, radius, border, gloss)
+    key = (id(master.tk), w, h, fill, radius, border, gloss, under)
     photo = _PHOTO_CACHE.get(key)
     # an image belongs to one Tk interpreter: never hand out one from a destroyed root
     if photo is not None and photo.tk is master.tk:
@@ -161,6 +165,10 @@ def rounded_photo(master: tk.Misc, w: int, h: int, fill: str, radius: int,
     if border:
         draw.rounded_rectangle((0, 0, w * k - 1, h * k - 1), radius=rk, outline=border, width=max(1, k))
     img = img.resize((w, h), Image.LANCZOS)
+    if under:
+        base = Image.new("RGBA", (w, h), _rgb(under) + (255,))
+        base.alpha_composite(img)
+        img = base.convert("RGB")
     photo = ImageTk.PhotoImage(img, master=master)
     if len(_PHOTO_CACHE) > 600:
         _PHOTO_CACHE.clear()
@@ -169,11 +177,11 @@ def rounded_photo(master: tk.Misc, w: int, h: int, fill: str, radius: int,
 
 
 def draw_rounded(canvas: tk.Canvas, x0: float, y0: float, x1: float, y1: float, radius: float,
-                 fill: str, border: str = "", gloss: bool = True, tags: Sequence[str] = ()) -> int:
-    """Rounded rectangle on a canvas: a smooth image, or a polygon without Pillow."""
+                 fill: str, border: str = "", gloss: bool = True, tags: Sequence[str] = (), under: str = "") -> int:
+    """Rounded rectangle on a canvas: a smooth image, or a polygon without Pillow (``under``: see rounded_photo)."""
     w, h = int(round(x1 - x0)), int(round(y1 - y0))
     # a widget can be configured to ~1 px for a moment (relayout, minimized window)
-    photo = rounded_photo(canvas, w, h, fill, int(radius), border, gloss) if w >= 4 and h >= 4 else None
+    photo = rounded_photo(canvas, w, h, fill, int(radius), border, gloss, under) if w >= 4 and h >= 4 else None
     if photo is not None:
         item = canvas.create_image(x0, y0, image=photo, anchor="nw", tags=tuple(tags))
         canvas._mac_refs = getattr(canvas, "_mac_refs", set()) | {photo}
@@ -185,12 +193,12 @@ def draw_rounded(canvas: tk.Canvas, x0: float, y0: float, x1: float, y1: float, 
 
 
 def set_rounded_fill(canvas: tk.Canvas, item: int, w: int, h: int, radius: int, fill: str,
-                     border: str = "", gloss: bool = True) -> None:
-    """Recolor a shape made by draw_rounded."""
+                     border: str = "", gloss: bool = True, under: str = "") -> None:
+    """Recolor a shape made by draw_rounded (``under`` as it was drawn with)."""
     if canvas.type(item) == "image":
         if w < 4 or h < 4:
             return
-        photo = rounded_photo(canvas, w, h, fill, radius, border, gloss)
+        photo = rounded_photo(canvas, w, h, fill, radius, border, gloss, under)
         if photo is not None:
             canvas.itemconfig(item, image=photo)
             canvas._mac_refs = getattr(canvas, "_mac_refs", set()) | {photo}

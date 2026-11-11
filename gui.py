@@ -47,6 +47,7 @@ import proxy_groups
 import apps_model                    # mod "Приложения": data model (settings.json "apps"), no tkinter
 import chrome_launch
 import ordering
+import overview_filter               # Overview filter / sort by type, group, favorites set (no tkinter)
 from tooltip import Tooltip
 import service_names
 from vless2socks import __version__ as APP_VERSION
@@ -6877,6 +6878,13 @@ class VlessApp(tk.Tk):
         Tooltip(self.sort_default_btn, lambda: t("sort_default_on_tip") if self._sort_default()
                 else t("sort_default_off_tip"))
         self._style_sort_default_btn()
+        # ⏷ filter / sort by type: a menu of types, groups and favorites sets (overview_filter.py)
+        self.overview_filter_btn = tk.Label(view_bar, text=t("ovf_btn_all"), font=ui_font(self, 9), padx=8,
+                                            pady=3, cursor="hand2")
+        self.overview_filter_btn.pack(side=tk.LEFT, padx=(6, 6))
+        self.overview_filter_btn.bind("<Button-1>", lambda e: self.open_overview_filter_menu())
+        Tooltip(self.overview_filter_btn, lambda: t("ovf_btn_tip"))
+        self._style_overview_filter_btn()
         self.view_divider = MacDivider(view_bar, height=22)
         self.view_divider.pack(side=tk.LEFT, fill=tk.Y)
         # child of the Overview (not of view_bar) so it can be packed on either line
@@ -7095,6 +7103,8 @@ class VlessApp(tk.Tk):
         pool = workspaces.members(ws, self.instances) if ws is not None else self.instances
         # card order (SPEC 22): drag positions or the default by #; self.instances keeps its own order (tab pages)
         pool = self._overview_ordered(pool)
+        # header filter (type / group / favorites set) and sort by type, on top of the WorkSpace narrowing
+        pool = self._overview_filtered(pool, groups, member_ids)
         sp_on_top = bool(settings_manager.get_setting(SP_PIN_TOP_KEY, True))
 
         rows: list = []
@@ -8978,6 +8988,74 @@ class VlessApp(tk.Tk):
         self._style_sort_default_btn()
         self.refresh_overview()
 
+    # ── Overview filter (overview_filter.py): one menu of types, groups and favorites sets ──
+    def _overview_filtered(self, pool, groups, member_ids) -> list:
+        """The render pool narrowed by the header filter and ordered by type when asked; the favorites sets are
+        read once per render and only while a set is the filter."""
+        ref, by_type = overview_filter.load()
+        sets = overview_filter.load_sets() if ref.startswith(overview_filter.SET) else []
+        out = overview_filter.apply(pool, ref, by_type, groups, sets, member_ids.get)
+        self._overview_filter_shown = (overview_filter.resolve(ref, groups, sets), len(out), by_type)
+        self._style_overview_filter_btn()
+        return out
+
+    def _style_overview_filter_btn(self) -> None:
+        btn = getattr(self, "overview_filter_btn", None)
+        if btn is None:
+            return
+        shown = getattr(self, "_overview_filter_shown", None)
+        target, n, by_type = shown if shown else (None, 0, overview_filter.load()[1])
+        if target is None:
+            text = t("ovf_btn_all")
+        else:
+            name = target["name"] or t("ovf_other")
+            text = t("ovf_btn", icon=target["icon"], name=name, n=n)
+        on = target is not None or by_type
+        try:
+            btn.configure(text=text + (" ⇣" if by_type else ""), bg=C["hover"] if on else MAC["control"],
+                          fg=C["blue"] if on else C["muted"])
+        except tk.TclError:
+            pass
+
+    def open_overview_filter_menu(self) -> None:
+        """Popup under the filter button: All, types, groups, favorites sets (with counts) and "sort by type"."""
+        ref, by_type = overview_filter.load()
+        groups = proxy_groups.load_groups()
+        opts = overview_filter.options(self.instances, groups, overview_filter.load_sets())
+        menu = tk.Menu(self, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
+                       activeforeground=C["text"])
+        heads = {"type": "ovf_types", "group": "ovf_groups", "set": "ovf_sets"}
+        section = "all"
+        for o in opts:
+            if o["section"] != section:
+                section = o["section"]
+                menu.add_separator()
+                menu.add_command(label=t(heads[section]), state=tk.DISABLED)
+            label = t("ovf_all", n=o["count"]) if section == "all" else \
+                t("ovf_item", icon=o["icon"], name=o["name"] or t("ovf_other"), n=o["count"])
+            menu.add_command(label=("✓ " if o["ref"] == ref else "    ") + label,
+                             command=lambda r=o["ref"]: self.set_overview_filter(r))
+        for sec, empty in (("group", "ovf_none_groups"), ("set", "ovf_none_sets")):
+            if not any(o["section"] == sec for o in opts):
+                menu.add_separator()
+                menu.add_command(label=t(heads[sec]) + ": " + t(empty), state=tk.DISABLED)
+        menu.add_separator()
+        menu.add_command(label=("✓ " if by_type else "    ") + t("ovf_sort_type"),
+                         command=lambda: self.set_overview_filter(None, not by_type))
+        btn = getattr(self, "overview_filter_btn", None)
+        try:
+            x, y = (btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height()) if btn is not None \
+                else self.winfo_pointerxy()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def set_overview_filter(self, ref=None, by_type=None) -> None:
+        """Store the Overview filter (None keeps that part) and redraw; survives a restart (settings.json)."""
+        cur_ref, cur_by_type = overview_filter.load()
+        overview_filter.save(cur_ref if ref is None else ref, cur_by_type if by_type is None else by_type)
+        self._render_overview(reset_scroll=True)
+
     def set_overview_view_mode(self, mode: str):
         if mode == getattr(self, "overview_view_mode", None):
             return
@@ -9471,7 +9549,9 @@ class VlessApp(tk.Tk):
         chips_w = sum(c.req_size()[0] for c in chips) + gap * len(chips)
         bar_w = bar.winfo_width() if bar is not None else 0
         used = sum((w.req_size()[0] if hasattr(w, "req_size") else w.winfo_reqwidth())
-                   for w in (self.view_segmented, self.view_divider, self.add_group_tab_btn)) + int(12 * s)
+                   for w in (self.view_segmented, self.view_divider, self.add_group_tab_btn,
+                             getattr(self, "sort_default_btn", None), getattr(self, "overview_filter_btn", None))
+                   if w is not None) + int(12 * s)
         inline = bar_w > 1 and used + chips_w <= bar_w
         # rows of chips within the available width
         avail = (bar_w - used) if inline else (bar_w if bar_w > 1 else self.winfo_width())
@@ -9682,6 +9762,7 @@ class VlessApp(tk.Tk):
             select_button=select_button,
             actions=self._group_actions(members),
             fixed_order=fixed_order,
+            select_keys=tuple(members) if select_button is not None else (),
         )
 
     def _group_actions(self, members: list) -> list:
@@ -9815,7 +9896,50 @@ class VlessApp(tk.Tk):
         """Selection changed: redraw the list (checkboxes, group buttons) and the bar."""
         if not getattr(self, "_selection_mode", False):
             return
+        if self._sync_selection_in_place():
+            self._sync_selection_bar()
+            return
         self._render_overview()
+
+    def _sync_selection_in_place(self) -> bool:
+        """Selection changed: tick / untick the drawn checkboxes and relabel the sections' select buttons in place.
+        A full redraw of a long list costs ~0.5 s per click; this costs a few canvas items.
+        False: the list has to be redrawn instead (a redraw is pending, an edit or a drag is on, an unknown card)."""
+        import dataclasses
+        view = getattr(self, "overview_view", None)
+        if (view is None or not view.rows or getattr(self, "_overview_refresh_pending", False)
+                or view.editor is not None or view.dragging()):
+            return False
+        selected = getattr(self, "_selected", set())
+        chosen_mod = getattr(self, "_selected_mod", None) or {}
+        mod_index = getattr(self, "_mod_card_index", None) or {}
+        changes, headers = {}, []
+        for row in view.rows:
+            if isinstance(row, CardModel):
+                if row.checked is None:
+                    continue
+                key = row.key
+                if isinstance(key, ProxyInstance):
+                    want = key in selected
+                elif isinstance(key, tuple) and len(key) == 3 and key[0] == "mod" and key in mod_index:
+                    want = mod_index[key][1]["select"] in chosen_mod.get(key[1], ())
+                else:
+                    return False
+                if want != row.checked:
+                    changes[key] = want
+            elif isinstance(row, HeaderModel):
+                btn = row.select_button
+                if btn is None or btn.name != "select_group" or not row.select_keys:
+                    continue
+                label = (t("btn_unselect_group") if all(i in selected for i in row.select_keys)
+                         else t("btn_select_group"))
+                if label != btn.label:
+                    headers.append(dataclasses.replace(row, select_button=dataclasses.replace(btn, label=label)))
+        if not view.set_checked(changes):
+            return False
+        for model in headers:
+            view.update_header(model)
+        return True
 
     def _sync_selection_bar(self):
         if not getattr(self, "_selection_mode", False):

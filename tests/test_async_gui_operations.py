@@ -150,6 +150,7 @@ class AsyncGuiOperationsTest(unittest.TestCase):
             real_app._card_model = lambda inst, idx, badge: VlessApp._card_model(real_app, inst, idx, badge)
             real_app._header_model = lambda *a, **k: VlessApp._header_model(real_app, *a, **k)
             real_app._overview_ordered = lambda insts: list(insts)      # card order (SPEC 22) is tested elsewhere
+            real_app._overview_filtered = lambda pool, *a: list(pool)   # header filter: tests/test_overview_filter.py
             real_app.prompt_reorder_proxy = MagicMock()
             real_app.prompt_rename_proxy = MagicMock()
 

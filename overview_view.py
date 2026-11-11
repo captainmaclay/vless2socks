@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import tkinter as tk
 import tkinter.font as tkfont
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from types import SimpleNamespace
 from typing import Any, Callable, Hashable, Optional
 
@@ -105,6 +105,8 @@ class HeaderModel:
     actions: list[Button] = field(default_factory=list)
     # the cards below stand in an order set elsewhere (an application's fallback order): no drag and drop
     fixed_order: bool = False
+    # the card keys select_button selects: the app relabels the button in place when the selection changes
+    select_keys: tuple = ()
 
 
 @dataclass
@@ -124,6 +126,29 @@ class HintModel:
     text: str
     italic: bool = True
     big: bool = False
+
+
+_SIG_FIELDS: dict[type, Optional[tuple[str, ...]]] = {}     # class -> dataclass field names (None: not one)
+
+
+def _sig(value: Any) -> Any:
+    """What a model draws, comparable: callbacks count only as there / not there (the drawn items call the
+    model they belong to at click time, so a model with new callbacks and the same look needs no redraw)."""
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return tuple(_sig(v) for v in value)
+    if isinstance(value, dict):
+        return tuple((k, _sig(v)) for k, v in value.items())
+    cls = type(value)
+    names = _SIG_FIELDS.get(cls, False)
+    if names is False:
+        names = _SIG_FIELDS[cls] = tuple(f.name for f in fields(value)) if is_dataclass(value) else None
+    if names is not None:
+        return (cls,) + tuple(_sig(getattr(value, n)) for n in names)
+    if callable(value):
+        return True
+    return value                       # card keys (the proxy object, tuples) as they are
 
 
 class OverviewView:
@@ -205,10 +230,20 @@ class OverviewView:
             return
         self._deferred = None
         self._close_editor()
-        self.rows = rows
         cv = self.canvas
-        self.density = self._pick_density(rows, self._current_width())
+        under_bg = self._solid(cv.cget("bg"))
+        density = self._pick_density(rows, self._current_width())
+        if self._redraw_changed(rows, density, under_bg):
+            if reset_scroll:
+                cv.yview_moveto(0)
+            return
+        self.rows = rows
+        self._under_bg = under_bg
+        self.density = density
         self.CARD_H = self.BASE_CARD_H + (self.STACK_EXTRA if self.density[1] else 0)
+        self._drawn = (self._current_width(), density, under_bg, dict(self.C), self.scale)
+        self._row_slots = []
+        self._row_sigs = None
         self._stop_spinners()
         cv.delete("all")
         self._commands.clear()
@@ -233,6 +268,7 @@ class OverviewView:
                 y += self.CARD_GAP
                 tag = self._new_tag("card")
                 self._draw_card(row, y, width, tag)
+                self._row_slots.append((y, tag))
                 self.card_slots.setdefault(row.key, []).append((y, tag))
                 self._card_owner[tag] = row.key
                 sec = self._sections[-1]
@@ -250,15 +286,18 @@ class OverviewView:
                 y += self.FIRST_HEADER_GAP if row.first else self.HEADER_GAP
                 tag = self._new_tag("head")
                 self._draw_header(row, y, width, tag)
+                self._row_slots.append((y, tag))
                 self.header_slots[row.key] = (y, tag)
                 y += self.HEADER_H + self.FIRST_HEADER_GAP
             elif isinstance(row, TopologyModel):
                 y += self.FIRST_HEADER_GAP
                 tag = self._new_tag("topo")
                 self._draw_topology(row, y, width, tag)
+                self._row_slots.append((y, tag))
                 self.topology_slot = (y, tag)       # not a group header: no group context menu
                 y += self.HEADER_H
             elif isinstance(row, HintModel):
+                self._row_slots.append(None)
                 if row.big:
                     cv.create_text(width // 2, y + self.EMPTY_H // 2, text=row.text, font=self.f_empty, fill=self.C["subtext"])
                     y += self.EMPTY_H
@@ -269,6 +308,55 @@ class OverviewView:
         cv.configure(scrollregion=(0, 0, width, max(y, 1)))
         if reset_scroll:
             cv.yview_moveto(0)
+
+    def _redraw_changed(self, rows: list[Any], density: tuple[bool, bool], under_bg: str) -> bool:
+        """The same list as drawn (same rows in the same places, same width and look) with some rows changed:
+        only those rows are redrawn, the others keep their items and take the new model (their clicks call it).
+        A refresh of a long list where nothing or one card changed costs the models, not ~20 canvas items a
+        card. False: the layout differs, render() draws everything."""
+        old = self.rows
+        slots = getattr(self, "_row_slots", None)
+        if (not old or slots is None or len(old) != len(rows) or len(slots) != len(rows)
+                or getattr(self, "_drawn", None) != (self._current_width(), density, under_bg, self.C, self.scale)):
+            return False
+        for o, n in zip(old, rows):
+            if type(o) is not type(n):
+                return False
+            if isinstance(n, CardModel) and o.key != n.key:
+                return False
+            if isinstance(n, HeaderModel) and (o.key != n.key or o.first != n.first or o.fixed_order != n.fixed_order):
+                return False
+            if isinstance(n, HintModel) and o != n:
+                return False
+        width = self._current_width()
+        self._drag = None
+        old_sigs = getattr(self, "_row_sigs", None) or [_sig(o) for o in old]
+        new_sigs = [_sig(n) for n in rows]
+        for i, (o, n) in enumerate(zip(old, rows)):
+            slot = slots[i]
+            if slot is None:
+                continue
+            y, tag = slot
+            if old_sigs[i] == new_sigs[i]:
+                live = self._slot_live.get(tag)
+                if live is not None:
+                    live["model"] = n
+                continue
+            self._forget_commands(tag)
+            self.canvas.delete(tag)
+            if isinstance(n, CardModel):
+                self._draw_card(n, y, width, tag)
+            elif isinstance(n, HeaderModel):
+                self._draw_header(n, y, width, tag)
+            else:
+                self._draw_topology(n, y, width, tag)
+        self.rows = list(rows)
+        self._row_sigs = new_sigs
+        return True
+
+    def _live(self, tag: str) -> Any:
+        """The model a drawn card / header / topology line shows now (its clicks call this model)."""
+        return self._slot_live[tag]["model"]
 
     def update_card(self, model: CardModel) -> None:
         """Redraw every copy of one card in place (a proxy can be in several groups)."""
@@ -289,6 +377,7 @@ class OverviewView:
             self.canvas.delete(tag)
             self._draw_card(model, y, width, tag)
         self.rows = [model if isinstance(r, CardModel) and r.key == model.key else r for r in self.rows]
+        self._row_sigs = None
         if held and self._deferred is None:
             self._deferred = self.rows
 
@@ -318,7 +407,7 @@ class OverviewView:
         btn = m.buttons[0]
         btn_tag, rect, text = live["button"]
         cv.itemconfig(live["dot"], fill=m.dot)
-        self._button_shape.setdefault(btn_tag, (rect, *self._button_shape.get(btn_tag, (rect, 0, 0))[1:]))
+        self._button_shape.setdefault(btn_tag, (rect, 0, 0, ""))
         self._paint_button(btn_tag, btn.bg)
         cv.itemconfig(text, text=self._label(btn), fill=btn.fg if btn.enabled else self.C["muted"])
         # the click target follows the new state (e.g. Start -> disabled -> Stop)
@@ -341,6 +430,34 @@ class OverviewView:
         self.canvas.delete(tag)
         self._draw_header(model, y, self._current_width(), tag)
         self.rows = [model if isinstance(r, HeaderModel) and r.key == model.key else r for r in self.rows]
+        self._row_sigs = None
+
+    def set_checked(self, changes: dict) -> bool:
+        """Tick / untick the checkboxes of cards in place: {card key: checked}, every drawn copy of each card.
+        Only the box items are redrawn - a selection click on a long list never rebuilds it.
+        False (nothing changed): a card of these has no drawn checkbox, the app redraws the list instead."""
+        if self.dragging():
+            return False
+        slots = [(key, tag) for key in changes for _y, tag in self.card_slots.get(key, [])]
+        if any(not (self._slot_live.get(tag) or {}).get("check") for _key, tag in slots):
+            return False
+        for key, tag in slots:
+            live = self._slot_live[tag]
+            m: CardModel = live["model"]
+            value = bool(changes[key])
+            if m.checked == value:
+                continue
+            m = replace(m, checked=value)
+            box, x, mid = live["check"]
+            self.canvas.delete(box)
+            self._draw_check(m, x, mid, tag, box)
+            live["model"] = m
+        if changes:
+            self.rows = [replace(r, checked=bool(changes[r.key]))
+                         if isinstance(r, CardModel) and r.checked is not None and r.key in changes else r
+                         for r in self.rows]
+            self._row_sigs = None
+        return True
 
     def texts(self) -> list[str]:
         """All drawn texts, top to bottom then left to right (for tests and diagnostics)."""
@@ -427,6 +544,23 @@ class OverviewView:
         """Design pixels (96 dpi) to screen pixels."""
         return int(round(value * self.scale))
 
+    def _solid(self, color: str) -> str:
+        """Any Tk color as #rrggbb (the background rounded images are blended with in advance)."""
+        try:
+            r, g, b = self.canvas.winfo_rgb(color)
+            return f"#{r >> 8:02x}{g >> 8:02x}{b >> 8:02x}"
+        except (tk.TclError, TypeError):
+            return ""
+
+    def _under(self, owner_tag: str) -> str:
+        """The solid color under a button of this owner: the card, or the canvas behind headers."""
+        if owner_tag.startswith("card"):
+            return self.C["card"]
+        under = getattr(self, "_under_bg", None)
+        if under is None:
+            under = self._under_bg = self._solid(self.canvas.cget("bg"))
+        return under
+
     def _fit(self, font: tkfont.Font, text: str, max_w: float) -> str:
         """`text` shortened with an ellipsis so it is at most max_w wide."""
         if max_w <= 0:
@@ -509,11 +643,11 @@ class OverviewView:
         self._slot_live.pop(owner_tag, None)
 
     def _button(self, x_right: int, y: int, h: int, btn: Button, owner_tag: str, owner_key: Hashable,
-                font: Optional[tkfont.Font] = None, pad: int = 6) -> int:
+                font: Optional[tkfont.Font] = None, pad: int = 6, command: Optional[Callable[[], Any]] = None) -> int:
         """Draw a button whose right edge is x_right; returns its left edge."""
         font = font or (self.f_small_b if btn.bold else self.f_small)
         if btn.icon:
-            return self._icon_button(x_right, y, h, btn, owner_tag, owner_key)
+            return self._icon_button(x_right, y, h, btn, owner_tag, owner_key, command)
         short = getattr(self, "density", (False, False))[0] and bool(btn.short)
         label_now = btn.short if short else btn.label
         extra = btn.short_width_labels if short else btn.width_labels
@@ -523,20 +657,25 @@ class OverviewView:
         bg = btn.bg
         cv = self.canvas
         # rounded, anti-aliased, with the faint macOS gloss (see macui.draw_rounded)
-        rect = draw_rounded(cv, x0, y, x_right, y + h, self.px(self.RADIUS), bg, tags=(owner_tag, tag))
+        under = self._under(owner_tag)
+        rect = draw_rounded(cv, x0, y, x_right, y + h, self.px(self.RADIUS), bg, tags=(owner_tag, tag), under=under)
         text = cv.create_text(x0 + w / 2, y + h / 2, text=label_now, font=font,
                               fill=btn.fg if btn.enabled else self.C["muted"], tags=(owner_tag, tag))
-        self._register(tag, btn, owner_key, bg, owner_tag)
-        self._button_shape[tag] = (rect, int(round(w)), int(round(h)))
+        self._register(tag, btn, owner_key, bg, owner_tag, command)
+        self._button_shape[tag] = (rect, int(round(w)), int(round(h)), under)
         self._last_button = (tag, rect, text)
         return x0
 
-    def _register(self, tag: str, btn: Button, owner_key: Hashable, bg: str, owner_tag: str = "") -> None:
+    def _register(self, tag: str, btn: Button, owner_key: Hashable, bg: str, owner_tag: str = "",
+                  command: Optional[Callable[[], Any]] = None) -> None:
+        """command: what a click runs instead of btn.command (the same action looked up in the owner's live model)."""
         if owner_tag:
-            self._owner_buttons.setdefault(owner_tag, []).append(tag)
+            owned = self._owner_buttons.setdefault(owner_tag, [])
+            if tag not in owned:
+                owned.append(tag)
         self._button_index[tag] = (btn.name or btn.label, owner_key)
         if btn.enabled and btn.command:
-            self._commands[tag] = btn.command
+            self._commands[tag] = command or btn.command
             self._button_bg[tag] = bg
 
     def _button_tag_at(self, event) -> Optional[str]:
@@ -691,13 +830,15 @@ class OverviewView:
     def dragging(self) -> bool:
         return self._drag is not None and self._drag["active"]
 
-    def _icon_button(self, x_right: int, y: int, h: int, btn: Button, owner_tag: str, owner_key: Hashable) -> int:
+    def _icon_button(self, x_right: int, y: int, h: int, btn: Button, owner_tag: str, owner_key: Hashable,
+                     command: Optional[Callable[[], Any]] = None) -> int:
         """Square button with a drawn play triangle / stop square centered in it."""
         w = h
         x0 = x_right - w
         tag = self._new_tag("btn")
         cv = self.canvas
-        rect = draw_rounded(cv, x0, y, x_right, y + h, self.px(self.RADIUS), btn.bg, tags=(owner_tag, tag))
+        under = self._under(owner_tag)
+        rect = draw_rounded(cv, x0, y, x_right, y + h, self.px(self.RADIUS), btn.bg, tags=(owner_tag, tag), under=under)
         cx, cy = x0 + w / 2, y + h / 2
         fill = btn.fg if btn.enabled else self.C["muted"]
         r = h * 0.22                                   # half the icon size
@@ -708,8 +849,8 @@ class OverviewView:
         else:
             q = r * 0.85
             shape = cv.create_rectangle(cx - q, cy - q, cx + q, cy + q, fill=fill, outline=fill, tags=(owner_tag, tag))
-        self._register(tag, btn, owner_key, btn.bg, owner_tag)
-        self._button_shape[tag] = (rect, int(round(w)), int(round(h)))
+        self._register(tag, btn, owner_key, btn.bg, owner_tag, command)
+        self._button_shape[tag] = (rect, int(round(w)), int(round(h)), under)
         self._last_button = (tag, rect, shape)
         return x0
 
@@ -717,9 +858,9 @@ class OverviewView:
         shape = self._button_shape.get(tag)
         if shape is None:
             return
-        item, w, h = shape
+        item, w, h, under = shape
         try:
-            set_rounded_fill(self.canvas, item, w, h, self.px(self.RADIUS), fill)
+            set_rounded_fill(self.canvas, item, w, h, self.px(self.RADIUS), fill, under=under)
         except tk.TclError:
             pass
 
@@ -772,13 +913,17 @@ class OverviewView:
         if not cards:
             return (False, False)
         lead = max(self._lead_width(m) for m in cards)
+        # cards mostly share their button sets: each distinct set is measured once (not 4 x every card)
+        sets = {tuple((b.bold, b.label, b.short, tuple(b.width_labels), tuple(b.short_width_labels))
+                      for b in m.buttons): m for m in cards}.values()
+        widest = {short: max(self._buttons_width(m, short) for m in sets) for short in (False, True)}
         for short, stacked in self.DENSITIES:
             if stacked:
                 # buttons get their own line: it must hold them
-                if lead + max(self._buttons_width(m, short) for m in cards) + self.px(20) <= width:
+                if lead + widest[short] + self.px(20) <= width:
                     return (short, stacked)
                 continue
-            need = lead + self.MIN_TEXT_W + max(self._buttons_width(m, short) for m in cards) + self.px(28)
+            need = lead + self.MIN_TEXT_W + widest[short] + self.px(28)
             if need <= width:
                 return (short, stacked)
         return (True, True)
@@ -790,29 +935,17 @@ class OverviewView:
         mid = y + self.BASE_CARD_H / 2
         x = self.PAD_X + px(10)
 
+        check = None
         if m.checked is not None:
             box = self._new_tag("btn")
-            half = px(8)
-            side = 2 * half
-            # Checked: a solid saturated-blue box with a white tick drawn as a line (a font
-            # glyph rendered thin and pale); unchecked: dark box with the same blue border
-            fill = CHECK_BLUE if m.checked else C["surface"]
-            cv.create_rectangle(x, mid - half, x + side, mid + half, fill=fill, outline=CHECK_BLUE,
-                                width=max(1, px(1.5)), tags=(tag, box))
-            if m.checked:
-                tick = [(x + side * 0.22, mid + side * 0.02), (x + side * 0.42, mid + side * 0.22),
-                        (x + side * 0.78, mid - side * 0.20)]
-                cv.create_line(*[c for pt in tick for c in pt], fill="#ffffff", width=max(2, px(2.2)),
-                               capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=(tag, box, CHECKED_TAG))
-            on_check = m.on_check
-            # registered with its own fill: hovering never darkens the box
-            self._register(box, Button("☐", (lambda v=not m.checked: on_check(v)) if on_check else None,
-                                       bg=fill, name="check"), m.key, fill, tag)
-            x += side + px(8)
+            check = (box, x, mid)
+            self._draw_check(m, x, mid, tag, box)
+            x += 2 * px(8) + px(8)
 
         dot_item = cv.create_text(x, mid, text="●", font=self.f_dot, fill=m.dot, anchor="w", tags=(tag,))
         x += self._w(self.f_dot, "●") + px(4)
-        x = self._text_button(x, mid, m.order_text, self.f_order, C["blue"], m.on_order, tag, m.key, "order") + px(14)
+        on_order = (lambda t=tag: self._live(t).on_order()) if m.on_order else None
+        x = self._text_button(x, mid, m.order_text, self.f_order, C["blue"], on_order, tag, m.key, "order") + px(14)
 
         # buttons: on the right of the text, or (narrow window) on their own line below it
         short, stacked = getattr(self, "density", (False, False))
@@ -821,16 +954,18 @@ class OverviewView:
         if stacked:
             by = y + self.BASE_CARD_H - self.CARD_PAD + self.LINE_GAP
             bx_right = x + self._buttons_width(m, short)
-            for btn in reversed(m.buttons):
-                bx_right = self._button(bx_right, by, self.BTN_H, btn, tag, m.key) - px(4)
+            for i in reversed(range(len(m.buttons))):
+                bx_right = self._button(bx_right, by, self.BTN_H, m.buttons[i], tag, m.key,
+                                        command=lambda t=tag, i=i: self._live(t).buttons[i].command()) - px(4)
                 first_button = self._last_button
             limit = right
         else:
-            for btn in reversed(m.buttons):
-                right = self._button(right, mid - self.BTN_H / 2, self.BTN_H, btn, tag, m.key) - px(4)
+            for i in reversed(range(len(m.buttons))):
+                right = self._button(right, mid - self.BTN_H / 2, self.BTN_H, m.buttons[i], tag, m.key,
+                                     command=lambda t=tag, i=i: self._live(t).buttons[i].command()) - px(4)
                 first_button = self._last_button
             limit = right - px(8)
-        self._slot_live[tag] = {"model": m, "dot": dot_item, "button": first_button}
+        self._slot_live[tag] = {"model": m, "dot": dot_item, "button": first_button, "check": check}
 
         # name row + badges
         ty = y + self.CARD_PAD + self.NAME_H / 2
@@ -840,25 +975,27 @@ class OverviewView:
         bx = x + self._w(self.f_name, name) + px(6)
         if m.on_rename:
             # double LMB on the name renames, like ✎ (SPEC 21.4): only the user's name changes, never the sid
-            cv.tag_bind(f"{tag}name", "<Double-Button-1>", lambda ev, f=m.on_rename: f())
-            bx = self._text_button(bx, ty, "✎", self.f_small, C["subtext"], m.on_rename, tag, m.key, "rename") + px(6)
+            on_rename = lambda t=tag: self._live(t).on_rename()
+            cv.tag_bind(f"{tag}name", "<Double-Button-1>", lambda ev, f=on_rename: f())
+            bx = self._text_button(bx, ty, "✎", self.f_small, C["subtext"], on_rename, tag, m.key, "rename") + px(6)
         bh = (self.NAME_H - px(2)) / 2
         for i, (text, color) in enumerate(m.badges):
             w = self._w(self.f_badge, text) + px(10)
             if bx + w > limit:
                 break
             btag = f"{tag}badge{i}"
-            draw_rounded(cv, bx, ty - bh, bx + w, ty + bh, int(bh), C["hover"], gloss=False, tags=(tag, btag))
+            draw_rounded(cv, bx, ty - bh, bx + w, ty + bh, int(bh), C["hover"], gloss=False, tags=(tag, btag),
+                         under=C["card"])
             text_item = cv.create_text(bx + w / 2, ty, text=text, font=self.f_badge, fill=color, tags=(tag, btag))
             if i in m.badge_edits:
-                value, on_rename = m.badge_edits[i]
-                edit = SimpleNamespace(name=value, on_rename=on_rename)
+                value = m.badge_edits[i][0]
+                edit = SimpleNamespace(name=value, on_rename=lambda text, blur, t=tag, i=i:
+                                       self._live(t).badge_edits[i][1](text, blur))
                 cv.tag_bind(btag, "<Double-Button-1>",
                             lambda ev, e=edit, x0=bx, it=text_item: self._start_edit(e, x0, ty, it, self.f_badge,
                                                                                      opened_by=ev))
             if i in m.badge_clicks:
-                act = m.badge_clicks[i]
-                cv.tag_bind(btag, "<Button-1>", lambda ev, f=act: f())
+                cv.tag_bind(btag, "<Button-1>", lambda ev, t=tag, i=i: self._live(t).badge_clicks[i]())
                 cv.tag_bind(btag, "<Enter>", lambda ev: cv.config(cursor="hand2"))
                 cv.tag_bind(btag, "<Leave>", lambda ev: cv.config(cursor=""))
             bx += w + px(6)
@@ -873,8 +1010,7 @@ class OverviewView:
             globe_tag = f"{tag}globe"
             cv.create_text(gx, dy, text=GLOBE, font=self.f_small_b, fill=m.globe, anchor="w", tags=(tag, globe_tag))
             if m.on_globe_click is not None:
-                on_globe = m.on_globe_click
-                cv.tag_bind(globe_tag, "<Button-1>", lambda ev, f=on_globe: f())
+                cv.tag_bind(globe_tag, "<Button-1>", lambda ev, t=tag: self._live(t).on_globe_click())
                 cv.tag_bind(globe_tag, "<Enter>", lambda ev: cv.config(cursor="hand2"))
                 cv.tag_bind(globe_tag, "<Leave>", lambda ev: cv.config(cursor=""))
             self._card_owner.setdefault(tag, m.key)
@@ -908,8 +1044,7 @@ class OverviewView:
             geo_tag = f"{tag}geo"
             cv.create_text(gx, dy, text=geo, font=self.f_small_b, fill=m.geo_fg, anchor="w", tags=(tag, geo_tag))
             if m.on_geo_click is not None:
-                on_click = m.on_geo_click
-                cv.tag_bind(geo_tag, "<Button-1>", lambda ev, f=on_click: f())
+                cv.tag_bind(geo_tag, "<Button-1>", lambda ev, t=tag: self._live(t).on_geo_click())
                 cv.tag_bind(geo_tag, "<Enter>", lambda ev: cv.config(cursor="hand2"))
                 cv.tag_bind(geo_tag, "<Leave>", lambda ev: cv.config(cursor=""))
             gx += self._w(self.f_small_b, geo) + gap
@@ -923,13 +1058,33 @@ class OverviewView:
                 cv.create_text(gx, dy, text=text, font=self.f_small, fill=C["subtext"], anchor="w",
                                tags=(tag, br_tag, f"{tag}bridgetext"))
             if m.on_bridge_click is not None:
-                on_br = m.on_bridge_click
-                cv.tag_bind(br_tag, "<Button-1>", lambda ev, f=on_br: f())
+                cv.tag_bind(br_tag, "<Button-1>", lambda ev, t=tag: self._live(t).on_bridge_click())
                 cv.tag_bind(br_tag, "<Enter>", lambda ev: cv.config(cursor="hand2"))
                 cv.tag_bind(br_tag, "<Leave>", lambda ev: cv.config(cursor=""))
 
+    def _draw_check(self, m: CardModel, x: float, mid: float, tag: str, box: str) -> None:
+        """The selection checkbox of a card, left edge x (its items carry the card tag and its own box tag)."""
+        cv, px = self.canvas, self.px
+        half = px(8)
+        side = 2 * half
+        # Checked: a solid saturated-blue box with a white tick drawn as a line (a font
+        # glyph rendered thin and pale); unchecked: dark box with the same blue border
+        fill = CHECK_BLUE if m.checked else self.C["surface"]
+        cv.create_rectangle(x, mid - half, x + side, mid + half, fill=fill, outline=CHECK_BLUE,
+                            width=max(1, px(1.5)), tags=(tag, box))
+        if m.checked:
+            tick = [(x + side * 0.22, mid + side * 0.02), (x + side * 0.42, mid + side * 0.22),
+                    (x + side * 0.78, mid - side * 0.20)]
+            cv.create_line(*[c for pt in tick for c in pt], fill="#ffffff", width=max(2, px(2.2)),
+                           capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=(tag, box, CHECKED_TAG))
+        self._commands.pop(box, None)
+        # registered with its own fill: hovering never darkens the box
+        self._register(box, Button("☐", (lambda t=tag, v=not m.checked: self._live(t).on_check(v)) if m.on_check
+                                   else None, bg=fill, name="check"), m.key, fill, tag)
+
     def _draw_header(self, m: HeaderModel, y: int, width: int, tag: str) -> None:
         cv, C, px = self.canvas, self.C, self.px
+        self._slot_live[tag] = {"model": m}
         mid = y + self.HEADER_H / 2
         x = self.PAD_X
         cv.create_text(x, mid, text=m.icon, font=self.f_head_icon, fill=C["blue"], anchor="w", tags=(tag,))
@@ -939,25 +1094,29 @@ class OverviewView:
         x += self._w(self.f_head, m.name) + px(6)
         if m.on_rename:
             x = self._text_button(x, mid, "✎", self.f_small, C["subtext"],
-                                  lambda: self._start_edit(m, name_x, mid, name_item), tag, m.key, "rename") + px(6)
+                                  lambda: self._start_edit(self._live(tag), name_x, mid, name_item), tag, m.key,
+                                  "rename") + px(6)
             cv.tag_bind(name_item, "<Double-Button-1>",
-                        lambda ev: self._start_edit(m, name_x, mid, name_item, opened_by=ev))
+                        lambda ev: self._start_edit(self._live(tag), name_x, mid, name_item, opened_by=ev))
         cv.create_text(x, mid, text=m.count_text, font=self.f_small, fill=C["subtext"], anchor="w", tags=(tag,))
         x += self._w(self.f_small, m.count_text) + px(10)
-        for action in m.actions:
+        for i, action in enumerate(m.actions):
             bw = self.BTN_H if action.icon else self._w(self.f_small_b, action.label) + px(16)
-            self._button(x + bw, mid - self.BTN_H / 2, self.BTN_H, action, tag, m.key, font=self.f_small_b)
+            self._button(x + bw, mid - self.BTN_H / 2, self.BTN_H, action, tag, m.key, font=self.f_small_b,
+                         command=lambda i=i: self._live(tag).actions[i].command())
             x += bw + px(4)
         if m.actions:
             x += px(6)
         if m.select_button:
             bw = self._w(self.f_small_b, m.select_button.label) + px(16)
-            self._button(x + bw, mid - self.BTN_H / 2, self.BTN_H, m.select_button, tag, m.key, font=self.f_small_b)
+            self._button(x + bw, mid - self.BTN_H / 2, self.BTN_H, m.select_button, tag, m.key, font=self.f_small_b,
+                         command=lambda: self._live(tag).select_button.command())
             x += bw + px(10)
         cv.create_line(x, mid, width - self.PAD_X, mid, fill=C["overlay"], tags=(tag,))
 
     def _draw_topology(self, m: TopologyModel, y: int, width: int, tag: str) -> None:
         cv, C, px = self.canvas, self.C, self.px
+        self._slot_live[tag] = {"model": m}
         mid = y + self.HEADER_H / 2
         x = self.PAD_X
         cv.create_text(x, mid, text="🧭", font=self.f_head_icon, fill=C["blue"], anchor="w", tags=(tag,))
@@ -976,10 +1135,12 @@ class OverviewView:
             if i == 0 and m.eye is not None:
                 x += px(6)
                 x = self._text_button(x, mid, EYE_OPEN if m.eye_open else EYE_SHUT, self.f_small_b,
-                                      C["blue"] if m.eye_open else C["subtext"], m.eye, tag, m.key, "eye")
+                                      C["blue"] if m.eye_open else C["subtext"], lambda: self._live(tag).eye(),
+                                      tag, m.key, "eye")
         x += px(12)
         if m.button:
-            self._button(x + btn_w, mid - self.BTN_H / 2, self.BTN_H, m.button, tag, m.key, font=self.f_small_b)
+            self._button(x + btn_w, mid - self.BTN_H / 2, self.BTN_H, m.button, tag, m.key, font=self.f_small_b,
+                         command=lambda: self._live(tag).button.command())
             x += btn_w + px(8)
         if m.note:
             cv.create_text(x, mid, text=m.note, font=self.f_small, fill=C["muted"], anchor="w", tags=(tag,))

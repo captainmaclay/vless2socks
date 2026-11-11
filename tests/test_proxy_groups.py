@@ -142,7 +142,7 @@ _BORROWED = [
     "_show_group_name_error", "prompt_new_group", "prompt_rename_group", "on_groups_changed",
     "open_groups_manager", "_ask_choice", "delete_group_flow", "_remove_instances",
     "_style_select_mode_button", "toggle_selection_mode", "_on_card_selected", "select_all_proxies",
-    "clear_proxy_selection", "toggle_group_selection", "_sync_selection_ui", "selected_proxies",
+    "clear_proxy_selection", "toggle_group_selection", "_sync_selection_ui", "_sync_selection_in_place", "selected_proxies",
     "add_selected_to_group", "_open_bulk_group_menu", "add_selected_to_new_group", "suggest_group_name",
     "_flash_selection_info", "_flush_card_updates",
     "_copy_tg_proxy_link", "_open_card_context_menu", "open_apps_mod", "_report_telegram_health",
@@ -150,6 +150,7 @@ _BORROWED = [
     "_place_group_tabs", "_relayout", "_ui_scale", "current_layout", "_adaptive_rows", "_fit_notebook_tabs",
     "_count_variants", "_selected_variants", "_open_group_context_menu", "delete_proxies_flow",
     "_sort_default", "_style_sort_default_btn", "toggle_sort_default", "_overview_ordered", "on_card_reorder",
+    "_overview_filtered", "_style_overview_filter_btn", "open_overview_filter_menu", "set_overview_filter",
     "show_service_names", "service_name_lines", "_copy_text", "open_chrome_for", "_open_chrome",
     "_ensure_chrome_instances",
     "_ipc_on_refresh", "_ipc_on_command", "_ipc_node_on_bridge", "manual_refresh_ui",
@@ -307,6 +308,28 @@ class TestProxyGroupsGui(_TempSettingsMixin, unittest.TestCase):
         self._add_proxy(1081, "in-alpha", a["id"])
         self.app.refresh_overview()
         self.assertIn(" 📁 Alpha ", _texts(self.app))
+
+    def test_overview_filter_narrows_cards_and_persists(self):
+        """Header filter (overview_filter.py): by type, by group, sort by type; stored in settings."""
+        import overview_filter
+        a = proxy_groups.create_group("finland")
+        self._add_proxy(1081, "wg-one", a["id"]).cfg["url"] = "wg://x"
+        self._add_proxy(1082, "vless-one", a["id"]).cfg["url"] = "vless://x"
+        self._add_proxy(1083, "vless-two").cfg["url"] = "vless://y"
+
+        def cards():
+            return [n for n in _texts(self.app) if n in ("wg-one", "vless-one", "vless-two")]
+
+        self.app.set_overview_filter("type:vless")
+        self.assertEqual(cards(), ["vless-one", "vless-two"])
+        self.assertEqual(settings_manager.get_setting(overview_filter.SETTINGS_KEY),
+                         {"ref": "type:vless", "by_type": False})
+        self.app.set_overview_filter("group:" + a["id"])
+        self.assertEqual(cards(), ["wg-one", "vless-one"])
+        self.app.set_overview_filter(None, True)                     # sort by type, the group filter stays
+        self.assertEqual(cards(), ["vless-one", "wg-one"])
+        self.app.set_overview_filter("")
+        self.assertEqual(cards(), ["vless-one", "vless-two", "wg-one"])
 
     def test_inline_rename_on_main_page(self):
         a = proxy_groups.create_group("Alpha")
@@ -709,6 +732,55 @@ class TestOverviewSelectionMode(_TempSettingsMixin, unittest.TestCase):
         self.assertEqual(self.app.selected_proxies(), [self.p1, self.p3])
         self.assertNotIn(self.p2, self.app._selected)
 
+    def test_checkbox_click_repaints_in_place_without_a_redraw(self):
+        """A selection click ticks the box and relabels the section button in place: no list rebuild (perf)."""
+        self.app.overview_view_mode = proxy_groups.VIEW_GROUPS
+        self.app.toggle_selection_mode()
+        self.app.update_idletasks()
+        view = self.app.overview_view
+        cards_before = {k: list(v) for k, v in view.card_slots.items()}
+        with mock.patch.object(view, "render", wraps=view.render) as render, \
+                mock.patch.object(self.app, "_render_overview", wraps=self.app._render_overview) as rebuild:
+            view.invoke(_buttons(self.app, "check", self.p1)[0])
+            self.assertEqual(view.card_checked(self.p1), [True])
+            self.assertEqual(self.app.selection_count_lbl.cget("text"), gui.t("lbl_selected", count=1))
+            alpha_btn = self._group_buttons()[0]
+            self.assertEqual(view.button_text(alpha_btn), gui.t("btn_select_group"))
+            view.invoke(_buttons(self.app, "check", self.p2)[0])
+            self.assertEqual(view.button_text(self._group_buttons()[0]), gui.t("btn_unselect_group"))
+            view.invoke(_buttons(self.app, "check", self.p1)[0])          # the redrawn box: its new state
+            self.assertEqual(self.app.selected_proxies(), [self.p2])
+            self.assertEqual(view.card_checked(self.p1), [False])
+            self.assertEqual(view.button_text(self._group_buttons()[0]), gui.t("btn_select_group"))
+            self.app.select_all_proxies()
+            self.assertEqual(self._checked(), [True, True, True])
+            rebuild.assert_not_called()
+            render.assert_not_called()
+        self.assertEqual(view.card_slots, cards_before)                    # the same cards, never redrawn
+        # the view keeps the new state: a later redraw (resize) draws it the same
+        self.assertEqual([r.checked for r in view.rows if isinstance(r, gui.CardModel)], [True, True, True])
+
+    def test_refresh_redraws_only_changed_cards_and_clicks_use_the_new_model(self):
+        self.app.toggle_selection_mode()
+        self.app.update_idletasks()
+        view = self.app.overview_view
+        tags = {i: view.card_slots[i][0][1] for i in self.app.instances}
+        items = {i: view.canvas.find_withtag(tags[i]) for i in self.app.instances}
+        self.p2.cfg["name"] = "p2 renamed"
+        self.app._render_overview()
+        self.assertEqual({i: view.canvas.find_withtag(tags[i]) for i in (self.p1, self.p3)},
+                         {i: items[i] for i in (self.p1, self.p3)})          # untouched cards keep their items
+        self.assertNotEqual(view.canvas.find_withtag(tags[self.p2]), items[self.p2])
+        self.assertIn("p2 renamed", _texts(self.app))
+        row = next(r for r in view.rows if isinstance(r, gui.CardModel) and r.key is self.p1)
+        self.assertIs(view._live(tags[self.p1]), row)
+        # the kept card's box calls the model of this redraw (not the one it was drawn with)
+        calls = []
+        self.app._on_card_selected = lambda inst, value: calls.append((inst, value))
+        self.app._render_overview()
+        view.invoke(_buttons(self.app, "check", self.p1)[0])
+        self.assertEqual(calls, [(self.p1, True)])
+
 
 class TestGroupTabsStorage(_TempSettingsMixin, unittest.TestCase):
     def test_open_close_dedupe_and_order(self):
@@ -935,7 +1007,7 @@ class TestOverviewViewBarOrder(_TempSettingsMixin, unittest.TestCase):
         bar = app.view_segmented.master
         names = {str(app.view_segmented): "SEGMENTED", str(app.view_divider): "DIVIDER",
                  str(app._group_tabs_frame): "TABS", str(app.add_group_tab_btn): "+GROUP",
-                 str(app.sort_default_btn): "SORT"}
+                 str(app.sort_default_btn): "SORT", str(app.overview_filter_btn): "FILTER"}
         return [names.get(str(w), str(w)) for w in bar.pack_slaves()]
 
     def test_tabs_come_after_a_divider_not_between_view_buttons(self):
@@ -943,7 +1015,7 @@ class TestOverviewViewBarOrder(_TempSettingsMixin, unittest.TestCase):
         proxy_groups.open_group_tabs([a["id"]])
         app = self._build()
         try:
-            self.assertEqual(self._order(app), ["SEGMENTED", "SORT", "DIVIDER", "TABS", "+GROUP"])
+            self.assertEqual(self._order(app), ["SEGMENTED", "SORT", "FILTER", "DIVIDER", "TABS", "+GROUP"])
             self.assertEqual([k for k, _ in app.view_segmented.segments],
                              [proxy_groups.VIEW_LIST, proxy_groups.VIEW_GROUPS])   # both views in one control
             chip = app._group_tab_widgets[a["id"]]
@@ -957,14 +1029,14 @@ class TestOverviewViewBarOrder(_TempSettingsMixin, unittest.TestCase):
     def test_no_gap_when_no_tab_is_open(self):
         app = self._build()
         try:
-            self.assertEqual(self._order(app), ["SEGMENTED", "SORT", "DIVIDER", "+GROUP"])   # empty strip not packed
+            self.assertEqual(self._order(app), ["SEGMENTED", "SORT", "FILTER", "DIVIDER", "+GROUP"])   # empty strip not packed
             a = proxy_groups.create_group("Alpha")
             app.open_group_tabs([a["id"]])
             app.update()
             app.close_group_tab(a["id"])
             app.update()
             # the bug: an emptied tab frame kept its size and left a hole
-            self.assertEqual(self._order(app), ["SEGMENTED", "SORT", "DIVIDER", "+GROUP"])
+            self.assertEqual(self._order(app), ["SEGMENTED", "SORT", "FILTER", "DIVIDER", "+GROUP"])
             gap = app.add_group_tab_btn.winfo_rootx() - (app.view_divider.winfo_rootx() + app.view_divider.winfo_width())
             self.assertLessEqual(gap, 2)
         finally:
