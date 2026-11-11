@@ -113,8 +113,46 @@ class WorkSpaceScopeTest(_WsBase):
         workspaces.set_proxy(self.lone.cfg, self.ws["id"], True)        # LONE by itself
         self.app.set_current_workspace(self.ws["id"])                  # header selector (17)
 
+    def test_delete_completely_from_workspace_view(self):
+        """11.11.2026: "Удалить полностью" in the WorkSpace question erases the proxies from the app (no 2nd ask)."""
+        with mock.patch.object(type(self.app), "_ask_ws_remove", return_value="delete", create=True), \
+                mock.patch.object(gui.messagebox, "askyesno") as ask, \
+                mock.patch.object(gui.ProxyInstance, "destroy"):
+            self.assertTrue(self.app.delete_proxies_flow([self.lone]))
+        ask.assert_not_called()
+        self.assertNotIn(self.lone, self.app.instances)
+        self.assertIn(self.f1, self.app.instances)
+
+    def test_workspace_question_cancelled(self):
+        with mock.patch.object(type(self.app), "_ask_ws_remove", return_value="", create=True):
+            self.assertFalse(self.app.delete_proxies_flow([self.f1]))
+        self.assertIn(self.f1, workspaces.members(workspaces.get(self.ws["id"]), self.app.instances))
+
+    def test_ask_ws_remove_buttons(self):
+        """The dialog itself: three buttons, the click picks the answer (withdrawn root, no focus taken)."""
+        import tkinter as tk
+        seen = {}
+
+        def click_after(label_text, value):
+            def run():
+                for w in self.app.winfo_children():
+                    buttons = getattr(w, "v2s_buttons", None)
+                    if isinstance(w, tk.Toplevel) and buttons:
+                        if buttons[value].cget("text") == label_text:
+                            seen[value] = True
+                        w.v2s_done(value)             # a withdrawn window gets no mouse events
+                        return
+            self.app.after(50, run)
+        with mock.patch.object(tk.Toplevel, "grab_set"), mock.patch.object(tk.Toplevel, "focus_set"), \
+                mock.patch.object(tk.Toplevel, "deiconify"):
+            click_after(gui.t("ws_remove_btn_delete"), "delete")
+            self.assertEqual(gui.VlessApp._ask_ws_remove(self.app, self.app, "t", "text"), "delete")
+            click_after(gui.t("ws_remove_btn_ws"), "ws")
+            self.assertEqual(gui.VlessApp._ask_ws_remove(self.app, self.app, "t", "text"), "ws")
+        self.assertEqual(set(seen), {"delete", "ws"})
+
     def test_delete_in_workspace_view_keeps_the_proxies(self):
-        with mock.patch.object(gui.messagebox, "askyesno", return_value=True):
+        with mock.patch.object(type(self.app), "_ask_ws_remove", return_value="ws", create=True):
             self.assertTrue(self.app.delete_proxies_flow([self.f1, self.lone]))
         self.assertIn(self.f1, self.app.instances)                      # nothing erased
         self.assertIn(self.lone, self.app.instances)

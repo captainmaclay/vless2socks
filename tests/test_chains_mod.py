@@ -27,6 +27,17 @@ import chains_host  # noqa: E402
 import chains_picker  # noqa: E402
 import chains_texts  # noqa: E402
 import chains_watcher  # noqa: E402
+
+_PARALLEL0 = chains_watcher.PARALLEL
+
+
+def setUpModule():                       # scenarios check the order of starts; parallel: test_chains_parallel
+    chains_watcher.PARALLEL = False
+
+
+def tearDownModule():
+    chains_watcher.PARALLEL = _PARALLEL0
+
 import chains_console  # noqa: E402
 import globe_check  # noqa: E402
 import mod_host  # noqa: E402
@@ -167,16 +178,19 @@ class FakeRuntime:
         self.cand_port_url: dict[int, str] = {}      # auto-pick candidate probe port -> its URL
         self.cand_alive: dict[str, int] = {}         # URL -> ms: that candidate answers through the chain
 
-    def signature(self, chain, via, urls, exit_port=None, bridge_port=None, node_hop=None, candidate_urls=None):
+    def signature(self, chain, via, urls, exit_port=None, bridge_port=None, node_hop=None, candidate_urls=None,
+                  bridge_dests=None):
         return json.dumps([chain["hops"], via, chain.get("port"), urls, exit_port, bridge_port, node_hop,
-                           candidate_urls])
+                           candidate_urls] + ([sorted((int(i), [list(d) for d in v]) for i, v in bridge_dests.items())]
+                                              if bridge_dests else []))
 
     def free_port(self):
         self._next += 1
         return self._next
 
     def build_chain_config(self, chain, hop1_port, urls, probe_ports, exit_port=None, bridge_port=None,
-                           node_hop=None, candidates=None):
+                           node_hop=None, candidates=None, bridge_dests=None):
+        self.bridge_dests = bridge_dests                 # SPEC 15.7: the servers the bridge port may reach
         self.probe_hop.update({p: k for k, p in enumerate(probe_ports)})
         self.cands = candidates
         for items in (candidates or {}).values():
@@ -589,7 +603,8 @@ class WatcherTest(unittest.TestCase):
         w.manual_start(c2)
         w.step()
         self.assertEqual(sorted(s[0] for s in self.rt.started), sorted([c1, c2]))
-        self.assertEqual(self.rt.started[-1][1]["via"], 1310)            # Proxy-2 is hop 1 of c2
+        started_c2 = [s for s in self.rt.started if s[0] == c2]         # chains start in parallel: any order
+        self.assertEqual(started_c2[-1][1]["via"], 1310)                 # Proxy-2 is hop 1 of c2
         w.manual_stop(c1)                                               # auto, but stopped by hand: stays down
         self.assertIn(c1, self.rt.stopped)
         self.assertFalse(w.state_of(c1)["running"])
@@ -689,7 +704,8 @@ class ExitNodeWatcherTest(unittest.TestCase):
         self.assertEqual(self.host.bridges, [("Proxy-240", c1, 2000)])
         config = self.rt.started[-1][1]
         self.assertEqual((config["exit_port"], config["bridge_port"], config["n_urls"]), (1340, 2000, 0))
-        self.assertNotIn("Proxy-240", self.host.confs)                    # the exit is not dialled by the chain
+        self.assertEqual(config["n_urls"], 0)                             # the exit is not dialled by the chain;
+        self.assertIn("Proxy-240", self.host.confs)                       # its link: only bridge-in's server (15.7)
         st = self.saved_state[-1][c1]
         self.assertEqual((st["error"], st["ok"], st["hops"]), ("", True, [True, True]))
         self.assertEqual(self.host.started, [])                           # the node runs already
@@ -813,7 +829,7 @@ class ExitNodeWatcherTest(unittest.TestCase):
         self.assertEqual((chain["node_hop"], chain["exit_node"]), (1, True))
         cfg = self.rt.started[-1][1]
         self.assertEqual((cfg["exit_port"], cfg["node_hop"], cfg["n_urls"]), (1340, 1, 1))   # only Proxy-77 dialled
-        self.assertNotIn("Proxy-240", self.host.confs)
+        self.assertIn("Proxy-240", self.host.confs)                       # the node: only bridge-in's server (15.7)
         self.assertIn("Proxy-77", self.host.confs)
         self.assertEqual(self.host.bridges[-1], ("Proxy-240", chain["id"], chain["bridge_port"]))
         self.assertEqual(self.host.restarts, [1340])                     # the node after the chain start
@@ -826,6 +842,7 @@ class ExitNodeWatcherTest(unittest.TestCase):
         chain's bridge port; its URL is never asked (the chain's xray does not dial it)."""
         nodes = NODES + [node("Proxy-88", 1388, "WARPv2_65", proto="amneziawg", running=False)]
         w = self.make(nodes=nodes)
+        self.host.urls["Proxy-88"] = "amneziawg://k@203.0.113.88:4500"
         self.rt.alive[1903] = 300
         chain = chains_model.find(self.data, self.ids()[0])
         chain["hops"] = [chains_model.hop("group", "discord1.vless"), chains_model.hop("proxy", "Proxy-88"),
@@ -835,7 +852,7 @@ class ExitNodeWatcherTest(unittest.TestCase):
         self.assertEqual(chain["node_hop"], 1)
         cfg = self.rt.started[-1][1]
         self.assertEqual((cfg["exit_port"], cfg["node_hop"], cfg["n_urls"]), (1388, 1, 1))
-        self.assertNotIn("Proxy-88", self.host.confs)
+        self.assertEqual(self.rt.bridge_dests, {1: [("203.0.113.88", 4500)]})   # its link: only for bridge-in (15.7)
         self.assertEqual(self.host.bridges[-1], ("Proxy-88", chain["id"], chain["bridge_port"]))
         self.assertIn(1388, self.host.started)                           # the stopped node is started
 
@@ -897,9 +914,21 @@ class OnBridgeWatcherTest(unittest.TestCase):
         config = self.rt.started[-1][1]
         self.assertEqual((config["via"], config["exit_port"], config["bridge_port"], config["node_hop"],
                           config["n_urls"]), (1262, 1377, 2000, 1, 0))
-        self.assertEqual(self.host.confs, [])                                     # the node is not dialled
+        # the node is not dialled (n_urls 0): its link is read only for the server bridge-in may reach (SPEC 15.7)
+        self.assertEqual(self.host.confs, ["Proxy-77"])
+        self.assertEqual(self.rt.bridge_dests, {1: [("5.6.7.8", 1080)]})
         st = self.saved_state[-1][cid]
         self.assertEqual((st["ok"], st["error"]), (True, ""))
+
+    def test_node_without_link_does_not_open_the_bridge(self):
+        """SPEC 15.7, fail closed: no link of the node hop - no server for bridge-in - the chain does not start."""
+        w = self.make_ob()
+        del self.host.urls["Proxy-77"]
+        w.step()
+        self.assertEqual(self.rt.started, [])
+        st = self.saved_state[-1][self.ids()[0]]
+        self.assertFalse(st["ok"])
+        self.assertIn("нет данных прокси", st["error"])
 
     def test_dead_bridge_is_repicked_by_ping(self):
         w = self.make_ob()
@@ -2564,6 +2593,185 @@ class HopSetsModeTest(unittest.TestCase):
         self.assertEqual(chains_model.find_set(self.saved(), sid)["proxies"], ["Proxy-77"])
         h = chains_model.find(self.saved(), self.c1)["hops"]
         self.assertEqual((len(h), h[2]["ref"], h[2]["sets"]), (3, "Proxy-77", [sid]))
+
+
+def onbridge_set_chains(members=("Proxy-7", "Proxy-2")):
+    """A service chain of Proxy-77 whose bridge comes from one favorites set (15.8 B): OpenVPN Proxy-7 + Proxy-2."""
+    d = chains_model.empty()
+    chains_model.make_onbridge_chain(d, "Proxy-77", BRIDGE_NODES)
+    st = chains_model.new_set(d, "Мосты", "openvpn", list(members), types=["openvpn", "vless"])
+    chains_model.set_onbridge_source(d, "Proxy-77", chains_model.BRIDGE_SRC_SETS, [st["id"]], BRIDGE_NODES)
+    return chains_model.normalize(d)
+
+
+class OnBridgeSetsWatcherTest(unittest.TestCase):
+    """Favorites bridges of a service chain (SYSTEM_PROFILE_SPEC 15.8 B3): the Watcher heals as with the group 🌉
+    Bridge - a dead bridge gives way to the live pool member with the lowest ping, none alive - the node waits."""
+    make, save, ids = WatcherTest.make, WatcherTest.save, WatcherTest.ids
+
+    def make_sets(self):
+        w = self.make(chains=onbridge_set_chains(), nodes=BRIDGE_NODES)
+        self.rt.alive.update({1900: 120, 1307: 90, 1310: 50})
+        return w
+
+    def chain(self):
+        return self.data["chains"][0]
+
+    def test_runs_on_a_favorites_bridge_and_heals_by_ping(self):
+        w = self.make_sets()
+        w.step()
+        first = self.chain()["hops"][0]
+        self.assertEqual((first["bridge_src"], first["pool"], first["ref"]), ("sets", ["Proxy-7", "Proxy-2"],
+                                                                              "Proxy-7"))
+        self.assertEqual(self.rt.started[-1][1]["via"], 1307)                     # an OpenVPN proxy may be a bridge
+        cid = self.ids()[0]
+        self.assertEqual(self.host.bridges, [("Proxy-77", cid, 2000)])
+        del self.rt.alive[1307]                                                   # the bridge died
+        self.clock.now += 61
+        w.check()
+        w.step()
+        first = self.chain()["hops"][0]
+        self.assertEqual(first["ref"], "Proxy-2")
+        self.assertEqual(self.rt.started[-1][1]["via"], 1310)
+        self.assertEqual((first["pool_source"], first["bridge_src"]), ("bridge", "sets"))     # the keys stay
+
+    def test_the_lowest_ping_wins_among_live_members(self):
+        d = onbridge_set_chains(("Proxy-7", "Proxy-2", "Proxy-1"))
+        w = self.make(chains=d, nodes=BRIDGE_NODES)
+        self.rt.alive.update({1900: 120, 1310: 80, 1262: 30})                    # Proxy-7 is dead
+        w.step()
+        self.assertEqual(self.chain()["hops"][0]["ref"], "Proxy-1")
+        self.assertEqual(self.rt.started[-1][1]["via"], 1262)
+
+    def test_none_alive_the_node_waits_never_direct(self):
+        w = self.make_sets()
+        self.rt.alive = {1900: 120}
+        w.step()
+        cid = self.ids()[0]
+        st = self.saved_state[-1][cid]
+        self.assertTrue(st["error"].startswith("bridge1: нет живого моста"), st["error"])
+        self.assertEqual(self.host.bridges, [("Proxy-77", cid, 2000)])            # strict: on the chain bridge
+        self.assertEqual(self.rt.started, [])
+
+    def test_member_leaving_the_set_is_replaced_at_once(self):
+        w = self.make_sets()
+        w.step()
+        st = self.data["sets"][0]
+        st["proxies"] = ["Proxy-2"]                                               # the set was edited
+        self.clock.now += 1
+        w.step()
+        first = self.chain()["hops"][0]
+        self.assertEqual((first["pool"], first["ref"]), (["Proxy-2"], "Proxy-2"))
+        self.assertEqual(self.rt.started[-1][1]["via"], 1310)
+
+    def test_empty_favorites_pool_says_so(self):
+        w = self.make_sets()
+        w.step()
+        self.data["chains"][0]["hops"][0]["pool_exclude"] = ["Proxy-7", "Proxy-2"]   # by hand, past the model
+        w.step()
+        st = self.saved_state[-1][self.ids()[0]]
+        self.assertIn("в наборах избранного нет годных мостов", st["error"])
+
+
+class OnBridgeSetsConsoleTest(unittest.TestCase):
+    """The hop 1 menu of a service chain (15.8 B4): the source (🌉 group / ⭐ sets), sets added and removed, a
+    bridge excluded / taken back, the current bridge removed; the last source is refused with the reason."""
+    _cancel_timers, saved = ConsoleTest._cancel_timers, ConsoleTest.saved
+
+    def setUp(self):
+        OnBridgeConsoleTest.setUp(self)
+        a = self.app
+        self.s1 = chains_model.new_set(a.data, "Мосты А", "vless", ["Proxy-1", "Proxy-2"])["id"]
+        self.s2 = chains_model.new_set(a.data, "Мосты Б", "openvpn", ["Proxy-7"])["id"]
+        a.commit()
+
+    def menu_states(self, menu):
+        return {menu.entrycget(i, "label"): str(menu.entrycget(i, "state")) for i in range(menu.index("end") + 1)
+                if menu.type(i) != "separator"}
+
+    def first(self):
+        return chains_model.find(self.saved(), self.sc)["hops"][0]
+
+    def test_menu_has_the_bridge_block_and_says_why(self):
+        a = self.app
+        labels = self.menu_states(a.hop_menu(self.sc, 0, popup=False))
+        t = chains_texts.t
+        self.assertNotIn(t("service_locked"), labels)                              # hop 1 changes here
+        self.assertEqual(labels[t("bridge_mode_group")], "normal")
+        self.assertEqual(labels[t("bridge_mode_sets")], "normal")
+        self.assertEqual(labels[t("bridge_add_sets")], "normal")
+        self.assertEqual(labels[t("bridge_sets_only")], "disabled")                # no sets yet - the reason
+        self.assertNotIn(t("menu_mode_proxy"), labels)
+        self.assertEqual(labels[t("bridge_drop_current", name="Финляндия")], "normal")
+        self.assertEqual(a.bridge_src_var.get(), "group")
+
+    def test_switch_to_sets_add_and_remove(self):
+        a = self.app
+        self.assertTrue(a.bridge_sets(self.sc, choose=lambda *args, **kw: [self.s2]))
+        first = self.first()
+        self.assertEqual((first["bridge_src"], first["sets"], first["ref"], first["pool"]),
+                         ("sets", [self.s2], "Proxy-7", ["Proxy-7"]))
+        self.assertIn("Мосты Б", a.lbl_status.cget("text"))
+        self.assertTrue(a.add_bridge_sets(self.sc, choose=lambda *args, **kw: [self.s1]))
+        self.assertEqual(self.first()["sets"], [self.s2, self.s1])
+        menu = a.hop_menu(self.sc, 0, popup=False)
+        self.assertEqual(a.bridge_src_var.get(), "sets")
+        rm, _ex, _back = a.widgets["bridge_menus"]
+        self.assertEqual(rm.index("end"), 1)                                        # two sets to remove
+        self.assertTrue(a.remove_bridge_set(self.sc, self.s2))
+        self.assertEqual(self.first()["sets"], [self.s1])
+        self.assertFalse(a.remove_bridge_set(self.sc, self.s1))                     # the last source
+        self.assertIn("последний набор", a.lbl_status.cget("text"))
+        self.assertEqual(self.first()["sets"], [self.s1])
+        a.hop_menu(self.sc, 0, popup=False)
+        rm, _ex, _back = a.widgets["bridge_menus"]
+        self.assertEqual(rm.entrycget(0, "state"), "disabled")                     # gray with the reason
+        self.assertIn("последний набор", rm.entrycget(0, "label"))
+        self.assertTrue(a.bridge_group(self.sc))
+        first = self.first()
+        self.assertNotIn("sets", first)
+        self.assertNotIn("bridge_src", first)
+        del menu
+
+    def test_exclude_take_back_and_drop_current(self):
+        a = self.app
+        self.assertTrue(a.exclude_bridge(self.sc, "Proxy-1"))
+        first = self.first()
+        self.assertEqual((first["pool_exclude"], first["ref"]), (["Proxy-1"], "Proxy-2"))
+        self.assertIn(("check", self.sc), self.watcher.calls)                     # re-pick now
+        self.assertFalse(a.exclude_bridge(self.sc, "Proxy-2"))                     # the last bridge of the pool
+        self.assertIn("последний мост", a.lbl_status.cget("text"))
+        a.hop_menu(self.sc, 0, popup=False)
+        _rm, ex, back = a.widgets["bridge_menus"]
+        self.assertEqual(back.entrycget(0, "label"), "Финляндия")
+        self.assertEqual(ex.entrycget(0, "state"), "disabled")
+        self.assertTrue(a.exclude_bridge(self.sc, "Proxy-1", False))
+        self.assertEqual(self.first()["pool_exclude"], [])
+        self.watcher.calls.clear()
+        self.assertTrue(a.drop_bridge(self.sc))                                    # Proxy-2 now -> Proxy-1
+        first = self.first()
+        self.assertEqual((first["ref"], first["pool_exclude"]), ("Proxy-1", ["Proxy-2"]))
+        self.assertIn(("check", self.sc), self.watcher.calls)
+        self.assertFalse(a.drop_bridge(self.sc))                                   # the last one stays
+        labels = self.menu_states(a.hop_menu(self.sc, 0, popup=False))
+        self.assertEqual(labels[chains_texts.t("bridge_drop_last")], "disabled")
+
+    def test_auto_dialog_and_hand_pick_follow_the_sets(self):
+        a = self.app
+        a.bridge_sets(self.sc, choose=lambda *args, **kw: [self.s2, self.s1])
+        seen = {}
+
+        def pick(root, chain, index, nodes, apps, **kw):
+            seen["sids"] = [n["sid"] for n in nodes]
+            return {"auto": True, "pool": ["Proxy-7", "Proxy-2"]}
+        a.edit_auto(self.sc, 0, pick=pick)
+        self.assertEqual(seen["sids"], ["Proxy-1", "Proxy-2", "Proxy-7"])           # the set members (NODE_LIST order)
+        self.assertEqual(self.first()["pool_exclude"], ["Proxy-1"])
+        self.assertFalse(a.replace_hop(self.sc, 0, pick=lambda *args, **kw: chains_model.hop("proxy", "Proxy-240")))
+        self.assertIn("не из источника", a.lbl_status.cget("text"))
+        self.assertTrue(a.replace_hop(self.sc, 0, pick=lambda *args, **kw: chains_model.hop("proxy", "Proxy-2")))
+        first = self.first()
+        self.assertEqual((first["ref"], first["pref"], first["bridge_src"]), ("Proxy-2", "Proxy-2", "sets"))
 
 
 if __name__ == "__main__":

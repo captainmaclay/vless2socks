@@ -455,8 +455,12 @@ class Dialogs:
             menu._vars = [via_var]
             menu.add_separator()
             sid = node.get("sid") or ""
-            menu.add_checkbutton(label=f"⛓ {t('sp_ctx_on_bridge', port=port)}", variable=via_var,
-                                 state=tk.DISABLED if (is_bridge_node(node) or not sid) else tk.NORMAL,
+            # OpenVPN cannot ride the bridge of a chain: On-Bridge is not available (SPEC 15.8 A3) - gray, with why
+            ovpn = node.get("proto") == "openvpn" and not node.get("on_bridge")
+            label = (f"⛓ {t('ctx_onbridge_unavailable', why=t('onbridge_openvpn'))}" if ovpn
+                     else f"⛓ {t('sp_ctx_on_bridge', port=port)}")
+            menu.add_checkbutton(label=label, variable=via_var,
+                                 state=tk.DISABLED if (is_bridge_node(node) or not sid or ovpn) else tk.NORMAL,
                                  command=lambda: self._on_bridge(sid, bool(via_var.get())))
             menu.add_command(label=f"🌐 {t('sp_ctx_check_ip', port=port)}", command=lambda: self.check_ip(port))
             if shows_bridge(node):

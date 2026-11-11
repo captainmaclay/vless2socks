@@ -8,6 +8,10 @@ import tempfile
 from pathlib import Path
 from typing import Optional, Union
 
+# GUI (windowed) process: without this every powershell / cmd / ie4uinit call flashes a console window -
+# e.g. 3 windows per proxy added (Chrome Socket <port>.lnk, chrome_launch.ensure_instance)
+from ..noconsole import no_window_kwargs
+
 
 def create_or_update_shortcut(
     lnk_path: Union[str, Path],
@@ -53,6 +57,7 @@ def create_or_update_shortcut(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", temp_script],
             capture_output=True,
             text=True,
+            **no_window_kwargs(),
         )
         return res.returncode == 0
     except Exception:
@@ -79,7 +84,8 @@ def ensure_folder_aliases(base_dir: Union[str, Path], target_subfolder: str = "i
             success = False
             try:
                 cmd = f'cmd /c mklink /J "{str(alias_path)}" "{str(target)}"'
-                res = subprocess.run(cmd, shell=True, capture_output=True, text=True, check=False)
+                res = subprocess.run(cmd, shell=True, capture_output=True, text=True, check=False,
+                                     **no_window_kwargs())
                 success = alias_path.exists()
             except Exception:
                 success = False
@@ -95,6 +101,6 @@ def ensure_folder_aliases(base_dir: Union[str, Path], target_subfolder: str = "i
 def flush_icon_cache() -> None:
     """Triggers Windows icon cache flush via ie4uinit.exe."""
     try:
-        subprocess.run(["ie4uinit.exe", "-show"], capture_output=True, check=False)
+        subprocess.run(["ie4uinit.exe", "-show"], capture_output=True, check=False, **no_window_kwargs())
     except Exception:
         pass

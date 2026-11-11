@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -32,13 +33,15 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from .noconsole import no_window_kwargs
 from .url import AmneziaWGServer, ConfigError, OpenVPNServer, SocksServer, VlessServer, WireGuardServer, parse_proxy_url
 from .xray import config_builder
 
 __all__ = ["ChainError", "build_chain_config", "signature", "free_port", "ChainProcess", "kill_orphans", "probe",
-           "exit_ip", "HTTP_OFFSET", "PROBE_URL", "SOCKET_SCHEME", "socket_url", "PRIVATE_PREFIX"]
+           "exit_ip", "HTTP_OFFSET", "PROBE_URL", "SOCKET_SCHEME", "socket_url", "PRIVATE_PREFIX", "server_dest",
+           "BLOCK_TAG"]
 
 HTTP_OFFSET = 10000                      # == chains_model.HTTP_OFFSET (no import: chains_model is a root module)
 PROBE_HOST = "www.gstatic.com"
@@ -115,16 +118,106 @@ def _socket_outbound(tag: str, port: int) -> dict:
     return {"tag": tag, "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": int(port)}]}}
 
 
-def _socks_in(tag: str, port: int, udp: bool) -> dict:
-    return {"tag": tag, "listen": "127.0.0.1", "port": int(port), "protocol": "socks",
-            "settings": {"auth": "noauth", "udp": bool(udp), "ip": "127.0.0.1"},
-            "sniffing": copy.deepcopy(_SNIFFING)}
+def _socks_in(tag: str, port: int, udp: bool, sniff: bool = True) -> dict:
+    inbound = {"tag": tag, "listen": "127.0.0.1", "port": int(port), "protocol": "socks",
+               "settings": {"auth": "noauth", "udp": bool(udp), "ip": "127.0.0.1"}}
+    if sniff:
+        inbound["sniffing"] = copy.deepcopy(_SNIFFING)
+    return inbound
+
+
+# ── bridge-in: only to the server of the node that dials through it (SYSTEM_PROFILE_SPEC.md 15.7) ──
+BLOCK_TAG = "block"
+
+
+def server_dest(url: str) -> tuple[str, int]:
+    """(host, port) of the proxy server in a proxy link - where the node dials through the chain's bridge-in.
+    ChainError (no secrets in it) when the link has no server."""
+    try:
+        server = parse_proxy_url(url, strict=False)
+        host, port = str(server.address or "").strip().strip("[]"), int(server.port)
+    except (ConfigError, ValueError, OSError, AttributeError, TypeError):
+        try:                                      # a link the parser refuses: its authority host:port still counts
+            parts = urlsplit(str(url or "").strip())
+            host, port = str(parts.hostname or ""), int(parts.port or 0)
+        except (ValueError, TypeError):
+            raise ChainError("нет адреса сервера узла для моста цепочки") from None
+    if not host or not 1 <= port <= 65535:
+        raise ChainError("нет адреса сервера узла для моста цепочки")
+    return host.lower(), port
+
+
+def server_key(url: str) -> str:
+    """A short hash of the node's server host:port (no secret in it): two nodes with one key dial the same server
+    (I3 by server, decision of the user 10.11.2026). "" - no server in the link."""
+    try:
+        host, port = server_dest(url)
+    except ChainError:
+        return ""
+    return hashlib.sha1(f"{host}:{port}".encode("utf-8")).hexdigest()[:12]
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve(host: str, port: int) -> list[str]:
+    """The addresses a host name has now (a WireGuard / AmneziaWG endpoint is dialled by IP); [] on failure."""
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError):
+        return []
+    return sorted({str(info[4][0]).split("%", 1)[0] for info in infos})
+
+
+def _bridge_rules(tag: str, hop_tag: str, dests: list) -> list[dict]:
+    """bridge-in `tag` -> `hop_tag` only for the node's server (host:port; a host name also by the IPs it resolves
+    to now), everything else -> blackhole: the bridge's exit IP never reaches anyone but the node's server."""
+    by_port: dict[int, tuple[set, set]] = {}
+    for host, port in dests:
+        ips, names = by_port.setdefault(int(port), (set(), set()))
+        if _is_ip(host):
+            ips.add(host)
+        else:
+            names.add(host)
+            ips.update(_resolve(host, int(port)))
+    rules = []
+    for port, (ips, names) in sorted(by_port.items()):
+        if ips:
+            rules.append({"type": "field", "inboundTag": [tag], "ip": sorted(ips), "port": str(port),
+                          "outboundTag": hop_tag})
+        if names:
+            rules.append({"type": "field", "inboundTag": [tag], "domain": [f"full:{n}" for n in sorted(names)],
+                          "port": str(port), "outboundTag": hop_tag})
+    rules.append({"type": "field", "inboundTag": [tag], "outboundTag": BLOCK_TAG})
+    return rules
+
+
+def _bridge_dests_of(bridge_dests: Optional[dict], i: int) -> list:
+    raw = (bridge_dests or {}).get(i) or (bridge_dests or {}).get(str(i)) or []
+    out = []
+    for item in raw:
+        try:
+            host, port = str(item[0]).strip().strip("[]").lower(), int(item[1])
+        except (TypeError, ValueError, IndexError):
+            raise ChainError(f"звено {i + 1}: неверный адрес сервера для моста цепочки") from None
+        if not host or not 1 <= port <= 65535:
+            raise ChainError(f"звено {i + 1}: неверный адрес сервера для моста цепочки")
+        out.append((host, port))
+    if not out:                                   # fail closed: no open bridge port
+        raise ChainError(f"звено {i + 1}: нет адреса сервера для моста цепочки")
+    return out
 
 
 def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports: list[int],
                        exit_port: Optional[int] = None, bridge_port: Optional[int] = None,
                        node_hop: Optional[int] = None, candidates: Optional[dict] = None,
-                       socket_ports: Optional[dict] = None, reserve_bridges: Optional[dict] = None) -> dict:
+                       socket_ports: Optional[dict] = None, reserve_bridges: Optional[dict] = None,
+                       bridge_dests: Optional[dict] = None) -> dict:
     """The xray config of a chain. `urls` - the URLs of the DIALLED hops 2..N in order (not the node hop, not the
     socket hops); `probe_ports` - one per hop.
     Socket hops (`socket_ports` - {hop index 1..N-1: local port of the running node}, decision of the user
@@ -143,7 +236,11 @@ def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports
     URL as any hop; an AmneziaWG one runs in a PRIVATE mihomo of the chain (vless2socks.chain_awg) and is given as
     "socket:<its port>" (socket_ports for the hop itself, a "socket:" candidate). That mihomo reaches its server
     through the hops before: `reserve_bridges` - {hop index i (1..N-1): local port} -> a socks inbound (UDP on)
-    `bridge-in` (`bridge-in-<i+1>` when the chain has a node hop or several such hops) routed to `hop<i>`."""
+    `bridge-in` (`bridge-in-<i+1>` when the chain has a node hop or several such hops) routed to `hop<i>`.
+    Bridge ports are closed to anything but the server (SYSTEM_PROFILE_SPEC.md 15.7): `bridge_dests` - {index i of
+    the hop that dials through a bridge port (the node hop, a reserved hop): [(host, port), ...] of its server(s)
+    (server_dest)}; that bridge inbound goes to the hop before only for these, everything else -> blackhole
+    `block`; no sniffing on it (the route is by the real target). No servers for a bridge port - ChainError."""
     hops = list((chain or {}).get("hops") or [])
     n = len(hops)
     if not n:
@@ -208,9 +305,10 @@ def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports
                "settings": {}, "sniffing": {"enabled": True, "destOverride": ["http", "tls"], "routeOnly": False}}
     inbounds = [_socks_in("chain-in", port, True), http_in]
     rules = [{"type": "field", "inboundTag": ["chain-in", "chain-http"], "outboundTag": f"hop{n}"}]
+    bridge_rules: list[dict] = []                 # after the probe / candidate rules: their own inbounds
     if exit_mode:
-        inbounds.append(_socks_in("bridge-in", bridge_port, True))
-        rules.append({"type": "field", "inboundTag": ["bridge-in"], "outboundTag": f"hop{ni}"})
+        inbounds.append(_socks_in("bridge-in", bridge_port, True, sniff=False))
+        bridge_rules += _bridge_rules("bridge-in", f"hop{ni}", _bridge_dests_of(bridge_dests, ni))
     rbridges: dict[int, int] = {}
     for i, bp in (reserve_bridges or {}).items():
         try:
@@ -224,8 +322,8 @@ def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports
         rbridges[i] = bp
     for i, bp in sorted(rbridges.items()):
         tag = "bridge-in" if not exit_mode and len(rbridges) == 1 else f"bridge-in-{i + 1}"
-        inbounds.append(_socks_in(tag, bp, True))
-        rules.append({"type": "field", "inboundTag": [tag], "outboundTag": f"hop{i}"})
+        inbounds.append(_socks_in(tag, bp, True, sniff=False))
+        bridge_rules += _bridge_rules(tag, f"hop{i}", _bridge_dests_of(bridge_dests, i))
     for k, p in enumerate(probe_ports, 1):
         inbounds.append(_socks_in(f"probe-{k}", p, False))
         rules.append({"type": "field", "inboundTag": [f"probe-{k}"], "outboundTag": f"hop{k}"})
@@ -245,6 +343,9 @@ def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports
             outbounds.append(out)
             inbounds.append(_socks_in(f"cand-{i + 1}-{j}", int(cport), False))
             rules.append({"type": "field", "inboundTag": [f"cand-{i + 1}-{j}"], "outboundTag": out["tag"]})
+    if bridge_rules:
+        rules += bridge_rules
+        outbounds.append({"tag": BLOCK_TAG, "protocol": "blackhole", "settings": {"response": {"type": "none"}}})
     return {
         # no access log: it would list every site visited; warnings only
         "log": {"loglevel": "warning", "access": "none"},
@@ -257,12 +358,13 @@ def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports
 def signature(chain: dict, via: int, urls: list[str], exit_port: Optional[int] = None,
               bridge_port: Optional[int] = None, node_hop: Optional[int] = None,
               candidate_urls: Optional[list] = None, socket_ports: Optional[dict] = None,
-              private: Optional[list] = None) -> str:
+              private: Optional[list] = None, bridge_dests: Optional[dict] = None) -> str:
     """What makes two runs of a chain equal (hops, via, port, URLs, exit-node mode and its ports, the socket hops
     and their ports, the candidates - "socket:<port>" ones too, the private AmneziaWG copies of reserved hops -
     `private`, stable stand-ins of them, not their ports): restart only when it changed. The URLs are only
     hashed."""
     sockets = sorted((int(i), int(p)) for i, p in (socket_ports or {}).items())
+    dests = sorted((int(i), sorted(f"{h}:{p}" for h, p in v)) for i, v in (bridge_dests or {}).items() if v)
     url_hash = hashlib.sha256("\n".join(str(u) for u in urls or []).encode("utf-8")).hexdigest()
     body = json.dumps({"hops": (chain or {}).get("hops") or [], "port": (chain or {}).get("port") or 0,
                        "via": int(via or 0), "urls": url_hash, "exit": int(exit_port or 0),
@@ -271,6 +373,7 @@ def signature(chain: dict, via: int, urls: list[str], exit_port: Optional[int] =
                        "cands": hashlib.sha256("\n".join(str(u) for u in candidate_urls or []).encode("utf-8"))
                        .hexdigest() if candidate_urls else "",
                        **({"sockets": sockets} if sockets else {}),
+                       **({"bridge_dests": dests} if dests else {}),
                        **({"private": hashlib.sha256("\n".join(str(u) for u in private).encode("utf-8"))
                            .hexdigest()} if private else {})}, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()[:32]

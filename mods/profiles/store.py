@@ -362,6 +362,7 @@ class Store:
         data, err = self.read()
         if err:
             return _reply(False, error="read-only: " + err)
+        warning = ""
         try:
             if name == "SP_SET_EMAIL":
                 self.change(lambda d: sp.set_email(d, pid, rest[0] if rest else ""))
@@ -371,6 +372,13 @@ class Store:
                 if nodes is None:
                     return _reply(False, error="host_down", detail="vless2socks не запущен")
                 self.change(lambda d: sp.pin(d, pid, port, nodes))
+                try:                                         # duplicates of the server (10.11.2026): a warning
+                    twins = sp.server_twins(sp.find_node(nodes, port), nodes)
+                except sp.SystemProfileError:
+                    twins = []
+                if twins:
+                    warning = "тот же сервер у узлов: " + ", ".join(twins)
+                    self.log(f"🧩 Profile-{pid} :{port}: {warning}")
             elif name == "SP_UNPIN":
                 self.change(lambda d: sp.unpin(d, pid))
             elif name == "SP_SET_NAME":                      # the user's name; the service name stays (21)
@@ -390,10 +398,11 @@ class Store:
         if pid is None:
             return _reply(True)
         data, _ = self.read()
+        extra = {"warning": warning} if warning else {}
         try:
-            return _reply(True, profile=sp.get(data, pid))
+            return _reply(True, profile=sp.get(data, pid), **extra)
         except sp.SystemProfileError:
-            return _reply(True)
+            return _reply(True, **extra)
 
     def _ipc_check_ip(self, pid: int, bridge: bool) -> str:
         """SP_CHECK_IP(_BRIDGE) <pid> -> NODE_CHECK_IP <pinned port> [bridge] of the host."""

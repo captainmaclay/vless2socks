@@ -13,6 +13,17 @@ from tests.test_chains_mod import Clock, FakeHost, FakeRuntime, URLS, node  # no
 import chains_model  # noqa: E402
 import chains_watcher  # noqa: E402
 
+_PARALLEL0 = chains_watcher.PARALLEL
+
+
+def setUpModule():                       # scenarios check the order of starts; parallel: test_chains_parallel
+    chains_watcher.PARALLEL = False
+
+
+def tearDownModule():
+    chains_watcher.PARALLEL = _PARALLEL0
+
+
 NODES = [node("Proxy-1", 1262, "Финляндия", bridge=True),
          node("Proxy-2", 1310, "Нидерланды", bridge=True),
          node("Proxy-50", 1350, "wg-DE", proto="wireguard"),
@@ -27,14 +38,15 @@ class SocketRuntime(FakeRuntime):
     """FakeRuntime that also takes socket_ports (and records them in the built config)."""
 
     def signature(self, chain, via, urls, exit_port=None, bridge_port=None, node_hop=None, candidate_urls=None,
-                  socket_ports=None):
-        return json.dumps([super().signature(chain, via, urls, exit_port, bridge_port, node_hop, candidate_urls),
+                  socket_ports=None, bridge_dests=None):
+        return json.dumps([super().signature(chain, via, urls, exit_port, bridge_port, node_hop, candidate_urls,
+                                             bridge_dests),
                            sorted((socket_ports or {}).items())])
 
     def build_chain_config(self, chain, hop1_port, urls, probe_ports, exit_port=None, bridge_port=None,
-                           node_hop=None, candidates=None, socket_ports=None):
+                           node_hop=None, candidates=None, socket_ports=None, bridge_dests=None):
         config = super().build_chain_config(chain, hop1_port, urls, probe_ports, exit_port, bridge_port, node_hop,
-                                            candidates)
+                                            candidates, bridge_dests)
         config["socket_ports"] = dict(socket_ports or {})
         return config
 
@@ -90,7 +102,8 @@ class SocketWatcherTest(unittest.TestCase):
         self.assertEqual(cl_cfg["via"], 1262)
         self.assertEqual(self.host.bridges, [("Proxy-50", svc, 2000)])          # only its service chain
         self.assertEqual(self.node_now("Proxy-50")["chain_bridge"]["chain"], svc)
-        self.assertNotIn("Proxy-50", self.host.confs)                            # its key is never read
+        # its key is never put into the chain: the link is read only for bridge-in's server (SPEC 15.7)
+        self.assertIn("Proxy-50", self.host.confs)
         self.assertEqual(self.host.restarts, [1350])                             # for the service chain only
         self.assertEqual(self.find(cl)["node_hop"], 0)                           # the clone is no node chain
         st = self.saved_state[-1]

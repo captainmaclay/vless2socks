@@ -328,18 +328,60 @@ def create(data: dict[str, Any], name: str = "", pid: Optional[int] = None,
     return p
 
 
-def pin(data: dict[str, Any], pid: int, port: int, nodes: Iterable[dict[str, Any]]) -> dict[str, Any]:
+def node_ip(node: dict[str, Any]) -> str:
+    """The exit IP known for a node (NODE_LIST "ip_shown" - checked or last confirmed, else the geo "ip")."""
+    return str(node.get("ip_shown") or node.get("ip") or "").strip()
+
+
+def i3_conflict(data: dict[str, Any], pid: int, node: dict[str, Any],
+                nodes: Iterable[dict[str, Any]], ip: str = "") -> Optional[tuple[str, str]]:
+    """I3 beyond the port (decision of the user 10.11.2026): (code, detail) when a node pinned to ANOTHER profile
+    dials the same server ("server_key") or has the same exit IP (`ip` - measured now, else node_ip) - two accounts
+    on one IP get linked. None - no conflict. Unknown keys / IPs are not compared."""
+    nodes = list(nodes)
+    key = str(node.get("server_key") or "")
+    ip = (ip or node_ip(node)).strip()
+    for q in data["profiles"]:
+        if q["id"] == int(pid) or q.get("pinned_port") is None:
+            continue
+        try:
+            other = find_node(nodes, q["pinned_port"])
+        except SystemProfileError:
+            continue
+        if key and str(other.get("server_key") or "") == key:
+            return "node_same_server", f"Profile-{q['id']} ({other.get('sid') or ':' + str(q['pinned_port'])})"
+        if ip and node_ip(other) == ip:
+            return "node_same_ip", f"Profile-{q['id']} ({other.get('sid') or ':' + str(q['pinned_port'])}) {ip}"
+    return None
+
+
+def server_twins(node: dict[str, Any], nodes: Iterable[dict[str, Any]]) -> list[str]:
+    """Other nodes that dial the same server (duplicates): their sids / ports, for a warning on pin / repin."""
+    key = str(node.get("server_key") or "")
+    if not key:
+        return []
+    me = node_port(node)
+    return [str(n.get("sid") or f":{node_port(n)}") for n in nodes
+            if node_port(n) != me and str(n.get("server_key") or "") == key]
+
+
+def pin(data: dict[str, Any], pid: int, port: int, nodes: Iterable[dict[str, Any]], ip: str = "") -> dict[str, Any]:
     """Pin the System_Proxy node listening on ``port``. Pinning is permanent at this stage: an already
-    pinned profile must be unpinned first (only under SYSTEM_PROFILE_REPIN_SPEC.md)."""
+    pinned profile must be unpinned first (only under SYSTEM_PROFILE_REPIN_SPEC.md). I3 is checked by the port,
+    by the server and by the exit IP (i3_conflict; `ip` - an IP measured by the caller)."""
     p = get(data, pid)
     if p.get("pinned_port") is not None:
         raise SystemProfileError("already_pinned", str(p["pinned_port"]))
-    node = find_node(list(nodes), port)
+    nodes = list(nodes)
+    node = find_node(nodes, port)
     if not is_system_proxy(node):
         raise SystemProfileError("not_system_proxy", str(port))
     other = profile_for_port(data, port)
     if other is not None:
         raise SystemProfileError("node_taken", str(other["id"]))
+    clash = i3_conflict(data, pid, node, nodes, ip)
+    if clash is not None:
+        raise SystemProfileError(*clash)
     p["pinned_port"] = int(port)
     p["pinned_sid"] = str(node.get("sid") or "")          # the node's service name (SPEC 21): checked at launch
     _touch(p)

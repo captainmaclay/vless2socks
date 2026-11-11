@@ -244,6 +244,15 @@ class MenusTest(Base):
         self.d.check_ip(1001, True)
         self.assertIn(("check", 1001, True), self.host.calls)
 
+    def test_openvpn_node_on_bridge_is_gray_with_the_reason(self):
+        """SPEC 15.8 A3: OpenVPN cannot ride the bridge of a chain - the item is gray and says why."""
+        self.nodes[0].update(proto="openvpn")
+        menu = self.d._context_menu(self.profile(1001), self.nodes, 0, 0)
+        idx = next(i for i in range(menu.index("end") + 1) if menu.type(i) == "checkbutton"
+                   and menu.entrycget(i, "label").startswith("⛓"))
+        self.assertEqual(str(menu.entrycget(idx, "state")), "disabled")
+        self.assertIn("OpenVPN", menu.entrycget(idx, "label"))
+
     def test_on_bridge_checkbox_goes_to_the_host(self):
         self.d._on_bridge("Proxy-1001", True)
         self.assertEqual(self.host.calls, [("bridge", "Proxy-1001", True)])

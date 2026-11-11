@@ -81,10 +81,14 @@ MOD_IMPORTS = [
     'chains_host',
     'chains_picker',
     'chains_texts',
+    'chains_units',              # failover sub-chains (SYSTEM_PROFILE_SPEC.md 15.8 C): the runner, the window rows,
+    'chains_subs_ui',            # the model (root) and the front configs (package)
+    'chains_failover',
     'chains_model',
     'chain_strip',
     'vless2socks.chain_runtime',
     'vless2socks.chain_awg',
+    'vless2socks.chain_front',
     'globe_check',               # manual check by a click on a globe (08.11.2026): host, mods chains and apps
     'runpy',
 ]

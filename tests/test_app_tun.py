@@ -98,6 +98,15 @@ class StatusTest(unittest.TestCase):
         self._write("running", age=30)
         self.assertEqual(self.m.status().state, "stopped")
 
+    def test_stale_starting_is_stopped(self):
+        """A helper killed while starting left "starting" for good: every later start waited for it (11.11.2026)."""
+        self._write("starting", msg="mihomo поднимает адаптер")
+        self.assertEqual(self.m.status().state, "starting")
+        self._write("starting", age=A.STARTING_STALE + 5, msg="mihomo поднимает адаптер")
+        self.assertEqual(self.m.status().state, "stopped")
+        self.m._starting_since = time.time()              # a new start of ours: "starting" until a fresh status
+        self.assertEqual(self.m.status().state, "starting")
+
     def test_starting_until_fresh_status(self):
         self._write("stopped", age=60, msg="old")
         self.m._starting_since = time.time()

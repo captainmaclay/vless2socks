@@ -4,6 +4,10 @@
   of the group 🌉 Bridge with a tick each (unticked -> `pool_exclude` of hop 1), the preferred bridge (`pref`,
   radio; "Авто" - the live bridge with the lowest ping), "Расширенно…" (the host opens the mod chains with
   FOCUS <chain id>). Save -> `on_save(pref, exclude)` (the host calls `chains_model.set_onbridge_pool`).
+  Favorites bridges (10.11.2026): the source of the bridges - "🌉 группы Bridge" / "⭐ наборов избранного" (radio)
+  and the favorites sets with a tick each; a change is applied at once through `on_source(source, set_ids) -> error`
+  (the host calls `chains_model.set_onbridge_source`) and the window is opened anew (`on_reopen`); "Удалить
+  текущий мост" -> `on_drop() -> error` (`chains_model.drop_current_bridge`).
 - `MigrateDialog` - "Перенести On-Bridge на цепочки…": the list from `onbridge_migrate.plan`, then
   `on_confirm()` (the host makes the backup, migrates, saves instances.json and settings "chains").
 
@@ -61,7 +65,9 @@ class OnBridgeDialog(tk.Toplevel):
 
     def __init__(self, master: tk.Misc, node_name: str, node_port: Any, chain: dict, bridges: list,
                  on_save: Callable[[str, list], Any], on_advanced: Optional[Callable[[], Any]] = None,
-                 colors: Optional[dict] = None, family: str = "Segoe UI", show: bool = True):
+                 colors: Optional[dict] = None, family: str = "Segoe UI", show: bool = True,
+                 sets: Optional[list] = None, on_source: Optional[Callable[[str, list], str]] = None,
+                 on_reopen: Optional[Callable[[], Any]] = None, on_drop: Optional[Callable[[], str]] = None):
         super().__init__(master)
         C = self.C = dict(colors or {})
         for key, value in (("bg", "#1e1e2e"), ("card", "#313244"), ("text", "#cdd6f4"), ("subtext", "#a6adc8"),
@@ -69,8 +75,11 @@ class OnBridgeDialog(tk.Toplevel):
                            ("yellow", "#f9e2af"), ("red", "#f38ba8")):
             C.setdefault(key, value)
         self.on_save, self.on_advanced = on_save, on_advanced
+        self.on_source, self.on_reopen, self.on_drop = on_source, on_reopen, on_drop
         self.chain = chain or {}
         hop1 = (self.chain.get("hops") or [{}])[0] or {}
+        self.source = "sets" if hop1.get("bridge_src") == "sets" else "group"   # no set left: no bridge (15.8 B)
+        self.sets = [x for x in (sets or []) if isinstance(x, dict) and x.get("id")]
         self.bridges = [b for b in (bridges or []) if b.get("sid")]
         sids = [b["sid"] for b in self.bridges]
         excluded = {str(s) for s in (hop1.get("pool_exclude") or [])}
@@ -90,6 +99,7 @@ class OnBridgeDialog(tk.Toplevel):
                     else t("onbridge_now", bridge=now) if now else t("onbridge_now_none"))
         self.now_label = tk.Label(self, text=now_text, font=(family, 9), fg=C["subtext"], bg=bg)
         self.now_label.pack(anchor="w", padx=12, pady=(0, 8))
+        self._source_block(family)
 
         self.pref_var = tk.StringVar(master=self, value=pref if pref in sids else self.AUTO)
         self.pool_vars: dict = {}
@@ -126,7 +136,7 @@ class OnBridgeDialog(tk.Toplevel):
                 label += f" · {t('onbridge_now_mark')}"
             self.radios[b["sid"]] = self._radio(row, b["sid"], label, family)
         if not self.bridges:
-            tk.Label(box, text=t("onbridge_none"), font=(family, 9), fg=C["muted"], bg=C["card"],
+            tk.Label(box, text=t("onbridge_none_sets" if self.source == "sets" else "onbridge_none"), font=(family, 9), fg=C["muted"], bg=C["card"],
                      justify=tk.LEFT, wraplength=_px(self, 420)).pack(anchor="w", padx=10, pady=6)
         self.pref_var.trace_add("write", lambda *_: self._on_pref())
 
@@ -141,6 +151,13 @@ class OnBridgeDialog(tk.Toplevel):
                                       fg=C["text"], relief=tk.FLAT, padx=10, pady=3, command=self.advanced,
                                       state=tk.NORMAL if on_advanced is not None else tk.DISABLED)
         self.btn_advanced.pack(side=tk.LEFT)
+        pool = [b for b in self.bridges if b["sid"] not in excluded]
+        can_drop = on_drop is not None and bool(now) and len(pool) > 1
+        self.btn_drop = tk.Button(bar, text=t("onbridge_btn_drop") if can_drop or on_drop is None or not now
+                                  else f"{t('onbridge_btn_drop')} - {t('onbridge_drop_last')}",
+                                  font=(family, 9), bg=C["overlay"], fg=C["text"], relief=tk.FLAT, padx=10, pady=3,
+                                  command=self.drop, state=tk.NORMAL if can_drop else tk.DISABLED)
+        self.btn_drop.pack(side=tk.LEFT, padx=(6, 0))
         tk.Button(bar, text=t("btn_cancel"), font=(family, 9), bg=C["overlay"], fg=C["text"], relief=tk.FLAT,
                   padx=12, pady=3, command=self.destroy).pack(side=tk.RIGHT)
         self.btn_save = tk.Button(bar, text=t("bridge_btn_save"), font=(family, 9, "bold"), bg=C["blue"],
@@ -150,6 +167,96 @@ class OnBridgeDialog(tk.Toplevel):
         self.bind("<Return>", lambda e: self.save())
         self._sync()
         _show_modal(self, master, show)
+
+    def _source_block(self, family: str) -> None:
+        """The source of the bridges (radio) and the favorites sets with a tick each (10.11.2026)."""
+        C, bg = self.C, self.C["bg"]
+        on = tk.NORMAL if self.on_source is not None else tk.DISABLED
+        row = tk.Frame(self, bg=bg)
+        row.pack(fill=tk.X, padx=12, pady=(0, 4))
+        tk.Label(row, text=t("onbridge_src_title"), font=(family, 9, "bold"), fg=C["text"], bg=bg).pack(side=tk.LEFT)
+        self.src_var = tk.StringVar(master=self, value=self.source)
+        self.src_radios = {}
+        for value, key in (("group", "onbridge_src_group"), ("sets", "onbridge_src_sets")):
+            rb = tk.Radiobutton(row, text=t(key), value=value, variable=self.src_var, font=(family, 9),
+                                fg=C["text"], bg=bg, selectcolor=C["overlay"], activebackground=bg,
+                                activeforeground=C["text"], state=on, command=self._on_source)
+            rb.pack(side=tk.LEFT, padx=(6, 0))
+            self.src_radios[value] = rb
+        self.set_vars: dict = {}
+        self.set_checks: dict = {}
+        if not self.sets:
+            tk.Label(self, text=t("onbridge_sets_none"), font=(family, 8), fg=C["muted"], bg=bg).pack(
+                anchor="w", padx=12, pady=(0, 6))
+            return
+        tk.Label(self, text=t("onbridge_sets_title"), font=(family, 8), fg=C["subtext"], bg=bg).pack(
+            anchor="w", padx=12)
+        box = tk.Frame(self, bg=C["card"])
+        box.pack(fill=tk.X, padx=12, pady=(0, 6))
+        for st in self.sets:
+            var = tk.BooleanVar(master=self, value=bool(st.get("checked")) and self.source == "sets")
+            self.set_vars[st["id"]] = var
+            label = t("onbridge_set_row", name=st.get("name") or st["id"], n=st.get("n", 0))
+            why = str(st.get("why") or "")
+            if why:
+                label += f" - {why}"
+            chk = tk.Checkbutton(box, text=label, variable=var, font=(family, 9), fg=C["text"], bg=C["card"],
+                                 selectcolor=C["overlay"], activebackground=C["card"], anchor="w",
+                                 state=tk.DISABLED if why or self.on_source is None else tk.NORMAL,
+                                 command=lambda x=st["id"]: self._on_set(x))
+            chk.pack(fill=tk.X, padx=6, pady=1)
+            self.set_checks[st["id"]] = chk
+
+    def _checked_sets(self) -> list:
+        return [x for x, v in self.set_vars.items() if v.get()]
+
+    def _apply_source(self, source: str, ids: list) -> bool:
+        """on_source; an error stays in the window (the ticks go back), else the window opens anew."""
+        err = self.on_source(source, ids) if self.on_source is not None else "no host"
+        if err:
+            self.src_var.set(self.source)
+            for x, v in self.set_vars.items():
+                v.set(x in self._initial_sets())
+            self.warn_label.configure(text=str(err))
+            return False
+        self.destroy()
+        if self.on_reopen is not None:
+            self.on_reopen()
+        return True
+
+    def _initial_sets(self) -> list:
+        return [st["id"] for st in self.sets if st.get("checked")] if self.source == "sets" else []
+
+    def _on_source(self) -> bool:
+        value = self.src_var.get()
+        if value == self.source:
+            return False
+        if value == "sets" and not self._checked_sets():
+            self.src_var.set(self.source)
+            self.warn_label.configure(text=t("onbridge_sets_pick"))
+            return False
+        return self._apply_source(value, self._checked_sets() if value == "sets" else [])
+
+    def _on_set(self, set_id: str) -> bool:
+        """A tick on a set: in the sets mode - the set joins / leaves the pool at once (the last one is refused by the
+        host); in the group mode a tick only prepares the choice - "⭐ наборов избранного" applies it."""
+        if self.source != "sets":
+            self.warn_label.configure(text="")
+            return False
+        return self._apply_source("sets", self._checked_sets())
+
+    def drop(self) -> bool:
+        """"Удалить текущий мост": it leaves the pool, the next one takes the hop; the window opens anew."""
+        if self.on_drop is None or str(self.btn_drop.cget("state")) == tk.DISABLED:
+            return False
+        err = self.on_drop()
+        if err:
+            self.warn_label.configure(text=str(err))
+            return False
+        self.destroy()
+        if self.on_reopen is not None:
+            self.on_reopen()
+        return True
 
     def _radio(self, parent, value: str, label: str, family: str) -> tk.Radiobutton:
         rb = tk.Radiobutton(parent, text=label, value=value, variable=self.pref_var, font=(family, 9),

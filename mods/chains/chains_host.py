@@ -1,5 +1,5 @@
 """Client of the host's IPC for mod "chains" (MODS_CONTRACT.md "# Mod chains": NODE_LIST, NODE_START,
-NODE_RESTART, NODE_CONF, NODE_CHAIN_BRIDGE, NODE_RESERVE, REFRESH).
+NODE_RESTART, NODE_CONF, NODE_CHAIN_BRIDGE, NODE_RESERVE, NODE_DELETE, REFRESH).
 
 One line out, one JSON line back. None = the host is not running (or does not know the command: UNKNOWN).
 The port is the host's (vless2socks.ipc_server.DEFAULT_IPC_PORT: 10199 or V2S_IPC_PORT of an isolated run).
@@ -115,6 +115,15 @@ class HostAPI:
     def release_reserve(self, sid: str) -> Optional[dict]:
         """NODE_RESERVE <sid> - 0: the node may start again (it is not started by itself)."""
         return self.node_reserve(sid, "-")
+
+    def node_delete(self, sids: list) -> Optional[dict]:
+        """NODE_DELETE <sid> [<sid> ...] (copies of AmneziaWG, 11.11.2026): the host deletes these proxies ->
+        {"ok": true, "deleted": [sid], "refused": [{"sid", "reason"}]} / {"ok": false, "error"}; None - the host is
+        down or older (UNKNOWN). Deleting many stops their processes: a long timeout."""
+        sids = [str(s or "").strip() for s in (sids or [])]
+        if not sids or any(not s or any(c.isspace() for c in s) for s in sids):
+            return {"ok": False, "error": "bad sid"}
+        return self.request_json("NODE_DELETE " + " ".join(sids), timeout=30.0)
 
     def refresh(self) -> Optional[str]:
         """REFRESH: the host redraws its Overview now."""

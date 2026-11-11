@@ -26,6 +26,9 @@ Storage: settings.json -> "chains" (travels with every .hbak backup):
   ("service": "on_bridge", "node": <sid>; make_onbridge_chain): hop 1 - a bridge auto-picked from the group
   🌉 Bridge (NODE_LIST "bridge": true; hop keys "pool_source": "bridge", "pool_exclude", "pref" - effective_pool),
   hop 2 - the node itself in node mode (node_hop 1). The keys are present only in such chains / hops.
+  Favorites bridges (decision of the user 10.11.2026): hop 1 of a service chain takes its bridges either from the
+  group 🌉 Bridge (default) or from the union of favorites sets ("bridge_src": "sets" + "sets"; bridge_source,
+  set_onbridge_source, add_onbridge_sets, remove_onbridge_set, exclude_onbridge_bridge, drop_current_bridge).
 - Fastest favorites with reserved exits (decision of the user 09.11.2026): "sets" ("Избранное" in the windows) may
   hold several types ("types"; "type" = the first one); a hop "fast": true - the Watcher keeps the working
   candidate with the lowest ping (FAST_GAIN_PCT / FAST_GAIN_MS / FAST_HOLD_S); a hop 2..N "reserve": true - its
@@ -70,6 +73,20 @@ POOL_BRIDGE = "bridge"
 #: why the hops of a service chain (but its bridge) cannot be changed in the window of chains
 SERVICE_LOCKED = "служебная цепочка On-Bridge: меняется из Обзора"
 NO_BRIDGES = "нет мостов: отметьте прокси флагом 🌉 Bridge"
+#: hop 1 "bridge_src" of a service chain: the group 🌉 Bridge (default, key absent) or favorites sets ("sets")
+BRIDGE_SRC_GROUP = "group"
+BRIDGE_SRC_SETS = "sets"
+NO_SET_BRIDGES = "в наборах нет прокси, годных как мост"
+NO_SETS_CHOSEN = "выберите хотя бы один набор избранного"
+LAST_SET = ("нельзя удалить последний набор: пул мостов был бы пуст - добавьте другой набор "
+            "или переключите мост на группу 🌉 Bridge")
+LAST_SOURCE = "нельзя: пул мостов был бы пуст (служебной цепочке нужен хотя бы один мост)"
+LAST_BRIDGE = "нельзя исключить последний мост: пул мостов был бы пуст"
+#: the favorites sets of a service bridge were deleted (decision of the user 10.11.2026): the node stays without a
+#: bridge (it waits, never direct, no fall back to the group 🌉 Bridge) until the user picks sets or the group
+SETS_GONE = "наборы избранного моста удалены - узел без моста (выберите наборы или группу 🌉 Bridge)"
+#: a favorites hop 1 never shares its bridge with another chain or failover unit (decision of the user 10.11.2026)
+BRIDGE_TAKEN = "мост уже занят"
 CHAIN_SUB = "chain"                      # apps subgroup type that holds chain ids
 
 #: hop types (decision of the user 09.11.2026): the proxy types of vless2socks; a hop keeps its type ("type"),
@@ -147,6 +164,8 @@ def _clean_hops(raw: Any) -> list[dict]:
                 h["pool_source"] = POOL_BRIDGE
                 h["pool_exclude"] = _clean_pool(item.get("pool_exclude"))
                 h["pref"] = item["pref"].strip() if isinstance(item.get("pref"), str) else ""
+                if item.get("bridge_src") == BRIDGE_SRC_SETS:   # even with no set left: no bridge (SETS_GONE)
+                    h["bridge_src"] = BRIDGE_SRC_SETS
         out.append(h)
     return out
 
@@ -185,6 +204,7 @@ def normalize(raw: Any) -> dict:
         seen_ports: set[int] = set()
         seen_bridges: set[int] = set()
         seen_names: set[str] = set()
+        pairs: list[tuple[dict, dict]] = []
         for c in items:
             cid = str(c.get("id") or "")
             if not _ID_RE.match(cid) or cid in seen_ids:
@@ -225,9 +245,18 @@ def normalize(raw: Any) -> dict:
             elif isinstance(c.get("clone_of"), str) and _ID_RE.match(c["clone_of"]):
                 chain["clone_of"] = c["clone_of"]
             out["chains"].append(chain)
+            pairs.append((c, chain))
+        for c, chain in pairs:                # failover sub-chains (15.8 C): after every chain port is known
+            try:
+                import chains_failover
+                chains_failover.clean(c, chain, seen_ports, seen_bridges)
+            except Exception:                 # a broken "subs" never costs the chain itself
+                chain.pop("subs", None)
+                chain.pop("unit", None)
         out["counter"] = counter
         _normalize_hop_ids(out, raw)
         _normalize_sets(out, raw)
+        _normalize_failover(out, raw)
     except Exception:                       # never raise: a hand edit must not break the mods
         return empty()
     return out
@@ -281,7 +310,7 @@ def _normalize_sets(out: dict, raw: dict) -> None:
         sets_.append({"id": sid, "name": name, "type": types[0], "types": types,
                       "proxies": _clean_pool(s.get("proxies"))})
     for c in out["chains"]:
-        for h in c["hops"]:
+        for h in list(c["hops"]) + _sub_hops(c):
             ids = hop_sets(h)
             keep = [x for x in ids if x.startswith(BUILTIN_SET) or x in seen]
             if keep != ids:
@@ -289,6 +318,25 @@ def _normalize_sets(out: dict, raw: dict) -> None:
     if counter or sets_:
         out["set_counter"] = counter
         out["sets"] = sets_
+
+
+def _sub_hops(chain: Optional[dict]) -> list[dict]:
+    """Hop 1 of every failover sub-chain of the chain (chains_failover: sub "hop", 10.11.2026)."""
+    subs = (chain or {}).get("subs")
+    return [s["hop"] for s in subs if isinstance(s, dict) and isinstance(s.get("hop"), dict)] \
+        if isinstance(subs, list) else []
+
+
+def _normalize_failover(out: dict, raw: dict) -> None:
+    """"failover": {"sets": [...]} - the favorites the failover units take their bridges from (10.11.2026): only
+    known sets (built-in `all:<type>` and user sets of out["sets"]); none left - the key is dropped (the default)."""
+    fo = raw.get(FAILOVER_KEY)
+    if not isinstance(fo, dict):
+        return
+    known = {str(s.get("id")) for s in out.get("sets", []) or []}
+    ids = [x for x in _clean_set_ids(fo.get("sets")) if _set_ref_ok(x) and (x.startswith(BUILTIN_SET) or x in known)]
+    if ids:
+        out[FAILOVER_KEY] = {"sets": ids}
 
 
 def _clean_types(raw: Any) -> list[str]:
@@ -375,8 +423,9 @@ def _eq(a: Any, b: Any) -> bool:
 
 
 def _by_id(items: list) -> bool:
-    return all(isinstance(x, dict) and isinstance(x.get("id"), str) and str(x.get("id", "")).startswith("chain-")
-               for x in items)
+    """A list merged by id: the chains (`chain-<N>`) and the sub-chains of a chain (`unit-<N>`, 15.8 C)."""
+    return all(isinstance(x, dict) and isinstance(x.get("id"), str)
+               and str(x.get("id", "")).startswith(("chain-", "unit-")) for x in items)
 
 
 def _merge_by_id(base: list, mine: list, theirs: list, prefer: str) -> list:
@@ -1202,6 +1251,17 @@ def remove_set(data: dict, set_id: str) -> int:
     data["sets"] = [s for s in data.get("sets", []) or [] if s.get("id") != set_id]
     if before == len(data["sets"]):
         raise KeyError(set_id)
+    for c in data.get("chains", []):           # hop 1 of the failover sub-chains
+        for h in _sub_hops(c):
+            if set_id in hop_sets(h):
+                _store_sets(h, [x for x in hop_sets(h) if x != set_id])
+    fo = data.get(FAILOVER_KEY)
+    if isinstance(fo, dict) and set_id in _clean_set_ids(fo.get("sets")):
+        left = [x for x in _clean_set_ids(fo.get("sets")) if x != set_id]
+        if left:
+            fo["sets"] = left
+        else:
+            data.pop(FAILOVER_KEY, None)        # back to the default (FAILOVER_DEFAULT_SETS)
     return len(users_)
 
 
@@ -1262,6 +1322,8 @@ def _sets_types(chain: dict, index: int, sets_: list, nodes=()) -> tuple[Optiona
         return list(RESERVE_PROTOS), ""
     if hop_socket(h):
         return None, ""
+    if index == 0 and is_service(chain):
+        return None, ""                     # the bridge of a service chain: any proxy (it runs on its own socket)
     if len(kinds) == 1:
         return kinds, ""
     own = hop_type(h, nodes)
@@ -1470,40 +1532,57 @@ def sync_sets(data: dict, nodes=()) -> bool:
     changed = False
     for c in (data or {}).get("chains", []):
         for i, h in enumerate(c.get("hops") or []):
-            if h.get("kind") != "proxy" or h.get("pool_source") == POOL_BRIDGE:
-                continue
-            proto = str((_node(nodes, str(h.get("ref") or "")) or {}).get("proto") or "") if nodes else ""
-            if proto in HOP_TYPES and h.get("type") and h["type"] != proto:     # stored only when set
-                h["type"] = proto
-                changed = True
-            ids = hop_sets(h)
-            if not ids:
-                if "sets" in h or "set" in h:
-                    _store_sets(h, [])
-                    changed = True
-                continue
-            keep = []
-            for ref in ids:
-                s = find_set(data, ref)
-                kinds = _clean_types(s) if s else []
-                if not kinds or (h.get("type") and not hop_socket(h) and not hop_reserve(h)
-                                 and h["type"] not in kinds) \
-                        or (hop_reserve(h) and not any(t_ in RESERVE_PROTOS for t_ in kinds)):
-                    continue
-                keep.append(ref)
-            if keep != ids or (keep and (h.get("sets") != keep or h.get("set") != keep[0])):
-                _store_sets(h, keep)
-                changed = True
-            if not keep:
-                continue
-            if any(x.startswith(BUILTIN_SET) for x in keep) and not nodes:
-                continue
-            union = set_union(data, keep, nodes, types=_pool_types(data, c, i, keep, nodes))
-            ref = str(h.get("ref") or "")
-            pool = _clean_pool(([ref] if ref else []) + union)
-            if pool != h.get("pool") or h.get("auto") is not True:
-                h["pool"], h["auto"] = pool, True
-                changed = True
+            changed = _sync_hop(data, c, i, h, nodes) or changed
+        hops = c.get("hops") or []
+        for s in c.get("subs") or [] if isinstance(c.get("subs"), list) and hops else []:
+            h = s.get("hop") if isinstance(s, dict) else None
+            if isinstance(h, dict):                  # hop 1 of a failover sub-chain: as hop 1 of the chain
+                unit = dict(c, hops=[h] + list(hops[1:]))
+                changed = _sync_hop(data, unit, 0, h, nodes) or changed
+    return changed
+
+
+def _sync_hop(data: dict, c: dict, i: int, h: dict, nodes=()) -> bool:
+    """sync_sets of one hop `i` of chain `c` (h is c["hops"][i]). True - changed."""
+    changed = False
+    if h.get("kind") != "proxy":
+        return False
+    if h.get("pool_source") == POOL_BRIDGE:
+        if i == 0 and is_service(c):
+            changed = _sync_bridge_sets(data, c, nodes) or changed
+        return changed
+    proto = str((_node(nodes, str(h.get("ref") or "")) or {}).get("proto") or "") if nodes else ""
+    if proto in HOP_TYPES and h.get("type") and h["type"] != proto:     # stored only when set
+        h["type"] = proto
+        changed = True
+    ids = hop_sets(h)
+    if not ids:
+        if "sets" in h or "set" in h:
+            _store_sets(h, [])
+            changed = True
+        return changed
+    keep = []
+    for ref in ids:
+        s = find_set(data, ref)
+        kinds = _clean_types(s) if s else []
+        if not kinds or (h.get("type") and not hop_socket(h) and not hop_reserve(h)
+                         and h["type"] not in kinds) \
+                or (hop_reserve(h) and not any(t_ in RESERVE_PROTOS for t_ in kinds)):
+            continue
+        keep.append(ref)
+    if keep != ids or (keep and (h.get("sets") != keep or h.get("set") != keep[0])):
+        _store_sets(h, keep)
+        changed = True
+    if not keep:
+        return changed
+    if any(x.startswith(BUILTIN_SET) for x in keep) and not nodes:
+        return changed
+    union = set_union(data, keep, nodes, types=_pool_types(data, c, i, keep, nodes))
+    ref = str(h.get("ref") or "")
+    pool = _clean_pool(([ref] if ref else []) + union)
+    if pool != h.get("pool") or h.get("auto") is not True:
+        h["pool"], h["auto"] = pool, True
+        changed = True
     return changed
 
 
@@ -1584,6 +1663,58 @@ def geo_problem(chain: dict, sid: str, nodes=(), apps_data=None, on: Optional[bo
     if not sp_chain(chain, nodes, apps_data):
         return ""
     return blocked_country(node)
+
+
+def is_system_profile_chain(chain: Optional[dict], nodes=(), apps_data=None) -> bool:
+    """A SystemProfile chain (the same test as the geo rule, sp_chain): its exit / its node of a service chain /
+    any of its proxies is a System_Proxy node (NODE_LIST "system_proxy")."""
+    return bool(chain) and sp_chain(chain, nodes, apps_data)
+
+
+def system_profile_chains(data: Optional[dict], nodes=(), apps_data=None) -> list[str]:
+    """The ids of the SystemProfile chains (is_system_profile_chain), in the order of "chains"."""
+    return [str(c.get("id") or "") for c in (data or {}).get("chains", []) or []
+            if isinstance(c, dict) and is_system_profile_chain(c, nodes, apps_data)]
+
+
+# ── Bridge of the failover units (decision of the user 10.11.2026) ──
+FAILOVER_KEY = "failover"                       # data["failover"] = {"sets": [...]}
+FAILOVER_DEFAULT_SETS = ["all:amneziawg"]       # the built-in "Все AmneziaWG"
+
+
+def failover_sets(data: Optional[dict]) -> list[str]:
+    """The favorites sets new failover units take their bridges from: data["failover"]["sets"] (known sets only),
+    else FAILOVER_DEFAULT_SETS."""
+    fo = (data or {}).get(FAILOVER_KEY) if isinstance(data, dict) else None
+    ids = _clean_set_ids(fo.get("sets")) if isinstance(fo, dict) else []
+    ids = [x for x in ids if _set_ref_ok(x) and find_set(data, x) is not None]
+    return ids or list(FAILOVER_DEFAULT_SETS)
+
+
+def set_failover_sets(data: dict, ids: Iterable[str]) -> list[str]:
+    """Store the failover sets. ValueError: an empty list, an unknown set. Returns what is stored."""
+    clean = _clean_set_ids(list(ids or []) if not isinstance(ids, str) else ids)
+    if not clean:
+        raise ValueError(NO_SETS_CHOSEN)
+    for x in clean:
+        st = find_set(data, x) if _set_ref_ok(x) else None
+        if st is None or not _clean_types(st):
+            raise ValueError(f"нет такого набора: {x}")
+    fo = data.get(FAILOVER_KEY) if isinstance(data.get(FAILOVER_KEY), dict) else {}
+    fo["sets"] = list(clean)
+    data[FAILOVER_KEY] = fo
+    return list(clean)
+
+
+def unit_bridge_unfit(node: Optional[dict]) -> str:
+    """Why the proxy cannot be the bridge of a failover unit ("" - it can): its IP is in Russia / Belarus (by the
+    country of the node, always - not only for SystemProfile chains)."""
+    n = node or {}
+    flag = str(n.get("flag") or "")
+    country = " ".join(str(n.get("country") or "").split())
+    if flag in _BLOCKED_FLAGS or country.lower() in _BLOCKED_NAMES:
+        return f"IP {country or flag} - мост отказоустойчивости не из России и Беларуси"
+    return ""
 
 
 def geo_blocked_hops(chain: dict, nodes=(), apps_data=None, on: Optional[bool] = None) -> list[tuple[int, str]]:
@@ -1674,6 +1805,8 @@ def pool_candidates(chain: dict, index: int, sids: Optional[Iterable[str]] = Non
                 why = f"ключ WireGuard занят узлом :{item['port']} - не подбирается"
             if not why and index == 0 and not item["port"]:
                 why = "у узла нет порта"
+            if not why and index == 0:      # a favorites bridge is never shared (decision of the user 10.11.2026)
+                why = bridge_taken(data, chain, str(sid))
             if not why and item["proto"] in RESERVE_PROTOS:
                 owner = _reserved_by_other(str(sid), node, data, str((chain or {}).get("id") or ""))
                 if owner:
@@ -1758,7 +1891,12 @@ def hop_problem(hops, index: int, hop_: dict, nodes=(), apps_data=None, chain_id
         same = index < len(hops) and hops[index].get("kind") == kind and hops[index].get("ref") == ref
         if index >= 1 and not same:
             return SERVICE_LOCKED
-        if index == 0 and not same and nodes and not (node or {}).get("bridge"):
+        if index == 0 and not same and bridge_source(hops[0]) == BRIDGE_SRC_SETS:
+            own = str(hops[1].get("ref") or "") if len(hops) > 1 else ""
+            why = bridge_unfit(node, own) if nodes else ("это сам узел цепочки" if ref == own else "")
+            if why:
+                return f"мост служебной цепочки: {why}"
+        elif index == 0 and not same and nodes and not (node or {}).get("bridge"):
             return "bridge1 служебной цепочки On-Bridge - только мост (прокси с флагом 🌉 Bridge)"
     if index == 0:
         return ""
@@ -1973,7 +2111,16 @@ def effective_pool(hop_: Optional[dict], nodes=(), own: str = "") -> list[str]:
     other hop - its "pool"."""
     h = hop_ or {}
     exclude = set(_clean_pool(h.get("pool_exclude"))) | ({own} if own else set())
-    if h.get("pool_source") == POOL_BRIDGE and nodes:
+    if h.get("pool_source") == POOL_BRIDGE and bridge_source(h) == BRIDGE_SRC_SETS:
+        # favorites bridges: the pool computed from the sets (_sync_bridge_sets) is stored in "pool"
+        sids = _clean_pool(h.get("pool"))
+        if nodes:
+            sids = [s for s in sids if not bridge_unfit(_node(nodes, s), own)]
+        pref = str(h.get("pref") or "")
+        if pref in sids:
+            sids.remove(pref)
+            sids.insert(0, pref)
+    elif h.get("pool_source") == POOL_BRIDGE and nodes:
         sids = bridge_sids(nodes)
         pref = str(h.get("pref") or "")
         if pref in sids:
@@ -1998,7 +2145,8 @@ def make_onbridge_chain(data: dict, node_sid: str, nodes=(), pref: str = "", exc
     node = _node(nodes, sid)
     proto = str((node or {}).get("proto") or "")
     if proto in OWN_PROCESS_PROTOS and proto not in NODE_HOP_PROTOS:
-        raise ValueError(f"{proto_title(proto)}: On-Bridge через цепочку пока не поддерживается")
+        raise ValueError(f"{proto_title(proto)}: On-Bridge недоступен - "
+                         "свой процесс не умеет ехать по мосту цепочки")
     pref = str(pref or "").strip()
     if pref == sid:
         pref = ""
@@ -2020,7 +2168,7 @@ def make_onbridge_chain(data: dict, node_sid: str, nodes=(), pref: str = "", exc
     return chain
 
 
-def set_onbridge_pool(data: dict, node_sid: str, pref: str = "", exclude=()) -> dict:
+def set_onbridge_pool(data: dict, node_sid: str, pref: str = "", exclude=(), nodes=()) -> dict:
     """The bridges of the service chain of the node: `pref` - the preferred bridge (first in the pool and the hop
     now; "" - none), `exclude` - bridges not to use. An excluded current bridge gives way to the next one of the
     last computed pool (the Watcher picks by ping anyway). KeyError - the node has no service chain."""
@@ -2033,8 +2181,11 @@ def set_onbridge_pool(data: dict, node_sid: str, pref: str = "", exclude=()) -> 
         pref = ""
     excl = [s for s in _clean_pool(list(exclude or [])) if s != pref]
     first.update(auto=True, pool_source=POOL_BRIDGE, pref=pref, pool_exclude=excl)
-    rest = [s for s in _clean_pool(first.get("pool")) if s not in excl and s != pref]
-    first["pool"] = ([pref] if pref else []) + rest
+    if bridge_source(first) == BRIDGE_SRC_SETS:         # favorites bridges: recomputed from the sets
+        first["pool"] = onbridge_pool(data, chain, nodes)
+    else:
+        rest = [s for s in _clean_pool(first.get("pool")) if s not in excl and s != pref]
+        first["pool"] = ([pref] if pref else []) + rest
     if pref:
         first["ref"] = pref
     elif first.get("ref") in excl and first["pool"]:
@@ -2048,6 +2199,305 @@ def remove_onbridge_chain(data: dict, node_sid: str) -> bool:
     before = len((data or {}).get("chains", []))
     data["chains"] = [c for c in data.get("chains", []) if not (is_service(c) and c.get("node") == sid)]
     return len(data["chains"]) != before
+
+
+# ── favorites bridges of a service chain (decision of the user 10.11.2026) ──
+def bridge_source(hop_: Optional[dict]) -> str:
+    """Where hop 1 of a service chain takes its bridges: BRIDGE_SRC_SETS ("bridge_src": "sets") or BRIDGE_SRC_GROUP
+    (the group 🌉 Bridge - the default). "sets" with no set left (the sets were deleted) stays "sets" with an empty
+    pool: the node is without a bridge and waits (decision of the user 10.11.2026, no fall back to the group)."""
+    h = hop_ or {}
+    if h.get("pool_source") == POOL_BRIDGE and h.get("bridge_src") == BRIDGE_SRC_SETS:
+        return BRIDGE_SRC_SETS
+    return BRIDGE_SRC_GROUP
+
+
+def bridge_unfit(node: Optional[dict], own: str = "", data: Optional[dict] = None) -> str:
+    """Why a favorites proxy cannot be the bridge of the service chain of node `own` ("" - it can): unknown, the
+    node itself, a proxy that is On-Bridge itself (NODE_LIST "on_bridge", its own service chain in `data`) or one
+    that rides a chain (NODE_LIST "chain_bridge")."""
+    n = node or {}
+    sid = str(n.get("sid") or "")
+    if not sid:
+        return "нет в vless2socks"
+    if sid == own:
+        return "это сам узел цепочки"
+    if n.get("on_bridge") is True or (data is not None and onbridge_chain(data, sid) is not None):
+        return "сам ходит через мост (On-Bridge)"
+    cb = chain_bridge_of(n)
+    if cb:
+        return f"сам едет по цепочке {cb.get('name') or cb.get('chain')}"
+    return ""
+
+
+def onbridge_sources(data: Optional[dict], chain: dict, nodes=()) -> list[str]:
+    """Every bridge the source of hop 1 offers, BEFORE "pool_exclude" (for the windows: a tick per bridge): the
+    group 🌉 Bridge without the node itself, or the union of the favorites sets without the proxies that cannot be
+    a bridge (bridge_unfit)."""
+    first = (chain.get("hops") or [{}])[0]
+    own = str(chain.get("node") or "")
+    if bridge_source(first) != BRIDGE_SRC_SETS:
+        return [s for s in bridge_sids(nodes) if s != own] if nodes else \
+            [s for s in _clean_pool(first.get("pool")) + _clean_pool(first.get("pool_exclude")) if s != own]
+    union = set_union(data, hop_sets(first), nodes)
+    if nodes:
+        return [s for s in union if not bridge_unfit(_node(nodes, s), own, data)]
+    return [s for s in union if s != own]
+
+
+def onbridge_pool(data: Optional[dict], chain: dict, nodes=()) -> list[str]:
+    """The bridge pool of hop 1 of the service chain now: the group 🌉 Bridge (effective_pool) or the union of its
+    favorites sets (set_union, any proxy type; without the node itself, proxies that are On-Bridge themselves or
+    ride a chain), "pref" first, minus "pool_exclude". Without NODE_LIST the user sets are taken as they are."""
+    first = (chain.get("hops") or [{}])[0]
+    own = str(chain.get("node") or "")
+    if bridge_source(first) != BRIDGE_SRC_SETS:
+        return effective_pool(first, nodes, own)
+    union = onbridge_sources(data, chain, nodes)
+    pref = str(first.get("pref") or "")
+    if pref in union:
+        union.remove(pref)
+        union.insert(0, pref)
+    excl = set(_clean_pool(first.get("pool_exclude")))
+    return [s for s in union if s not in excl]
+
+
+def _bridge_ref(first: dict, pool: list, nodes=()) -> str:
+    """The bridge that takes hop 1 after an edit: the current one while it is in the pool, else `pref`, else the
+    first running pool proxy, else the first of the pool (the Watcher then keeps the live one with the lowest ping)."""
+    ref = str(first.get("ref") or "")
+    if ref in pool:
+        return ref
+    pref = str(first.get("pref") or "")
+    if pref in pool:
+        return pref
+    running = [s for s in pool if (_node(nodes, s) or {}).get("running")]
+    return (running or pool or [ref])[0]
+
+
+def _sync_bridge_sets(data: dict, chain: dict, nodes=()) -> bool:
+    """sync_sets for hop 1 of a service chain: unknown sets leave "sets" (none left - the hop stays on favorites
+    with an empty pool: the node is without a bridge, SETS_GONE); favorites bridges get their pool computed
+    (onbridge_pool) into "pool". True - changed."""
+    first = chain["hops"][0]
+    changed = False
+    if first.get("bridge_src") == BRIDGE_SRC_SETS:
+        ids = hop_sets(first)
+        keep = [x for x in ids if find_set(data, x) is not None]
+        if keep != ids or (keep and (first.get("sets") != keep or first.get("set") != keep[0])):
+            _store_sets(first, keep)
+            changed = True
+        if not keep:
+            if first.get("pool"):
+                first["pool"] = []
+                changed = True
+            return changed
+    elif "sets" in first or "set" in first:
+        _store_sets(first, [])                  # sets count on the bridge only with "bridge_src": "sets"
+        changed = True
+    if bridge_source(first) != BRIDGE_SRC_SETS:
+        return changed
+    if any(x.startswith(BUILTIN_SET) for x in hop_sets(first)) and not nodes:
+        return changed
+    pool = onbridge_pool(data, chain, nodes)
+    if pool != first.get("pool"):
+        first["pool"] = pool
+        changed = True
+    return changed
+
+
+def _service_first(data: dict, node_sid: str) -> tuple[dict, dict]:
+    chain = onbridge_chain(data, node_sid)
+    if chain is None:
+        raise KeyError(node_sid)
+    return chain, chain["hops"][0]
+
+
+def _apply_bridges(data: dict, chain: dict, nodes=(), empty: str = LAST_SOURCE) -> list[str]:
+    """Recompute the pool of hop 1 and its bridge after an edit; ValueError(`empty`) - the pool would be empty
+    (checked with NODE_LIST, or for favorites without built-in sets - the membership is known then)."""
+    first = chain["hops"][0]
+    pool = onbridge_pool(data, chain, nodes)
+    sure = bool(nodes) or (bridge_source(first) == BRIDGE_SRC_SETS
+                           and not any(x.startswith(BUILTIN_SET) for x in hop_sets(first)))
+    if not pool and sure:
+        raise ValueError(empty)
+    first["pool"] = pool
+    if pool:
+        free = [s for s in pool if not bridge_taken(data, chain, s)]     # favorites bridges are never shared
+        first["ref"] = _bridge_ref(first, free or pool, nodes)
+    return pool
+
+
+def set_onbridge_source(data: dict, node_sid: str, source: str, set_ids: Optional[Iterable[str]] = None,
+                        nodes=()) -> dict:
+    """Switch where the bridge of the node's service chain comes from: BRIDGE_SRC_GROUP - the group 🌉 Bridge,
+    BRIDGE_SRC_SETS - the union of the favorites `set_ids` (None - the sets it has). The current bridge stays
+    while it is in the new pool. ValueError: an unknown source / set, no set chosen, an empty pool (nothing is
+    changed then). KeyError - the node has no service chain. Returns hop 1."""
+    chain, first = _service_first(data, node_sid)
+    if source not in (BRIDGE_SRC_GROUP, BRIDGE_SRC_SETS):
+        raise ValueError("неизвестный источник мостов")
+    before = copy.deepcopy(first)
+    try:
+        if source == BRIDGE_SRC_GROUP:
+            first.pop("bridge_src", None)
+            _store_sets(first, [])
+            _apply_bridges(data, chain, nodes, NO_BRIDGES)
+        else:
+            ids = _clean_set_ids(hop_sets(first) if set_ids is None else set_ids)
+            if not ids:
+                raise ValueError(NO_SETS_CHOSEN)
+            why = sets_problem(chain, 0, ids, data, nodes)
+            if why:
+                raise ValueError(why)
+            _store_sets(first, ids)
+            first["bridge_src"] = BRIDGE_SRC_SETS
+            first.pop("type", None)             # any proxy type may be the bridge (no type filter on the pool)
+            _apply_bridges(data, chain, nodes, NO_SET_BRIDGES)
+    except ValueError:
+        first.clear()
+        first.update(before)
+        raise
+    first["auto"] = True
+    return first
+
+
+def add_onbridge_sets(data: dict, node_sid: str, set_ids: Iterable[str], nodes=()) -> dict:
+    """Add favorites sets to the bridge pool (the hop switches to favorites bridges when it was on the group)."""
+    _chain, first = _service_first(data, node_sid)
+    have = hop_sets(first) if bridge_source(first) == BRIDGE_SRC_SETS else []
+    return set_onbridge_source(data, node_sid, BRIDGE_SRC_SETS, have + _clean_set_ids(set_ids), nodes)
+
+
+def remove_onbridge_set(data: dict, node_sid: str, set_id: str, nodes=()) -> dict:
+    """Remove one favorites set from the bridge pool. The last set, or a pool that would be empty, is refused:
+    ValueError(LAST_SET / LAST_SOURCE)."""
+    _chain, first = _service_first(data, node_sid)
+    ids = hop_sets(first) if bridge_source(first) == BRIDGE_SRC_SETS else []
+    if set_id not in ids:
+        raise ValueError("этого набора нет в пуле мостов")
+    left = [x for x in ids if x != set_id]
+    if not left:
+        raise ValueError(LAST_SET)
+    try:
+        return set_onbridge_source(data, node_sid, BRIDGE_SRC_SETS, left, nodes)
+    except ValueError as err:
+        if str(err) == NO_SET_BRIDGES:
+            raise ValueError(LAST_SOURCE) from None
+        raise
+
+
+def exclude_onbridge_bridge(data: dict, node_sid: str, bridge: str, on: bool = True, nodes=()) -> dict:
+    """Leave one bridge out of the pool (on) or take it back (off). An excluded preferred bridge stops being
+    preferred; an excluded current bridge gives way at once (_bridge_ref: a running one of the pool first). The
+    last bridge of the pool cannot be left out: ValueError(LAST_BRIDGE). Returns hop 1."""
+    chain, first = _service_first(data, node_sid)
+    bridge = str(bridge or "").strip()
+    if not bridge:
+        raise ValueError("нет моста")
+    before = copy.deepcopy(first)
+    excl = _clean_pool(first.get("pool_exclude"))
+    if on:
+        if bridge not in excl:
+            excl.append(bridge)
+        if first.get("pref") == bridge:
+            first["pref"] = ""
+    else:
+        excl = [s for s in excl if s != bridge]
+    first["pool_exclude"] = excl
+    try:
+        _apply_bridges(data, chain, nodes, LAST_BRIDGE)
+    except ValueError:
+        first.clear()
+        first.update(before)
+        raise
+    return first
+
+
+def drop_current_bridge(data: dict, node_sid: str, nodes=()) -> tuple[str, str]:
+    """"Удалить текущий мост": the bridge hop 1 rides now leaves the pool (pool_exclude) and the next one takes its
+    place at once (the Watcher then keeps the live one with the lowest ping). (old sid, new sid); ValueError - it
+    is the last bridge of the pool."""
+    _chain, first = _service_first(data, node_sid)
+    old = str(first.get("ref") or "")
+    first = exclude_onbridge_bridge(data, node_sid, old, True, nodes)
+    return old, str(first.get("ref") or "")
+
+
+# ── exclusive favorites bridges (decision of the user 10.11.2026) ──
+def favorites_bridge(chain: Optional[dict]) -> bool:
+    """Hop 1 is auto-picked from favorites sets: a service chain with "bridge_src": "sets", or an ordinary chain
+    whose auto hop 1 takes its range from favorites. Such a hop never takes a proxy that is already the bridge
+    (hop 1) of another chain or of a failover unit (bridge_holders)."""
+    hops = (chain or {}).get("hops") or []
+    if not hops or not hop_auto(hops[0]):
+        return False
+    first = hops[0]
+    if first.get("pool_source") == POOL_BRIDGE:
+        return bridge_source(first) == BRIDGE_SRC_SETS
+    return bool(hop_sets(first))
+
+
+def _unit_refs(chain: dict) -> list[tuple[str, str]]:
+    """[(unit id or "", bridge sid)] of the chain: the main hop 1 and every failover sub-chain (15.8 C)."""
+    hops = chain.get("hops") or []
+    first = hops[0] if hops else {}
+    out = []
+    if first.get("kind") == "proxy" and first.get("ref"):
+        out.append(("", str(first["ref"])))
+    for s in chain.get("subs") or [] if isinstance(chain.get("subs"), list) else []:
+        if isinstance(s, dict) and s.get("ref"):
+            out.append((str(s.get("id") or ""), str(s["ref"])))
+    return out
+
+
+def _outranks(data: dict, holder: dict, chain: dict) -> bool:
+    """The holder chain keeps a shared bridge against `chain`: a holder not bound by the rule (its hop 1 is not
+    auto from favorites) always, else the one earlier in "chains"."""
+    if not favorites_bridge(holder):
+        return True
+    ids = [str(c.get("id") or "") for c in (data or {}).get("chains", [])]
+    a, b = str(holder.get("id") or ""), str((chain or {}).get("id") or "")
+    return (ids.index(a) if a in ids else 10 ** 6) < (ids.index(b) if b in ids else 10 ** 6)
+
+
+def bridge_holders(data: Optional[dict], chain: Optional[dict]) -> dict[str, tuple[str, bool]]:
+    """{bridge sid: (who holds it, outranks this chain)} - the hop 1 bridges of every OTHER chain and of its
+    failover units. A favorites hop 1 (favorites_bridge) does not pick such a bridge; its current bridge yields
+    only to a holder that outranks it (_outranks: no ping-pong of two chains on one bridge)."""
+    out: dict[str, tuple[str, bool]] = {}
+    me = str((chain or {}).get("id") or "")
+    for c in (data or {}).get("chains", []) if isinstance(data, dict) else []:
+        if not isinstance(c, dict) or str(c.get("id") or "") == me:
+            continue
+        name = str(c.get("name") or c.get("id") or "")
+        rank_main = _outranks(data, c, chain or {})
+        sub_hops = {str(s.get("id") or ""): s.get("hop") for s in c.get("subs") or []
+                    if isinstance(s, dict) and isinstance(s.get("hop"), dict)} \
+            if isinstance(c.get("subs"), list) else {}
+        for uid, sid in _unit_refs(c):
+            # a sub-chain with its own hop 1 (10.11.2026): bound by the rule by ITS hop
+            rank = _outranks(data, {"id": c.get("id"), "hops": [sub_hops[uid]]}, chain or {}) \
+                if uid in sub_hops else rank_main
+            who = f"{name} ({uid})" if uid else name
+            if sid not in out or (rank and not out[sid][1]):
+                out[sid] = (who, rank)
+    return out
+
+
+def bridge_taken(data: Optional[dict], chain: Optional[dict], sid: str) -> str:
+    """Why the favorites hop 1 of `chain` cannot take bridge `sid` ("" - it can): another chain or unit holds it.
+    A bridge the chain (hop 1 or one of its failover units) has now is refused only by a holder that outranks
+    the chain."""
+    if data is None or not favorites_bridge(chain):
+        return ""
+    got = bridge_holders(data, chain).get(str(sid or ""))
+    if got is None:
+        return ""
+    if not got[1] and str(sid) in {s for _u, s in _unit_refs(chain or {})}:
+        return ""
+    return f"{BRIDGE_TAKEN}: {got[0]}"
 
 
 # ── ports ──
@@ -2083,6 +2533,8 @@ def allocate_port(data: dict, cid: str, node_ports=(), is_free: Optional[Callabl
         if p:
             nodes.add(p)
     others = {c.get("port") for c in data.get("chains", []) if c is not chain and c.get("port")}
+    import chains_failover
+    others |= chains_failover.unit_ports(data, "port")       # the internal ports of failover sub-chains (15.8 C)
     current = _int(chain.get("port"))
     if current in CHAIN_PORTS and current not in others and current not in nodes:
         return current
@@ -2111,6 +2563,8 @@ def allocate_bridge_port(data: dict, cid: str, is_free: Optional[Callable[[int],
         raise KeyError(cid)
     is_free = is_free or _bind_free
     others = {c.get("bridge_port") for c in data.get("chains", []) if c is not chain and c.get("bridge_port")}
+    import chains_failover
+    others |= chains_failover.unit_ports(data, "bridge_port")   # the units' internal bridge ports (15.8 C)
     current = _int(chain.get("bridge_port"))
     if current in BRIDGE_PORTS and current not in others:
         return current
@@ -2205,6 +2659,139 @@ def needed(data: dict, apps_data) -> list[str]:
             if inst.get("auto", True):
                 used.update(ids)
     return [c["id"] for c in (data or {}).get("chains", []) if c.get("auto") or c.get("id") in used]
+
+
+# ── copies of one WireGuard / AmneziaWG key (decision of the user 11.11.2026) ──
+#: protos whose nodes carry a private key (NODE_LIST "key_hash"): one key = one session on the server, so copies
+#: with one key knock each other off; "Удалить копии AmneziaWG" keeps one node per key (key_copies)
+KEY_PROTOS = ("wireguard", "amneziawg")
+
+
+def node_ref_counts(data: Optional[dict], apps_data=None) -> dict[str, int]:
+    """sid -> how many places of "chains" (hop refs, pools, prefs, service nodes, favorites sets) and of "apps"
+    (proxy subgroups) name it."""
+    counts: dict[str, int] = {}
+
+    def add(sid: Any) -> None:
+        if isinstance(sid, str) and sid:
+            counts[sid] = counts.get(sid, 0) + 1
+    for c in (data or {}).get("chains", []) or []:
+        if is_service(c):
+            add(c.get("node"))
+        for h in list(c.get("hops") or []) + _sub_hops(c):
+            if h.get("kind") != "proxy":
+                continue
+            add(h.get("ref"))
+            for sid in h.get("pool") or []:
+                add(sid)
+            add(h.get("pref"))
+    for s in (data or {}).get("sets", []) or []:
+        for sid in s.get("proxies") or []:
+            add(sid)
+    for sub in _app_proxy_subs(apps_data):
+        for sid in sub.get("proxies") or []:
+            add(sid)
+    return counts
+
+
+def key_copies(nodes, data: Optional[dict], apps_data=None) -> list[dict]:
+    """Groups of WireGuard / AmneziaWG nodes sharing one private key (the same non-empty "key_hash"), 2+ only, in
+    NODE_LIST order: [{"key", "keep", "keep_name", "drop": [sid], "drop_names": [name]}]. The keeper: the node
+    referenced most (node_ref_counts), then a running one, then the first in NODE_LIST."""
+    groups: dict[str, list[tuple[int, dict]]] = {}
+    seen: set[str] = set()
+    for i, n in enumerate(nodes or ()):
+        if not isinstance(n, dict):
+            continue
+        sid, key = str(n.get("sid") or ""), str(n.get("key_hash") or "").strip()
+        if not sid or not key or sid in seen or str(n.get("proto") or "") not in KEY_PROTOS:
+            continue
+        seen.add(sid)
+        groups.setdefault(key, []).append((i, n))
+    counts = node_ref_counts(data, apps_data)
+    out: list[dict] = []
+    for key, items in groups.items():
+        if len(items) < 2:
+            continue
+        _i, keep = min(items, key=lambda x: (-counts.get(str(x[1]["sid"]), 0), not x[1].get("running"), x[0]))
+        drop = [n for _i, n in items if n is not keep]
+        out.append({"key": key, "keep": str(keep["sid"]), "keep_name": str(keep.get("name") or keep["sid"]),
+                    "drop": [str(n["sid"]) for n in drop],
+                    "drop_names": [str(n.get("name") or n["sid"]) for n in drop]})
+    return out
+
+
+def copies_mapping(plan: Iterable[dict]) -> dict[str, str]:
+    """key_copies -> {dropped sid: keeper sid}."""
+    return {sid: g["keep"] for g in plan or () for sid in g.get("drop") or []}
+
+
+def _swap_list(items: Any, mapping: dict[str, str]) -> tuple[list, int]:
+    """Every mapped sid -> its keeper, no repeats left; (new list, how many were mapped)."""
+    out: list = []
+    n = 0
+    for sid in items if isinstance(items, list) else []:
+        if sid in mapping:
+            sid, n = mapping[sid], n + 1
+        if sid not in out:
+            out.append(sid)
+    return out, n
+
+
+def replace_node_refs(data: dict, mapping: dict[str, str]) -> int:
+    """Every reference of a dropped sid in "chains" -> its keeper (in place): hop refs (failover subs too), pools and
+    prefs, favorites sets (no repeats in a list); a dropped sid leaves "pool_exclude" (excluding it would exclude the
+    keeper); the node of a service chain moves only when the keeper has no service chain yet. Returns the count."""
+    if not mapping:
+        return 0
+    n = 0
+    for c in (data or {}).get("chains", []) or []:
+        if is_service(c) and c["node"] in mapping:
+            new = mapping[c["node"]]
+            if not any(is_service(o) and o.get("node") == new for o in data["chains"]):
+                c["node"], n = new, n + 1
+        for h in list(c.get("hops") or []) + _sub_hops(c):
+            if h.get("kind") != "proxy":
+                continue
+            if h.get("ref") in mapping:
+                h["ref"], n = mapping[h["ref"]], n + 1
+            if isinstance(h.get("pool"), list):
+                h["pool"], k = _swap_list(h["pool"], mapping)
+                n += k
+            if isinstance(h.get("pool_exclude"), list):
+                left = [s for s in h["pool_exclude"] if s not in mapping]
+                n += len(h["pool_exclude"]) - len(left)
+                h["pool_exclude"] = left
+            if h.get("pref") in mapping:
+                h["pref"], n = mapping[h["pref"]], n + 1
+        for s in c.get("subs") or [] if isinstance(c.get("subs"), list) else []:
+            if isinstance(s, dict) and isinstance(s.get("hop"), dict):
+                s["ref"] = s["hop"].get("ref", s.get("ref"))      # "ref" mirrors hop 1 of the sub
+    for st in (data or {}).get("sets", []) or []:
+        if isinstance(st.get("proxies"), list):
+            st["proxies"], k = _swap_list(st["proxies"], mapping)
+            n += k
+    return n
+
+
+def _app_proxy_subs(apps_data) -> list[dict]:
+    """Every proxy subgroup of settings "apps" (a "chain" subgroup holds chain ids, not sids)."""
+    out: list[dict] = []
+    for inst in (apps_data or {}).get("instances", []) or [] if isinstance(apps_data, dict) else []:
+        for app in (inst.get("apps") or []) if isinstance(inst, dict) else []:
+            for sub in (app.get("subs") or []) if isinstance(app, dict) else []:
+                if isinstance(sub, dict) and sub.get("proto") != CHAIN_SUB:
+                    out.append(sub)
+    return out
+
+
+def replace_app_refs(apps_data: Optional[dict], mapping: dict[str, str]) -> int:
+    """The same for settings "apps" (in place): the proxies of every proxy subgroup, no repeats. Returns the count."""
+    n = 0
+    for sub in _app_proxy_subs(apps_data) if mapping else []:
+        sub["proxies"], k = _swap_list(sub.get("proxies"), mapping)
+        n += k
+    return n
 
 
 # ── runtime state (not in settings) ──

@@ -396,9 +396,12 @@ def _process_start_time(pid: int) -> int | None:
 _CONSOLE_TOOL_SLOTS = threading.BoundedSemaphore(4)
 #: Killswitch leak checks running at the same time (each one makes outgoing connections)
 _LEAK_CHECK_SLOTS = threading.BoundedSemaphore(3)
-#: Proxies starting at the same time on "Start all" / autostart
-START_CONCURRENCY = 6
-START_SPACING_MS = 400
+#: Proxies starting at the same time on "Start all" / autostart. The lifecycle pool has 16 workers:
+#: 12 leave room for stops / restarts during a start wave.
+START_CONCURRENCY = 12
+START_SPACING_MS = 150
+#: Program start (monotonic): the autostart timing lines count from it too
+_APP_T0 = time.monotonic()
 SP_PIN_TOP_KEY = "sp_pin_top"       # Options -> View: the mods' sections above the list / groups / WorkSpace views
 HOST_IP_MASK = "***.***.***.***"   # host IP on the Overview until the eye is clicked
 TOPOLOGY_PERIOD_S = 120.0     # Main-Proxy-Bridge line: host / tunnel IPs re-measured this often
@@ -802,7 +805,6 @@ def telegram_photo(widget: tk.Misc, size: int):
         return None
 
 
-@functools.lru_cache(maxsize=8)
 def _log_via_ref(ref, msg: str) -> None:
     """UI-queue callback of _run_bg workers (GUI thread): log if the app is still alive."""
     app = ref()
@@ -810,6 +812,7 @@ def _log_via_ref(ref, msg: str) -> None:
         app._log(msg)
 
 
+@functools.lru_cache(maxsize=8)
 def make_tray_icon(color: str = "green") -> "Image.Image":
     """Create system tray icon image (cached: it is asked for on every status change)."""
     size = 64
@@ -1558,12 +1561,17 @@ class ProxyInstance:
         # On-Bridge via the node's own service chain (stage 2); the classic "↪ On-Bridge" (set_on_bridge) stays in
         # the code for a roll back, not in the UI
         self.onbridge_chain_var = tk.BooleanVar(value=self.has_onbridge_chain())
-        tk.Checkbutton(
+        ob_why = self.onbridge_refusal()
+        ob_chk = tk.Checkbutton(
             flags_frame, text=f" ⛓ {t('lbl_onbridge_chain')}", variable=self.onbridge_chain_var,
             font=("Segoe UI", 9, "bold"), fg=C["blue"], bg=bg,
             selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
+            state=tk.DISABLED if ob_why and not self.has_onbridge_chain() else tk.NORMAL,
             command=lambda: self.app._onbridge_set_many([self], bool(self.onbridge_chain_var.get())),
-        ).pack(side=tk.LEFT, padx=(0, 12))
+        )
+        ob_chk.pack(side=tk.LEFT, padx=(0, 12))
+        if ob_why:                                  # OpenVPN: On-Bridge is not available (15.8 A3) - say why
+            Tooltip(ob_chk, ob_why)
         # the node rides a chain (exit node of the mod "Цепочки"): "⛓ On-Bridge · <chain>", a click opens it;
         # its service chain: "→ <bridge now> :<port>", a click opens the bridge setup
         self.chain_bridge_label = tk.Label(flags_frame, text="", font=("Segoe UI", 9, "bold"), fg=C["blue"],
@@ -3985,7 +3993,15 @@ class ProxyInstance:
         return bool(self.cfg.get("on_bridge", False))
 
     def set_on_bridge(self, val: bool) -> None:
+        """On-Bridge on / off. Since 15.8 A (10.11.2026) On-Bridge is only a service chain: on makes the node's
+        service chain (VlessApp._onbridge_set_many), the classic flag is never set; off removes the chain and clears
+        a classic flag left from old data (its bridge history stays, 15.4)."""
         b = bool(val)
+        if b:
+            self.app._onbridge_set_many([self], True)
+            return
+        if self.has_onbridge_chain():
+            self.app._onbridge_set_many([self], False)
         if b == self.is_on_bridge():
             return
         self.cfg["on_bridge"] = b
@@ -4026,6 +4042,13 @@ class ProxyInstance:
 
     def has_onbridge_chain(self) -> bool:
         return self.onbridge_chain() is not None
+
+    def onbridge_refusal(self) -> str:
+        """Why On-Bridge cannot be turned on for this node ("" - it can): OpenVPN runs in its own process and cannot
+        ride the bridge of a chain, and the classic On-Bridge is no longer offered (15.8 A3)."""
+        if apps_model.proto_of_url(self.cfg.get("url")) == "openvpn":
+            return t("onbridge_openvpn")
+        return ""
 
     def set_chain_bridge(self, cid: str = "", port: int = 0) -> bool:
         """IPC NODE_CHAIN_BRIDGE: ride the chain `cid` through its bridge port (strict, never direct); an empty
@@ -4330,15 +4353,23 @@ class ProxyInstance:
         via = int(via)
         bridge_inst = self.app._bridge_instance(via) if hasattr(self.app, "_bridge_instance") else None
         bridge_name = bridge_inst.get_display_name() if bridge_inst is not None else ""
+        measure = via                       # the port the bridge IP is fetched through
         if bridge_inst is None and self.rides_chain():             # the bridge port of a chain: its name
             bridge_name = chain_bridge_text(self.chain_bridge(), self.app)
+            # the chain's bridge-in reaches only this node's server (SPEC 15.7): measure through the socket of
+            # hop 1 - the same exit the node's server sees
+            measure = chain_bridge_measure_port(self.app, self.chain_bridge())
+            if not measure:
+                self._log(f"🌉 [Bridge IP] not checked: bridge :{via} of the chain reaches only the node's server "
+                          "and the bridge hop has no own socket")
+                return False
 
         def work():
             try:
-                geo_ip.invalidate_cache("127.0.0.1", via)
+                geo_ip.invalidate_cache("127.0.0.1", measure)
             except Exception:
                 pass
-            data = geo_ip.fetch_geo_via_socks("127.0.0.1", via)
+            data = geo_ip.fetch_geo_via_socks("127.0.0.1", measure)
             ok = bool(data.get("verified") and data.get("ip"))
             try:
                 ip_history.record_bridge(int(self.get_listen()[1]), ok, via, ip=data.get("ip", ""),
@@ -4654,6 +4685,151 @@ def chain_names() -> dict:
 
 def chain_name_of(cid: str) -> str:
     return chain_names().get(cid, "")
+
+
+#: start tiers of the nodes the chains need (startup order): hop 1 candidates / bridges, other hops, exit nodes
+CHAIN_TIER_HOP1, CHAIN_TIER_HOP, CHAIN_TIER_EXIT = 0, 1, 2
+
+
+def chain_start_tiers(instances, data: Optional[dict] = None, apps_data=None) -> dict:
+    """{sid: tier} of the nodes the chains kept up (chains_model.needed: auto chains + the ones apps use) wait for:
+    hop 1 refs / pools / user favorites sets / apps group members and the bridges of service chains (tier 0), the
+    refs and pools of hops 2..N and the node of a service chain (1), the exit nodes riding such a chain (2). The
+    built-in sets "all:<type>" are not expanded (every proxy of a type). {} when the data cannot be read."""
+    try:
+        import chains_model
+        if data is None:
+            data = chains_model.load()
+        if apps_data is None:
+            apps_data = apps_model.load()
+        keep = set(chains_model.needed(data, apps_data))
+    except Exception:
+        return {}
+    tiers: dict = {}
+
+    def add(sid, tier):
+        if isinstance(sid, str) and sid and tier < tiers.get(sid, 99):
+            tiers[sid] = tier
+
+    def add_hop(h, tier):
+        if h.get("kind") == "group":
+            sub = chains_model._group_sub(apps_data, h.get("ref", ""))[2]
+            for sid in (sub or {}).get("proxies") or []:
+                add(sid, tier)
+            return
+        if h.get("kind") != "proxy" or h.get("reserve"):      # reserved hops run private copies
+            return
+        add(h.get("ref"), tier)
+        add(h.get("pref"), tier)
+        for sid in h.get("pool") or []:
+            add(sid, tier)
+        for ref in chains_model.hop_sets(h):
+            s = chains_model.find_set(data, ref)
+            if s and not s.get("builtin"):
+                for sid in s.get("proxies") or []:
+                    add(sid, tier)
+
+    try:
+        for c in data.get("chains", []) or []:
+            if c.get("id") not in keep:
+                continue
+            hops = list(c.get("hops") or [])
+            first = hops[0] if hops else {}
+            for i, h in enumerate(hops):
+                add_hop(h, CHAIN_TIER_HOP1 if i == 0 else CHAIN_TIER_HOP)
+            for h in chains_model._sub_hops(c):               # hop 1 of failover sub-chains
+                add_hop(h, CHAIN_TIER_HOP1)
+            if chains_model.is_service(c):
+                add(c.get("node"), CHAIN_TIER_HOP)
+                if (first.get("pool_source") == chains_model.POOL_BRIDGE
+                        and chains_model.bridge_source(first) != chains_model.BRIDGE_SRC_SETS):
+                    for inst in instances:                    # bridges of the group 🌉 Bridge
+                        if getattr(inst, "is_bridge_node", lambda: False)():
+                            add(inst.cfg.get("sid"), CHAIN_TIER_HOP1)
+        for inst in instances:
+            cb = getattr(inst, "chain_bridge", lambda: None)()
+            if cb and cb.get("chain") in keep:
+                add(inst.cfg.get("sid"), CHAIN_TIER_EXIT)
+    except Exception:
+        pass
+    return tiers
+
+
+def startup_log_file(line: str) -> None:
+    """Best effort: one line to logs/startup.log next to settings.json (the host log lives in memory only)."""
+    try:
+        folder = Path(settings_manager.SETTINGS_FILE).parent / "logs"
+        folder.mkdir(parents=True, exist_ok=True)
+        with open(folder / "startup.log", "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
+    except Exception:
+        pass
+
+
+def autostart_timer(app, queued: list, chain_nodes: set):
+    """on_launched of the startup wave: one "⏱ [Autostart]" line when the chain nodes are all launched and one
+    when every autostart proxy is, to the host log and logs/startup.log (seconds since the autostart began;
+    the time since the program start in brackets)."""
+    t0 = time.monotonic()
+    left_all = {id(i) for i in queued}
+    left_chain = {id(i) for i in chain_nodes}
+    n_all, n_chain = len(left_all), len(left_chain)
+    ok = {"all": 0, "chain": 0}
+
+    def line(text):
+        now = time.monotonic()
+        msg = f"⏱ [Autostart] {text} in {now - t0:.1f} s (since autostart; {now - _APP_T0:.1f} s since app start)"
+        app._log(msg)
+        submit_background(startup_log_file, msg)
+
+    def chain_line():
+        line(f"chain nodes: {ok['chain']} started" + (f" of {n_chain}" if ok["chain"] != n_chain else ""))
+
+    def all_line():
+        line(f"all: {ok['all']} proxies" + (f" of {n_all}" if ok["all"] != n_all else ""))
+
+    def on_launched(inst, started):
+        key = id(inst)
+        if key in left_chain:
+            left_chain.discard(key)
+            ok["chain"] += bool(started)
+            if not left_chain:
+                chain_line()
+        if key in left_all:
+            left_all.discard(key)
+            ok["all"] += bool(started)
+            if not left_all:
+                all_line()
+
+    if not n_chain:
+        chain_line()
+    if not n_all:
+        all_line()
+    return on_launched
+
+
+def chain_bridge_measure_port(app, cb: Optional[dict]) -> Optional[int]:
+    """The port to check the bridge IP of a node riding the chain `cb` through: the chain's bridge-in is open only
+    to the node's server (SYSTEM_PROFILE_SPEC.md 15.7), so the IP is fetched through the own socket of the hop
+    before the node - hop 1 (a running proxy) when the node is hop 2, as in every service chain. None - no such
+    socket (the node is hop 3+ or hop 1 is not a running proxy)."""
+    if not cb:
+        return None
+    try:
+        import chains_model
+        chain = chains_model.find(chains_model.load(), cb["chain"])
+        if chain is None or chains_model.node_index(chain) != 1:
+            return None
+        hop1 = (chain.get("hops") or [{}])[0] or {}
+        sid = str(hop1.get("ref") or "")
+        if hop1.get("kind", "proxy") != "proxy" or not sid:
+            return None
+        inst = next((i for i in getattr(app, "instances", ()) if i.cfg.get("sid", "") == sid), None)
+        if inst is None or not inst.running:
+            return None
+        return int(inst.get_listen()[1])
+    except Exception:
+        return None
 
 
 def chain_bridge_text(cb: dict, app=None) -> str:
@@ -5241,7 +5417,7 @@ class GroupTabPickerDialog(tk.Toplevel):
         bg = C["bg"]
         self.title(t("dlg_pick_groups_title"))
         self.configure(bg=bg)
-        self.resizable(False, False)
+        self.resizable(False, True)
         self.transient(app)
 
         header = tk.Frame(self, bg=bg)
@@ -5256,8 +5432,9 @@ class GroupTabPickerDialog(tk.Toplevel):
         ).pack(side=tk.RIGHT, padx=(24, 0))
         tk.Label(self, text=t("pick_groups_hint"), font=("Segoe UI", 8), fg=C["subtext"], bg=bg).pack(anchor="w", padx=16, pady=(0, 8))
 
-        self.rows_frame = tk.Frame(self, bg=bg)
-        self.rows_frame.pack(fill=tk.X, padx=16)
+        # footer first (side=BOTTOM) so the buttons stay visible whatever the list height
+        self.footer = tk.Frame(self, bg=bg)
+        self.footer.pack(side=tk.BOTTOM, fill=tk.X, padx=16, pady=(10, 14))
 
         self.pager = tk.Frame(self, bg=bg)
         nav = dict(font=("Segoe UI", 9, "bold"), bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
@@ -5269,8 +5446,19 @@ class GroupTabPickerDialog(tk.Toplevel):
         self.next_btn = tk.Button(self.pager, text="▶", command=lambda: self._go(1), **nav)
         self.next_btn.pack(side=tk.LEFT)
 
-        self.footer = tk.Frame(self, bg=bg)
-        self.footer.pack(fill=tk.X, padx=16, pady=(10, 14))
+        # the rows scroll inside a canvas: the window never grows past the screen (10.11.2026)
+        box = tk.Frame(self, bg=bg)
+        box.pack(fill=tk.BOTH, expand=True, padx=(16, 4))
+        self._canvas = tk.Canvas(box, bg=bg, highlightthickness=0, bd=0)
+        self._sb = ttk.Scrollbar(box, orient="vertical", command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=self._sb.set)
+        self._canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.rows_frame = tk.Frame(self._canvas, bg=bg)
+        self._rows_win = self._canvas.create_window((0, 0), window=self.rows_frame, anchor="nw")
+        self.rows_frame.bind("<Configure>", lambda e: self._canvas.configure(scrollregion=self._canvas.bbox("all")))
+        self._canvas.bind("<Configure>", lambda e: self._canvas.itemconfigure(self._rows_win, width=e.width))
+        self.bind("<MouseWheel>", self._on_wheel)
+
         self.open_btn = tk.Button(
             self.footer, text=t("btn_open_group_tabs"), font=("Segoe UI", 9, "bold"),
             bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"], disabledforeground=C["muted"],
@@ -5344,11 +5532,34 @@ class GroupTabPickerDialog(tk.Toplevel):
             self.prev_btn.config(state=tk.NORMAL if self.page > 0 else tk.DISABLED)
             self.next_btn.config(state=tk.NORMAL if self.page < pages - 1 else tk.DISABLED)
             if not self.pager.winfo_manager():
-                self.pager.pack(padx=16, pady=(8, 0), before=self.footer)
+                self.pager.pack(side=tk.BOTTOM, padx=16, pady=(8, 0), after=self.footer)
         else:
             self.pager.pack_forget()
         self._sync_open_btn()
+        self._fit_list()
+
+    def _fit_list(self):
+        """Size the list to its rows, but no taller than the screen allows; the scrollbar shows only when needed."""
+        self.update_idletasks()
+        want_w = self.rows_frame.winfo_reqwidth()
+        want_h = self.rows_frame.winfo_reqheight()
+        chrome = self.winfo_reqheight() - self._canvas.winfo_reqheight()   # header + hint + pager + footer
+        max_h = max(160, int(self.winfo_screenheight() * 0.85) - chrome - 60)
+        h = min(want_h, max_h)
+        self._canvas.configure(width=want_w, height=h)
+        if want_h > h:
+            if not self._sb.winfo_manager():
+                self._sb.pack(side=tk.RIGHT, fill=tk.Y, before=self._canvas)
+        else:
+            self._sb.pack_forget()
+        self._canvas.yview_moveto(0)
         self.geometry("")
+
+    def _on_wheel(self, event):
+        first, last = self._canvas.yview()
+        if first > 0.0 or last < 1.0:
+            self._canvas.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
+        return "break"
 
     def _add_row(self, gid: str, title: str, count: int, is_open: bool):
         """One checkbox row; a group (or category) that already has a tab is checked and disabled."""
@@ -5362,9 +5573,9 @@ class GroupTabPickerDialog(tk.Toplevel):
             row, text=f" {label}", variable=var, font=("Segoe UI", 10, "bold"),
             fg=C["muted"] if is_open else C["text"], bg=C["card"], selectcolor=C["surface"],
             activebackground=C["card"], activeforeground=C["blue"], disabledforeground=C["muted"],
-            anchor="w", width=30, state=tk.DISABLED if is_open else tk.NORMAL,
+            anchor="w", width=40, state=tk.DISABLED if is_open else tk.NORMAL,
             command=lambda g=gid: self._toggle(g),
-        ).pack(side=tk.LEFT, padx=(8, 6), pady=4)
+        ).pack(side=tk.LEFT, padx=(8, 6), pady=2)
         tk.Label(
             row, text=t("group_proxy_count", count=count), font=("Segoe UI", 9),
             fg=C["subtext"], bg=C["card"], width=11, anchor="w",
@@ -5977,6 +6188,39 @@ class RestartHUDWindow(tk.Toplevel):
             pass
 
 
+def _node_server_key(url) -> str:
+    """NODE_LIST "server_key" (I3 by server, 10.11.2026): a hash of the server host:port, never the link."""
+    try:
+        from vless2socks.chain_runtime import server_key
+        return server_key(str(url or ""))
+    except Exception:
+        return ""
+
+
+_KEY_HASH_CACHE: dict = {}          # url -> key_hash: NODE_LIST asks every few seconds for every node
+
+
+def _node_key_hash(url) -> str:
+    """NODE_LIST "key_hash" (copies of AmneziaWG, 11.11.2026): the first 12 hex chars of sha256 of the private key
+    of a WireGuard / AmneziaWG proxy; "" for any other proxy or a link that does not parse. Never the key itself."""
+    url = str(url or "")
+    if url in _KEY_HASH_CACHE:
+        return _KEY_HASH_CACHE[url]
+    out = ""
+    try:
+        import hashlib
+        from vless2socks.url import parse_proxy_url
+        key =str(getattr(parse_proxy_url(url, strict=False), "secret_key", "") or "").strip()
+        if key:
+            out = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    except Exception:
+        out = ""
+    if len(_KEY_HASH_CACHE) > 4096:
+        _KEY_HASH_CACHE.clear()
+    _KEY_HASH_CACHE[url] = out
+    return out
+
+
 # ── Main Application Window ───────────────────────────────────
 class VlessApp(tk.Tk):
 
@@ -6097,6 +6341,31 @@ class VlessApp(tk.Tk):
             self.save_all()
         self._migrate_bridge_ports()
         self._apps_migrate_legacy()
+        self._onbridge_auto_migrate()
+
+    def _onbridge_auto_migrate(self) -> dict:
+        """15.8 A2: a node with the classic "on_bridge": true in instances.json (an old backup, a hand edit) moves to
+        its service chain at the GUI start - the same move as "Перенести On-Bridge на цепочки…" (onbridge_migrate,
+        backup first), without the window, logged. Nodes it cannot move (OpenVPN, no bridges, ...) stay as they are
+        and are tried again at the next start. Returns the result of _onbridge_migrate ({} - nothing to move)."""
+        if not any(i.is_on_bridge() and not i.is_bridge_node() and not i.has_onbridge_chain()
+                   for i in self.instances):
+            return {}
+        try:
+            plan = self._onbridge_plan()
+            if not any(p.get("action") == "chain" for p in plan):
+                for p in plan:
+                    self._log(f"⛓ [On-Bridge] {p.get('name') or p.get('sid')}: {p.get('why')}")
+                return {}
+            res = self._onbridge_migrate()
+        except Exception as err:                    # never stops the start; tried again next start
+            self._log(f"⚠️ [On-Bridge] auto move to chains: {err}")
+            return {"ok": False, "error": str(err)}
+        if res.get("ok"):
+            text = t("onbridge_auto_migrated", done=res.get("done", 0), skip=res.get("skip", 0),
+                     err=res.get("errors", 0), backup=res.get("backup", ""))
+            self._log(f"⛓ [On-Bridge] {text}")
+        return res
 
     def _apps_migrate_legacy(self) -> int:
         """Once: the proxy tab's former "TUN для приложений" (cfg "appTun") moves to the mod "Приложения"
@@ -7385,11 +7654,13 @@ class VlessApp(tk.Tk):
         return len(riders)
 
     def _set_on_bridge_many(self, instances: list, on: bool) -> None:
-        """Selection / profile card: On-Bridge for several proxies (bridges themselves are skipped)."""
-        for inst in instances:
-            if on and inst.is_bridge_node():
-                continue
-            inst.set_on_bridge(on)
+        """Selection / profile card: On-Bridge for several proxies (bridges themselves are skipped). Since 15.8 A
+        only service chains (_onbridge_set_many); off also clears a classic flag left from old data."""
+        self._onbridge_set_many([i for i in instances if not (on and i.is_bridge_node())], on)
+        if not on:
+            for inst in instances:
+                if inst in self.instances and inst.is_on_bridge():
+                    inst.set_on_bridge(False)
         self.refresh_overview()
 
     def _set_bridge_many(self, instances: list, on: bool) -> None:
@@ -7409,7 +7680,7 @@ class VlessApp(tk.Tk):
             cb = i.chain_bridge()
             out.append({"sid": i.cfg.get("sid", ""), "name": i.get_display_name(), "port": self._inst_port(i),
                         "listen": str(i.cfg.get("listen", "")), "proto": apps_model.proto_of_url(i.cfg.get("url")),
-                        "running": bool(i.running), "bridge": i.is_bridge_node(), "on_bridge": i.is_on_bridge(),
+                        "running": bool(i.running), "bridge": i.is_bridge_node(), "on_bridge": shows_bridge(i),
                         "chain_bridge": dict(cb, name="") if cb else None,
                         "reserved": ({"chain": i.chain_reserve()["chain"], "name": chain_reserve_name(i.chain_reserve())}
                                      if i.is_reserved() else None)})
@@ -7523,6 +7794,10 @@ class VlessApp(tk.Tk):
             if on:
                 if inst.is_bridge_node():
                     continue
+                why = inst.onbridge_refusal()
+                if why and chains_model.onbridge_chain(data, sid) is None:
+                    errors.append((inst, why))
+                    continue
                 if chains_model.onbridge_chain(data, sid) is None:
                     try:
                         chains_model.make_onbridge_chain(data, sid, nodes, pref=self._onbridge_pref_of(inst))
@@ -7573,7 +7848,8 @@ class VlessApp(tk.Tk):
         if not sid or chains_model.onbridge_chain(data, sid) is None:
             return None
         try:
-            chain = chains_model.set_onbridge_pool(data, sid, pref=pref or "", exclude=exclude)
+            chain = chains_model.set_onbridge_pool(data, sid, pref=pref or "", exclude=exclude,
+                                                   nodes=self._onbridge_nodes())
         except (ValueError, KeyError) as err:
             self._log(f"⛓ [On-Bridge] {inst.get_display_name()}: {err}")
             return None
@@ -7581,13 +7857,74 @@ class VlessApp(tk.Tk):
                                    f"left out {len(exclude)}")
         return chain
 
+    def _onbridge_source(self, inst, source: str, set_ids: Iterable = ()) -> str:
+        """"🌉 Настройка bridge…": where the bridge comes from - the group 🌉 Bridge or favorites sets
+        (chains_model.set_onbridge_source, 15.8 B). "" - saved, else the reason (nothing changed)."""
+        import chains_model
+        sid = inst.cfg.get("sid", "")
+        data = chains_model.load()
+        chain = chains_model.onbridge_chain(data, sid) if sid else None
+        if chain is None:
+            return "нет служебной цепочки"
+        ids = list(set_ids)
+        if source == chains_model.BRIDGE_SRC_SETS and not ids:
+            sets_now = chains_model.bridge_source(chain["hops"][0]) == chains_model.BRIDGE_SRC_SETS                 and bool(chains_model.hop_sets(chain["hops"][0]))
+            return chains_model.LAST_SET if sets_now else chains_model.NO_SETS_CHOSEN
+        try:
+            first = chains_model.set_onbridge_source(data, sid, source, ids, self._onbridge_nodes())
+        except (ValueError, KeyError) as err:
+            self._log(f"⛓ [On-Bridge] {inst.get_display_name()}: {err}")
+            return str(err)
+        self._onbridge_saved(data, f"{inst.get_display_name()}: bridges from "
+                                   f"{'sets ' + ', '.join(chains_model.hop_sets(first)) if ids else 'the group Bridge'}")
+        return ""
+
+    def _onbridge_drop_current(self, inst) -> str:
+        """"Удалить текущий мост": the bridge leaves the pool, the next one takes the hop (15.8 B2)."""
+        import chains_model
+        sid = inst.cfg.get("sid", "")
+        data = chains_model.load()
+        try:
+            old, new = chains_model.drop_current_bridge(data, sid, self._onbridge_nodes())
+        except (ValueError, KeyError) as err:
+            return str(err).strip("'")
+        self._onbridge_saved(data, f"{inst.get_display_name()}: bridge {old} removed, now {new}")
+        return ""
+
+    def _onbridge_sets(self, inst) -> list:
+        """The favorites sets for the setup window: [{"id", "name", "n", "checked", "why"}] (chains_model.sets_by_type
+        order; checked - in the bridge pool now)."""
+        import chains_model
+        data = chains_model.load()
+        chain = chains_model.onbridge_chain(data, inst.cfg.get("sid", ""))
+        if chain is None:
+            return []
+        nodes = self._onbridge_nodes()
+        first = chain["hops"][0]
+        have = chains_model.hop_sets(first) \
+            if chains_model.bridge_source(first) == chains_model.BRIDGE_SRC_SETS else []
+        out = []
+        for _type, items in chains_model.sets_by_type(data, nodes):
+            for st in items:
+                sid = str(st.get("id") or "")
+                out.append({"id": sid, "name": str(st.get("name") or sid), "n": int(st.get("n") or 0),
+                            "checked": sid in have,
+                            "why": chains_model.sets_problem(chain, 0, [sid], data, nodes)})
+        return out
+
     def _onbridge_bridges(self, inst) -> list:
-        """The group 🌉 Bridge for the setup window (chains_model.bridge_sids order), without the node itself."""
+        """The bridges for the setup window: the source of hop 1 (the group 🌉 Bridge or the favorites sets,
+        chains_model.onbridge_sources) in its order, without the node itself."""
         import chains_model
         own = inst.cfg.get("sid", "")
         by_sid = {i.cfg.get("sid", ""): i for i in self.instances if i.cfg.get("sid", "")}
         out = []
-        for sid in chains_model.bridge_sids(self._onbridge_nodes()):
+        data = chains_model.load()
+        chain = chains_model.onbridge_chain(data, own) if own else None
+        nodes = self._onbridge_nodes()
+        sources = chains_model.onbridge_sources(data, chain, nodes) if chain is not None \
+            else chains_model.bridge_sids(nodes)
+        for sid in sources:
             b = by_sid.get(sid)
             if b is None or sid == own:
                 continue
@@ -7606,7 +7943,11 @@ class VlessApp(tk.Tk):
         return onbridge_dialog.OnBridgeDialog(
             self, inst.get_display_name(), self._inst_port(inst) or "", chain, self._onbridge_bridges(inst),
             on_save=lambda pref, exclude, i=inst: self._onbridge_set_pool(i, pref, exclude),
-            on_advanced=lambda: self.open_chains_mod(cid), colors=C, family=ui_font(self).cget("family"), show=show)
+            on_advanced=lambda: self.open_chains_mod(cid), colors=C, family=ui_font(self).cget("family"), show=show,
+            sets=self._onbridge_sets(inst),
+            on_source=lambda src, ids, i=inst: self._onbridge_source(i, src, ids),
+            on_reopen=lambda i=inst, s=show: self._onbridge_open_dialog(i, show=s),
+            on_drop=lambda i=inst: self._onbridge_drop_current(i))
 
     # ── moving the classic On-Bridge to the service chains (onbridge_migrate.py) ──
     def _onbridge_classic_count(self) -> int:
@@ -8436,6 +8777,10 @@ class VlessApp(tk.Tk):
             # mod "Приложения" filters its proxy pickers by these: the type of the link, the groups and the
             # WorkSpaces the proxy is in (directly or through a group, exclusions honoured - workspaces.contains)
             "proto": apps_model.proto_of_url(inst.cfg.get("url")),
+            # I3 by server (10.11.2026): a hash of the server host:port, never the link itself
+            "server_key": _node_server_key(inst.cfg.get("url")),
+            # copies of AmneziaWG (11.11.2026): a short hash of the WireGuard / AmneziaWG private key, never the key
+            "key_hash": _node_key_hash(inst.cfg.get("url")),
             "groups": inst.get_group_ids(),
             "workspaces": [w["id"] for w in workspaces.load() if workspaces.contains(w, inst.cfg)],
         }
@@ -8656,10 +9001,16 @@ class VlessApp(tk.Tk):
             self._log("👁 [Watcher] Off: no proxies are started automatically.")
         else:
             to_start = proxy_watcher.startup_set(self.instances, self.watcher_targets)
-            # the ones Claude sessions, Telegram and On-Bridge proxies depend on start first (02.11.2026)
-            first = lambda i: (not i.is_system_proxy(), not i.is_telegram_proxy(), not i.is_bridge_node())
+            # the nodes the chains wait for first (hop 1 / bridges, other hops, exits), then the ones Claude
+            # sessions, Telegram and On-Bridge proxies depend on (02.11.2026), then the rest in their order
+            tiers = chain_start_tiers(self.instances)
+            tier = lambda i: tiers.get(str(i.cfg.get("sid") or ""), 99) if tiers else 99
+            first = lambda i: (tier(i), not i.is_system_proxy(), not i.is_telegram_proxy(), not i.is_bridge_node())
             to_start = sorted(to_start, key=first)
-            started = self.start_proxies_throttled(to_start)
+            # what start_proxies_throttled queues (reserved ones stay out, as before)
+            queued = [i for i in to_start if not i.running and not i.is_transitioning and not node_reserved(i)]
+            chain_nodes = {i for i in queued if tier(i) < 99}
+            started = self.start_proxies_throttled(to_start, on_launched=autostart_timer(self, queued, chain_nodes))
             self._log(f"👁 [Watcher] Startup: starting {started} watched proxy(ies) "
                       f"({', '.join(self.watcher_targets)}).")
             if started:
@@ -9756,8 +10107,10 @@ class VlessApp(tk.Tk):
         # "↪ On-Bridge" (_set_on_bridge_many) stays in the code for a roll back, not in the menu.
         on_bridge_var = tk.BooleanVar(value=inst.has_onbridge_chain())
         menu._vars.append(on_bridge_var)
-        menu.add_checkbutton(label=f"⛓ {t('ctx_onbridge_chain')}", variable=on_bridge_var,
-                             state=tk.DISABLED if inst.is_bridge_node() else tk.NORMAL,
+        ob_why = inst.onbridge_refusal() if not inst.has_onbridge_chain() else ""
+        menu.add_checkbutton(label=f"⛓ {t('ctx_onbridge_unavailable', why=ob_why)}" if ob_why
+                             else f"⛓ {t('ctx_onbridge_chain')}", variable=on_bridge_var,
+                             state=tk.DISABLED if inst.is_bridge_node() or ob_why else tk.NORMAL,
                              command=lambda: self._onbridge_set_many([inst], bool(on_bridge_var.get())))
         menu.add_command(label=f"🌐 {t('ctx_check_ip')}", command=lambda: self._check_ip_many([inst]))
         menu.add_cascade(label=f"📦 {t('ctx_apps')}", menu=self._apps_submenu_for_proxy(menu, inst))
@@ -9958,8 +10311,11 @@ class VlessApp(tk.Tk):
         names = "\n".join(f"• {inst.get_display_name()} (:{inst.get_listen()[1]})" for inst in members[:15])
         if len(members) > 15:
             names += f"\n… +{len(members) - 15}"
-        if not messagebox.askyesno(t("ws_title"), t("ws_remove_confirm", name=ws["name"], count=len(members), names=names),
-                                   parent=parent or self):
+        choice = self._ask_ws_remove(parent or self, t("ws_title"),
+                                     t("ws_remove_confirm", name=ws["name"], count=len(members), names=names))
+        if choice == "delete":                            # "Удалить полностью": erased from the app (11.11.2026)
+            return self._delete_everywhere(members, parent or self, confirm=False)
+        if choice != "ws":
             return False
         changed = sum(1 for inst in members if workspaces.remove_proxy(ws, inst.cfg))
         self._selected = getattr(self, "_selected", set()) - set(members)
@@ -10041,6 +10397,72 @@ class VlessApp(tk.Tk):
         ws = proxy_watcher.scope_ws()                     # a WorkSpace is shown: delete = take out of it
         if ws is not None:
             return self._ws_remove_flow(ws, members, parent)
+        return self._delete_everywhere(members, parent)
+
+    def _ask_ws_remove(self, parent, title: str, text: str) -> str:
+        """The WorkSpace delete question with three answers: "ws" (take out of the WorkSpace), "delete" (erase from
+        the app), "" (cancel / closed)."""
+        result = {"v": ""}
+        win = tk.Toplevel(parent)
+        win.withdraw()
+        win.title(title)
+        win.configure(bg=C["bg"])
+        win.resizable(False, False)
+        try:
+            win.transient(parent.winfo_toplevel())
+        except tk.TclError:
+            pass
+        tk.Label(win, text=text, bg=C["bg"], fg=C["text"], font=("Segoe UI", 10), justify=tk.LEFT, anchor="w",
+                 wraplength=520).pack(fill=tk.X, padx=20, pady=(18, 14))
+        bar = tk.Frame(win, bg=C["surface"])
+        bar.pack(fill=tk.X)
+
+        def done(value: str) -> None:
+            result["v"] = value
+            win.destroy()
+
+        def button(label: str, fg: str, value: str) -> tk.Label:
+            b = tk.Label(bar, text=label, bg=C["card"], fg=fg, cursor="hand2", font=("Segoe UI", 9, "bold"),
+                         padx=12, pady=5)
+            b.bind("<Button-1>", lambda e: done(value))
+            b.bind("<Enter>", lambda e: b.configure(bg=C["hover"]))
+            b.bind("<Leave>", lambda e: b.configure(bg=C["card"]))
+            return b
+
+        win.v2s_buttons = {}                              # value -> button (tests); win.v2s_done(value) answers
+        win.v2s_done = done
+        for label, fg, value, padx in ((t("btn_cancel"), C["subtext"], "", (4, 12)),
+                                       (t("ws_remove_btn_delete"), C["red"], "delete", 4),
+                                       (t("ws_remove_btn_ws"), C["blue"], "ws", 4)):
+            b = button(label, fg, value)
+            b.pack(side=tk.RIGHT, padx=padx, pady=10)
+            win.v2s_buttons[value] = b
+        win.protocol("WM_DELETE_WINDOW", lambda: done(""))
+        win.bind("<Escape>", lambda e: done(""))
+        win.bind("<Return>", lambda e: done("ws"))
+        win.update_idletasks()
+        try:
+            top = parent.winfo_toplevel()
+            x = top.winfo_rootx() + max(0, (top.winfo_width() - win.winfo_reqwidth()) // 2)
+            y = top.winfo_rooty() + max(0, (top.winfo_height() - win.winfo_reqheight()) // 3)
+            win.geometry(f"+{x}+{y}")
+        except tk.TclError:
+            pass
+        win.deiconify()
+        try:
+            win.grab_set()
+            win.focus_set()
+        except tk.TclError:
+            pass
+        win.wait_window()
+        return result["v"]
+
+    def _delete_everywhere(self, members: list, parent, confirm: bool = True) -> bool:
+        """Erase proxies from the app (the general list's delete; "Удалить полностью" of a WorkSpace without the
+        second question): protected nodes are refused, at least one proxy stays."""
+        members = [inst for inst in members if inst in self.instances]
+        if not members:
+            return False
         locked = [f"• {inst.get_display_name()} (:{inst.get_listen()[1]}) - {self._node_lock_reason(inst)}"
                   for inst in members if self._node_lock_reason(inst)]
         if locked:                         # a protected (pinned) node is never deleted (SYSTEM_PROFILE_SPEC.md I4)
@@ -10052,8 +10474,9 @@ class VlessApp(tk.Tk):
         names = "\n".join(f"• {inst.get_display_name()} (:{inst.get_listen()[1]})" for inst in members[:15])
         if len(members) > 15:
             names += f"\n… +{len(members) - 15}"
-        if not messagebox.askyesno(t("del_proxies_title"), t("del_proxies_confirm", count=len(members), names=names),
-                                   icon=messagebox.WARNING, parent=parent):
+        if confirm and not messagebox.askyesno(t("del_proxies_title"),
+                                               t("del_proxies_confirm", count=len(members), names=names),
+                                               icon=messagebox.WARNING, parent=parent):
             return False
         self._selected = getattr(self, "_selected", set()) - set(members)
         self._remove_instances(members)
@@ -12255,11 +12678,12 @@ class VlessApp(tk.Tk):
         self._update_header_stats()
         self.update_tray_icon()
 
-    def start_proxies_throttled(self, instances: list) -> int:
+    def start_proxies_throttled(self, instances: list, on_launched=None) -> int:
         """Start proxies at most START_CONCURRENCY at a time, the next one as soon as a
         start finishes. Launching dozens together started every launcher, xray and
         helper tool in the same instant. Returns how many were queued. Nodes reserved by a chain are left out
-        (Start all, a group's start, autostart, the Watcher): one log line names them."""
+        (Start all, a group's start, autostart, the Watcher): one log line names them.
+        on_launched(inst, ok): once per queued proxy when its start is over (started, failed, refused, skipped)."""
         reserved = [i for i in instances if not i.running and node_reserved(i)]
         if reserved:
             self._log("🔒 [Reserve] Не запускаются (резерв цепочки): "
@@ -12272,6 +12696,13 @@ class VlessApp(tk.Tk):
         if queued:
             self._start_queue_busy = True
 
+        def report(inst, ok):
+            if on_launched is not None:
+                try:
+                    on_launched(inst, ok)
+                except Exception:
+                    pass
+
         def launch_next():
             while True:
                 with lock:
@@ -12281,17 +12712,21 @@ class VlessApp(tk.Tk):
                     if state["active"] >= START_CONCURRENCY or not pending:
                         return
                     inst = pending.popleft()
-                    if inst not in self.instances or inst.running or inst.is_transitioning:
-                        continue
-                    state["active"] += 1
+                    skipped = inst not in self.instances or inst.running or inst.is_transitioning
+                    if not skipped:
+                        state["active"] += 1
+                if skipped:
+                    report(inst, bool(getattr(inst, "running", False)))
+                    continue
                 done = {"v": False}
 
-                def finish(*_args, d=done):
+                def finish(*args, d=done, inst=inst):
                     with lock:
                         if d["v"]:
                             return
                         d["v"] = True
                         state["active"] -= 1
+                    report(inst, bool(args[0]) if args else bool(getattr(inst, "running", False)))
                     # "Started" means the launcher process exists; give its own start-up a moment
                     self.after(START_SPACING_MS, launch_next)
 
@@ -12897,6 +13332,7 @@ class VlessApp(tk.Tk):
             title="vless2socks",
             menu=menu,
         )
+        self._tray_shown = self._tray_shown_color = None     # a new icon: the next update sets it
         self._tray_thread = threading.Thread(target=self._tray_icon.run, daemon=True)
         self._tray_thread.start()
 
@@ -13025,14 +13461,18 @@ class VlessApp(tk.Tk):
         running = sum(1 for inst in self.instances if inst.running and inst.healthy)
         total_running = sum(1 for inst in self.instances if inst.running)
         if running > 0:
-            self._tray_icon.icon = make_tray_icon("green")
-            self._tray_icon.title = t("tray_running", count=running)
+            color, title = "green", t("tray_running", count=running)
         elif total_running > 0:
-            self._tray_icon.icon = make_tray_icon("yellow")
-            self._tray_icon.title = t("tray_starting")
+            color, title = "yellow", t("tray_starting")
         else:
-            self._tray_icon.icon = make_tray_icon("red")
-            self._tray_icon.title = t("tray_stopped")
+            color, title = "red", t("tray_stopped")
+        # setting the icon writes an .ico and calls the shell: only when it changed (a start wave asks per proxy)
+        if getattr(self, "_tray_shown", None) != (color, title):
+            self._tray_shown = (color, title)
+            if getattr(self, "_tray_shown_color", None) != color:
+                self._tray_shown_color = color
+                self._tray_icon.icon = make_tray_icon(color)
+            self._tray_icon.title = title
         self._update_header_stats()
 
     def _hide_to_tray(self):
@@ -13087,7 +13527,41 @@ class VlessApp(tk.Tk):
             if parsed is None:
                 return json.dumps({"ok": False, "error": "bad arguments"})
             return self._ipc_on_gui(lambda: self._ipc_node_reserve(*parsed))
+        if name == "NODE_DELETE":
+            sids = [str(a) for a in args]
+            if not sids or any(not s or any(c.isspace() for c in s) for s in sids):
+                return json.dumps({"ok": False, "error": "bad arguments"})
+            return self._ipc_on_gui(lambda: self._ipc_node_delete(sids))
         return self._ipc_node_command(name, args)
+
+    def _ipc_node_delete(self, sids: list) -> str:
+        """NODE_DELETE <Proxy-n> [<Proxy-n> ...] (mod "Цепочки", copies of AmneziaWG, MODS_CONTRACT.md "Mod chains"):
+        delete these proxies like the UI does (_remove_instances), without a dialog - the mod asked the user. Unknown,
+        protected (pinned) and chain-reserved nodes are refused; a request that would leave no proxy is refused whole.
+        Reply: {"ok": true, "deleted": [sid], "refused": [{"sid", "reason"}]} | {"ok": false, "error"}."""
+        members, deleted, refused = [], [], []
+        for sid in dict.fromkeys(sids):                  # each sid once, order kept
+            found = [i for i in self.instances if i.cfg.get("sid", "") == sid]
+            if len(found) != 1:
+                refused.append({"sid": sid, "reason": "no such node" if not found else "sid is not unique"})
+                continue
+            inst = found[0]
+            reason = self._node_lock_reason(inst) or (inst.reserve_reason() if inst.is_reserved() else "")
+            if reason:
+                refused.append({"sid": sid, "reason": str(reason)})
+                continue
+            members.append(inst)
+            deleted.append(sid)
+        if members and len(members) >= len(self.instances):     # at least one proxy stays (msg_cannot_close_last)
+            return json.dumps({"ok": False, "error": "cannot delete the last proxy", "refused": refused},
+                              ensure_ascii=False)
+        if members:
+            self._selected = getattr(self, "_selected", set()) - set(members)
+            names = ", ".join(i.get_display_name() for i in members[:15])
+            more = f" … +{len(members) - 15}" if len(members) > 15 else ""
+            self._log(f"🗑 [Chains] NODE_DELETE: {len(members)} proxies deleted ({names}{more})")
+            self._remove_instances(members)
+        return json.dumps({"ok": True, "deleted": deleted, "refused": refused}, ensure_ascii=False)
 
     def _ipc_node_reserve(self, sid: str, cid: str, name: str = "") -> str:
         """NODE_RESERVE <Proxy-n> <chain-N> [<chain name>] | <Proxy-n> - 0 (mod "Цепочки", MODS_CONTRACT.md
@@ -13142,6 +13616,8 @@ class VlessApp(tk.Tk):
         node = found[0]
         if on and node.is_bridge_node():
             return reply(False, error="node is a bridge", sid=sid)
+        if on and node.onbridge_refusal() and not node.has_onbridge_chain():
+            return reply(False, error=node.onbridge_refusal(), sid=sid)        # OpenVPN: no classic fall back
         res = self._onbridge_set_many([node], on)
         if res["errors"]:
             return reply(False, error=res["errors"][0][1], sid=sid)

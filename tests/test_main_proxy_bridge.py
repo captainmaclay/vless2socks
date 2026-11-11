@@ -373,13 +373,24 @@ class BridgeGuiTest(_Base):
         self.assertEqual((pills["flag:bridge"].label, pills["flag:bridge"].up, pills["flag:bridge"].total),
                          ("Bridge", 2, 2))
 
-    def test_on_bridge_setting_restarts_running_proxy(self):
+    def _sids(self, *insts):
+        for n, inst in enumerate((self.b1, self.b2) + insts, start=1):
+            inst.cfg["sid"] = f"Proxy-{n}"
+
+    def test_on_bridge_setting_makes_the_service_chain(self):
+        # 15.8 A1: On-Bridge is only a service chain - the classic flag is never set, nothing restarts here
         free = self.add_proxy(1180, "free", system=False)
+        self._sids(free)
         free.running = True
-        with mock.patch.object(free, "restart") as restart:
+        with mock.patch.object(free, "restart") as restart, \
+                mock.patch.object(gui.mod_host, "send_control", return_value="OK"):
             free.set_on_bridge(True)
-        restart.assert_called_once_with(blocking=False)
-        self.assertTrue(free.cfg["on_bridge"])
+        restart.assert_not_called()
+        self.assertFalse(free.cfg.get("on_bridge"))
+        self.assertTrue(free.has_onbridge_chain())
+        with mock.patch.object(gui.mod_host, "send_control", return_value="OK"):
+            free.set_on_bridge(False)
+        self.assertFalse(free.has_onbridge_chain())
 
     def test_removing_a_bridge_restarts_only_its_users(self):
         other = self.add_proxy(1181, "other", system=False)
@@ -448,10 +459,17 @@ class BridgeGuiTest(_Base):
         free = self.add_proxy(1180, "free", system=False)
         free.bridge_node_var = gui.tk.BooleanVar(master=self.app, value=False)
         free.on_bridge_var = gui.tk.BooleanVar(master=self.app, value=False)
+        free.onbridge_chain_var = gui.tk.BooleanVar(master=self.app, value=False)
         free.set_bridge_node(True)
         self.assertTrue(free.bridge_node_var.get())
-        free.set_on_bridge(True)
-        self.assertTrue(free.on_bridge_var.get())
+        plain = self.add_proxy(1181, "plain", system=False)
+        self._sids(free, plain)
+        plain.on_bridge_var = gui.tk.BooleanVar(master=self.app, value=False)
+        plain.onbridge_chain_var = gui.tk.BooleanVar(master=self.app, value=False)
+        with mock.patch.object(gui.mod_host, "send_control", return_value="OK"):
+            plain.set_on_bridge(True)
+        self.assertFalse(plain.on_bridge_var.get())              # the classic flag is never set (15.8 A1)
+        self.assertTrue(plain.onbridge_chain_var.get())
         self.assertTrue(gui.t("lbl_bridge") and gui.t("lbl_on_bridge"))
 
     def test_profile_card_menu_sets_on_bridge_of_its_node(self):
@@ -468,13 +486,16 @@ class BridgeGuiTest(_Base):
 
     def test_selection_menu(self):
         free = self.add_proxy(1180, "free", system=False)
-        self.app._set_on_bridge_many([free, self.b1], True)
-        self.assertTrue(free.is_on_bridge())
-        self.assertFalse(self.b1.is_on_bridge())                 # a bridge never gets On-Bridge from a bulk action
+        self._sids(free)
+        with mock.patch.object(gui.mod_host, "send_control", return_value="OK"):
+            self.app._set_on_bridge_many([free, self.b1], True)
+            self.assertTrue(free.has_onbridge_chain())              # 15.8 A1: the service chain, never the flag
+            self.assertFalse(free.is_on_bridge())
+            self.assertFalse(self.b1.has_onbridge_chain())          # a bridge never gets On-Bridge from a bulk action
+            self.app._set_on_bridge_many([free], False)
+        self.assertFalse(free.has_onbridge_chain())
         self.app._set_bridge_many([free], True)
         self.assertTrue(free.is_bridge_node())
-        self.app._set_on_bridge_many([free], False)
-        self.assertFalse(free.is_on_bridge())
 
     def test_old_options_list_moves_to_the_flag_once(self):
         b3 = self.add_proxy(1193, "USA 4", system=False)

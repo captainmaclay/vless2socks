@@ -49,3 +49,7 @@ ip_history.json.tmp
 
 # Backups made by tools (chrome_launch.py --rewrite-bats, ...)
 backups/
+
+# tools/test_shards.py: last green run, module times
+tests/.last_green
+tests/.module_times.json

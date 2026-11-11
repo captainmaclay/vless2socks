@@ -20,6 +20,8 @@ Globes (globe_check.GlobeCanvas): a click -> on_globe_click(index) (-1 the whole
 update_view() changes the boxes in place (the same widgets) while the number of hops stays the same.
 
 compact=True - smaller fonts and paddings (the mini editor under an application in the mod "apps").
+bare=True - the hops only: no head, no total line, no "( + )" (the mini strip of a failover sub-chain under the
+strip of its chain, mods/chains/chains_subs_ui.UnitsPanel).
 view_of(chain, state, nodes, apps_data, data) builds the ChainView from a chains_model record and state.json.
 No host calls, no threads: the caller gives the data, update_view() redraws.
 """
@@ -452,8 +454,9 @@ class ChainStrip(tk.Frame):
     def __init__(self, master, view: ChainView, *, compact: bool = False, on_add_left=None, on_add_right=None,
                  on_hop_click=None, on_hop_menu=None, on_rename=None, colors: Optional[dict] = None,
                  scale: float = 1.0, bg: Optional[str] = None, on_nested_click=None, on_globe_click=None,
-                 on_lock_click=None):
+                 on_lock_click=None, bare: bool = False):
         self.C = dict(C)
+        self.bare = bare                               # hops only (the mini strip of a sub-chain)
         self.C.update(colors or {})
         self.scale = scale
         self.compact = compact
@@ -480,7 +483,8 @@ class ChainStrip(tk.Frame):
         pad = self.pads = {"x": self.px(6 if compact else 10), "y": self.px(2 if compact else 4)}
 
         self.head = tk.Frame(self, bg=self.bg)
-        self.head.pack(fill=tk.X, padx=pad["x"], pady=(pad["y"], 0))
+        if not bare:
+            self.head.pack(fill=tk.X, padx=pad["x"], pady=(pad["y"], 0))
         self.head_extra = tk.Frame(self.head, bg=self.bg)     # the mod's own buttons go here
         self.head_extra.pack(side=tk.RIGHT)
         self.lbl_globe = self._globe(self.head, -1, self.bg, f["globe_big"])
@@ -503,7 +507,7 @@ class ChainStrip(tk.Frame):
             self._tip("globe", self.lbl_globe.widget, lambda: _t("globe_tip"))
 
         self.hops_row = tk.Frame(self, bg=self.bg)
-        self.hops_row.pack(fill=tk.X, padx=pad["x"], pady=(self.px(4 if compact else 8), 0))
+        self.hops_row.pack(fill=tk.X, padx=0 if bare else pad["x"], pady=(0 if bare else self.px(4 if compact else 8), 0))
         self.hops_row.bind("<Configure>", self._on_width, add="+")
         probe = tk.Label(self.hops_row, text=" bridge1 ", font=f["badge"])
         self._badge_h = probe.winfo_reqheight()
@@ -514,7 +518,8 @@ class ChainStrip(tk.Frame):
         self.plus_right = self._plus("right")
 
         self.total = tk.Frame(self, bg=self.bg)
-        self.total.pack(fill=tk.X, padx=pad["x"], pady=(self.px(4 if compact else 8), pad["y"]))
+        if not bare:
+            self.total.pack(fill=tk.X, padx=pad["x"], pady=(self.px(4 if compact else 8), pad["y"]))
         self.lbl_total_head = tk.Label(self.total, text=_t("total"), bg=self.bg, fg=self.C["subtext"],
                                        font=f["text_bold"])
         self.lbl_total_head.pack(side=tk.LEFT)
@@ -637,7 +642,7 @@ class ChainStrip(tk.Frame):
         color = self.C["green"] if view.ok else self.C["red"] if view.ok is False else self.C["subtext"]
         _set(self.lbl_total, text=" · ".join(total_parts(view)), fg=color)
         _set(self.lbl_error, text=view.error)
-        if view.error:
+        if view.error and not self.bare:
             if not self.lbl_error.winfo_manager():
                 self.lbl_error.pack(fill=tk.X, padx=self.pads["x"], pady=(0, self.pads["y"] + self.px(2)))
         else:
@@ -833,7 +838,8 @@ class ChainStrip(tk.Frame):
         n = max(1, len(self._cells))
         if width <= 1:
             return n
-        side = sum(w.winfo_reqwidth() for w in (self.plus_left, self.link_left, self.link_right, self.plus_right))
+        side = 0 if self.bare else sum(w.winfo_reqwidth() for w in (self.plus_left, self.link_left, self.link_right,
+                                                                       self.plus_right))
         widths = [c.winfo_reqwidth() for c in self._cells]
         for k in range(n, 0, -1):
             cols = [max(widths[j::k], default=0) for j in range(k)]
@@ -849,10 +855,13 @@ class ChainStrip(tk.Frame):
             w.grid_forget()
         rows = (len(self._cells) + cols - 1) // cols
         pad = (self._badge_h, self.px(4))             # centred on the boxes, under the role badges
-        self.plus_left.grid(row=0, column=0, sticky="w", pady=pad)
-        self.link_left.grid(row=0, column=1, sticky="w", pady=pad)
+        if not self.bare:
+            self.plus_left.grid(row=0, column=0, sticky="w", pady=pad)
+            self.link_left.grid(row=0, column=1, sticky="w", pady=pad)
         for k, cell in enumerate(self._cells):
-            cell.grid(row=k // cols, column=2 + k % cols, sticky="nw", pady=(0, self.px(4)))
+            cell.grid(row=k // cols, column=2 + k % cols, sticky="nw", pady=(0, self.px(2 if self.bare else 4)))
+        if self.bare:
+            return
         last = (len(self._cells) - 1) % cols if self._cells else 0
         self.link_right.grid(row=rows - 1, column=3 + last, sticky="w", pady=pad)
         self.plus_right.grid(row=rows - 1, column=4 + last, sticky="w", pady=pad)

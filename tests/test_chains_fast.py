@@ -13,6 +13,17 @@ import apps_model  # noqa: E402
 import chains_model  # noqa: E402
 import chains_watcher  # noqa: E402
 
+_PARALLEL0 = chains_watcher.PARALLEL
+
+
+def setUpModule():                       # scenarios check the order of starts; parallel: test_chains_parallel
+    chains_watcher.PARALLEL = False
+
+
+def tearDownModule():
+    chains_watcher.PARALLEL = _PARALLEL0
+
+
 node = tcm.node
 NODES = [node("Proxy-1", 1262, "Финляндия"),
          node("Proxy-3", 1263, "Швеция"),
@@ -56,9 +67,10 @@ class RT(tcm.FakeRuntime):
         return json.dumps([chain["hops"], via, chain.get("port"), urls, sorted((k, str(v)) for k, v in kw.items())])
 
     def build_chain_config(self, chain, hop1_port, urls, probe_ports, exit_port=None, bridge_port=None,
-                           node_hop=None, candidates=None, socket_ports=None, reserve_bridges=None):
+                           node_hop=None, candidates=None, socket_ports=None, reserve_bridges=None,
+                           bridge_dests=None):
         config = super().build_chain_config(chain, hop1_port, urls, probe_ports, exit_port, bridge_port, node_hop,
-                                            candidates)
+                                            candidates, bridge_dests)
         config.update(socket_ports=dict(socket_ports or {}), reserve_bridges=dict(reserve_bridges or {}),
                       urls=list(urls), candidates={i: list(v) for i, v in (candidates or {}).items()})
         return config

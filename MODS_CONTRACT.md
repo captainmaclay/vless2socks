@@ -657,6 +657,17 @@ PING, SHOW, VERSION, QUIT, REFRESH, `EVENT <name> <json>` as in stages 1-4, plus
 - IPC `NODE_CONF <sid>` -> `{"ok": true, "sid", "name", "proto", "url"}` / "no such node": the proxy URL for a hop
   2..N (the chains mod needs it to dial that server through the previous hop). Added to `HOST_IPC_COMMANDS`
   and the IPC whitelist; it is QUIET (the URL holds secrets - never logged).
+- NODE_LIST `"key_hash"` (copies of AmneziaWG, 11.11.2026): for a WireGuard / AmneziaWG proxy the first 12 hex
+  chars of sha256 of its private key (`secret_key` of `parse_proxy_url(url, strict=False)`), `""` for any other
+  proxy or a link that does not parse; cached per URL. The key itself is never sent or logged. Proxies with the same
+  `key_hash` share one key and knock each other's sessions off.
+- IPC `NODE_DELETE <sid> [<sid> ...]` -> `{"ok": true, "deleted": [sid], "refused": [{"sid", "reason"}]}`: the host
+  deletes these proxies like the UI (`_remove_instances`: processes stopped, configs, groups, workspaces cleaned), no
+  dialog - the mod asks the user first. Refused: unknown sid ("no such node" / "sid is not unique"), a protected
+  (pinned) node (its `protected` reason), a node reserved by a chain (its reserve reason). A request that would
+  leave no proxy is refused whole: `{"ok": false, "error": "cannot delete the last proxy", "refused": [...]}`; empty
+  args / a sid with whitespace -> `{"ok": false, "error": "bad arguments"}`. One host log line (count + names).
+  `HostAPI.node_delete(sids)` (timeout 30 s); None = host down or older (UNKNOWN).
 - `vless2socks.spec`: MOD_IMPORTS += chains mod modules, `chains_model`, `chain_strip`, `vless2socks.chain_runtime`.
 - `MODS_CONTRACT "Host libraries mods may import"` += `chains_model`, `chain_strip`, `apps_model`,
   `vless2socks.chain_runtime`, `vless2socks.url`, `vless2socks.xray.*`, `geo_ip`, `globe_check`.
@@ -1204,3 +1215,284 @@ the first choice.
 - "★ Избранное" (`SetsManager`): the number of hops per set by `set_users` (counts every id of "sets").
 - Not yet in the mini editor of the mod apps: it keeps the one-set menu (`bind_set`); a hop with several sets made
   in the mod chains is shown there by the view of the mod chains.
+
+## Favorites bridges of service chains and On-Bridge only by chains (10.11.2026)
+Decisions of the user 10.11.2026, SYSTEM_PROFILE_SPEC.md 15.8 A and B (C - failover sub-chains - is a separate
+section). Supersedes "On-Bridge via chains (stage 2)" where it names: the classic flag is no longer set, AmneziaWG
+rides the chain, hop 1 may take favorites sets.
+
+**A. On-Bridge only by service chains (host, gui.py).**
+- No path sets `"on_bridge": true` any more. `ProxyInstance.set_on_bridge(True)` (old callers, the proxy tab) and
+  `VlessApp._set_on_bridge_many(insts, True)` (old selection entry) go to `_onbridge_set_many` (the service chain);
+  off removes the chain and clears a classic flag left from old data (its bridge history stays, 15.4). The card
+  menu, the selection menu, the proxy tab checkbox, NODE_SET_ON_BRIDGE and the bridge setup dialog already used
+  the chain; the classic BridgeSetupDialog is reached only by a node still classic (not moved).
+- Start: `VlessApp._onbridge_auto_migrate()` from `_load_saved_data` (after `_migrate_bridge_ports` and the apps
+  legacy move): a node with the classic flag (not a bridge, no service chain) -> `_onbridge_migrate()` (the same
+  move as the menu: `onbridge_migrate.backup` -> `backups/onbridge_<time>/`, `migrate` with the live cfgs,
+  `save_all`, `chains_model.save`, REFRESH to the mod - at the first start the mod is not up yet, the line
+  "mod does not answer" is logged and the mod reads "chains" at its own start). Logged with i18n
+  `onbridge_auto_migrated`; a plan with nothing to move logs the reason per node and makes no backup. Nodes that
+  cannot move (OpenVPN, no bridges, no sid) stay as they are and are tried again at the next start. An exception
+  never stops the start.
+- AmneziaWG: `make_onbridge_chain` accepts it (node hop, its own mihomo dials through the chain's bridge port -
+  "AmneziaWG as a hop 2..N"); `onbridge_migrate` moves it (`OWN_PROCESS` = OpenVPN only). Verified by
+  tests/test_onbridge_favorites.py (`test_amneziawg_rides_the_chain_openvpn_does_not`,
+  `AmneziaMigrateTest`).
+- OpenVPN: On-Bridge is not available, no classic fall back. `ProxyInstance.onbridge_refusal()` -> i18n
+  `onbridge_openvpn` ("недоступен для OpenVPN (свой процесс OpenVPN не умеет ехать по мосту цепочки)") or "".
+  Card menu: the item is "⛓ On-Bridge через цепочку - <reason>" and disabled; proxy tab: the checkbox disabled
+  with the reason in the tooltip; the selection menu skips it with the reason in the log / status line
+  (`_onbridge_set_many` -> `errors`); the SystemProfile card of the mod profiles (`mods/profiles/dialogs.py`,
+  NODE_LIST `proto`) - the same gray item. IPC `NODE_SET_ON_BRIDGE <sid> 1` -> `{"ok": false, "error": "<reason>",
+  "sid": ...}`. The model text (`make_onbridge_chain` ValueError) and the migrate skip `WHY_OWN`:
+  "OpenVPN: On-Bridge недоступен - свой процесс не умеет ехать по мосту цепочки".
+- `_onbridge_nodes()` (NODE_LIST-like dicts of the host for the model) has `"on_bridge": shows_bridge(inst)` as
+  NODE_LIST does (true for a node with a service chain / riding a chain too).
+
+**B. Hop 1 of a service chain: the group 🌉 Bridge or favorites sets (chains_model).**
+- Storage (hop 1, besides `pool_source: "bridge"`, `pool`, `pool_exclude`, `pref`): `"bridge_src": "sets"` and
+  `"sets"` / `"set"` (as any hop with favorites, `hop_sets`). No `bridge_src` (or no set left) = the group
+  🌉 Bridge (old data unchanged). `normalize` keeps `bridge_src` only on hop 1 of a service chain with sets;
+  `pool_source: "bridge"` stays the marker of that hop in both modes (replace_hop, hop_auto, ... unchanged). In the
+  sets mode the hop has no stored `type` (any proxy type may be the bridge: hop 1 always uses the bridge's own
+  socket).
+- `bridge_source(hop) -> "group" | "sets"` (`BRIDGE_SRC_GROUP` / `BRIDGE_SRC_SETS`).
+- `bridge_unfit(node, own, data=None) -> str`: unknown, the node itself, a proxy that is On-Bridge itself (NODE_LIST
+  `on_bridge`, or its own service chain in `data`), a proxy that rides a chain (`chain_bridge`). The SystemProfile
+  geo rule (no RU / BY, unknown country refused) stays in `pool_candidates` / the Watcher for both sources.
+- `onbridge_sources(data, chain, nodes)` - every bridge the source offers BEFORE `pool_exclude` (the windows: a tick
+  per bridge): the group without the node, or `set_union` of the sets (any type, in the order of the sets) minus
+  `bridge_unfit`. `onbridge_pool(data, chain, nodes)` - the pool now: the sources, `pref` first, minus
+  `pool_exclude`.
+- `effective_pool(hop, nodes, own)` in the sets mode = the stored `pool` (computed from the sets), `pref` first,
+  minus `pool_exclude` / `own` / `bridge_unfit` (no `data` needed: the Watcher's `_pool` / `_sync_pool`, the
+  `left` re-pick, `pool_candidates`, `chain_strip` are unchanged and idempotent with it).
+- `sync_sets` (every `refresh`, so every Watcher step and edit) handles hop 1 of a service chain
+  (`_sync_bridge_sets`): unknown sets leave `sets`; no set left -> `bridge_src` dropped (back to the group - a set
+  deleted in "★ Избранное" never leaves the node without a pool); the sets mode -> `pool = onbridge_pool(...)`
+  (a built-in set needs NODE_LIST). A set edit changes the pool at the next step; a current bridge that left
+  it is re-picked at once (the Watcher's "left the pool" path).
+- `sets_problem(chain, 0, ids, ...)` of a service chain allows any set and mixed types (`_sets_types` -> any);
+  hops 2..N stay `SERVICE_LOCKED`. `hop_problem` on hop 1 in the sets mode refuses only `bridge_unfit` ("мост
+  служебной цепочки: ..."); in the group mode the 🌉 Bridge flag rule stays.
+- Edits (all: KeyError - the node has no service chain; ValueError with a Russian reason - nothing changed; with
+  NODE_LIST the pool must not become empty; the new bridge `_bridge_ref`: the current one while in the pool, else
+  `pref`, else the first RUNNING pool member, else the first):
+  - `set_onbridge_source(data, node_sid, source, set_ids=None, nodes=())` - "group" (sets dropped; `NO_BRIDGES`
+    when the group is empty) or "sets" (`NO_SETS_CHOSEN` "выберите хотя бы один набор избранного", a
+    `sets_problem`, `NO_SET_BRIDGES` "в наборах нет прокси, годных как мост"); returns hop 1.
+  - `add_onbridge_sets(data, node_sid, set_ids, nodes)` - adds (switches a group hop to sets).
+  - `remove_onbridge_set(data, node_sid, set_id, nodes)` - the last set -> `LAST_SET` ("нельзя удалить последний
+    набор: пул мостов был бы пуст - добавьте другой набор или переключите мост на группу 🌉 Bridge"); a pool
+    that would be empty -> `LAST_SOURCE`.
+  - `exclude_onbridge_bridge(data, node_sid, bridge, on=True, nodes)` - into / out of `pool_exclude`; an excluded
+    `pref` stops being preferred; the last bridge -> `LAST_BRIDGE` ("нельзя исключить последний мост: пул мостов
+    был бы пуст").
+  - `drop_current_bridge(data, node_sid, nodes) -> (old, new)` - "удалить текущий мост": the current bridge goes
+    to `pool_exclude` and the next takes the hop at once (re-include it with `exclude_onbridge_bridge(..., False)`).
+  - `set_onbridge_pool(..., nodes=())` (pref / exclude, the old entry) recomputes the pool from the sets in the
+    sets mode.
+- Watcher (`mods/chains/chains_watcher.py`): nothing new in the main loop - a dead bridge -> the live pool member
+  with the lowest ping (`_repick_hop1` over `pool_candidates`), a bridge that left the pool -> at once, none alive
+  -> the node waits on the chain bridge (strict). Only the error of an empty pool says which source:
+  "bridge1: нет живого моста - в наборах избранного нет годных мостов".
+
+**Windows.**
+- Mod chains, the hop 1 menu of a service chain (`ChainsConsole._bridge_menu`; no "служебная цепочка" caption on
+  hop 1 any more, hop 2 is still locked): radio "🌉 Мосты группы Bridge" (`bridge_group`) / "⭐ Мосты из наборов
+  избранного…" (`bridge_sets`: SetsChooser with the hop's sets checked; tooltips `bridge_mode_*_tip`), the caption
+  "Наборы: A + B · N", "＋ Добавить наборы…" (`add_bridge_sets`), "－ Убрать набор ▸" (`remove_bridge_set`; the
+  only set is gray "<name> - последний набор: пул был бы пуст"; no sets - the cascade is gray "Наборы
+  избранного: только при источнике \"наборы\""), "🚫 Исключить мост ▸" (`exclude_bridge(cid, sid, True)`; the
+  last pool bridge gray "<name> - последний мост пула"), "↩ Вернуть мост ▸" (`exclude_bridge(..., False)`), "🗑
+  Удалить текущий мост (<name>)" (`drop_bridge`; gray "… - нельзя: это последний мост пула"). Exclude and drop ask
+  the Watcher `check(cid)` (no back-off). "🔄 Автоподбор…" lists the source bridges (`onbridge_sources`); a
+  manual "Заменить…" with a proxy not of the source is refused ("<name> - не из источника мостов звена"). Texts:
+  `mods/chains/chains_texts.py` `bridge_*` (ru / en). Errors -> the status line ("Мост служебной цепочки: …"),
+  the data go back.
+- Host "🌉 Настройка bridge…" (`onbridge_dialog.OnBridgeDialog(..., sets=, on_source=, on_reopen=, on_drop=)`):
+  "Мосты из: (•) 🌉 группы Bridge ( ) ⭐ наборов избранного", the favorites sets with a tick each
+  (`gui._onbridge_sets`: id, name, n, checked, why = `sets_problem`), the bridge list = the source
+  (`gui._onbridge_bridges` -> `onbridge_sources`), the old pool ticks / preferred radio / Save, and the button
+  "Удалить текущий мост" (gray with "последний мост пула удалить нельзя"). A source change or a tick on a set in
+  the sets mode is applied at once (`gui._onbridge_source` -> `set_onbridge_source`, saved + REFRESH) and the
+  window opens anew; a refusal stays in the window (the warning line, the ticks go back): no set ticked ->
+  "Отметьте ниже хотя бы один набор избранного", the last set -> `LAST_SET`. In the group mode a tick only
+  prepares the choice. `gui._onbridge_drop_current` -> `drop_current_bridge`. i18n (ru / en): `onbridge_src_*`,
+  `onbridge_sets_*`, `onbridge_set_row`, `onbridge_none_sets`, `onbridge_btn_drop`, `onbridge_drop_last`,
+  `ctx_onbridge_unavailable`, `onbridge_openvpn`, `onbridge_auto_migrated`.
+
+**Tests.** tests/test_onbridge_favorites.py (model: sources, exclusions, drop, last source, refresh stable, a
+deleted set, SP geo, AmneziaWG / OpenVPN; host: every on path makes the chain and never the flag, OpenVPN gray +
+IPC error, the start move once with a backup, the setup window source / sets / drop), tests/test_chains_mod.py
+(`OnBridgeSetsWatcherTest`: an OpenVPN favorites bridge, a dead bridge -> the lowest ping, none alive -> waits, a
+member leaving the set, the empty-pool error; `OnBridgeSetsConsoleTest`: the menu block and its gray reasons,
+sets switch / add / remove, exclude / take back / drop with `check`, the auto dialog and a hand pick follow the
+sets), tests/test_main_proxy_bridge.py (the old classic expectations now expect the service chain),
+tests/test_profiles_dialogs.py (`test_openvpn_node_on_bridge_is_gray_with_the_reason`).
+
+## Failover sub-chains (10.11.2026)
+Decisions of the user 10.11.2026, SYSTEM_PROFILE_SPEC.md 15.8 C. A chain (service or ordinary) may have up to 3
+sub-chains; a UNIT is the main one or a sub - the same hops except hop 1 (every unit its own bridge), its own xray on
+its own STABLE internal ports. A FRONT xray holds the public ports and points at the active unit.
+
+**Storage (settings.json "chains", only while the chain has subs; `chains_failover.py`, root, pure).**
+- `"unit": {"id": "unit-1", "port": P, "bridge_port": B}` - the main unit (its bridge = `hops[0].ref`);
+  `"subs": [{"id": "unit-<N>", "ref": "<bridge sid>", "port": P, "bridge_port": B}, ...]` (at most `MAX_SUBS` 3).
+  `port` - the unit's internal chain port (CHAIN_PORTS; HTTP on port + 10000), `bridge_port` - its internal bridge
+  port (BRIDGE_PORTS, node mode only, else 0); 0 - not allocated yet. The chain's own `port` / `bridge_port` stay
+  the PUBLIC ports (the front's): clients and the node's `bridgeVia` never change.
+- `normalize` -> `chains_failover.clean` after every chain (the public ports win): ids `unit-<N>` without repeats,
+  subs with a ref, ports in range and not taken by a chain / another unit (else 0), subs only with a proxy as hop 1;
+  no subs left - neither key; a broken value drops only "subs" / "unit" (never the chain).
+  `allocate_port` / `allocate_bridge_port` never give a unit's internal port (`unit_ports`); `merge3` merges the
+  "subs" list by id (`_by_id` takes `chain-` and `unit-`), so a role swap of the runner and a sub added in the window
+  both survive.
+- `units(chain)` -> `[{"id", "ref", "port", "bridge_port", "main"}]` (main first; [] without subs),
+  `sub_problem(chain, nodes)` - why "＋ Сабцепочка" is not possible: no hops, already 3, hop 1 is an apps group, hop 1
+  locked 🔒, reserved hops 2..N; `add_sub` (its bridge: `free_bridge` - a pool bridge no other unit uses, running ones
+  first; ValueError with the reason), `remove_sub` (the last one gone - both keys gone, a plain chain), `swap(chain,
+  uid)` (the sub becomes the main one: refs and ports go with the units), `set_ref`, `bridge_pool` (pool_candidates of
+  hop 1 without the refused: the dynamic bridge pool of a service chain, the favorites / own pool of an auto hop, else
+  the hop's proxy), `allocate_unit_ports(data, cid, node_ports, is_free, node_mode)` (a stored port stays while
+  nobody else has it), the health machine `UnitHealth` / `record` (2 failures in a row - killswitch) / `lift` /
+  `choose_active` (the active unit while it is not closed and not failed; else the eligible one with the lowest
+  ping; None - block).
+
+**Front and unit configs (`vless2socks/chain_front.py`, pure; the processes are `chain_runtime.ChainProcess`).**
+- Front `build_front_config(port, units, active, api_port, bridge_port=None, bridge_dests=None)`: outbound `block`
+  FIRST, per unit `<uid>.c` (socks -> 127.0.0.1:unit port) and in node mode `<uid>.b` (-> unit bridge port);
+  inbounds `chain-in` (socks, UDP) / `chain-http` on the public port, `bridge-in` (socks, UDP) on the public bridge
+  port, no sniffing anywhere; rules `chain-in` / `chain-http` -> balancer `bal-chain`, `bridge-in` -> the 15.7 lock
+  (`_bridge_rules` with `balancerTag: bal-bridge` instead of the outbound, the rest -> block); balancers with
+  `selector` = the active unit's tag (`block` when none; the exact tag, never a prefix - a prefix would spread the
+  connections over every unit until the first override); `api: {"listen": "127.0.0.1:<api>", "services":
+  ["RoutingService", "HandlerService"]}` (`API_SERVICES`). Runtime folder `<chain id>.front`.
+- Units in the RUNNING front (C1-b, 10.11.2026): `add_unit(xray, api, uid, port, bridge_port, bridge, replace)` ->
+  `xray api ado --server=127.0.0.1:<api> stdin:` with `{"outbounds": unit_outbounds(...)}` on stdin (`replace` -
+  `rmo` of its old tags first: its ports changed); `remove_unit(xray, api, uid, bridge)` -> `xray api rmo
+  --server=... <uid>.c [<uid>.b]`. Checked on xray 26.10.21 (`RealXrayTest`): `bo` takes an outbound added by `ado`
+  at once although the selector does not name it; `bo` to a missing tag drops; after `rmo` of the selector's own tag
+  the override still works; neither `ado` nor `rmo` (even of the outbound a connection runs through) breaks the
+  running connections; `rmo` of a missing tag answers 0, `ado` of an existing tag 1.
+- Switch: `switch(xray, api_port, active, bridge)` runs `xray api bo --server=127.0.0.1:<api> -b <bal> <target>`
+  (`api_bo_args`; --server right after `bo`) for `bal-chain` (and `bal-bridge`); target `<uid>.c` / `<uid>.b` or
+  `block`. Checked on xray 26.10.21 (tests/test_chains_failover.py `RealXrayTest`): new connections take the new unit
+  at once, `block` gives blackhole. A failed override restarts the front with the new selector.
+- Unit: `build_chain_config` of the unit's copy of the chain (port / bridge_port / hop 1 of the unit, no subs), then
+  `unit_config(cfg, kill, probe_node)`: `kill` - the first rule sends `chain-in`, `chain-http` and every `bridge-in*`
+  to `block` (added when missing; the default outbound stays `hop1`); node mode - the inbound `probe-node` (socks,
+  no sniffing, ephemeral port) with the 15.7 lock to `hop<ni>` (the hop before the node): the end-to-end probe works
+  while the unit is closed. Runtime folder `<chain id>.<unit id>` (`kill_orphans` takes it as any chain folder).
+
+**Runner (`mods/chains/chains_units.py`, `Units`, one per Watcher: `Watcher.units`).**
+- Watcher hooks: `_keep_up` after `_sync_pool` hands a chain with subs to `units.keep` (respecting the back-off;
+  the plain process of the chain is stopped - the front takes the public ports) and asks the exit IP through the
+  front (`units.exit_ip`, every EXIT_IP_EVERY); a chain whose last sub was removed goes back to the plain path
+  (`units.stop`). `_stop_chain` (not kept, deleted, stopped by hand) and `stop_all` / `stop` stop the runner.
+  `is_running` is true while the front runs; `check_hop` k >= 1 uses the probe ports of the active unit. `_save_data`
+  and the runner's stores share `Watcher._save_lock` (load - merge3 - save).
+- `keep` (every step, under the lock of the run, with the chain as stored NOW): the public port; node mode as the
+  plain path (`_exit_node`: NODE_CHAIN_BRIDGE of the node to the PUBLIC bridge port, NODE_START; the node's link ->
+  the 15.7 server); the unit ports (`allocate_unit_ports`, after the public ones, stored merged); the URLs of hops
+  2..N (socket hops as the plain path); every unit started with its own bridge as hop 1 (a stopped bridge node gets
+  NODE_START; a bridge that is not running / left the pool - killswitch + re-pick); the front - restarted only when
+  its public ports or the node's server changed (or it is not running). A unit added / with new ports -> `add_unit`
+  into the running front, a removed one -> `remove_unit` once it is not active (a removed active unit is switched
+  away first): no restart, no connection breaks, no NODE_RESTART (`Units._sync_front`, injectable `handler`). An
+  API failure -> logged ("api ado|rmo <uid> failed - the front restarts") and the front restarts with every unit as
+  before. After a front (re)start in node mode the running node gets NODE_RESTART (as the plain path after a chain
+  restart).
+- `tick` (thread `chains-units-<id>`, every TICK_S 2 s): every open unit probed in parallel (PROBE_S 4 s): node mode
+  with a VLESS / SOCKS5 node - `bridge.measure_server` (TLS handshake / SOCKS5 greeting with the node's server)
+  through the unit's `probe-node`; a WireGuard / AmneziaWG node - generate_204 through `probe-<ni>` (up to the hop
+  before the node); an ordinary chain - generate_204 through `probe-N` (the last hop). `record`: 2 failures in a
+  row - killswitch at once (the unit restarts closed, its bridge is marked bad for it for BAD_S 120 s) and a
+  re-pick worker; `choose_active`: a change -> `switch` + `swap` stored (the new active one is the main one); none
+  -> the front to `block` (the chain's error "все единицы лежат - killswitch цепочки, узел ждёт"). A switch never
+  restarts the node and never changes its bridgeVia.
+- Re-pick worker (thread `chains-repick-<id>-<uid>`, every REPICK_S 5 s until done): the running bridges of
+  `bridge_pool` measured through THEIR OWN sockets (the handshake with the node's server, else generate_204), in
+  the order: not marked bad, not used by another open unit, lowest ping; the best becomes the unit's bridge
+  (`set_ref`, stored), the unit restarts CLOSED with it and its end-to-end probe must pass - only then `lift` and the
+  unit restarts open (it may become active: a chain in block switches to it at once). Up to 3 candidates per try.
+- WireGuard / AmneziaWG node after a switch: its UDP session to the old unit died with that unit's restart; the
+  node is probed through its own socket for NODE_WATCH_S 12 s and gets NODE_RESTART only when it does not come back
+  by itself (the open question of 15.8 C: no restart in the normal case).
+- State (state.json, the window): the chain record gets `"units": [{"id", "ref", "main", "active", "ok", "ms",
+  "kill", "error", "via", "running"}]`, `"active"`, and ok / ping_ms / via of the active unit (`running` = the front).
+
+**Window (`mods/chains/chains_subs_ui.py` in `ChainsConsole._card` / `update_states`).**
+- The bar of every card: "＋ Сабцепочка" (`sub_add`; gray with "＋ Сабцепочка - нельзя: <sub_problem>" in the
+  tooltip, a click says it in the status line) -> `ChainsConsole.add_sub` (`chains_failover.add_sub`, commit,
+  "Сабцепочка добавлена: мост <name>").
+- Under the chain picture of a chain with subs: "Единицы отказоустойчивости" and one row per unit - "★ основная" /
+  "сабцепочка N" (peach - the active one), "● работает" / "⛔ killswitch - подбирает мост" / "✕ не отвечает" /
+  "… проверка", "мост: <name>", the ping, "✕" on a sub (`remove_sub`, asked: "Удалить сабцепочку N (мост …)…").
+  The rows are redrawn in place on every probe (`UnitsPanel.update`). Texts `sub_*`, `unit_*`, `units_*` (ru / en).
+
+**Not done / deviations from 15.8 C.**
+- Adding / removing a sub no longer restarts the front nor the node (HandlerService `ado` / `rmo`, above); only
+  when that API call fails the front restarts and in node mode the node gets NODE_RESTART.
+- In the sub-chains mode hops 2..N are fixed: no auto-pick / "fast" of hops 2..N (no candidates in the unit
+  configs), "fast" of hop 1 is not used (the units pick their bridges), reserved hops are refused (`sub_problem`).
+  A broken hop 2..N fails every unit - the front goes to block.
+- The probe of a unit of a WireGuard / AmneziaWG node checks the way up to the hop before the node (generate_204);
+  that the bridge carries the node's UDP is seen only by the node watch after a switch.
+
+**Tests.** tests/test_chains_failover.py: the model (`ModelTest`: add up to 3 with different bridges, the refusals,
+normalize / clean, remove / swap, ports, merge by unit id, the health machine), the configs (`FrontConfigTest`),
+the runner with the Watcher and fakes (`RunnerTest`, `ThreadsTest`, `ServiceRunnerTest`: start, 2 failures ->
+switch to the lowest ping + roles stored, killswitch lifted only after the end-to-end probe, all down -> block and
+back, API failure -> front restart, add / remove sub through the API without a front restart or NODE_RESTART
+(node mode too), a removed active unit switched away first, ado / rmo failure -> front restart, back to the plain
+chain, manual stop, a bridge
+leaving the pool, node mode with probe-node and the 15.7 lock, the WireGuard node watch), the window
+(`UnitRowsTest`, `ConsoleSubsTest`) and the real xray (`RealXrayTest`, free ports of 127.0.0.1 only: switch and
+killswitch; ado + bo to the new tag, rmo, a held connection that survives them, one front process all the way).
+
+**Decisions of the user 10.11.2026 (after C).**
+- Favorites sets of a service bridge all deleted: hop 1 keeps `"bridge_src": "sets"` with no sets and an empty
+  pool (`chains_model.SETS_GONE`) - the node is without a bridge and waits; no fall back to the group 🌉 Bridge
+  (`bridge_source` is "sets" whenever `bridge_src` is, `normalize` keeps it).
+- Exclusive favorites bridges: `chains_model.favorites_bridge(chain)` (hop 1 auto from favorites - a service chain
+  with "sets" or an ordinary auto hop 1 with "sets"), `bridge_holders(data, chain)` (hop 1 of every other chain and
+  every failover sub, with "outranks": a holder not bound by the rule, else the earlier chain), `bridge_taken(data,
+  chain, sid)` (`BRIDGE_TAKEN: <holder>`; a bridge the chain or one of its units has now yields only to a holder
+  that outranks it). Used by `pool_candidates` (index 0, with `data`), `_apply_bridges` (the window picks a free
+  one), the Watcher (`_keep_up`: a taken current bridge -> repick now, none free -> the chain is stopped and waits),
+  the units runner (a unit on a bridge of an earlier unit of the same chain or taken by another chain -> killswitch
+  and repick; repick never takes the bridge of another open unit) and `chains_failover.free_bridge` / `add_sub`
+  (no free bridge -> ValueError, nothing changed).
+- OpenVPN: `chains_failover.has_openvpn(chain, nodes)` (hop 2..N or the node is OpenVPN) -> `sub_problem` =
+  `OPENVPN_NO_SUBS`; the Watcher never runs units for such a chain (plain path).
+- NODE_LIST `server_key` (gui `_node_server_key` -> `chain_runtime.server_key`: sha1 of host:port, 12 hex, no
+  secret) for I3 by server (`system_profiles.i3_conflict`, `server_twins`; SP_PIN reply `warning`).
+
+**Per-unit hop 1, failover sets, standard failover (10.11.2026).** SYSTEM_PROFILE_SPEC.md 15.8 C10.
+- Storage: a sub is `{"id", "ref", "port", "bridge_port", "hop"}`; `hop` - its OWN hop 1 (a chains_model hop,
+  kind "proxy": sets, auto, pool, lock; a service chain - `pool_source` / `bridge_src` / `pool_exclude` / `pref`
+  as its hops[0]); `ref` == `hop.ref` (`ref` wins when they differ). An old sub without `hop` reads a copy of
+  hops[0] with its ref (`normalize` stores it). `chains_failover.clean` cleans `hop` with `_clean_hops` (no hop
+  service id), `_normalize_sets` / `remove_set` / `sync_sets` treat sub hops as hop 1 of the chain; `merge3` merges
+  them by key (subs by id). Hops 2..N stay common; fast / auto of hops 2..N still do not act (C2).
+- API (`chains_failover`): `unit_hop(chain, uid)` (live dict: main - hops[0], sub - its `hop`; KeyError - no
+  unit), `unit_chain(chain, uid)` (deep copy, hops[0] = the unit's hop 1, no "subs" / "unit"), `set_unit_hop(chain,
+  uid, hop)` (cleaned; main keeps its hop id; ValueError), `bridge_pool(chain, nodes, apps_data, data, uid=None)`
+  (pool_candidates of the unit's hop 1; a sub - and an auto main unit of a chain with subs - never takes a bridge
+  from Russia / Belarus), `free_bridge` / `add_sub` (new sub: `new_unit_hop` - auto from the failover sets, a free
+  bridge (B6 over every chain and unit), ValueError and nothing changed when none), `swap` moves hop 1 with the
+  unit (hops[0] keeps its hop service id), `set_ref` writes the sub's `hop.ref` too.
+- Failover sets ("Bridge отказоустойчивости"): data `"failover": {"sets": [...]}` beside "chains" / "sets";
+  `chains_model.failover_sets(data)` (default `FAILOVER_DEFAULT_SETS` = `["all:amneziawg"]`), `set_failover_sets(data,
+  ids)` (ValueError: empty, unknown set); unknown ids dropped by `normalize`, a removed set leaves them (none left -
+  the default). `unit_bridge_unfit(node)` - "" or the reason (Russia / Belarus by flag / country, always).
+- Standard failover: chain `"failover": "standard"`; `STANDARD`, `STANDARD_UNITS` 3, `is_standard`,
+  `standard_problem` (sub_problem without the count), `apply_standard(data, chain, nodes, apps)` (adds subs up to 3
+  units as `add_sub`, more stay; returns the added; ValueError - nothing changed), `clear_standard` (flag and every
+  sub gone). `remove_sub` drops the flag (nothing is re-added); `normalize` keeps it only with >= 3 units.
+- SystemProfile chains: `chains_model.is_system_profile_chain(chain, nodes)` (= `sp_chain` of the geo rule),
+  `system_profile_chains(data, nodes)` (ids).
+- Runner: `keep` / `repick` use `bridge_pool(..., uid=uid)` per unit; exclusivity per unit hop; the unit config's
+  hop 1 is only kind / ref / type (its pool never restarts it). Tests: tests/test_chains_units_hop.py.

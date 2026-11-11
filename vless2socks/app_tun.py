@@ -47,6 +47,8 @@ OUT_TAG = "out"
 SPLIT_ROUTES = ("0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2")
 #: Если статус не обновлялся дольше - помощник умер, TUN считаем выключенным.
 HEARTBEAT_STALE = 6.0
+#: "starting" is written every second as well; older than this - the helper died while starting
+STARTING_STALE = 15.0
 #: Группа fallback (несколько прокси у приложения): чем и как часто проверяется, жив ли прокси
 FALLBACK_URL = "http://www.gstatic.com/generate_204"
 FALLBACK_INTERVAL = 30
@@ -499,6 +501,10 @@ class AppTunManager:
                        pid=int(data.get("pid") or 0))
         if st.state == "running" and time.time() - ts > HEARTBEAT_STALE:
             st = TunStatus("stopped", "помощник TUN не отвечает")
+        elif st.state == "starting" and time.time() - ts > STARTING_STALE:
+            # the helper writes "starting" every second too; one killed mid-start (sleep, a crash) left this file
+            # for good and every later start waited for it to go out ("прежний TUN ещё не погас") - live 11.11.2026
+            st = TunStatus("stopped", "помощник TUN не отвечает (запуск прервался)")
         if st.state != "running" and self._starting_since and ts < self._starting_since:
             # Свежего статуса ещё нет: пользователь отвечает на UAC или mihomo поднимает адаптер
             if time.time() - self._starting_since < 30:

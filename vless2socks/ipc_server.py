@@ -51,6 +51,8 @@ DEFAULT_IPC_PORT = env_port(IPC_PORT_VAR, 10199)
 # NODE_RESERVE <Proxy-n> <chain-N> [<chain name>] | <Proxy-n> - 0 - the chain reserves the WireGuard / AmneziaWG node
 # for its exit: the node is stopped and may not be started by anyone until "- 0" releases it (MODS_CONTRACT.md
 # "Fastest favorites with reserved exits"); the chain name is the rest of the line (spaces kept)
+# NODE_DELETE <Proxy-n> [<Proxy-n> ...] - delete these proxies (mod "chains": copies of AmneziaWG); protected and
+# reserved nodes are refused, at least one proxy stays (MODS_CONTRACT.md "Mod chains")
 # ONBRIDGE_MIGRATE [--dry-run] - move the classic On-Bridge proxies to their service chains (stage 2, onbridge_migrate.py;
 # backup first, instances.json saved by the GUI); --dry-run - the plan only. The reply is JSON (use send_ipc_request)
 # Any other command goes to on_other(name, raw line): the host relays the names mods list in their manifests
@@ -58,7 +60,7 @@ DEFAULT_IPC_PORT = env_port(IPC_PORT_VAR, 10199)
 COMMANDS_WITH_ARGS = ("NODE_SET_ON_BRIDGE", "MOD_HELLO", "MOD_LIST", "MOD_CARDS", "MOD_NODE_TAGS",
                       "NODE_LIST", "NODE_CHECK_IP", "NODE_SHOW", "NODE_BRIDGE_SETUP", "NODE_START", "NODE_STOP",
                       "NODE_RESTART", "SERVICES_RESTART", "NODE_CONF", "NODE_CHAIN_BRIDGE",
-                      "NODE_RESERVE", "ONBRIDGE_MIGRATE")
+                      "NODE_RESERVE", "ONBRIDGE_MIGRATE", "NODE_DELETE")
 # commands whose last argument is the rest of the line (spaces kept): name -> number of args
 REST_OF_LINE = {"MOD_CARDS": 2, "MOD_NODE_TAGS": 2, "NODE_RESERVE": 3}
 # pushed every 15 s by the mods: not worth a log line each; NODE_CONF - its reply holds the proxy link (secrets)

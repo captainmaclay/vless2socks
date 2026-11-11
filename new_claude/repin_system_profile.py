@@ -35,6 +35,7 @@ import remove_vendor_c_socket as rm  # noqa: E402
 import system_profiles as sp  # noqa: E402
 from verify_and_notify import system_profile_gate  # noqa: E402
 from vless2socks.ipc_server import send_ipc_request  # noqa: E402
+from vless2socks.chain_runtime import server_key  # noqa: E402
 
 INSTANCES_FILE = os.path.join(PROJ, "instances.json")
 BACKUP_ROOT = os.path.join(rm.USER_HOME, "Documents", "VlessBackups", "repin")
@@ -109,6 +110,7 @@ def preflight(pid, new_port, want_sid=""):
     via, direct = egress(new_port), egress()
     if not via or via == direct:
         raise SystemExit(f"[STOP] egress via :{new_port} is '{via or 'no answer'}' (direct {direct or '?'})")
+    i3_extra(data, pid, node, nodes, via)
     running = sp.running_set_processes(pid)
     if running:
         raise SystemExit("[STOP] the set is running - close it first:\n  " + "\n  ".join(running))
@@ -117,6 +119,33 @@ def preflight(pid, new_port, want_sid=""):
         raise SystemExit("[STOP] " + "; ".join(inv["errors"]))
     return {"profile": profile, "old_port": old_port, "node": node, "via": via, "direct": direct, "inv": inv,
             "gui": reply is not None and reply.get("ok")}
+
+
+def keyed(nodes):
+    """instances.json entries with "server_key" (a hash of the server host:port, the link stays here)."""
+    return [dict(n, server_key=server_key(str(n.get("url") or ""))) for n in nodes]
+
+
+def i3_extra(data, pid, node, nodes, via):
+    """I3 beyond the port (decision of the user 10.11.2026): STOP when a node pinned to another profile dials the
+    same server or exits with the same IP (measured now through its port); a WARN for other nodes on the same
+    server (duplicates)."""
+    nodes_k = keyed(nodes)
+    node_k = dict(node, server_key=server_key(str(node.get("url") or "")))
+    clash = sp.i3_conflict(data, pid, node_k, nodes_k)
+    if clash is not None:
+        raise SystemExit(f"[STOP] I3: {clash[0]} - {clash[1]} (one IP / server - one SystemProfile)")
+    for q in data["profiles"]:
+        if q["id"] == int(pid) or q.get("pinned_port") is None:
+            continue
+        ip = egress(q["pinned_port"])
+        if ip and ip == via:
+            raise SystemExit(f"[STOP] I3: egress {via} via :{q['pinned_port']} of Profile-{q['id']} is the same "
+                             f"(one IP - one SystemProfile)")
+    twins = sp.server_twins(node_k, nodes_k)
+    if twins:
+        print(f"[WARN] the same server as {node.get('sid') or node.get('name')}: {', '.join(twins)} "
+              f"(do not pin them to other profiles)")
 
 
 def print_plan(pid, new_port, f):
@@ -194,7 +223,7 @@ def _set_pin(pid, port, old_port, use_gui):
         nodes = json.load(f)
     data = sp.load()
     sp.unpin(data, pid)
-    sp.pin(data, pid, port, nodes)
+    sp.pin(data, pid, port, keyed(nodes))
     sp.save(data)
 
 
@@ -283,7 +312,11 @@ true
 
     _, launcher = rm.run_wsl(a.distro, f"grep -oE '127\\.0\\.0\\.1:[0-9]+' /usr/local/bin/claude-gui-{pid} | sort -u")
     if gui_installed:
-        check(launcher.split() == [f"127.0.0.1:{new_port}"], f"claude-gui-{pid} uses only :{new_port} ({' '.join(launcher.split())})")
+        # SOCKS5 :Pb and the node's own HTTP inbound :Pb+10000 (add_vendor_c_gui_instance.py http_port) - nothing else
+        found = set(launcher.split())
+        allowed = {f"127.0.0.1:{new_port}", f"127.0.0.1:{new_port + 10000}"}
+        check(f"127.0.0.1:{new_port}" in found and found <= allowed,
+              f"claude-gui-{pid} uses only :{new_port} / HTTP :{new_port + 10000} ({' '.join(sorted(found))})")
     if cli_installed:
         bat = sp.CLI_BAT_DIR / f"Vendor_C_Socket_{new_port}.bat"
         text = bat.read_text(encoding="utf-8", errors="replace") if bat.exists() else ""

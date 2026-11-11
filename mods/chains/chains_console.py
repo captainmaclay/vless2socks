@@ -52,6 +52,9 @@ for _p in (str(HERE), str(MOD_DIR)):
         sys.path.insert(0, _p)
 
 import chain_strip  # noqa: E402
+import chains_failover  # noqa: E402
+import chains_subs_ui  # noqa: E402
+import chains_texts  # noqa: E402
 import globe_check  # noqa: E402
 import chains_model  # noqa: E402
 import chains_host  # noqa: E402
@@ -90,9 +93,40 @@ def px(v):
     return int(round(v * SCALE))
 
 
+LOG_MAX_BYTES = 2 * 1024 * 1024                 # logs/chains.log: rotated at 2 MB, 4 old files kept
+LOG_KEEP = 4
+_log_lock = threading.Lock()
+
+
+def log_file() -> Path:
+    """logs/chains.log next to settings.json (a test run: its temp folder)."""
+    return settings_file().parent / "logs" / "chains.log"
+
+
+def _rotate(path: Path) -> None:
+    for i in range(LOG_KEEP - 1, 0, -1):
+        older = path.with_name(f"{path.name}.{i}")
+        if older.exists():
+            older.replace(path.with_name(f"{path.name}.{i + 1}"))
+    path.replace(path.with_name(f"{path.name}.1"))
+
+
 def log(msg: str) -> None:
-    LOG.append(f"{time.strftime('%H:%M:%S')} {msg}")
+    """Memory (the last 200 lines: LOG command) and logs/chains.log (survives restarts; no secrets are logged by
+    the callers). A failed write never breaks the caller."""
+    line = f"{time.strftime('%H:%M:%S')} {msg}"
+    LOG.append(line)
     del LOG[:-200]
+    try:
+        with _log_lock:
+            path = log_file()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
+                _rotate(path)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d')} {line}\n")
+    except Exception:
+        pass
 
 
 def code_stamp(mod_dir: Optional[Path] = None) -> str:
@@ -183,6 +217,24 @@ def owner_label(apps_data: Optional[dict], owner: str) -> str:
     return owner
 
 
+DEDUPE_GROUPS_SHOWN = 10                        # the confirm of "Удалить копии AmneziaWG" lists this many groups
+DEDUPE_NAMES_SHOWN = 5                          # ... and this many names of the copies of each group
+DEDUPE_REFUSED_SHOWN = 3                        # refusals named in the status line
+
+
+def dedupe_text(plan: list) -> str:
+    """The confirm of "Удалить копии AmneziaWG": the totals first, then "- оставить X, удалить N: names" (capped)."""
+    lines = []
+    for g in plan[:DEDUPE_GROUPS_SHOWN]:
+        names = ", ".join(g["drop_names"][:DEDUPE_NAMES_SHOWN])
+        if len(g["drop_names"]) > DEDUPE_NAMES_SHOWN:
+            names += t("dd_names_more", n=len(g["drop_names"]) - DEDUPE_NAMES_SHOWN)
+        lines.append(t("dd_line", keep=g["keep_name"], n=len(g["drop"]), names=names))
+    if len(plan) > DEDUPE_GROUPS_SHOWN:
+        lines.append(t("dd_more", n=len(plan) - DEDUPE_GROUPS_SHOWN))
+    return t("dd_ask", groups=len(plan), n=sum(len(g["drop"]) for g in plan), lines="\n".join(lines))
+
+
 def new_chain_hops(apps_data: Optional[dict], nodes: Optional[list], app_sys: str, sid: str) -> tuple[list, str]:
     """Hops of NEW <app sys> <proxy sid>: hop 1 = the app's vless group when it has one, else the first running
     VLESS proxy; hop 2 = the proxy. ([], reason) when it cannot be built."""
@@ -223,7 +275,21 @@ class ChainsConsole:
         self.highlight: Optional[str] = None
         self.widgets: dict[str, Any] = {}
         self.strips: dict[str, chain_strip.ChainStrip] = {}
+        self.units_panels: dict[str, Any] = {}   # chain id -> chains_subs_ui.UnitsPanel (failover sub-chains)
         self.checks: dict[tuple, str] = {}       # (chain id, index) -> the manual check state shown now
+        # cards drawn now: chain id -> what the card shows (_card_facts); render() rebuilds only a card whose facts
+        # changed (a full rebuild of ~1100 widgets took ~1.7 s on every change, 10.11.2026)
+        self._card_keys: dict[str, str] = {}
+        self._card_facts_now: dict[str, dict] = {}
+        self._empty_lbl = None
+        self._list_tail = None
+        # editing hop 1 of a failover unit (_in_unit): {"cid", "uid", "n", "chain", "done", "error"} while the
+        # unit's copy of the chain (unit_chain) stands in self.data in place of the chain
+        self._unit_ctx: Optional[dict] = None
+        self._title_note = ""                    # " · звено 1 сабцепочки N" / "общее звено всех единиц" in titles
+        self.select_mode = False                 # "Выбор" in the head: checks on the cards
+        self.selected: list[str] = []            # the chain ids checked (in the order of the list)
+        self.settings_dialog = None
         self._tray = None
         self._big_icons = None
         self._start_server()                     # first: a taken port (second start) fails before any window
@@ -348,6 +414,7 @@ class ChainsConsole:
             changed = text != self._data_json
             self.data, self._data_json = data, text
             self.apps, self._apps_json = apps, apps_text
+            self._unit_reinstall()               # a unit hop editor is open: its copy stands in the new data
             self.render()
             if outside and changed:
                 self.status(t("changed_outside"))
@@ -375,7 +442,11 @@ class ChainsConsole:
         self._bg(work, "chains-refresh")
 
     def commit(self) -> None:
-        """After every change: store, tell the host and the mod apps (REFRESH), wake the Watcher, redraw."""
+        """After every change: store, tell the host and the mod apps (REFRESH), wake the Watcher, redraw. While hop 1
+        of a failover unit is edited (_in_unit) its copy goes back first: hop 1 of the copy -> set_unit_hop."""
+        if not self._unit_writeback():
+            self.render()
+            return
         if self.nodes:
             chains_model.refresh(self.data, self.nodes, self.apps)     # auto names + exit-node mode
         try:                                    # merged: what the Watcher / the mod apps stored meanwhile stays
@@ -463,6 +534,24 @@ class ChainsConsole:
         self.btn_sets = self._button(head, t("sets_btn"), C["yellow"], self.manage_sets, font=9, pad=8,
                                      tip=lambda: t("sets_btn_tip"))
         self.btn_sets.pack(side=tk.RIGHT, padx=px(4), pady=px(8))
+        self.btn_settings = self._button(head, t("settings_btn"), C["subtext"], self.open_settings, font=10, pad=6,
+                                         tip=lambda: t("settings_tip"))
+        self.btn_settings.pack(side=tk.RIGHT, padx=px(4), pady=px(8), before=self.btn_sets)
+        # "Выбор": the checks on the cards and the actions on the selected chains (decision of the user 10.11.2026)
+        self.select_var = tk.BooleanVar(master=self.root, value=False)
+        self.cb_select = tk.Checkbutton(head, text=t("select_mode"), variable=self.select_var,
+                                        command=lambda: self.set_select_mode(bool(self.select_var.get())),
+                                        bg=C["surface"], fg=C["subtext"], activebackground=C["surface"],
+                                        activeforeground=C["text"], selectcolor=C["control"], font=("Segoe UI", 9),
+                                        bd=0, highlightthickness=0)
+        self.cb_select.pack(side=tk.LEFT, padx=px((12, 2)), pady=px(8))
+        from tooltip import Tooltip
+        Tooltip(self.cb_select, lambda: t("select_mode_tip"))
+        self.btn_select_sp = self._button(head, t("select_sp"), C["blue"], self.select_system_profile, font=8, pad=5,
+                                          tip=lambda: t("select_sp_tip"))
+        self.btn_select_std = self._button(head, t("select_std"), C["peach"], self.standard_selected, font=8, pad=5,
+                                           tip=lambda: t("select_std_tip", n=chains_subs_ui.standard_units()))
+        self.select_head = head
 
         self.lbl_status = tk.Label(self.root, text="", bg=C["bg"], fg=C["muted"], font=("Segoe UI", 8), anchor="w")
         body = tk.Frame(self.root, bg=C["bg"])
@@ -499,26 +588,107 @@ class ChainsConsole:
         return chain_strip.view_of(chain, self.state() if state is None else state, self.nodes or [], self.apps,
                                    data=self.data)
 
+    def _card_facts(self, chain: dict) -> dict:
+        """Everything a card draws apart from the Watcher's state (that one is updated in place: _update_card).
+        The views take the other chains in (nested chains, sets), so a change elsewhere that shows here redraws."""
+        cid = chain["id"]
+        nodes = self.nodes or []
+        facts = {"chain": chain, "lang": chains_texts.settings_language(), "std_n": chains_subs_ui.standard_units(),
+                 "lit": self.highlight == cid, "select": self.select_mode,
+                 "view": chain_strip.view_to_dict(chain_strip.view_of(chain, {}, nodes, self.apps, data=self.data)),
+                 "owner": owner_label(self.apps, chain.get("owner", "")),
+                 "service": self.node_title(chain.get("node", "")) if chains_model.is_service(chain) else None,
+                 "add": list(chains_subs_ui.add_state(chain, nodes, self.apps)),
+                 "std": list(chains_subs_ui.standard_state(chain, nodes, self.apps))}
+        if chains_failover.has_subs(chain):
+            facts["subs"] = [chains_subs_ui.unit_rows(chain, None, self.node_title), chains_subs_ui.subs_hint(chain)]
+            facts["units"] = [chain_strip.view_to_dict(v) for v in (
+                chains_subs_ui.unit_view(chain, u["id"], None, nodes, self.apps, self.data)
+                for u in chains_failover.units(chain)) if v is not None]
+        return facts
+
+    def _drop_card(self, cid: str) -> None:
+        card = self.widgets.get(f"card:{cid}")
+        tail = f":{cid}"
+        for k in [k for k in self.widgets if k.endswith(tail)]:
+            del self.widgets[k]
+        self.strips.pop(cid, None)
+        self.units_panels.pop(cid, None)
+        self._card_keys.pop(cid, None)
+        self._card_facts_now.pop(cid, None)
+        if card is not None:
+            try:
+                card.destroy()
+            except self.tk.TclError:
+                pass
+
+    def _resync_card(self, cid: str, chain: dict) -> None:
+        """A card kept as it is: its checks go back to the data (a refused toggle is undone by render())."""
+        facts = self._card_facts_now.get(cid) or {}
+        for key, value in (("auto", bool(chain.get("auto"))), ("std", bool((facts.get("std") or [False])[0])),
+                           ("select", cid in self.selected)):
+            w = self.widgets.get(f"{key}:{cid}")
+            var = getattr(w, "var", None)
+            if var is not None and bool(var.get()) != value:
+                var.set(value)
+
     def render(self) -> None:
+        """Draw the list: a card is rebuilt only when what it shows changed (_card_facts); the others stay and get
+        the Watcher's state in place. The order of the cards follows the data."""
         tk = self.tk
         try:
             y = self.canvas.yview()[0]
         except tk.TclError:
             y = 0.0
-        for c in self.list.winfo_children():
-            c.destroy()
-        self.widgets = {}
-        self.strips = {}
+        for k in [k for k in self.widgets if ":" not in k]:    # menus of the last click etc. (as a full rebuild did)
+            del self.widgets[k]
         state = self.state()
-        if not self.data["chains"]:
-            tk.Label(self.list, text=t("empty"), bg=C["bg"], fg=C["muted"], font=("Segoe UI", 9), justify=tk.LEFT,
-                     wraplength=px(520)).pack(anchor="w", padx=px(14), pady=px((14, 4)))
-        for chain in self.data["chains"]:
-            self._card(chain, state)
-        tk.Frame(self.list, bg=C["bg"], height=px(10)).pack(fill=tk.X)
+        chains = [self._shown(c) for c in self.data["chains"]]
+        facts = {c["id"]: self._card_facts(c) for c in chains}
+        keys = {cid: json.dumps(f, ensure_ascii=False, sort_keys=True, default=str) for cid, f in facts.items()}
+        for cid in list(self._card_keys):
+            if keys.get(cid) != self._card_keys[cid]:
+                self._drop_card(cid)
+        for cid in [k[len("card:"):] for k in self.widgets if k.startswith("card:")]:
+            if cid not in self._card_keys:                       # a card left by a failed build
+                self._drop_card(cid)
+        if self._list_tail is None or not self._list_tail.winfo_exists():
+            self._list_tail = tk.Frame(self.list, bg=C["bg"], height=px(10))
+        if not chains:
+            if self._empty_lbl is None or not self._empty_lbl.winfo_exists():
+                self._empty_lbl = tk.Label(self.list, text=t("empty"), bg=C["bg"], fg=C["muted"],
+                                           font=("Segoe UI", 9), justify=tk.LEFT, wraplength=px(520))
+            self._empty_lbl.configure(text=t("empty"))
+        elif self._empty_lbl is not None:
+            self._empty_lbl.destroy()
+            self._empty_lbl = None
+        for chain in chains:
+            cid = chain["id"]
+            if cid in self._card_keys:
+                self._resync_card(cid, chain)
+                self._update_card(cid, state)
+                continue
+            self._card(chain, state)                             # failed half way: dropped by the next render
+            self._card_keys[cid] = keys[cid]
+            self._card_facts_now[cid] = facts[cid]
+        self._order_list([self.widgets[f"card:{c['id']}"] for c in chains if f"card:{c['id']}" in self.widgets])
         self.list.update_idletasks()
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
         self.canvas.yview_moveto(y)
+
+    def _order_list(self, cards: list) -> None:
+        """Pack the list as [empty text] + cards (data order) + the tail; re-packed only when the order differs."""
+        tk = self.tk
+        want = ([self._empty_lbl] if self._empty_lbl is not None else []) + cards + [self._list_tail]
+        if [str(w) for w in self.list.pack_slaves()] == [str(w) for w in want]:
+            return
+        for w in self.list.pack_slaves():
+            w.pack_forget()
+        if self._empty_lbl is not None:
+            self._empty_lbl.pack(anchor="w", padx=px(14), pady=px((14, 4)))
+        for card in cards:
+            card.pack(fill=tk.X, padx=px((10, 8)), pady=px((10, 0)))
+        self._list_tail.pack(fill=tk.X)
 
     def _card(self, chain: dict, state: dict) -> None:
         tk = self.tk
@@ -588,6 +758,51 @@ class ChainsConsole:
                           tip=lambda: t("copy_tip"))
         cp.pack(side=tk.LEFT, padx=px(2))
         self.widgets[f"copy:{cid}"] = cp
+        # failover sub-chains (15.8 C): the units under the picture, "＋ Сабцепочка" at the foot of the card
+        # (decision of the user 10.11.2026): every sub-chain - a mini strip of its own hops, editable as the big one
+        if chains_failover.has_subs(chain):
+            panel = chains_subs_ui.UnitsPanel(
+                card, C, px, self._button, lambda uid: self.remove_sub(cid, uid),
+                unit_view=lambda uid: self.unit_view(cid, uid),
+                on_hop_click=lambda uid, i: self.unit_hop_click(cid, uid, i),
+                on_hop_menu=lambda uid, i, e: self.unit_hop_menu(cid, uid, i, e),
+                main_parent=strip.total, scale=SCALE)
+            panel.pack(fill=tk.X, pady=px((0, 2)))
+            panel.update(chains_subs_ui.unit_rows(chain, state.get(cid), self.node_title),
+                         chains_subs_ui.subs_hint(chain))
+            self.units_panels[cid] = panel
+            self.widgets[f"units:{cid}"] = panel
+        foot = tk.Frame(card, bg=C["card"])
+        foot.pack(fill=tk.X, padx=px((14, 6)), pady=px((0, 6)))
+        can, text = chains_subs_ui.add_state(chain, self.nodes or [], self.apps)
+        sub = self._button(foot, t("sub_add"), C["peach"] if can else C["muted"], lambda: self.add_sub(cid), font=8,
+                           pad=5, tip=(lambda: t("sub_add_tip", max=chains_failover.MAX_SUBS)) if can
+                           else (lambda: text))
+        sub.pack(side=tk.LEFT)
+        self.widgets[f"sub_add:{cid}"] = sub
+        # "Стандартная отказоустойчивость (3 цепи)": on - apply_standard, off - clear_standard (asked)
+        std_on, std_why = chains_subs_ui.standard_state(chain, self.nodes or [], self.apps)
+        n_std = chains_subs_ui.standard_units()
+        std_var = tk.BooleanVar(master=self.root, value=std_on)
+        std = tk.Checkbutton(foot, text=t("std_toggle", n=n_std), variable=std_var,
+                             command=lambda: self.toggle_standard(cid, bool(std_var.get())),
+                             bg=C["card"], fg=C["subtext"] if std_on or not std_why else C["muted"],
+                             activebackground=C["card"], activeforeground=C["text"], selectcolor=C["control"],
+                             font=("Segoe UI", 8), bd=0, highlightthickness=0)
+        std.var = std_var
+        std.pack(side=tk.LEFT, padx=px((10, 0)))
+        Tooltip(std, (lambda: t("std_tip", n=n_std)) if std_on or not std_why
+                else (lambda: t("std_no", why=std_why)))
+        self.widgets[f"std:{cid}"] = std
+        if self.select_mode:                        # "Выбор": the check of the card left of its globe
+            sel_var = tk.BooleanVar(master=self.root, value=cid in self.selected)
+            sel = tk.Checkbutton(strip.head, variable=sel_var, command=lambda: self.select_chain(cid, sel_var.get()),
+                                 bg=C["card"], activebackground=C["card"], selectcolor=C["control"], bd=0,
+                                 highlightthickness=0)
+            sel.var = sel_var
+            sel.pack(side=tk.LEFT, padx=px((0, 4)), before=strip.lbl_globe.widget)
+            Tooltip(sel, lambda: t("select_card_tip"))
+            self.widgets[f"select:{cid}"] = sel
         rm = self._button(bar, t("delete"), C["red"], lambda: self.delete(cid), font=9, pad=6,
                           tip=lambda: t("delete_tip"))
         rm.pack(side=tk.LEFT, padx=px((2, 0)))
@@ -604,22 +819,455 @@ class ChainsConsole:
     def update_states(self) -> None:
         """The Watcher wrote a check: globes, totals and start / stop are redrawn in place (no rebuild)."""
         state = self.state()
-        for cid, strip in list(self.strips.items()):
+        for cid in list(self.strips):
+            self._update_card(cid, state)
+
+    def _update_card(self, cid: str, state: dict) -> None:
+        strip = self.strips.get(cid)
+        chain = self._shown(self.chain(cid))
+        if strip is None or chain is None:
+            return
+        try:
+            strip.update_view(self.view(chain, state))
+            panel = self.units_panels.get(cid)
+            if panel is not None:
+                panel.update(chains_subs_ui.unit_rows(chain, state.get(cid), self.node_title),
+                             chains_subs_ui.subs_hint(chain))
+        except self.tk.TclError:
+            return
+        self._paint_run(cid)
+
+    # ── failover sub-chains (SYSTEM_PROFILE_SPEC.md 15.8 C) ──
+    def add_sub(self, cid: str) -> Optional[dict]:
+        """"＋ Сабцепочка": a copy of the chain with its own bridge (chains_failover.add_sub; up to MAX_SUBS); the
+        Watcher starts it on its own ports. The reason in the status line when it is not possible."""
+        chain = self.chain(cid)
+        if chain is None:
+            return None
+        try:
+            sub = chains_failover.add_sub(chain, self.nodes or [], self.apps, self.data)
+        except ValueError as e:
+            self.status(t("sub_failed", error=e))
+            return None
+        self.commit()
+        self.status(t("sub_added", bridge=self.node_title(sub.get("ref", ""))))
+        return sub
+
+    def remove_sub(self, cid: str, uid: str, ask: Optional[Callable[[str], bool]] = None) -> bool:
+        """"✕" on a sub-chain row (asked): the main unit cannot be removed; the last sub gone - a plain chain."""
+        chain = self.chain(cid)
+        units = chains_failover.units(chain)
+        k = next((i for i, u in enumerate(units) if u["id"] == uid), None)
+        if chain is None or k is None or units[k]["main"]:
+            return False
+        if not self._ask(ask, t("ask_remove_sub", n=k, bridge=self.node_title(units[k]["ref"]),
+                                name=chain.get("name") or cid)):
+            return False
+        if not chains_failover.remove_sub(chain, uid):
+            return False
+        self.commit()
+        self.status(t("sub_removed"))
+        return True
+
+    # ── the mini strips of the units: their hops editable (decision of the user 10.11.2026) ──
+    def unit_view(self, cid: str, uid: str) -> Optional[chain_strip.ChainView]:
+        """The mini strip of unit `uid`: unit_chain (hop 1 - the unit's own) with the unit's last probe."""
+        chain = self._shown(self.chain(cid))
+        if chain is None:
+            return None
+        return chains_subs_ui.unit_view(chain, uid, self.state().get(cid), self.nodes or [], self.apps, self.data)
+
+    def _shown(self, chain: Optional[dict]) -> Optional[dict]:
+        """The chain as stored: while a unit editor is open its copy stands in self.data - the cards show the chain."""
+        ctx = self._unit_ctx
+        if chain is not None and chain.get("__unit__") and ctx is not None and ctx["cid"] == chain.get("id"):
+            return ctx["chain"]
+        return chain
+
+    def _unit_n(self, chain: Optional[dict], uid: str) -> int:
+        return next((k for k, u in enumerate(chains_failover.units(chain)) if u["id"] == uid), 0)
+
+    def _in_unit(self, cid: str, uid: str, fn: Callable[[], Any]) -> Any:
+        """Run an editor of hop 1 (fn: replace_hop / hop_menu / choose_sets / edit_auto ... with index 0) on unit
+        `uid`: the unit's copy of the chain (chains_failover.unit_chain - hops[0] is the unit's hop 1; the pool,
+        sets and candidates are counted by it) stands in self.data in place of the chain while fn runs; commit()
+        writes hop 1 of the copy back with chains_failover.set_unit_hop (ValueError -> the status line); without a
+        commit the chain comes back as it was. The main unit - the chain itself."""
+        chain = self.chain(cid)
+        if chain is None or chains_failover.unit_of(chain, uid) is None:
+            return None
+        if chains_failover.unit_of(chain, uid)["main"] or self._unit_ctx is not None:
+            return fn()
+        try:
+            probe = chains_subs_ui.unit_chain(chain, uid)
+        except (ValueError, KeyError) as e:
+            self.status(t("unit_hop_error", error=e))
+            return None
+        n = self._unit_n(chain, uid)
+        ctx = {"cid": cid, "uid": uid, "n": n, "chain": chain, "done": False, "error": ""}
+        self._unit_install(ctx, probe)
+        self._unit_ctx, note = ctx, self._title_note
+        self._title_note = t("unit_hop_note", n=n)
+        try:
+            got = fn()
+            return None if ctx["error"] else got
+        finally:
+            self._unit_ctx, self._title_note = None, note
+            if not ctx["done"]:
+                self._unit_restore(ctx)
+            if ctx["error"]:
+                self.status(ctx["error"])
+
+    def _unit_index(self, cid: str) -> Optional[int]:
+        return next((k for k, c in enumerate(self.data.get("chains") or []) if c.get("id") == cid), None)
+
+    def _unit_install(self, ctx: dict, probe: dict) -> None:
+        k = self._unit_index(ctx["cid"])
+        if k is not None:
+            probe = dict(probe)
+            probe["__unit__"] = ctx["uid"]           # the copy, never stored (taken out before every save)
+            self.data["chains"][k] = probe
+
+    def _unit_restore(self, ctx: dict) -> Optional[dict]:
+        """The chain back in place of the unit's copy; returns the copy (None - it is not there any more)."""
+        k = self._unit_index(ctx["cid"])
+        if k is None or self.data["chains"][k].get("__unit__") != ctx["uid"]:
+            return None
+        probe = self.data["chains"][k]
+        self.data["chains"][k] = ctx["chain"]
+        return probe
+
+    def _unit_reinstall(self) -> None:
+        """reload() while a unit editor is open: the new data's chain becomes the base, its unit copy stands in."""
+        ctx = self._unit_ctx
+        if ctx is None or ctx["done"]:
+            return
+        chain = self.chain(ctx["cid"])
+        if chain is None or chain.get("__unit__"):
+            return
+        try:
+            probe = chains_subs_ui.unit_chain(chain, ctx["uid"])
+        except (ValueError, KeyError):
+            return
+        ctx["chain"] = chain
+        self._unit_install(ctx, probe)
+
+    def _unit_writeback(self) -> bool:
+        """commit() of a unit editor: hop 1 of the unit's copy -> set_unit_hop of the chain. False - refused (the
+        reason in the status line, nothing changed)."""
+        ctx = self._unit_ctx
+        if ctx is None or ctx["done"]:
+            return True
+        ctx["done"] = True
+        probe = self._unit_restore(ctx)
+        if probe is None or not probe.get("hops"):
+            return True
+        hop = copy.deepcopy(probe["hops"][0])
+        try:
+            chains_subs_ui.set_unit_hop(ctx["chain"], ctx["uid"], hop)
+        except (ValueError, KeyError, IndexError) as e:
+            ctx["error"] = t("unit_hop_error", error=str(e).strip("'"))
+            self.status(ctx["error"])
+            return False
+        return True
+
+    def unit_hop_click(self, cid: str, uid: str, index: int, pick=None) -> bool:
+        """A click on a hop of the mini strip of a sub-chain: hop 1 - the editor of hop 1 of THAT unit (the same
+        picker as the big strip, the edit goes to set_unit_hop); hops 2..N - the editor of the shared hop of the
+        chain ("общее звено всех единиц" in the title)."""
+        if index == 0:
+            return bool(self._in_unit(cid, uid, lambda: self.replace_hop(cid, 0, pick=pick)))
+        note, self._title_note = self._title_note, t("shared_hop_note")
+        try:
+            return self.replace_hop(cid, index, pick=pick)
+        finally:
+            self._title_note = note
+
+    def unit_hop_menu(self, cid: str, uid: str, index: int, event=None, popup: bool = True):
+        """The right click menu of a hop of a mini strip: hop 1 - the menu of hop 1 of the unit (every item runs on the
+        unit, "◀ / ▶ / ✕" off - the place of the unit's own bridge does not move), hops 2..N - the menu of the shared
+        hop. The first line says which hop it is."""
+        tk = self.tk
+        if index == 0:
+            menu = self._in_unit(cid, uid, lambda: self.hop_menu(cid, 0, None, popup=False))
+            if menu is None:
+                return None
+            self._wrap_menu(menu, lambda fn: self._in_unit(cid, uid, fn))
+            for label in (t("menu_left"), t("menu_right"), t("menu_remove")):
+                k = _menu_find(menu, label)
+                if k is not None:
+                    menu.entryconfigure(k, state=tk.DISABLED)
+            head = t("unit_hop_note", n=self._unit_n(self.chain(cid), uid))
+        else:
+            menu = self.hop_menu(cid, index, None, popup=False)
+            if menu is None:
+                return None
+            head = t("shared_hop_note")
+        menu.insert_command(0, label=head, state=tk.DISABLED)
+        menu.insert_separator(1)
+        if popup and event is not None:
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+        return menu
+
+    def _wrap_menu(self, menu, around: Callable[[Callable[[], Any]], Any]) -> None:
+        """Every command of the menu (and its cascades) runs inside `around` (the unit editor)."""
+        end = menu.index("end")
+        for k in range(0 if end is None else end + 1):
+            kind = menu.type(k)
+            if kind == "cascade":
+                sub = menu.entrycget(k, "menu")
+                if sub:
+                    self._wrap_menu(menu.nametowidget(sub), around)
+            elif kind in ("command", "radiobutton", "checkbutton"):
+                cmd = str(menu.entrycget(k, "command") or "")
+                if cmd:
+                    menu.entryconfigure(k, command=lambda c=cmd: around(lambda: self.root.tk.call(c)))
+
+    def _note(self, title: str) -> str:
+        return f"{title} · {self._title_note}" if self._title_note else title
+
+    # ── "Стандартная отказоустойчивость (3 цепи)" (decision of the user 10.11.2026) ──
+    def toggle_standard(self, cid: str, on: bool, ask: Optional[Callable[[str], bool]] = None) -> bool:
+        """On: chains_failover.apply_standard (up to STANDARD_UNITS units; ValueError -> the status line). Off:
+        "Удалить все сабцепочки?" -> chains_failover.clear_standard."""
+        chain = self.chain(cid)
+        if chain is None:
+            return False
+        name = chain.get("name") or cid
+        if on:
+            why = chains_subs_ui.standard_state(chain, self.nodes or [], self.apps)[1]
+            if why:
+                self.status(t("std_no", why=why))
+                self.render()
+                return False
+            try:
+                made = chains_failover.apply_standard(self.data, chain, self.nodes or [], self.apps)
+            except ValueError as e:
+                self.status(t("std_failed", name=name, error=e))
+                self.render()                         # the check goes back
+                return False
+            self.commit()
+            n = max(0, len(chains_failover.units(self.chain(cid) or chain)) - 1) or len(made or [])
+            self.status(t("std_on", name=name, n=n))
+            return True
+        if not self._ask(ask, t("ask_std_off", name=name)):
+            self.render()
+            return False
+        chains_failover.clear_standard(chain)
+        self.commit()
+        self.status(t("std_off", name=name))
+        return True
+
+    # ── "Выбор": several chains at once (decision of the user 10.11.2026) ──
+    def set_select_mode(self, on: bool) -> None:
+        """On: a check on every card, "Выделить цепочки SystemProfile" and "Включить Стандарт. отказоустойчивость"
+        right of "Выбор". Off: the selection is dropped, the buttons and the checks go."""
+        tk = self.tk
+        self.select_mode = bool(on)
+        if bool(self.select_var.get()) != self.select_mode:
+            self.select_var.set(self.select_mode)
+        if not self.select_mode:
+            self.selected = []
+            self.btn_select_sp.pack_forget()
+            self.btn_select_std.pack_forget()
+        else:
+            self.btn_select_sp.pack(side=tk.LEFT, padx=px(2), pady=px(8), after=self.cb_select)
+            self.btn_select_std.pack(side=tk.LEFT, padx=px(2), pady=px(8), after=self.btn_select_sp)
+        self._paint_select()
+        self.render()
+
+    def _paint_select(self) -> None:
+        self.btn_select_std.configure(fg=C["peach"] if self.selected else C["muted"])
+
+    def select_chain(self, cid: str, on: bool) -> None:
+        ids = [c["id"] for c in self.data["chains"]]
+        want = set(self.selected) | {cid} if on else set(self.selected) - {cid}
+        self.selected = [x for x in ids if x in want]
+        self._paint_select()
+
+    def select_system_profile(self) -> list:
+        """"Выделить цепочки SystemProfile": chains_model.system_profile_chains are checked (added to the
+        selection)."""
+        try:
+            sp = set(chains_model.system_profile_chains(self.data, self.nodes or [], self.apps))
+        except (AttributeError, ValueError, KeyError) as e:
+            self.status(str(e))
+            return []
+        ids = [c["id"] for c in self.data["chains"]]
+        want = set(self.selected) | sp
+        self.selected = [x for x in ids if x in want]
+        self._paint_select()
+        self.render()
+        self.status(t("select_sp_done", n=len([x for x in ids if x in sp])))
+        return list(self.selected)
+
+    def standard_selected(self) -> dict:
+        """"Включить Стандарт. отказоустойчивость": apply_standard for every selected chain; the status line - how
+        many were turned on, where, and where not and why. {"ok": [id], "skip": [id], "fail": [(id, reason)]}."""
+        out: dict = {"ok": [], "skip": [], "fail": []}
+        if not self.selected:
+            self.status(t("select_none"))
+            return out
+        names = {}
+        for cid in list(self.selected):
             chain = self.chain(cid)
             if chain is None:
                 continue
-            try:
-                strip.update_view(self.view(chain, state))
-            except self.tk.TclError:
+            names[cid] = chain.get("name") or cid
+            if chains_subs_ui.standard_state(chain, self.nodes or [], self.apps)[0]:
+                out["skip"].append(cid)
                 continue
-            self._paint_run(cid)
+            snapshot = copy.deepcopy(chain)
+            try:
+                chains_failover.apply_standard(self.data, chain, self.nodes or [], self.apps)
+            except ValueError as e:
+                chain.clear()
+                chain.update(snapshot)
+                out["fail"].append((cid, str(e)))
+                continue
+            out["ok"].append(cid)
+        if out["ok"]:
+            self.commit()
+        else:
+            self.render()
+        parts = [t("select_std_done", ok=len(out["ok"]), all=len(names))]
+        if out["ok"]:
+            parts.append(t("select_std_where", names=", ".join(names[x] for x in out["ok"])))
+        if out["skip"]:
+            parts.append(t("select_std_skip", names=", ".join(names[x] for x in out["skip"])))
+        if out["fail"]:
+            parts.append(t("select_std_fail", items="; ".join(f"{names[x]} - {why}" for x, why in out["fail"])))
+        self.status(" · ".join(parts))
+        return out
+
+    # ── ⚙ the settings of the window ──
+    def failover_names(self) -> str:
+        try:
+            ids = chains_model.failover_sets(self.data)
+        except (AttributeError, ValueError, KeyError):
+            ids = []
+        return self._sets_names(ids)
+
+    def choose_failover_sets(self, choose=None, parent=None) -> Optional[list]:
+        """The SetsChooser of the "Bridge отказоустойчивости" sets (the active ones checked)."""
+        nodes = self.nodes or []
+        try:
+            selected = list(chains_model.failover_sets(self.data))
+        except (AttributeError, ValueError, KeyError):
+            selected = []
+        kw = dict(selected=selected, size=lambda sid: chains_model.set_size(self.data, sid, nodes),
+                  union=lambda ids: len(chains_model.set_union(self.data, ids, nodes)), colors=C,
+                  title=t("fo_sets_title"), scale=SCALE, hint=t("fo_sets_hint"),
+                  on_new=lambda kinds: self.create_set(kinds, parent=parent))
+        groups = chains_model.sets_by_type(self.data, nodes)
+        if choose is None:
+            return chains_picker.pick_sets(parent or self.root, groups, **kw)
+        return choose(parent or self.root, groups, **kw)
+
+    def save_failover_sets(self, ids: list) -> str:
+        """chains_model.set_failover_sets + commit; "" - saved, else the reason (nothing changed)."""
+        snapshot = copy.deepcopy(self.data)
+        try:
+            chains_model.set_failover_sets(self.data, list(ids))
+        except ValueError as e:
+            self.data = snapshot
+            return t("fo_sets_error", error=e)
+        self.commit()
+        self.status(t("fo_sets_saved", names=self.failover_names()))
+        return ""
+
+    def open_settings(self, show: bool = True, choose=None, factory=None):
+        """⚙ -> the modal "Настройки цепочек" (chains_picker.ChainsSettings); show=False - only built (tests)."""
+        factory = factory or chains_picker.ChainsSettings
+        holder: dict = {}
+        dlg = factory(self.root, self.failover_names,
+                      on_choose=lambda: self.choose_failover_sets(choose, parent=getattr(holder.get("d"), "win", None)),
+                      on_save=self.save_failover_sets, colors=C, scale=SCALE,
+                      on_dedupe=lambda: self.dedupe_awg(parent=getattr(holder.get("d"), "win", None)))
+        holder["d"] = dlg
+        self.settings_dialog = dlg
+        if show:
+            dlg.show()
+        return dlg
+
+    # ── copies of one WireGuard / AmneziaWG key (⚙ "Удалить копии AmneziaWG", 11.11.2026) ──
+    def dedupe_awg(self, ask: Optional[Callable[[str], bool]] = None, parent=None) -> dict:
+        """Proxies sharing one private key (NODE_LIST "key_hash") knock each other off: keep one per key
+        (chains_model.key_copies), ask, move every reference of the copies to the keeper ("chains" + "apps"), then
+        NODE_DELETE the copies in a thread; the result goes to the status line. Returns {"ok", "text", ...}."""
+        plan = chains_model.key_copies(self.nodes or [], self.data, self.apps)
+        if not plan:
+            self.status(t("dd_none"))
+            return {"ok": True, "plan": [], "text": t("dd_none")}
+        drop = [sid for g in plan for sid in g["drop"]]
+        text = dedupe_text(plan)
+        if ask is None:
+            from tkinter import messagebox
+            if not messagebox.askyesno(t("dd_head"), text, parent=parent or self.root):
+                return {"ok": False, "cancelled": True, "text": ""}
+        elif not ask(text):
+            return {"ok": False, "cancelled": True, "text": ""}
+        mapping = chains_model.copies_mapping(plan)
+        refs = chains_model.replace_node_refs(self.data, mapping)
+        app_refs = self._replace_app_refs(mapping)
+        if refs or app_refs:
+            self.commit()                        # store + REFRESH to the host and the mod apps
+        log(f"dedupe: groups {len(plan)}, delete {len(drop)}, chain refs {refs}, app refs {app_refs}")
+        fn = getattr(self.host, "node_delete", None)
+
+        def work():
+            res = fn(list(drop)) if callable(fn) else None
+            self._ui(lambda: self._dedupe_done(res, len(drop)))
+        running = t("dd_running", n=len(drop))
+        self.status(running)
+        self._bg(work, "chains-dedupe")
+        return {"ok": True, "plan": plan, "refs": refs, "app_refs": app_refs, "text": running}
+
+    def _replace_app_refs(self, mapping: dict) -> int:
+        """The copies in settings "apps" -> their keepers (fresh from settings.json; stored only on a change)."""
+        apps = load_apps()
+        if not isinstance(apps, dict):
+            return 0
+        n = chains_model.replace_app_refs(apps, mapping)
+        if n:
+            try:
+                import apps_model
+                self.apps = apps_model.save(apps)
+                self._apps_json = _dump(self.apps)
+            except Exception as e:
+                log(f"dedupe apps: {type(e).__name__}: {e}")
+                return 0
+        return n
+
+    def _dedupe_done(self, res: Optional[dict], n: int) -> None:
+        """Tk thread: the NODE_DELETE reply -> the status line, NODE_LIST again."""
+        if res is None or (isinstance(res, dict) and res.get("old")):
+            text = t("dd_old_host")
+        elif not isinstance(res, dict) or not res.get("ok"):
+            text = t("dd_failed", error=str((res or {}).get("error") or "?")[:120])
+        else:
+            deleted = list(res.get("deleted") or [])
+            refused = [r for r in res.get("refused") or [] if isinstance(r, dict)]
+            text = t("dd_done", n=len(deleted))
+            if refused:
+                items = ", ".join(f"{self.node_title(str(r.get('sid') or ''))}: {str(r.get('reason') or '?')[:60]}"
+                                  for r in refused[:DEDUPE_REFUSED_SHOWN])
+                if len(refused) > DEDUPE_REFUSED_SHOWN:
+                    items += t("dd_names_more", n=len(refused) - DEDUPE_REFUSED_SHOWN)
+                text += t("dd_refused", n=len(refused), items=items)
+        log(f"dedupe: asked {n}, {text}")
+        self.status(text)
+        self.refresh_once()
 
     # ── editing ──
     def _pick(self, pick, hops: list, index: int, mode: str, title: str, current: Optional[dict] = None,
               **kw):
         pick = pick or chains_picker.pick
-        return pick(self.root, hops, index, mode, self.nodes or [], self.apps, colors=C, title=title, scale=SCALE,
-                    current=current, **kw)
+        return pick(self.root, hops, index, mode, self.nodes or [], self.apps, colors=C, title=self._note(title),
+                    scale=SCALE, current=current, **kw)
 
     def new_chain(self, pick: Optional[Callable[..., Optional[dict]]] = None, first=None, choose=None,
                   ask: Optional[Callable[[str], bool]] = None) -> Optional[dict]:
@@ -813,8 +1461,14 @@ class ChainsConsole:
         if chain is None or not 0 <= index < len(chain["hops"]):
             return False
         if chains_model.is_service(chain):          # the bridge chosen by hand becomes the preferred one
-            chains_model.set_onbridge_pool(self.data, chain["node"], pref=hop.get("ref", ""),
-                                           exclude=chain["hops"][0].get("pool_exclude") or [])
+            ref = hop.get("ref", "")
+            if ref not in chains_model.onbridge_sources(self.data, chain, self.nodes or []) and (
+                    self.nodes or chains_model.bridge_source(chain["hops"][0]) == chains_model.BRIDGE_SRC_SETS):
+                self.status(t("bridge_error", error=f"{self.node_title(ref)} - не из источника мостов звена"))
+                return False
+            chains_model.set_onbridge_pool(self.data, chain["node"], pref=ref,
+                                           exclude=[s for s in chain["hops"][0].get("pool_exclude") or []
+                                                    if s != ref], nodes=self.nodes or [])
         else:
             chains_model.replace_hop(chain, index, hop)
             if socket and chain["hops"][index].get("kind") == "proxy" and not chains_model.hop_socket(
@@ -873,11 +1527,12 @@ class ChainsConsole:
         on = tk.DISABLED if service else tk.NORMAL
         menu = tk.Menu(self.root, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
                        disabledforeground=C["muted"])
-        if service:
+        if service and index:
             menu.add_command(label=t("service_locked"), state=tk.DISABLED)
             menu.add_separator()
         h = chain["hops"][index]
-        if not h.get("id"):                           # the hop service id is given on the first menu
+        if not h.get("id") and self._unit_ctx is None:   # the hop service id is given on the first menu (hop 1 of
+                                                         # a unit has none: it is the chain's hop 1 that has it)
             chains_model.ensure_hop_id(self.data, chain, index)
             self.commit()
             chain = self.chain(cid) or chain
@@ -892,13 +1547,19 @@ class ChainsConsole:
         cur_sets = chains_model.hop_sets(h)
         modes_ok = auto_ok and not service and not socket
         self.mode_var = tk.StringVar(master=self.root, value=KIND_SETS if cur_sets else KIND_PROXY)
-        menu.add_radiobutton(label=t("menu_mode_proxy"), value=KIND_PROXY, variable=self.mode_var,
-                             command=lambda: self.single_proxy(cid, index),
-                             state=tk.NORMAL if modes_ok else tk.DISABLED)
-        menu.add_radiobutton(label=t("menu_mode_sets"), value=KIND_SETS, variable=self.mode_var,
-                             command=lambda: self.choose_sets(cid, index),
-                             state=tk.NORMAL if modes_ok else tk.DISABLED)
-        if socket:                                    # a set is of its types; via the socket - the own mixed pool
+        bridge_hop = service and index == 0
+        if bridge_hop:                                # the bridge of a service chain (10.11.2026)
+            self._bridge_menu(menu, cid, chain)
+        else:
+            menu.add_radiobutton(label=t("menu_mode_proxy"), value=KIND_PROXY, variable=self.mode_var,
+                                 command=lambda: self.single_proxy(cid, index),
+                                 state=tk.NORMAL if modes_ok else tk.DISABLED)
+            menu.add_radiobutton(label=t("menu_mode_sets"), value=KIND_SETS, variable=self.mode_var,
+                                 command=lambda: self.choose_sets(cid, index),
+                                 state=tk.NORMAL if modes_ok else tk.DISABLED)
+        if bridge_hop:
+            pass
+        elif socket:                                    # a set is of its types; via the socket - the own mixed pool
             menu.add_command(label=t("menu_set_socket"), state=tk.DISABLED)
         elif cur_sets:
             menu.add_command(label=self.sets_caption(h), state=tk.DISABLED)
@@ -969,13 +1630,167 @@ class ChainsConsole:
                                                         t("menu_mode_sets"): t("mode_sets_tip"),
                                                         t("menu_socket"): t("socket_tip"),
                                                         t("menu_fast"): t("fast_tip"),
-                                                        t("menu_reserve"): t("reserve_tip")})
+                                                        t("menu_reserve"): t("reserve_tip"),
+                                                        t("bridge_mode_group"): t("bridge_mode_group_tip"),
+                                                        t("bridge_mode_sets"): t("bridge_mode_sets_tip")})
         if popup and event is not None:
             try:
                 menu.tk_popup(event.x_root, event.y_root)
             finally:
                 menu.grab_release()
         return menu
+
+    # ── the bridge of a service chain: the group 🌉 Bridge or favorites sets (decision of the user 10.11.2026) ──
+    def _bridge_menu(self, menu, cid: str, chain: dict) -> None:
+        """Hop 1 menu of a service chain: the source (radio), the sets (caption, add, remove), exclude / take back
+        a bridge, remove the current bridge. A disabled item says why."""
+        tk = self.tk
+        nodes = self.nodes or []
+        first = chain["hops"][0]
+        src = chains_model.bridge_source(first)
+        self.bridge_src_var = tk.StringVar(master=self.root, value=src)
+        menu.add_radiobutton(label=t("bridge_mode_group"), value=chains_model.BRIDGE_SRC_GROUP,
+                             variable=self.bridge_src_var, command=lambda: self.bridge_group(cid))
+        menu.add_radiobutton(label=t("bridge_mode_sets"), value=chains_model.BRIDGE_SRC_SETS,
+                             variable=self.bridge_src_var, command=lambda: self.bridge_sets(cid))
+        ids = chains_model.hop_sets(first) if src == chains_model.BRIDGE_SRC_SETS else []
+        if ids:
+            menu.add_command(label=self.sets_caption(first), state=tk.DISABLED)
+        menu.add_command(label=t("bridge_add_sets"), command=lambda: self.add_bridge_sets(cid))
+        rm = tk.Menu(menu, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
+                     disabledforeground=C["muted"])
+        for sid in ids:
+            name = str((chains_model.find_set(self.data, sid) or {}).get("name") or sid)
+            if len(ids) == 1:
+                rm.add_command(label=t("bridge_remove_set_last", name=name), state=tk.DISABLED)
+            else:
+                rm.add_command(label=t("bridge_remove_set_item", name=name,
+                                       n=chains_model.set_size(self.data, sid, nodes)),
+                               command=lambda x=sid: self.remove_bridge_set(cid, x))
+        menu.add_cascade(label=t("bridge_remove_set") if ids else t("bridge_sets_only"), menu=rm,
+                         state=tk.NORMAL if ids else tk.DISABLED)
+        sources = chains_model.onbridge_sources(self.data, chain, nodes)
+        excluded = set(first.get("pool_exclude") or [])
+        pool = chains_model.effective_pool(first, nodes, str(chain.get("node") or ""))
+        ex = tk.Menu(menu, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
+                     disabledforeground=C["muted"])
+        back = tk.Menu(menu, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
+                       disabledforeground=C["muted"])
+        n_ex = n_back = 0
+        for sid in sources:
+            name = self.node_title(sid)
+            if sid in excluded:
+                back.add_command(label=name, command=lambda x=sid: self.exclude_bridge(cid, x, False))
+                n_back += 1
+            elif len(pool) <= 1 and sid in pool:
+                ex.add_command(label=t("bridge_exclude_last", name=name), state=tk.DISABLED)
+                n_ex += 1
+            else:
+                ex.add_command(label=name, command=lambda x=sid: self.exclude_bridge(cid, x, True))
+                n_ex += 1
+        menu.add_cascade(label=t("bridge_exclude"), menu=ex, state=tk.NORMAL if n_ex else tk.DISABLED)
+        menu.add_cascade(label=t("bridge_include"), menu=back, state=tk.NORMAL if n_back else tk.DISABLED)
+        ref = str(first.get("ref") or "")
+        if len(pool) <= 1 and (ref in pool or not pool):
+            menu.add_command(label=t("bridge_drop_last"), state=tk.DISABLED)
+        else:
+            menu.add_command(label=t("bridge_drop_current", name=self.node_title(ref)),
+                             command=lambda: self.drop_bridge(cid))
+        self.widgets["bridge_menus"] = (rm, ex, back)
+
+    def _bridge_edit(self, cid: str, fn, done) -> bool:
+        """One edit of the bridge of a service chain: ValueError / KeyError -> the status line and the data go back;
+        else commit and the status `done(chain)`."""
+        chain = self.chain(cid)
+        if chain is None or not chains_model.is_service(chain):
+            return False
+        snapshot = copy.deepcopy(self.data)
+        try:
+            fn(str(chain.get("node") or ""))
+        except (ValueError, KeyError) as e:
+            self.data = snapshot
+            self.status(t("bridge_error", error=str(e).strip("'")))
+            self.render()
+            return False
+        self.commit()
+        chain = self.chain(cid) or chain
+        self.status(done(chain))
+        return True
+
+    def _bridge_status(self, chain: dict) -> str:
+        first = chain["hops"][0]
+        n = len(chains_model.effective_pool(first, self.nodes or [], str(chain.get("node") or "")))
+        name = self.node_title(chain.get("node", ""))
+        if chains_model.bridge_source(first) == chains_model.BRIDGE_SRC_SETS:
+            return t("bridge_source_sets", name=name, names=self._sets_names(chains_model.hop_sets(first)), n=n)
+        return t("bridge_source_group", name=name, n=n)
+
+    def bridge_group(self, cid: str) -> bool:
+        """"🌉 Мосты группы Bridge": hop 1 takes its bridges from the group 🌉 Bridge again."""
+        return self._bridge_edit(cid, lambda own: chains_model.set_onbridge_source(
+            self.data, own, chains_model.BRIDGE_SRC_GROUP, nodes=self.nodes or []), self._bridge_status)
+
+    def _bridge_choose(self, cid: str, choose, selected: list) -> Optional[list]:
+        chain = self.chain(cid)
+        if chain is None:
+            return None
+        return self._choose_sets(choose, chain, 0, selected,
+                                 t("sets_pick_title", role=chains_model.role(0, len(chain["hops"]))))
+
+    def bridge_sets(self, cid: str, choose=None) -> bool:
+        """"⭐ Мосты из наборов избранного…": SetsChooser with the hop's sets checked -> set_onbridge_source."""
+        chain = self.chain(cid)
+        if chain is None:
+            return False
+        first = chain["hops"][0]
+        have = []
+        if chains_model.bridge_source(first) == chains_model.BRIDGE_SRC_SETS:
+            have = chains_model.hop_sets(first)
+        ids = self._bridge_choose(cid, choose, have)
+        if not ids:
+            self.render()                             # the radio mark goes back
+            return False
+        return self._bridge_edit(cid, lambda own: chains_model.set_onbridge_source(
+            self.data, own, chains_model.BRIDGE_SRC_SETS, ids, self.nodes or []), self._bridge_status)
+
+    def add_bridge_sets(self, cid: str, choose=None) -> bool:
+        """"＋ Добавить наборы…": the chosen sets join the bridge pool (the hop switches to favorites bridges)."""
+        ids = self._bridge_choose(cid, choose, [])
+        if not ids:
+            return False
+        return self._bridge_edit(cid, lambda own: chains_model.add_onbridge_sets(self.data, own, ids,
+                                                                                 self.nodes or []),
+                                 self._bridge_status)
+
+    def remove_bridge_set(self, cid: str, set_id: str) -> bool:
+        """"－ Убрать набор": the last set (an empty pool) is refused with the reason in the status line."""
+        return self._bridge_edit(cid, lambda own: chains_model.remove_onbridge_set(self.data, own, set_id,
+                                                                                   self.nodes or []),
+                                 self._bridge_status)
+
+    def exclude_bridge(self, cid: str, sid: str, on: bool = True) -> bool:
+        """"🚫 Исключить мост" / "↩ Вернуть мост" (pool_exclude); the last bridge of the pool stays."""
+        def done(chain):
+            n = len(chains_model.effective_pool(chain["hops"][0], self.nodes or [], str(chain.get("node") or "")))
+            return t("bridge_excluded" if on else "bridge_included", bridge=self.node_title(sid), n=n)
+        ok = self._bridge_edit(cid, lambda own: chains_model.exclude_onbridge_bridge(self.data, own, sid, on,
+                                                                                      self.nodes or []), done)
+        if ok and on:
+            self.watcher.check(cid)                   # the current bridge may have left: re-pick now
+        return ok
+
+    def drop_bridge(self, cid: str) -> bool:
+        """"🗑 Удалить текущий мост": it leaves the pool, the next bridge takes the hop at once and the Watcher checks
+        the chain now (a dead next one gives way to the live one with the lowest ping)."""
+        got: dict = {}
+
+        def fn(own):
+            got["old"], got["new"] = chains_model.drop_current_bridge(self.data, own, self.nodes or [])
+        ok = self._bridge_edit(cid, fn, lambda _c: t("bridge_dropped", old=self.node_title(got.get("old", "")),
+                                                     new=self.node_title(got.get("new", ""))))
+        if ok:
+            self.watcher.check(cid)
+        return ok
 
     # ── hop id, type, lock, sets (decision of the user 09.11.2026) ──
     def copy_hop_id(self, hid: str) -> None:
@@ -1209,7 +2024,7 @@ class ChainsConsole:
         kw = dict(selected=list(selected or []), problem=problem,
                   size=lambda sid: chains_model.set_size(self.data, sid, nodes),
                   union=lambda ids: len(chains_model.set_union(self.data, ids, nodes)),
-                  colors=C, title=title, scale=SCALE, on_new=on_new)
+                  colors=C, title=self._note(title), scale=SCALE, on_new=on_new)
         groups = chains_model.sets_by_type(self.data, nodes)
         if choose is None:
             return chains_picker.pick_sets(self.root, groups, factory=factory, **kw)
@@ -1533,7 +2348,8 @@ class ChainsConsole:
         pick = pick or chains_picker.pick_pool
         if chains_model.is_service(chain):
             return self._edit_bridges(chain, pick)
-        res = pick(self.root, chain, index, self.nodes or [], self.apps, colors=C, scale=SCALE, data=self.data)
+        kw = {"title": self._note(t("pool_title", role=chains_model.role(index, len(chain["hops"]))))}             if self._title_note else {}
+        res = pick(self.root, chain, index, self.nodes or [], self.apps, colors=C, scale=SCALE, data=self.data, **kw)
         if not res:
             return None
         chain = self.chain(cid)
@@ -1552,7 +2368,8 @@ class ChainsConsole:
         bridges taken out of the pool go to "pool_exclude" (a new bridge joins every pool by itself). The auto-pick
         of a service chain is always on."""
         own = str(chain.get("node") or "")
-        bridges = [n for n in self.nodes or [] if n.get("bridge") is True and str(n.get("sid") or "") != own]
+        sources = chains_model.onbridge_sources(self.data, chain, self.nodes or [])
+        bridges = [n for n in self.nodes or [] if str(n.get("sid") or "") in sources]
         res = pick(self.root, chain, 0, bridges, self.apps, colors=C, scale=SCALE)
         if not res:
             return None
@@ -1564,7 +2381,11 @@ class ChainsConsole:
         exclude = [str(n["sid"]) for n in bridges if str(n["sid"]) not in pool]
         exclude += [s for s in first.get("pool_exclude") or [] if s not in pool and s not in exclude]
         pref = str(first.get("pref") or "")
-        chains_model.set_onbridge_pool(self.data, own, pref=pref if pref in pool else "", exclude=exclude)
+        if not [s for s in sources if s not in exclude]:
+            self.status(t("bridge_error", error=chains_model.LAST_BRIDGE))
+            return None
+        chains_model.set_onbridge_pool(self.data, own, pref=pref if pref in pool else "", exclude=exclude,
+                                       nodes=self.nodes or [])
         self.commit()
         first = (self.chain(chain["id"]) or chain)["hops"][0]
         n = len(chains_model.effective_pool(first, self.nodes or [], own))
@@ -1673,6 +2494,12 @@ class ChainsConsole:
             return "OK"
         if verb == "STATE":
             return json.dumps(self.state(), ensure_ascii=False)
+        if verb == "LOG":                            # LOG [n]: the last n lines (default 50) of the mod's log
+            try:
+                n = max(1, min(200, int(rest or 50)))
+            except ValueError:
+                n = 50
+            return json.dumps({"ok": True, "lines": LOG[-n:], "file": str(log_file())}, ensure_ascii=False)
         if verb == "CHECK":                          # CHECK <chain id> <index>: waits for the probe (this thread)
             parts = rest.split()
             try:
@@ -1852,6 +2679,18 @@ def set_window_icons(root, ico: str) -> None:
                 user32.SendMessageW(hwnd, 0x80, which, hicon)
     except (AttributeError, OSError):
         pass
+
+
+def _menu_find(menu, label: str) -> Optional[int]:
+    """The index of the menu entry with this label (None - no such entry)."""
+    end = menu.index("end")
+    for k in range(0 if end is None else end + 1):
+        try:
+            if menu.type(k) != "separator" and str(menu.entrycget(k, "label")) == label:
+                return k
+        except Exception:
+            continue
+    return None
 
 
 def _set_app_id() -> None:

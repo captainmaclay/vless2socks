@@ -98,8 +98,10 @@ def parse_reconnect_intervals(raw_val: Any) -> list[int]:
 _cache: tuple[str, tuple[int, int], dict[str, Any]] | None = None
 
 
-def load_settings() -> dict[str, Any]:
-    """Load settings from settings.json, falling back to defaults."""
+def _snapshot() -> dict[str, Any]:
+    """The settings as stored now, WITHOUT a copy: callers only read it (load_settings / get_setting copy).
+    Copying the whole dict per call was the cost: get_setting("language") behind every translated text deep-copied
+    all of settings.json (chains, apps, ...) - ~5 ms each, hundreds of times per redraw of the Цепочки window."""
     global _cache
     path = SETTINGS_FILE
     try:
@@ -108,7 +110,7 @@ def load_settings() -> dict[str, Any]:
     except OSError:
         stamp = None
     if _cache is not None and stamp is not None and _cache[0] == str(path) and _cache[1] == stamp:
-        return copy.deepcopy(_cache[2])
+        return _cache[2]
 
     cfg = dict(DEFAULT_SETTINGS)
     if stamp is not None:
@@ -118,9 +120,15 @@ def load_settings() -> dict[str, Any]:
                 if isinstance(data, dict):
                     cfg.update(data)
             _cache = (str(path), stamp, copy.deepcopy(cfg))
+            return _cache[2]
         except Exception:
             pass
     return cfg
+
+
+def load_settings() -> dict[str, Any]:
+    """Load settings from settings.json, falling back to defaults (a copy of its own: the caller may change it)."""
+    return copy.deepcopy(_snapshot())
 
 
 #: os.replace onto settings.json can meet a reader holding the file open (another process: the host and a mod
@@ -158,11 +166,11 @@ def save_settings(settings: dict[str, Any]) -> None:
 
 
 def get_setting(key: str, default: Any = None) -> Any:
-    """Get single setting value."""
-    cfg = load_settings()
+    """Get single setting value (a copy of that value only, not of the whole settings)."""
+    cfg = _snapshot()
     if default is not None:
-        return cfg.get(key, default)
-    return cfg.get(key, DEFAULT_SETTINGS.get(key))
+        return copy.deepcopy(cfg.get(key, default))
+    return copy.deepcopy(cfg.get(key, DEFAULT_SETTINGS.get(key)))
 
 
 def set_setting(key: str, value: Any) -> None:

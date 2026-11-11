@@ -332,8 +332,25 @@ class OverviewTest(_OnBridgeBase):
                 mock.patch.object(gui.ip_history, "record_bridge") as rec, \
                 mock.patch.object(self.node, "_dispatch_ui"), mock.patch.object(self.node, "_safe_log"):
             self.assertTrue(self.node.check_bridge_ip_now())
-        geo.assert_called_once_with("127.0.0.1", 2003)                        # through the chain's bridge port
+        # SPEC 15.7: the chain's bridge port reaches only the node's server - the bridge IP is fetched through the
+        # own socket of hop 1 (the bridge SWEDEN 3 :1191), recorded under the bridge port the node rides
+        geo.assert_called_once_with("127.0.0.1", 1191)
+        self.assertEqual(rec.call_args.args[2], 2003)
         self.assertEqual(rec.call_args.kwargs["bridge_name"], "⛓ On-Bridge · SWEDEN 3 :1191")
+
+    def test_check_ip_bridge_not_through_the_closed_bridge_port(self):
+        """SPEC 15.7: hop 1 of the chain is not running - no socket to check through; the closed bridge port of the
+        chain is never used for it."""
+        self.app._onbridge_set_many([self.node], True)
+        cid = self.node.onbridge_chain()["id"]
+        self.node.cfg["chain_bridge"] = {"chain": cid, "port": 2003}
+        self.node.running = True
+        self.node._bridge_port = 2003
+        with mock.patch.object(gui, "chain_bridge_measure_port", return_value=None), \
+                mock.patch.object(gui.geo_ip, "fetch_geo_via_socks") as geo, \
+                mock.patch.object(self.node, "_log"):
+            self.assertFalse(self.node.check_bridge_ip_now())
+        geo.assert_not_called()
 
     def test_proxy_tab_flag(self):
         self.node.onbridge_chain_var = gui.tk.BooleanVar(master=self.app, value=False)

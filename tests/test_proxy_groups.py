@@ -158,7 +158,7 @@ _BORROWED = [
     "restart_proxies_throttled", "_geo_text", "_globe_color", "_check_ip_many", "_toggle_host_ip", "_group_actions", "start_group", "stop_group", "_on_bridge_down", "_on_bridge_up", "BRIDGE_UP_RETRY_MS",
     "_ws_menu", "_ws_changed", "_ws_set_proxies", "_ws_set_group", "_ws_new", "_ws_submenu_for_proxies",
     "_ws_submenu_for_group", "open_workspace_menu", "_ws_rename", "_ws_delete", "_on_pin_top_toggled",
-    "_scope_instances", "_ws_remove_flow", "_visible_instances", "select_by_updated_today", "_ip_updated_today",
+    "_scope_instances", "_ws_remove_flow", "_ask_ws_remove", "_delete_everywhere", "_visible_instances", "select_by_updated_today", "_ip_updated_today",
     "_open_select_filter_menu", "refresh_all_geo", "_ws_badge_variants", "set_current_workspace",
     "_sync_workspace_badge", "open_workspace_create_dialog",
     "_restart_failing_telegram", "_check_network_route", "_bound_to_other_ip", "copy_proxy_ip",

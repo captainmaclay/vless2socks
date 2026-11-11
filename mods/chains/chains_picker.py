@@ -1353,6 +1353,107 @@ class SetsChooser(_Modal):
         self._close()
 
 
+class ChainsSettings(_Modal):
+    """⚙ "Настройки цепочек" of the window (decision of the user 10.11.2026). Item "Bridge отказоустойчивости": the
+    active favorites sets (`sets_names() -> "A + B"`; by default the builtin "Все AmneziaWG"), "Выбрать…" ->
+    `on_choose() -> [set id] | None` (the window's SetsChooser over this one), then `on_save(ids) -> ""` (saved) or
+    the error text shown in red here (chains_model.set_failover_sets refused). The gray hint says what the sets are
+    for. Built without show() for the tests; `result` is always None (every choice is saved at once).
+    Item "Копии AmneziaWG" (11.11.2026, only with `on_dedupe`): the red button -> on_dedupe() (the window asks first)."""
+
+    def __init__(self, parent, sets_names: Callable[[], str], on_choose: Callable[[], Optional[list]],
+                 on_save: Callable[[list], str], colors: Optional[dict] = None, title: str = "",
+                 scale: float = 1.0, on_dedupe: Optional[Callable[[], Any]] = None) -> None:
+        import tkinter as tk
+        self.tk = tk
+        self.C = colors or {}
+        self.scale = scale
+        self.result = None
+        self.sets_names = sets_names
+        self.on_choose = on_choose
+        self.on_save = on_save
+        bg, card = self._c("bg", "#1e1e2e"), self._c("card", "#252538")
+        w = self.win = tk.Toplevel(parent)
+        w.withdraw()
+        w.title(title or t("settings_title"))
+        w.configure(bg=bg)
+        w.transient(parent)
+        w.resizable(False, False)
+        w.protocol("WM_DELETE_WINDOW", self.cancel)
+        tk.Label(w, text=t("settings_title"), bg=bg, fg=self._c("text"), font=("Segoe UI", 11, "bold"),
+                 anchor="w").pack(fill=tk.X, padx=self.px(16), pady=(self.px(14), self.px(8)))
+        box = self.box = tk.Frame(w, bg=card, highlightthickness=1, highlightbackground=self._c("hover", "#45475a"))
+        box.pack(fill=tk.X, padx=self.px(16), pady=(0, self.px(10)))
+        tk.Label(box, text=t("fo_sets_head"), bg=card, fg=self._c("peach", "#fab387"), font=("Segoe UI", 10, "bold"),
+                 anchor="w").pack(fill=tk.X, padx=self.px(12), pady=(self.px(8), self.px(2)))
+        row = tk.Frame(box, bg=card)
+        row.pack(fill=tk.X, padx=self.px(12))
+        self.lbl_sets = tk.Label(row, text="", bg=card, fg=self._c("yellow", "#f9e2af"), font=("Segoe UI", 9),
+                                 anchor="w", justify="left", wraplength=self.px(300))
+        self.lbl_sets.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.btn_choose = self._button(row, t("fo_sets_choose"), self._c("yellow", "#f9e2af"), self.choose)
+        self.btn_choose.pack(side=tk.RIGHT, padx=(self.px(8), 0))
+        self.lbl_hint = tk.Label(box, text=t("fo_sets_hint"), bg=card, fg=self._c("muted", "#6c7086"),
+                                 font=("Segoe UI", 8), anchor="w", justify="left", wraplength=self.px(420))
+        self.lbl_hint.pack(fill=tk.X, padx=self.px(12), pady=(self.px(4), self.px(2)))
+        self.lbl_error = tk.Label(box, text="", bg=card, fg=self._c("red", "#f38ba8"), font=("Segoe UI", 8),
+                                  anchor="w", justify="left", wraplength=self.px(420))
+        self.lbl_hint.pack_configure(pady=(self.px(4), self.px(10)))    # the error goes under it when there is one
+        self.on_dedupe = on_dedupe
+        self.box_dedupe = self.btn_dedupe = self.lbl_dedupe = None
+        if on_dedupe is not None:                # "Копии AmneziaWG" (11.11.2026): only when the window wires it
+            dd = self.box_dedupe = tk.Frame(w, bg=card, highlightthickness=1,
+                                            highlightbackground=self._c("hover", "#45475a"))
+            dd.pack(fill=tk.X, padx=self.px(16), pady=(0, self.px(10)))
+            tk.Label(dd, text=t("dd_head"), bg=card, fg=self._c("peach", "#fab387"), font=("Segoe UI", 10, "bold"),
+                     anchor="w").pack(fill=tk.X, padx=self.px(12), pady=(self.px(8), self.px(2)))
+            self.lbl_dd_hint = tk.Label(dd, text=t("dd_hint"), bg=card, fg=self._c("muted", "#6c7086"),
+                                        font=("Segoe UI", 8), anchor="w", justify="left", wraplength=self.px(420))
+            self.lbl_dd_hint.pack(fill=tk.X, padx=self.px(12), pady=(0, self.px(6)))
+            self.btn_dedupe = self._button(dd, t("dd_button"), self._c("red", "#f38ba8"), self.dedupe)
+            self.btn_dedupe.pack(anchor="w", padx=self.px(12), pady=(0, self.px(8)))
+            self.lbl_dedupe = tk.Label(dd, text="", bg=card, fg=self._c("subtext", "#a6adc8"), font=("Segoe UI", 8),
+                                       anchor="w", justify="left", wraplength=self.px(420))
+        bottom = tk.Frame(w, bg=self._c("surface", "#181825"))
+        bottom.pack(fill=tk.X)
+        self.btn_close = self._button(bottom, t("settings_close"), self._c("subtext"), self.cancel)
+        self.btn_close.pack(side=tk.RIGHT, padx=self.px(12), pady=self.px(8))
+        w.bind("<Escape>", lambda e: self.cancel())
+        self.refresh()
+
+    def refresh(self) -> None:
+        names = self.sets_names() or ""
+        self.lbl_sets.configure(text=t("fo_sets_now", names=names) if names else t("fo_sets_none"))
+
+    def choose(self) -> bool:
+        """"Выбрать…": the chooser, then save; an error stays in red under the hint."""
+        ids = self.on_choose()
+        if not ids:
+            return False
+        err = self.on_save(list(ids)) or ""
+        self.lbl_error.configure(text=err)
+        if err:
+            self.lbl_error.pack(fill=self.tk.X, padx=self.px(12), pady=(0, self.px(8)))
+        else:
+            self.lbl_error.pack_forget()
+        self.refresh()
+        return not err
+
+    def dedupe(self) -> Any:
+        """"Удалить копии AmneziaWG": on_dedupe() (the window asks and deletes); its "text" shows under the button."""
+        if self.on_dedupe is None:
+            return None
+        res = self.on_dedupe()
+        text = str(res.get("text") or "") if isinstance(res, dict) else ""
+        if self.lbl_dedupe is not None:
+            self.lbl_dedupe.configure(text=text)
+            if text:
+                self.lbl_dedupe.pack(fill=self.tk.X, padx=self.px(12), pady=(0, self.px(8)))
+            else:
+                self.lbl_dedupe.pack_forget()
+        return res
+
+
 def pick_kind(parent, colors=None, title: str = "", scale: float = 1.0, question: str = "",
               factory: Callable[..., KindChooser] = KindChooser) -> Optional[str]:
     return factory(parent, colors=colors, title=title, scale=scale, question=question).show()
