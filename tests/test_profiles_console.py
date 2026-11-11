@@ -481,16 +481,69 @@ class WindowTest(unittest.TestCase):
             self.assertEqual(self.app.drop_order([1]), "")
         store.set_positions.assert_called_once_with([1])
 
-    def test_check_ip_default_asks_the_host(self):
-        rows = {"id": 1}
-        with mock.patch.object(pc, "check_ip", return_value="") as check, \
-             mock.patch.object(self.app.root, "after"):
-            done = []
-            with mock.patch.object(pc.threading, "Thread",
-                                   lambda target, **kw: mock.Mock(start=lambda: (target(), done.append(1)))):
-                self.app.check_ip(rows, True)
-        self.assertEqual(done, [1])
-        check.assert_called_once_with(1, True, host=self.host)
+    def _agy_buttons(self):
+        out = []
+
+        def walk(w):
+            for c in w.winfo_children():
+                if getattr(c, "agy", False):
+                    out.append(c)
+                walk(c)
+        walk(self.app.list)
+        return out
+
+    def test_no_check_ip_buttons_and_agy_only_where_added(self):
+        """11.11.2026: Check IP / Check IP + 🌉 are gone from the cards; "agy" is on the cards it was added to."""
+        rows = [{**self._row(), "on_bridge": True, "running": True, "agy": True},
+                {**self._row(), "id": 2, "logical": 2, "name": "Profile-2", "agy": False},
+                {**self._row(), "id": 3, "logical": 3, "name": "Profile-3", "port": None, "agy": True}]
+        for key in pc.SIZES:
+            with self.subTest(size=key):
+                self.app.size = key
+                self.app._apply(rows, True, "")
+                self.app._sig = None
+                self.app.render()
+                texts_ = [t for t, _fg in self._labels()]
+                for gone in ("Check IP", "Check IP + 🌉", "IP", "IP+🌉"):
+                    self.assertNotIn(gone, texts_)
+                agy = self._agy_buttons()
+                self.assertEqual(len(agy), 2)                       # Profile-1 and Profile-3, not Profile-2
+                fgs = sorted(b.cget("fg") for b in agy)
+                self.assertEqual(fgs, sorted([pc.C["yellow"], pc.C["muted"]]))    # not pinned: muted
+
+    def test_agy_button_opens_the_launcher_console(self):
+        with mock.patch.object(pc, "open_agy") as op:
+            self.app.run({**self._row(), "agy": True}, "agy")
+        op.assert_called_once_with(1)
+
+    def test_open_agy_starts_agy_launch_in_a_new_console(self):
+        popen = mock.Mock()
+        pc.open_agy(4, popen=popen)
+        cmd = popen.call_args[0][0]
+        self.assertTrue(cmd[0].lower().endswith("python.exe"))
+        self.assertEqual(cmd[1:], [str(pc.MOD_DIR / "agy_launch.py"), "--profile", "4"])
+        self.assertEqual(popen.call_args[1]["creationflags"], getattr(pc.subprocess, "CREATE_NEW_CONSOLE", 0))
+
+    def test_card_menu_adds_and_removes_agy(self):
+        store = mock.Mock()
+        self.app.store = store
+        self.app.rows = [{**self._row(), "agy": False}]
+        menu = self.app.show_card_menu(1, 0, 0, popup=False)
+        labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1) if menu.type(i) == "command"]
+        self.assertIn("➕ Добавить agy", labels)
+        self.assertEqual(self.app.toggle_agy(1), "")
+        store.set_agy.assert_called_once_with(1, True)
+        self.assertTrue(self.app.rows[0]["agy"])
+        menu = self.app.show_card_menu(1, 0, 0, popup=False)
+        labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1) if menu.type(i) == "command"]
+        self.assertIn("➖ Убрать agy", labels)
+        self.app.toggle_agy(1)
+        store.set_agy.assert_called_with(1, False)
+        self.assertFalse(self.app.rows[0]["agy"])
+
+    def test_row_carries_the_agy_flag(self):
+        self.assertTrue(pc.row_of({"id": 1, "logical": 1, "agy": True}, False)["agy"])
+        self.assertFalse(pc.row_of({"id": 2, "logical": 2}, False)["agy"])
 
     def test_settings_menu_toggles_desktop_shortcuts_and_opens_tails(self):
         with mock.patch.object(pc.settings_manager, "get_setting", return_value=True), \

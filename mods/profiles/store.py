@@ -222,6 +222,12 @@ class Store:
     def set_name(self, pid: int, name: str) -> dict:
         return self.change(lambda d: sp.set_name(d, pid, name) or sp.get(d, pid))
 
+    def set_agy(self, pid: int, on: bool) -> dict:
+        """Right click -> Добавить / Убрать agy: the agy button on the card (SPEC 18.3)."""
+        p = self.change(lambda d: sp.set_agy(d, pid, on) or sp.get(d, pid))
+        self.log(f"🧩 Profile-{pid}: agy {'added' if on else 'removed'}")
+        return p
+
     def set_positions(self, ids: list) -> None:
         ids = [int(i) for i in ids]
         self.change(lambda d: sp.set_positions(d, {p: i for i, p in enumerate(ids)}))

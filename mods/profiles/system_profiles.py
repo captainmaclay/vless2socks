@@ -283,6 +283,30 @@ def installed_wslcli(p: dict[str, Any]) -> bool:
     return wslcli_bat(p["id"]).exists()
 
 
+def agy_home(pid: int) -> Path:
+    """USERPROFILE of Antigravity CLI (agy) of SystemProfile N: its ~/.gemini and the saved sign-in (SPEC 18.3)."""
+    return USER_HOME / f".agy-{int(pid)}"
+
+
+def agy_workdir(pid: int) -> Path:
+    """Work folder of agy of SystemProfile N (next to Cli-Profile-N)."""
+    return CLI_WORKDIR_ROOT / f"Agy-Profile-{int(pid)}"
+
+
+def agy_enabled(p: dict[str, Any]) -> bool:
+    """The agy button is on the profile's card (right click -> Добавить / Убрать agy)."""
+    return bool(p.get("agy"))
+
+
+def set_agy(data: dict[str, Any], pid: int, on: bool) -> None:
+    p = get(data, pid)
+    if on:
+        p["agy"] = True
+    else:
+        p.pop("agy", None)
+    _touch(p)
+
+
 def installed(p: dict[str, Any]) -> tuple[bool, bool]:
     """(CLI, GUI) of the Vendor C set present on the Windows side: the CLI bat of the pinned port,
     the GUI's VBS launcher of the profile id. Cheap file checks (the WSL side is not queried)."""

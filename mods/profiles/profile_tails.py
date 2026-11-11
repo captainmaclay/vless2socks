@@ -46,7 +46,9 @@ KINDS = {
     "running": "процессы набора N запущены",
     "win_profile": "профиль CLI Windows (%USERPROFILE%\\.claude-N: токены, история, сессии)",
     "win_workdir": "рабочая папка CLI (C:\\Vendor-C-Profiles\\Cli-Profile-N)",
-    "credential": "токен в Диспетчере учётных данных Windows (Claude Code-credentials-*)",
+    "agy_home": "дом Antigravity CLI (%USERPROFILE%\\.agy-N: ~/.gemini и сохранённый вход agy профиля)",
+    "agy_workdir": "рабочая папка agy (C:\\Vendor-C-Profiles\\Agy-Profile-N)",
+    "credential":"токен в Диспетчере учётных данных Windows (Claude Code-credentials-*)",
     "bat": "батник набора N (C:\\MyFiles\\Proxy, proxys)",
     "vbs": "VBS-лаунчер GUI N (C:\\MyFiles\\herdrCenter)",
     "shortcut": "ярлык набора N (Рабочий стол, Proxy\\ink, proxys\\ink)",
@@ -112,6 +114,8 @@ def quick_scan(pid: int) -> list[dict[str, Any]]:
     out = []
     for kind, path in (("win_profile", sp.USER_HOME / f".claude-{pid}"),
                        ("win_workdir", sp.cli_workdir(pid)),
+                       ("agy_home", sp.agy_home(pid)),
+                       ("agy_workdir", sp.agy_workdir(pid)),
                        ("vbs", sp.GUI_VBS_DIR / f"run_claude_gui_{pid}.vbs")):
         if path.exists():
             out.append(_tail(kind, path))
@@ -221,7 +225,7 @@ def _clean_windows(pid: int, tails: list[dict[str, Any]], backup: Path) -> list[
         r = subprocess.run(["cmdkey", f"/delete:{tl['path']}"], capture_output=True)
         if r.returncode != 0:
             failed.append({**tl, "note": f"cmdkey exit {r.returncode}"})
-    for kind in ("win_profile", "win_workdir", "bat", "vbs", "shortcut"):
+    for kind in ("win_profile", "win_workdir", "agy_home", "agy_workdir", "bat", "vbs", "shortcut"):
         for tl in by_kind.get(kind, []):
             path = Path(tl["path"])
             if not path.exists():

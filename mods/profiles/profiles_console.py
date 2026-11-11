@@ -178,6 +178,7 @@ def row_of(p: dict, live: bool) -> dict:
         "bridge": bridge_part(node) if (node or {}).get("on_bridge") else None,
         "installed": {"cli": cli, "gui": gui, "wslcli": system_profiles.installed_wslcli(p),
                       "chrome": p.get("pinned_port") is not None},
+        "agy": system_profiles.agy_enabled(p),          # right click -> Добавить / Убрать agy (SPEC 18.3)
     }
 
 
@@ -523,6 +524,21 @@ def open_component(row: dict, kind: str) -> str:
         raise FileNotFoundError(f"Ярлык {name} не найден (Рабочий стол, C:\\MyFiles\\Proxy\\ink, proxys\\ink)")
     os.startfile(str(lnk))
     return name
+
+
+def console_python() -> str:
+    """python.exe (with a console) for agy_launch.py: the app's .venv, else the one running the console."""
+    py = HERE / ".venv" / "Scripts" / "python.exe"
+    if py.exists():
+        return str(py)
+    exe = sys.executable
+    return exe[:-len("pythonw.exe")] + "python.exe" if exe.lower().endswith("pythonw.exe") else exe
+
+
+def open_agy(pid: int, popen=subprocess.Popen) -> None:
+    """agy of the profile in a new console: agy_launch.py does the IP check, the sign-in swap and agy (SPEC 18.3)."""
+    popen([console_python(), str(MOD_DIR / "agy_launch.py"), "--profile", str(int(pid))], cwd=str(HERE),
+          creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0), close_fds=True)
 
 
 def open_chrome(pid: int) -> str:
@@ -1078,6 +1094,7 @@ class ProfilesConsole:
         card.more_btn = more
         if spec["lines"] == 1:
             self._buttons(top, row, spec, side=tk.RIGHT)
+            self._agy_button(top, row, spec)
             self._bind_drag_tree(card)
             return
         if row["email"]:
@@ -1109,7 +1126,7 @@ class ProfilesConsole:
         bar = tk.Frame(card, bg=C["card"])
         bar.pack(fill=tk.X, padx=px(8), pady=px((4, 8)))
         self._buttons(bar, row, spec, side=tk.LEFT)
-        self._ip_buttons(bar, row, spec)
+        self._agy_button(bar, row, spec)
         self._bind_drag_tree(card)
 
     # rename: the user's name (shown instead of Profile-N; the service name stays, SPEC 21)
@@ -1230,7 +1247,7 @@ class ProfilesConsole:
         self._sig = None
         self.render()
 
-    def show_card_menu(self, pid: int, x: int, y: int):
+    def show_card_menu(self, pid: int, x: int, y: int, popup: bool = True):
         """Right click on a card: ⬆ Обновить GUI_WSL версию (and the "…" lines)."""
         row = next((r for r in self.rows if r["id"] == pid), None)
         if row is None:
@@ -1245,6 +1262,8 @@ class ProfilesConsole:
         if self.selecting and len(self.selected) > 1:
             menu.add_command(label=f"⬆ Обновить GUI_WSL у выбранных ({len(self.selected)})",
                              command=lambda: self.update_wsl_gui(self.selected_ids()))
+        menu.add_command(label="➖ Убрать agy" if row.get("agy") else "➕ Добавить agy",
+                         command=lambda: self.toggle_agy(pid))
         menu.add_separator()
         menu.add_command(label="☑ Выделить" if not self.selecting else "☐ Выйти из выделения",
                          command=self.toggle_selecting)
@@ -1255,6 +1274,8 @@ class ProfilesConsole:
             menu.add_command(label=f"🗑 Удалить выбранные ({len(self.selected)})…", foreground=C["red"],
                              activeforeground=C["red"], command=lambda: self.delete_profiles(self.selected_ids()))
         self._card_menu = menu
+        if not popup:                                 # tests: the menu without the modal popup
+            return menu
         try:
             menu.tk_popup(x, y)
         finally:
@@ -1450,42 +1471,41 @@ class ProfilesConsole:
         self._sig = None
         self.render()
 
-    def _ip_buttons(self, parent, row, spec) -> None:
-        """"Check IP" and, for an On-Bridge node, "Check IP + Bridge" (15.4) - on the right of the bar."""
-        if row.get("port") is None:
+    def _agy_button(self, parent, row, spec) -> None:
+        """"agy" (Antigravity CLI of the profile in a console, SPEC 18.3) on the right of the bar - only on the
+        cards it was added to (right click -> Добавить agy); needs a pinned node."""
+        if not row.get("agy"):
             return
-        ok = bool(self.live and row.get("running"))
-        if row.get("on_bridge"):
-            b = self._button(parent, "Check IP + 🌉" if spec["lines"] >= 3 else "IP+🌉", C["green"],
-                             lambda r=row: self.check_ip(r, True), font=spec["btn_font"], pad=spec["btn_pad"],
-                             enabled=ok)
-            b.pack(side=self.tk.RIGHT, padx=px(2))
-        b = self._button(parent, "Check IP" if spec["lines"] >= 3 else "IP", C["yellow"],
-                         lambda r=row: self.check_ip(r, False), font=spec["btn_font"], pad=spec["btn_pad"], enabled=ok)
+        b = self._button(parent, "agy", C["yellow"], lambda r=row: self.run(r, "agy"), font=spec["btn_font"],
+                         pad=spec["btn_pad"], enabled=row.get("port") is not None)
+        b.agy = True
         b.pack(side=self.tk.RIGHT, padx=px(2))
 
-    def check_ip(self, row: dict, with_bridge: bool, checker=None) -> None:
-        checker = checker or (lambda pid, bridge: check_ip(pid, bridge, host=self.host))
-
-        def work():
-            err = checker(row["id"], with_bridge)
-            if err:
-                try:
-                    self.root.after(0, lambda: self.lbl_status.configure(text=f"Check IP: {err}"))
-                except RuntimeError:
-                    pass
-            else:
-                for delay in (3000, 9000):             # the check takes a few seconds; show it when done
-                    try:
-                        self.root.after(delay, self.refresh_once)
-                    except RuntimeError:
-                        pass
-        threading.Thread(target=work, daemon=True, name="console-check-ip").start()
+    def toggle_agy(self, pid: int, setter=None) -> str:
+        row = next((r for r in self.rows if r["id"] == pid), None)
+        on = not (row or {}).get("agy")
+        try:
+            (setter or self.store.set_agy)(pid, on)
+        except Exception as e:
+            self.lbl_status.configure(text=f"agy не сохранён: {e}")
+            return str(e)
+        if row is not None:                          # shown at once; the next refresh confirms it
+            row["agy"] = on
+        self._sig = None
+        self.render()
+        return ""
 
     def refresh_once(self) -> None:
         threading.Thread(target=self._fetch, daemon=True, name="console-refresh-once").start()
 
     def run(self, row: dict, kind: str) -> None:
+        if kind == "agy":
+            try:
+                open_agy(row["id"])
+            except OSError as e:
+                from tkinter import messagebox
+                messagebox.showwarning("Пульт профилей", f"agy: {e}", parent=self.root)
+            return
         if kind == "chrome":
             def work():
                 try:
