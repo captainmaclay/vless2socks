@@ -23,9 +23,12 @@ import contextlib
 import ipaddress
 import json
 import os
+import re
 import shutil
 import socket
+import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -37,7 +40,8 @@ from .paths import APP_DIR
 
 log = get_logger("amneziawg")
 
-__all__ = ["AmneziaWGError", "AmneziaWGTunnel", "build_mihomo_config", "find_mihomo", "ensure_mihomo", "EXE"]
+__all__ = ["AmneziaWGError", "AmneziaWGTunnel", "build_mihomo_config", "find_mihomo", "ensure_mihomo", "EXE",
+           "BIND_SETTING", "BIND_AUTO", "bind_setting", "resolve_bind_interface", "physical_interface"]
 
 EXE = "mihomo.exe" if sys.platform == "win32" else "mihomo"
 START_TIMEOUT = 20.0
@@ -125,14 +129,194 @@ def amnezia_option(awg: dict[str, str]) -> dict[str, Any]:
     return opt
 
 
+# ── прямой выход к серверу AWG мимо VPN (физический интерфейс) ─────────────
+
+#: Настройка settings.json: "" - выключено (как раньше: UDP к серверу AWG идёт по таблице маршрутов, т.е. через
+#: TUN Happ / v2s-apps, если они подняты); "auto-physical" - интерфейс маршрута по умолчанию, который является
+#: настоящим адаптером (Wi-Fi / Ethernet); любое другое значение - явное имя (alias) интерфейса Windows.
+#: mihomo `interface-name` привязывает UDP-сокет WireGuard к интерфейсу (IP_UNICAST_IF): мимо маршрутов TUN.
+BIND_SETTING = "awg_bind_interface"
+BIND_AUTO = "auto-physical"
+_AUTO_ALIASES = {BIND_AUTO, "auto", "physical"}
+_OFF_VALUES = {"off", "none", "0", "false", "no"}
+NO_PHYSICAL = "нет физического интерфейса для AWG"
+#: Свой TUN (app_tun.TUN_NAME) и TUN Happ - по имени; остальные виртуальные - по описанию адаптера.
+_VIRTUAL_ALIASES = {"v2s-apps", "happ-xray"}
+_VIRTUAL_DESC = re.compile(
+    r"wintun|meta tunnel|happ|tunnel|\btap\b|tap-windows|wireguard|openvpn|hyper-v|vethernet|loopback|virtual|"
+    r"vmware|virtualbox|vpn|npcap|bluetooth|teredo|isatap|6to4|kernel debug|wan miniport|zerotier|tailscale|"
+    r"radmin|hamachi|outline|amnezia",
+    re.IGNORECASE)
+_IFACE_TTL_S = 15.0
+_iface_cache: Optional[tuple[float, str]] = None
+_iface_lock = threading.Lock()
+
+_PS_QUERY = (
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+    "$a=@(Get-NetAdapter -ErrorAction SilentlyContinue | "
+    "Select-Object Name,InterfaceDescription,Status,ifIndex,Virtual,HardwareInterface); "
+    "$r=@(Get-NetRoute -DestinationPrefix 0.0.0.0/0 -ErrorAction SilentlyContinue | ForEach-Object { "
+    "[pscustomobject]@{ifIndex=$_.ifIndex;InterfaceAlias=$_.InterfaceAlias;RouteMetric=$_.RouteMetric;"
+    "InterfaceMetric=(Get-NetIPInterface -InterfaceIndex $_.ifIndex -AddressFamily IPv4 "
+    "-ErrorAction SilentlyContinue).InterfaceMetric} }); "
+    "@{adapters=$a;routes=$r} | ConvertTo-Json -Depth 3 -Compress"
+)
+
+
+def bind_setting() -> str:
+    """Значение настройки awg_bind_interface ("" - выключено) из settings.json рядом с программой."""
+    try:
+        import settings_manager
+        value = settings_manager.get_setting(BIND_SETTING, "")
+    except Exception:
+        try:
+            data = json.loads((APP_DIR / "settings.json").read_text(encoding="utf-8"))
+            value = data.get(BIND_SETTING, "") if isinstance(data, dict) else ""
+        except (OSError, ValueError):
+            value = ""
+    return str(value or "").strip()
+
+
+def _as_list(value: Any) -> list:
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _is_up(adapter: dict) -> bool:
+    status = adapter.get("Status")
+    return str(status).strip().lower() == "up" or status == 1      # PowerShell: "Up" (или код 1)
+
+
+def is_virtual_adapter(adapter: dict) -> bool:
+    """TUN / VPN / виртуальный адаптер: наш v2s-apps, happ-xray, Wintun, TAP, WireGuard, Hyper-V, ..."""
+    name = str(adapter.get("Name") or adapter.get("InterfaceAlias") or "")
+    if name in _VIRTUAL_ALIASES:
+        return True
+    if adapter.get("Virtual") is True or adapter.get("HardwareInterface") is False:
+        return True
+    return bool(_VIRTUAL_DESC.search(str(adapter.get("InterfaceDescription") or "")) or _VIRTUAL_DESC.search(name))
+
+
+def parse_netinfo(text: str) -> tuple[list[dict], list[dict]]:
+    """JSON из _PS_QUERY -> (адаптеры, маршруты 0.0.0.0/0). Мусор -> ([], [])."""
+    text = (text or "").strip().lstrip("\ufeff")
+    if not text:
+        return [], []
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return [], []
+    if not isinstance(data, dict):
+        return [], []
+    adapters = [a for a in _as_list(data.get("adapters")) if isinstance(a, dict)]
+    routes = [r for r in _as_list(data.get("routes")) if isinstance(r, dict)]
+    return adapters, routes
+
+
+def _index(item: dict) -> Optional[int]:
+    try:
+        return int(item.get("ifIndex"))
+    except (TypeError, ValueError):
+        return None
+
+
+def pick_physical(adapters: list[dict], routes: list[dict]) -> str:
+    """Физический интерфейс выхода: маршрут по умолчанию на настоящем поднятом адаптере с наименьшей метрикой,
+    иначе первый поднятый физический адаптер. "" - такого нет."""
+    real = {_index(a): a for a in adapters if _index(a) is not None and _is_up(a) and not is_virtual_adapter(a)}
+
+    def metric(r: dict) -> int:
+        total = 0
+        for key in ("RouteMetric", "InterfaceMetric"):
+            try:
+                total += int(r.get(key) or 0)
+            except (TypeError, ValueError):
+                pass
+        return total
+
+    candidates = sorted((metric(r), _index(r)) for r in routes if _index(r) in real)
+    if candidates:
+        return str(real[candidates[0][1]].get("Name") or "")
+    for a in real.values():                 # нет маршрута по умолчанию: первый поднятый физический адаптер
+        return str(a.get("Name") or "")
+    return ""
+
+
+def _query_netinfo() -> tuple[list[dict], list[dict]]:
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS_QUERY],
+                           capture_output=True, timeout=20, **no_window_kwargs())
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("AmneziaWG: не удалось опросить сетевые адаптеры: %s", exc)
+        return [], []
+    return parse_netinfo(r.stdout.decode("utf-8", "replace"))
+
+
+def physical_interface(*, force: bool = False, query=None) -> str:
+    """Имя физического интерфейса выхода в интернет (Windows); кэш на _IFACE_TTL_S. Не Windows - ""."""
+    global _iface_cache
+    if sys.platform != "win32" and query is None:
+        return ""
+    with _iface_lock:
+        now = time.monotonic()
+        if not force and _iface_cache is not None and _iface_cache[1] and now - _iface_cache[0] < _IFACE_TTL_S:
+            return _iface_cache[1]
+        alias = pick_physical(*(query or _query_netinfo)())
+        _iface_cache = (now, alias)
+        return alias
+
+
+def invalidate_interface_cache() -> None:
+    """Сбросить кэш (адаптер пропал: Wi-Fi <-> Ethernet) - следующий запрос опросит систему заново."""
+    global _iface_cache
+    with _iface_lock:
+        _iface_cache = None
+
+
+def resolve_bind_interface(setting: Optional[str] = None, *, query=None) -> str:
+    """Интерфейс для `interface-name` прокси AWG по настройке. "" - не привязывать (настройка выключена или не
+    Windows). Включена, а физического интерфейса нет - AmneziaWGError (без тихого отката на путь через VPN)."""
+    value = bind_setting() if setting is None else str(setting or "").strip()
+    if not value or value.lower() in _OFF_VALUES:
+        return ""
+    if sys.platform != "win32" and query is None:
+        log.debug("AmneziaWG: %s=%s - только для Windows, игнорирую", BIND_SETTING, value)
+        return ""
+    if value.lower() in _AUTO_ALIASES:
+        # Кэш живёт _IFACE_TTL_S, неудачный старт его сбрасывает (адаптер пропал: Wi-Fi <-> Ethernet)
+        alias = physical_interface(query=query)
+        if not alias:
+            log.warning("AmneziaWG: %s=%s, но физический интерфейс (Wi-Fi / Ethernet) с выходом в интернет "
+                        "не найден - туннель не запускаю (через VPN не пускаю)", BIND_SETTING, value)
+            raise AmneziaWGError(NO_PHYSICAL)
+        return alias
+    # Явное имя: адаптер должен быть и быть поднят (иначе mihomo молча не смог бы отправить UDP)
+    adapters, _routes = (query or _query_netinfo)()
+    if adapters:
+        found = next((a for a in adapters if str(a.get("Name") or "") == value), None)
+        if found is None or not _is_up(found):
+            log.warning("AmneziaWG: %s=%s - такого поднятого интерфейса нет", BIND_SETTING, value)
+            raise AmneziaWGError(f"{NO_PHYSICAL}: интерфейс «{value}» не найден или отключён")
+        if is_virtual_adapter(found):
+            log.warning("AmneziaWG: %s=%s - это виртуальный/VPN-адаптер (%s)", BIND_SETTING, value,
+                        found.get("InterfaceDescription") or "?")
+    return value
+
+
 BRIDGE_PROXY_NAME = "bridge-hop"
 
 
-def build_mihomo_config(server, socks_port: int, *, host: str = "127.0.0.1", via: str = "") -> dict[str, Any]:
+def build_mihomo_config(server, socks_port: int, *, host: str = "127.0.0.1", via: str = "",
+                        interface: str = "") -> dict[str, Any]:
     """Конфиг mihomo: один WireGuard/AmneziaWG-прокси, SOCKS5 (TCP+UDP) на socks_port, всё в него.
 
     via = "127.0.0.1:<порт>" (bridgeVia: мост On-Bridge или порт моста цепочки, узел-звено): к своему серверу
     AmneziaWG подключается через этот локальный SOCKS5 (dialer-proxy, UDP через UDP ASSOCIATE), а не напрямую.
+
+    interface = имя интерфейса (resolve_bind_interface): UDP WireGuard уходит прямо через него (`interface-name`),
+    мимо TUN Happ / v2s-apps. Только при прямом подключении: с via UDP идёт в локальный SOCKS (127.0.0.1), и
+    привязка к Wi-Fi его бы сломала - тогда interface не применяется.
 
     YAML - надмножество JSON, поэтому пишем JSON: без зависимостей и без экранирования.
     """
@@ -174,6 +358,8 @@ def build_mihomo_config(server, socks_port: int, *, host: str = "127.0.0.1", via
         proxy["dialer-proxy"] = BRIDGE_PROXY_NAME
         proxies.append({"name": BRIDGE_PROXY_NAME, "type": "socks5", "server": v_host or "127.0.0.1",
                         "port": int(v_port), "udp": True})
+    elif interface:
+        proxy["interface-name"] = str(interface)
 
     return {
         "socks-port": int(socks_port),
@@ -201,9 +387,12 @@ class AmneziaWGTunnel:
     """Процесс mihomo с AmneziaWG и SOCKS5 (TCP+UDP) на свободном локальном порту."""
 
     def __init__(self, server, *, runtime_dir: Path | None = None, exe: str = "", timeout: float = START_TIMEOUT,
-                 via: str = ""):
+                 via: str = "", bind_interface: Optional[str] = None):
         self.server = server
         self.via = str(via or "").strip()
+        #: None - по настройке awg_bind_interface; "" - не привязывать; иначе значение как в настройке
+        self.bind_interface = bind_interface
+        self.interface = ""
         self.runtime_dir = Path(runtime_dir or (APP_DIR / "runtime"))
         self.exe = exe
         self.timeout = timeout
@@ -217,7 +406,11 @@ class AmneziaWGTunnel:
 
     async def start(self) -> int:
         """Запустить mihomo и дождаться его SOCKS5. Возвращает порт."""
-        exe = Path(self.exe) if self.exe else await asyncio.get_running_loop().run_in_executor(None, ensure_mihomo)
+        loop = asyncio.get_running_loop()
+        exe = Path(self.exe) if self.exe else await loop.run_in_executor(None, ensure_mihomo)
+        self.interface = ""
+        if not self.via:      # с мостом UDP идёт в локальный SOCKS - привязка к интерфейсу не нужна
+            self.interface = await loop.run_in_executor(None, resolve_bind_interface, self.bind_interface)
         self.port = _free_port(self.host)
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self._sweep_stale_configs()
@@ -225,11 +418,10 @@ class AmneziaWGTunnel:
         self.work_dir = self.runtime_dir / f"mihomo-awg-{os.getpid()}"
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.runtime_dir / f"amneziawg-{os.getpid()}-{self.port}.yaml"
-        data = build_mihomo_config(self.server, self.port, host=self.host, via=self.via)
+        data = build_mihomo_config(self.server, self.port, host=self.host, via=self.via, interface=self.interface)
         self.config_path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        log.info("AmneziaWG: %s:%s через %s, SOCKS5 %s:%d (TCP+UDP)%s",
-                 self.server.address, self.server.port, exe.name, self.host, self.port,
-                 f", к серверу через мост {self.via}" if self.via else "")
+        log.info("AmneziaWG: %s:%s через %s, SOCKS5 %s:%d (TCP+UDP), %s",
+                 self.server.address, self.server.port, exe.name, self.host, self.port, self._route())
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 str(exe), "-d", str(self.work_dir), "-f", str(self.config_path),
@@ -249,6 +441,7 @@ class AmneziaWGTunnel:
             if self._proc.returncode is not None:
                 await asyncio.sleep(0.2)  # дочитать последние строки лога
                 code = self._proc.returncode
+                self._log_problems()
                 await self.stop()
                 raise AmneziaWGError(f"mihomo завершился (код {code}): {self._diagnose()}")
             if await _port_accepts(self.host, self.port):
@@ -258,6 +451,7 @@ class AmneziaWGTunnel:
                 self.server.local_socks_port = self.port
                 return self.port
             await asyncio.sleep(0.2)
+        self._log_problems()
         await self.stop()
         raise AmneziaWGError(f"mihomo не открыл SOCKS5 за {self.timeout:.0f} с: {self._diagnose()}")
 
@@ -326,10 +520,31 @@ class AmneziaWGTunnel:
         except (asyncio.CancelledError, ConnectionError):
             return
 
+    def _route(self) -> str:
+        if self.via:
+            return f"к серверу через мост {self.via}"
+        if self.interface:
+            return f"к серверу напрямую через интерфейс «{self.interface}» (мимо VPN/TUN)"
+        return "к серверу по таблице маршрутов"
+
+    def _log_problems(self) -> None:
+        """Старт не удался: предупреждения / ошибки mihomo одной строкой вместе с путём к серверу - для разбора."""
+        bad = mihomo_problems(self._tail)
+        if self.interface:
+            invalidate_interface_cache()      # к следующему старту опросить адаптеры заново
+        log.warning("AmneziaWG: старт %s:%s не удался (%s); mihomo: %s", self.server.address, self.server.port,
+                    self._route(), " | ".join(bad[-5:]) if bad else "предупреждений нет")
+
     def _diagnose(self) -> str:
         lines = [ln for ln in self._tail if ln.strip()]
         bad = [ln for ln in lines if "level=error" in ln or "level=fatal" in ln]
         return (bad or lines or ["нет вывода"])[-1]
+
+
+def mihomo_problems(lines) -> list[str]:
+    """Строки лога mihomo уровня warning / error / fatal (диагностика старта)."""
+    return [str(ln).strip() for ln in lines
+            if ln and ("level=warning" in ln or "level=error" in ln or "level=fatal" in ln)]
 
 
 async def _port_accepts(host: str, port: int) -> bool:

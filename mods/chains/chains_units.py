@@ -10,8 +10,16 @@ once on wake); the rest happens here, in one thread per chain:
   when its public ports / the node's server changed. A unit added / removed (a sub) changes the RUNNING front
   through its API (`api ado` / `api rmo`, chain_front.add_unit / remove_unit; a removed one once it is not active):
   no connection breaks, the node is not restarted; only when the API fails the front is restarted (logged).
-  After a (re)start of the front in node mode the running node is restarted (NODE_RESTART: its session died with
-  the old front); a unit restart, a switch or a unit added / removed never restarts the node.
+  After a (re)start of the front in node mode (11.11.2026): a WireGuard / AmneziaWG node is restarted
+  (NODE_RESTART: its UDP session died with the old front and does not come back by itself, live 08.11.2026) - but
+  never while the front routes to block: then once, when the front leaves block. A TCP node (VLESS / SOCKS5 ...)
+  is NOT restarted: the front comes back on the same public bridge port and the node's next connections dial it
+  again; the node is only watched through its own socket (NODE_WATCH_S, outside block) and restarted when it does
+  not come back. A unit restart, a switch or a unit added / removed never restarts the node.
+  The front's routing target is tracked (`_Run.front_target`, None - block): every switch is decided against it,
+  `api bo` is sent only when the target changes and is tried 1 + len(API_RETRY_S) times before the front restarts.
+- chains.log names the cause of every outage / restart: `reason=<code>` (R_* below) and the data (the probe, the
+  bridge hop-1 probe, fails N/3, last OK, the changed config fields, xray rc / stderr, the profiles a node cuts).
 - tick() every TICK_S (~2 s): every unit not in killswitch is probed end to end in parallel - node mode with a
   VLESS / SOCKS5 node: a TLS / SOCKS5 handshake with the node's server through the unit's `probe-node`
   (bridge.measure_server); WireGuard / AmneziaWG nodes: generate_204 through the probe port of the hop before the
@@ -64,6 +72,18 @@ WARMUP_S = 180.0                                 # after the runner of a chain s
                                                  # 11.11.2026: chains 13..20 went to killswitch at every start)
 WORKERS = 8
 SOCKET_SCHEME = "socket:"
+API_RETRY_S = (0.5, 1.5)                         # pauses before the 2nd / 3rd try of a failed `api bo` (13:58
+                                                 # 11.11.2026: one try under the load of 243 xray starts failed and
+                                                 # restarted every front and every exit node)
+UDP_NODES = ("wireguard", "amneziawg")           # node protocols whose session dies with the front (NODE_RESTART)
+BLOCK_ERROR = "все единицы лежат - killswitch цепочки, узел ждёт"
+NO_FRONT = "<no front>"                        # _Run.front_target before the first front start
+# reason=<code> tokens of chains.log (grep): why a unit / chain / front / node went down or was restarted
+R_E2E_TIMEOUT, R_E2E_FAIL, R_PORT_CLOSED = "e2e_timeout", "e2e_fail", "port_closed"
+R_BRIDGE_DEAD, R_BRIDGE_GONE, R_PROC_EXIT = "bridge_dead", "bridge_gone", "proc_exit"
+R_SIG, R_API, R_POOL_SILENT, R_POOL_EMPTY = "sig_changed", "api_failed", "pool_silent", "pool_empty"
+R_WARMUP, R_REPICK, R_MANUAL, R_START, R_DRAIN = "warmup", "repick", "manual", "start", "drain"
+R_KILL, R_LIFT, R_NODE_WATCH = "killswitch", "lift", "node_watch"
 
 
 def _front():
@@ -97,6 +117,9 @@ class _Unit:
         self.kill = False
         self.config: Optional[dict] = None
         self.drain_until: Optional[float] = None    # left by the front, its live connections finish (no restart)
+        self.parts: dict = {}                       # what its running config was built of (the restart reason)
+        self.last_ok: Optional[float] = None        # wall clock of its last passed end-to-end probe
+        self.exit_logged = False                    # its xray exited: logged once
 
 
 class _Run:
@@ -129,14 +152,103 @@ class _Run:
         self.error = ""
         self.born: Optional[float] = None         # clock of the first keep(): the warm-up counts from it
         self.warm_logged: set[str] = set()
+        # clock of the first failed probe of the active unit (or of the switch to block): the traffic of the chain
+        # does not work from then until the switch to a working unit - logged with the switch as the downtime
+        self.down_since: Optional[float] = None
+        self.down_wall: Optional[float] = None    # the same moment, wall clock (for the log)
+        # what the RUNNING front routes to (None - block; NO_FRONT - never started): every switch is decided
+        # against it, not against `active` (11.11.2026: keep() reset `active` while the front stayed in block)
+        self.front_target: Any = NO_FRONT
+        self.front_parts: dict = {}               # public port / bridge / node server of the running front
+        self.front_why = ""                       # why the front is about to be restarted (api_failed ...)
+        self.node_pending = ""                    # NODE_RESTART due once the front leaves block (its reason)
+        self.node_watch_why = ""
+        self.why: dict[str, tuple] = {}           # uid -> (reason code, text) of its last outage
+        self.api_error = ""                       # why the last `api bo` failed (rc / stderr / timeout)
+        self.repick_said: dict[str, str] = {}     # uid -> the last re-pick state logged (transitions only)
+
+
+def _wall(t: Optional[float]) -> str:
+    return time.strftime("%H:%M:%S", time.localtime(t)) if t else "never"
+
+
+def _exit_code(proc) -> Any:
+    """The exit code of a ChainProcess (its Popen) that exited, None when unknown."""
+    p = getattr(proc, "_proc", None) or proc
+    try:
+        return p.poll() if hasattr(p, "poll") else getattr(p, "returncode", None)
+    except Exception:
+        return None
+
+
+def _diff(old: dict, new: dict) -> str:
+    """'via 1262 -> 1310; hop 2: ref, pool' - what changed between two part dicts (the restart reason)."""
+    out = []
+    for k in sorted(set(old) | set(new)):
+        a, b = old.get(k), new.get(k)
+        if a == b:
+            continue
+        if isinstance(a, dict) or isinstance(b, dict):
+            keys = sorted(str(x) for x in set(a or {}) | set(b or {}) if (a or {}).get(x) != (b or {}).get(x))
+            out.append(f"{k}: " + ", ".join(keys))
+        else:
+            out.append(f"{k} {a if a not in (None, '') else '-'} -> {b if b not in (None, '') else '-'}")
+    return "; ".join(out) or "nothing (the same config)"
+
+
+_PROFILES: dict = {"key": None, "map": {}}
+
+
+def profiles_of_port(port: Any, path: Optional[Path] = None) -> list:
+    """The SystemProfiles (numbers - "logical") pinned to node port `port` (system_profiles.json "pinned_port"):
+    whom a NODE_RESTART of that node cuts. Cached by the file's mtime; never raises."""
+    try:
+        if path is None:
+            from vless2socks.paths import APP_DIR
+            path = Path(APP_DIR) / "system_profiles.json"
+        st = Path(path).stat()
+        key = (str(path), st.st_mtime_ns)
+        if _PROFILES["key"] != key:
+            import json
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            m: dict = {}
+            for pr in (data or {}).get("profiles") or []:
+                try:
+                    m.setdefault(int(pr.get("pinned_port") or 0), []).append(int(pr.get("logical") or pr.get("id")))
+                except (TypeError, ValueError):
+                    continue
+            _PROFILES.update(key=key, map={k: sorted(v) for k, v in m.items()})
+        return list(_PROFILES["map"].get(int(port), []))
+    except Exception:
+        return []
+
+
+def affects_text(port: Any, nums: list) -> str:
+    """'affects profile 5 (:1313)' / 'affects profiles 5, 6 (:1313)' / 'affects no system profile (:1313)'."""
+    if not nums:
+        return f"affects no system profile (:{port})"
+    return ("affects profile " if len(nums) == 1 else "affects profiles ") + ", ".join(map(str, nums)) + f" (:{port})"
+
+
+def fmt_downtime(sec: float) -> str:
+    """12.3 s / 2 min 08 s - the downtime in the log."""
+    sec = max(0.0, float(sec))
+    if sec < 60:
+        return f"{sec:.1f} s"
+    m, s = divmod(int(round(sec)), 60)
+    return f"{m} min {s:02d} s"
 
 
 class Units:
     def __init__(self, watcher, measure: Optional[Callable[..., Any]] = None,
                  server_of: Optional[Callable[[str], Any]] = None, switch: Optional[Callable[..., bool]] = None,
                  xray: Any = None, threads: bool = True, tick_s: float = TICK_S, handler: Any = None,
-                 warmup_s: Optional[float] = None) -> None:
+                 warmup_s: Optional[float] = None, profiles: Optional[Callable[[int], list]] = None,
+                 port_open: Optional[Callable[[int], bool]] = None) -> None:
         self.w = watcher
+        self._profiles = profiles or profiles_of_port     # node port -> SystemProfile numbers (the NODE_RESTART log)
+        self._port_open = port_open or _port_open
+        self._failed_in: dict[int, float] = {}            # port -> seconds its last failed probe took
         self.warmup_s = WARMUP_S if warmup_s is None else float(warmup_s)
         self._measure = measure
         self._server_of = server_of
@@ -159,8 +271,44 @@ class Units:
         except Exception:
             pass
 
+    def affects(self, port: Any) -> str:
+        """'affects profile 5 (:1313)' - the SystemProfiles a restart of the node on `port` cuts."""
+        try:
+            nums = list(self._profiles(int(port)) or [])
+        except Exception:
+            nums = []
+        return affects_text(port, nums)
+
+    def _sleep(self, sec: float) -> None:
+        try:
+            (getattr(self.w, "sleep", None) or time.sleep)(sec)
+        except Exception:
+            pass
+
     def measure(self, port: int, target: tuple, timeout: float = PROBE_S) -> tuple[bool, Optional[int]]:
-        """One end-to-end probe through the socks on 127.0.0.1:port: (ok, ms)."""
+        """One end-to-end probe through the socks on 127.0.0.1:port: (ok, ms). A failure remembers how long it
+        took (timeout vs. a quick refusal - the reason in the log)."""
+        t0 = time.monotonic()
+        ok, ms = self._measure_once(port, target, timeout)
+        if not ok:
+            self._failed_in[int(port or 0)] = time.monotonic() - t0
+        return ok, ms
+
+    def _probe_fail(self, port: int, timeout: float = PROBE_S) -> tuple[str, str]:
+        """(reason code, text) of the last failed probe through `port`: timeout / quick failure / port closed."""
+        took = self._failed_in.get(int(port or 0))
+        if took is not None and took >= timeout * 0.9:
+            return R_E2E_TIMEOUT, f"end-to-end probe: no answer in {timeout:g} s (timeout)"
+        try:
+            closed = bool(port) and not self._port_open(int(port))
+        except Exception:
+            closed = False
+        if closed:
+            return R_PORT_CLOSED, f"end-to-end probe: its probe port :{port} is closed"
+        ms = f" after {int(took * 1000)} ms" if took is not None else ""
+        return R_E2E_FAIL, f"end-to-end probe failed{ms} (refused / reset / bad answer)"
+
+    def _measure_once(self, port: int, target: tuple, timeout: float = PROBE_S) -> tuple[bool, Optional[int]]:
         try:
             if target and target[0] == "server":
                 fn = self._measure or _bridge().measure_server
@@ -187,14 +335,35 @@ class Units:
         return self._xray
 
     def _do_switch(self, run: _Run, active: Optional[str]) -> bool:
+        """`api bo` of the running front to `active` (None - block), tried 1 + len(API_RETRY_S) times with short
+        pauses (a busy machine answers late, 13:58 11.11.2026). False - run.api_error says why (rc / stderr)."""
+        run.api_error = ""
         if not run.api_port or run.front is None:
+            run.api_error = "the front is not running"
+            return False
+        if not _alive(run.front):
+            run.api_error = f"the front xray exited (code {_exit_code(run.front)})"
             return False
         fn = self._switch or _front().switch
-        try:
-            return bool(fn(self.xray(), run.api_port, active, bool(run.bridge)))
-        except Exception as e:
-            self.log(f"{run.cid}: api bo: {type(e).__name__}: {e}")
-            return False
+        errs: list = []
+        for k in range(1 + len(API_RETRY_S)):
+            try:
+                res = fn(self.xray(), run.api_port, active, bool(run.bridge))
+                ok, detail = (bool(res[0]), str(res[1] or "")) if isinstance(res, tuple) else (bool(res), "")
+            except Exception as e:
+                ok, detail = False, f"{type(e).__name__}: {e}"
+            if ok:
+                if errs:
+                    self.log(f"{run.cid}: api bo -> {active or 'block'} answered on try {k + 1} (before: {errs[-1]})"
+                             " - no front restart")
+                return True
+            if not detail and self._switch is None:
+                detail = _front().last_error()
+            errs.append(detail or "xray api answered non-zero")
+            if k < len(API_RETRY_S):
+                self._sleep(API_RETRY_S[k])
+        run.api_error = f"api bo -> {active or 'block'} failed {len(errs)} tries, last: {errs[-1]}"
+        return False
 
     def _load(self) -> Optional[dict]:
         try:
@@ -375,7 +544,8 @@ class Units:
                                   else f"{role}: нет данных прокси от vless2socks")
             urls.append(url)
         run.build = {"urls": urls, "sockets": sockets, "exit_p": exit_p, "ni": ni, "dests": dests}
-        run.error = ""
+        # the front still routes to block: its error stays (11.11.2026: it was wiped here every keep)
+        run.error = BLOCK_ERROR if run.front is not None and run.front_target is None else ""
         # 4. the units
         units = chains_failover.units(chain)
         run.order = [u["id"] for u in units]
@@ -401,8 +571,12 @@ class Units:
                 candidates.append((u["ref"], chains_model._node_port(node), bool(node.get("running"))))
         w._start_stopped(chain, [c for c in candidates if c[1]], nodes, apps)
         gone = run.active is not None and run.active not in run.order and run.front is not None
-        if run.active not in run.order:          # the first start: the main unit; a removed active one: see below
-            run.active = run.order[0] if run.order and not gone else None
+        if run.active is not None and run.active not in run.order and not gone:
+            run.active = None                    # removed while no front runs: _ensure_front picks the best one
+        if run.active is None and run.front_target == NO_FRONT:
+            # the very first start only (no front yet): the main unit. A front in block keeps active None -
+            # resetting it here made _choose think the front already routed to the main unit (11.11.2026)
+            run.active = run.order[0] if run.order else None
         seen: set = set()
         for u in units:
             uid = u["id"]
@@ -426,7 +600,8 @@ class Units:
             if h.kill:
                 self._start_repick(run, uid)
         if gone:                                 # the active unit was removed: the best one left (or block)
-            self._switch_to(run, chains_failover.choose_active(None, run.health))
+            self._switch_to(run, chains_failover.choose_active(None, run.health),
+                            (R_MANUAL, f"the active unit {run.active} was removed (sub-chain deleted)"))
         # 5. the front
         if self._ensure_front(run):
             self.w._fails.pop(cid, None)
@@ -449,6 +624,26 @@ class Units:
                                 bridge_port=ur.bridge_port if b.get("exit_p") else None,
                                 node_hop=b.get("ni") or None, **extra)
         return f"{sig}:{int(bool(ur.kill))}"
+
+    def _unit_parts(self, run: _Run, ur: _Unit) -> dict:
+        """What the unit's config is built of, readable: the restart reason names the changed ones."""
+        import hashlib
+        import json
+        b = run.build
+        out: dict = {}
+        try:
+            for i, hop in enumerate(self._unit_chain(run, ur).get("hops") or []):
+                out[f"hop {i + 1}"] = {str(k): json.dumps(v, sort_keys=True, ensure_ascii=False)
+                                       for k, v in (hop or {}).items()}
+        except Exception:
+            pass
+        urls = "\n".join(map(str, b.get("urls") or []))
+        out.update({"via": ur.via, "port": ur.port, "bridge_port": ur.bridge_port if b.get("exit_p") else 0,
+                    "exit node port": b.get("exit_p") or 0, "node hop": b.get("ni") or 0,
+                    "hop URLs": hashlib.sha256(urls.encode("utf-8")).hexdigest()[:8],
+                    "socket hops": str(sorted((b.get("sockets") or {}).items())),
+                    "node server": str(b.get("dests") or ""), "killswitch": "on" if ur.kill else "off"})
+        return out
 
     def _unit_chain(self, run: _Run, ur: _Unit) -> dict:
         """The config chain of the unit: hops 2..N of the chain, hop 1 - the unit's own bridge (only kind / ref /
@@ -473,6 +668,19 @@ class Units:
         sig = self._unit_sig(run, ur)
         if _alive(ur.proc) and ur.sig == sig:
             return True
+        parts = self._unit_parts(run, ur)
+        if not ur.parts:
+            why = (R_START, "first start")
+        elif ur.proc is not None and not _alive(ur.proc):
+            why = (R_PROC_EXIT, f"its xray exited (code {_exit_code(ur.proc)})")
+        elif ur.proc is None:
+            why = (R_START, "was not running (stopped / its start failed)")
+        else:
+            changed = [k for k in set(ur.parts) | set(parts) if ur.parts.get(k) != parts.get(k)]
+            if changed == ["killswitch"]:
+                why = (R_KILL, "closed (killswitch on)") if ur.kill else (R_LIFT, "opened (killswitch off)")
+            else:
+                why = (R_SIG, f"config changed: {_diff(ur.parts, parts)}")
         self._stop_unit(run, ur)
         b = run.build
         n = len(run.chain.get("hops") or [])
@@ -503,9 +711,11 @@ class Units:
                 h.error = (str(e) or type(e).__name__)[:200]
             self.log(f"{run.cid}: {ur.uid}: start: {str(e)[:200]}")
             return False
-        ur.proc, ur.sig, ur.probes, ur.config = proc, sig, probes, cfg
+        ur.proc, ur.sig, ur.probes, ur.config, ur.parts = proc, sig, probes, cfg, parts
+        ur.exit_logged = False
         self.log(f"{run.cid}: {ur.uid} started via :{ur.via} on :{ur.port}"
-                 + (f", bridge :{ur.bridge_port}" if b.get("exit_p") else "") + (" (killswitch)" if ur.kill else ""))
+                 + (f", bridge :{ur.bridge_port}" if b.get("exit_p") else "") + (" (killswitch)" if ur.kill else "")
+                 + f"; reason={why[0]}: {why[1]}")
         return True
 
     def _sync_front(self, run: _Run, cover: dict) -> bool:
@@ -522,7 +732,9 @@ class Units:
             except Exception:
                 ok = False
             if not ok:
-                self.log(f"{run.cid}: api ado {uid} failed - the front restarts")
+                det = self._api_detail(h)
+                run.front_why = f"reason={R_API}: api ado {uid} failed" + (f": {det}" if det else "")
+                self.log(f"{run.cid}: api ado {uid} failed - the front restarts" + (f": {det}" if det else ""))
                 return False
             run.front_units[uid] = ports
             self.log(f"{run.cid}: {uid} added to the front (api ado, no restart)")
@@ -532,7 +744,9 @@ class Units:
             except Exception:
                 ok = False
             if not ok:
-                self.log(f"{run.cid}: api rmo {uid} failed - the front restarts")
+                det = self._api_detail(h)
+                run.front_why = f"reason={R_API}: api rmo {uid} failed" + (f": {det}" if det else "")
+                self.log(f"{run.cid}: api rmo {uid} failed - the front restarts" + (f": {det}" if det else ""))
                 return False
             run.front_units.pop(uid, None)
             self.log(f"{run.cid}: {uid} removed from the front (api rmo, no restart)")
@@ -544,8 +758,23 @@ class Units:
         b = run.build
         cover = {uid: (u.port, u.bridge_port if run.bridge else 0) for uid, u in run.units.items()}
         sig = _front().front_signature(run.port, run.bridge or None, b.get("dests"))
+        parts = {"public port": run.port, "public bridge port": run.bridge or 0,
+                 "node server": ",".join(sorted(f"{h}:{p}" for h, p in (b.get("dests") or [])))}
         if _alive(run.front) and run.front_sig == sig and run.api_port and self._sync_front(run, cover):
             return True
+        if run.front_why:
+            why = run.front_why
+        elif run.front is None and run.front_target == NO_FRONT:
+            why = f"reason={R_START}: first start"
+        elif run.front is not None and not _alive(run.front):
+            why = f"reason={R_PROC_EXIT}: the front xray exited (code {_exit_code(run.front)})"
+        elif run.front is None:
+            why = f"reason={R_START}: the front was not running (its last start failed)"
+        elif run.front_sig and run.front_sig != sig:
+            why = f"reason={R_SIG}: {_diff(run.front_parts, parts)}"
+        else:
+            why = f"reason={R_API}: the front API did not answer"
+        run.front_why = ""
         self._stop_proc(run.front)
         run.front = None
         units = [{"id": uid, "port": u.port, "bridge_port": u.bridge_port} for uid, u in run.units.items()]
@@ -560,21 +789,58 @@ class Units:
             run.error = f"фронт цепочки: {str(e)[:200]}"
             self.log(f"{run.cid}: front: {str(e)[:200]}")
             return False
-        run.front, run.front_sig, run.api_port = proc, sig, api
+        run.front, run.front_sig, run.api_port, run.front_parts = proc, sig, api, parts
         run.front_units = cover
         run.active = active
+        run.front_target = active
+        if active is None:
+            run.error = BLOCK_ERROR
         self.w._ip_at.pop(run.cid, None)
         started = getattr(self.w, "boot_started", None)
         if started is not None:
             started(run.cid)
         self.log(f"{run.cid}: front on :{run.port}" + (f", bridge :{run.bridge}" if run.bridge else "")
-                 + f" -> {active or 'block'}")
-        if run.node and run.bridge:                     # the node's session died with the old front
-            try:
-                self.w._restart_exit_node(run.node[0], run.node[1])
-            except Exception as e:
-                self.log(f"{run.cid}: NODE_RESTART: {e}")
+                 + f" -> {active or 'block'}; {why}")
+        if run.node and run.bridge:
+            self._node_after_front(run, why)
         return True
+
+    @staticmethod
+    def _api_detail(h) -> str:
+        fn = getattr(h, "last_error", None)
+        try:
+            return str(fn() or "") if callable(fn) else ""
+        except Exception:
+            return ""
+
+    def _node_after_front(self, run: _Run, why: str) -> None:
+        """The front (re)started in node mode. A WireGuard / AmneziaWG node: its UDP session died with the old
+        front - NODE_RESTART, deferred while the front routes to block (once it leaves block). A TCP node: its next
+        connections dial the same public bridge port again - no restart, only watched (NODE_WATCH_S)."""
+        sid, port, proto = run.node
+        if proto in UDP_NODES:
+            reason = f"the front restarted ({why}) - the {proto} node's UDP session died with the old front"
+            if run.front_target is None:
+                run.node_pending = reason
+                self.log(f"{run.cid}: NODE_RESTART {sid} deferred: the front routes to block - once it leaves block;"
+                         f" {self.affects(port)}")
+                return
+            run.node_pending = ""
+            self._node_restart(run, reason)
+            return
+        run.node_pending = ""
+        run.node_watch = self.w.clock() + NODE_WATCH_S
+        run.node_watch_why = f"the front restart ({why})"
+        self.log(f"{run.cid}: node {sid} :{port} ({proto or '?'}, TCP) not restarted after the front restart: its next"
+                 f" connections dial the same bridge :{run.bridge}; watched {NODE_WATCH_S:g} s, NODE_RESTART only if"
+                 " it does not answer")
+
+    def _node_restart(self, run: _Run, why: str) -> None:
+        sid, port = run.node[0], run.node[1]
+        try:
+            self.w._restart_exit_node(sid, port, why=why, cid=run.cid)
+        except Exception as e:
+            self.log(f"{run.cid}: NODE_RESTART: {e}")
 
     # ── probes ──
     def _probe_port(self, run: _Run, ur: _Unit) -> int:
@@ -589,6 +855,14 @@ class Units:
         if run is None:
             return
         with run.lock:
+            for ur in run.units.values():               # a unit xray that exited by itself: logged once
+                if ur.proc is not None and not ur.exit_logged and not _alive(ur.proc):
+                    ur.exit_logged = True
+                    code = _exit_code(ur.proc)
+                    run.why[ur.uid] = (R_PROC_EXIT, f"its xray exited (code {code})")
+                    self.log(f"{cid}: {ur.uid} xray process exited (code {code})"
+                             + (" - the ACTIVE unit" if ur.uid == run.active else "")
+                             + f" - restarted by the next keep; reason={R_PROC_EXIT}")
             todo = [(ur.uid, self._probe_port(run, ur)) for ur in run.units.values()
                     if _alive(ur.proc) and not run.health.get(ur.uid, chains_failover.UnitHealth("")).kill]
             target = run.target
@@ -598,22 +872,48 @@ class Units:
         with run.lock:
             if run.stop.is_set():
                 return
+            dead: list = []                             # (unit, its health, probe port): killswitch now
             for uid, port in todo:
                 h = run.health.get(uid)
                 ur = run.units.get(uid)
                 if h is None or ur is None or h.kill:
                     continue
                 ok, ms = res.get(port, (False, None))
+                if ok:
+                    ur.last_ok = time.time()
+                if uid == run.active and uid not in warming:
+                    if not ok and run.down_since is None:
+                        run.down_since, run.down_wall = self.w.clock(), time.time()
+                    elif ok and run.down_since is not None:
+                        run.down_since = run.down_wall = None     # a blip: the active unit answers again
                 if uid in warming:
                     # the pool is still starting: not a failure of the path - not counted (the front leaves it)
                     h.ok, h.ms, h.error = False, None, "мост ещё стартует - проверка не засчитана"
+                    run.why[uid] = (R_WARMUP, f"its bridge {ur.ref} :{ur.via} is still starting (pool warming up)")
                     if uid not in run.warm_logged:
                         run.warm_logged.add(uid)
-                        self.log(f"{cid}: {uid} bridge :{ur.via} not up yet (warm-up) - probe not counted")
+                        self.log(f"{cid}: {uid} bridge :{ur.via} not up yet (warm-up) - probe not counted;"
+                                 f" reason={R_WARMUP}")
                     continue
                 if chains_failover.record(h, ok, ms):
-                    self.log(f"{cid}: {uid} failed {chains_failover.FAILS_TO_SWITCH} probes - killswitch")
-                    self._killswitch(run, ur, h, "")
+                    dead.append((ur, h, port))
+            if dead:
+                # why each one died: its own bridge (hop 1) probed in parallel - dead bridge vs. the path past it
+                bres = self._many([ur.probes[0] for ur, _h, _p in dead if ur.probes], ("probe", 0))
+                for ur, h, port in dead:
+                    b_ok, b_ms = bres.get(int(ur.probes[0]), (False, None)) if ur.probes else (False, None)
+                    code, text = self._probe_fail(port)
+                    bridge = f"hop 1, {ur.ref} :{ur.via}"
+                    if not _alive(ur.proc):
+                        code, text = R_PROC_EXIT, f"its xray exited (code {_exit_code(ur.proc)})"
+                    elif not b_ok:
+                        code, text = R_BRIDGE_DEAD, f"bridge ({bridge}) dead - its own probe failed too; {text}"
+                    else:
+                        text = f"bridge alive ({bridge}, {b_ms} ms), path past it dead - {text}"
+                    text += f"; fails {h.fails}/{chains_failover.FAILS_TO_SWITCH}, last OK {_wall(ur.last_ok)}"
+                    self.log(f"{cid}: {ur.uid} failed {chains_failover.FAILS_TO_SWITCH} probes - killswitch;"
+                             f" reason={code}: {text}")
+                    self._killswitch(run, ur, h, "", diag=(code, text, bool(b_ok)))
             self._drained(run)
             self._choose(run)
             self._node_watch(run)
@@ -641,30 +941,48 @@ class Units:
         with ThreadPoolExecutor(max_workers=min(WORKERS, len(ports))) as ex:
             return dict(zip(ports, ex.map(lambda p: self.measure(p, target), ports)))
 
-    def _killswitch(self, run: _Run, ur: _Unit, h, why: str) -> None:
-        """The unit is closed at once (its ports -> blackhole), the front leaves it, its bridge is re-picked."""
+    def _killswitch(self, run: _Run, ur: _Unit, h, why: str, diag: Optional[tuple] = None) -> None:
+        """The unit is closed at once (its ports -> blackhole), the front leaves it, its bridge is re-picked.
+        `why` - a reason found by keep (its bridge left the pool ...); `diag` - (reason code, text, its bridge
+        answers) of failed probes (tick)."""
         h.kill, h.ok, h.ms = True, False, None
         h.error = why or "не отвечает - killswitch, подбирает мост"
         was_active = run.active == ur.uid
+        if diag is None:
+            diag = (R_BRIDGE_GONE, why or "killswitch", False)
+            self.log(f"{run.cid}: {ur.uid} killswitch; reason={diag[0]}: {why} (hop 1 {ur.ref or '-'})")
+        code, text, bridge_ok = diag
+        run.why[ur.uid] = (code, text)
         # its own bridge answers: slow answers of the exit server / a flaky probe, not a dead path - no restart now
-        drain = (was_active and bool(ur.via) and not why and DRAIN_S > 0
-                 and _alive(ur.proc) and self._bridge_alive(ur))
-        if was_active:
-            self._choose(run)
-        if drain and run.active is None:
-            # no other unit to take the traffic: blocking would only cut the live connections - it stays active
-            h.kill, h.fails, h.error, h.ok = False, 0, "", True     # eligible again (choose_active keeps it)
-            self._switch_to(run, ur.uid)
-            self.log(f"{run.cid}: {ur.uid} kept active (no other unit, its bridge answers)")
-            self._publish(run, store=True)
-            return
+        drain = (was_active and bool(ur.via) and not why and DRAIN_S > 0 and _alive(ur.proc) and bool(bridge_ok))
         if drain:
+            others = {k: v for k, v in run.health.items() if k != ur.uid}
+            spare = chains_failover.choose_active(None, others) or next(
+                (u.uid for u in run.units.values() if u.uid != ur.uid and u.drain_until is not None
+                 and _alive(u.proc)), None)
+            if spare is None:
+                # no other unit to take the traffic: blocking would only cut the live connections - it stays
+                # active, the front is not touched (no `api bo` to block and back)
+                h.kill, h.fails, h.error, h.ok = False, 0, "", True     # eligible again (choose_active keeps it)
+                self.log(f"{run.cid}: {ur.uid} kept active (no other unit, its bridge answers) - killswitch not"
+                         f" applied; reason={code}")
+                self._publish(run, store=True)
+                return
             # the live connections finish; new ones already go to the next unit (11.11.2026)
             ur.drain_until = self.w.clock() + DRAIN_S
             h.error = "отдыхает после сбоя проверки - текущие соединения дорабатывают"
-            self.log(f"{run.cid}: {ur.uid} draining {int(DRAIN_S)} s (its bridge answers)")
+        if was_active:
+            self._choose(run, (code, f"{ur.uid} out: {text}"))
+        if drain:
+            self.log(f"{run.cid}: {ur.uid} killswitch -> draining {int(DRAIN_S)} s (its bridge answers): live"
+                     f" connections finish, new ones go to {run.active or 'block'}, then repaired; reason={code}")
             self._publish(run, store=True)
             return
+        how = ("its bridge is dead" if code == R_BRIDGE_DEAD else "its bridge left the pool" if why
+               else "its xray is not running" if not _alive(ur.proc) else "not the active unit (nothing to drain)"
+               if not was_active else "drain is off")
+        self.log(f"{run.cid}: {ur.uid} killswitch -> repair now ({how}): restart closed + bridge re-pick;"
+                 f" reason={code}")
         self._repair(run, ur)
 
     def _bridge_alive(self, ur: _Unit) -> bool:
@@ -680,7 +998,8 @@ class Units:
         now = self.w.clock()
         for ur in list(run.units.values()):
             if ur.drain_until is not None and now >= ur.drain_until:
-                self.log(f"{run.cid}: {ur.uid} drain over - repaired")
+                self.log(f"{run.cid}: {ur.uid} drain over - repaired (restart closed + bridge re-pick);"
+                         f" reason={R_DRAIN}")
                 self._repair(run, ur)
 
     def _repair(self, run: _Run, ur: _Unit) -> None:
@@ -694,7 +1013,13 @@ class Units:
         self._start_repick(run, ur.uid)
         self._publish(run, store=True)
 
-    def _choose(self, run: _Run) -> None:
+    def _routed(self, run: _Run) -> Optional[str]:
+        """What the front routes to NOW (None - block); `active` when no front runs."""
+        if run.front is not None and run.front_target != NO_FRONT:
+            return run.front_target
+        return run.active
+
+    def _choose(self, run: _Run, why: Optional[tuple] = None) -> None:
         new = chains_failover.choose_active(run.active, run.health)
         if new is None:                            # nothing eligible: a draining unit (its bridge answered) is better
             ur = next((u for u in run.units.values() if u.drain_until is not None and _alive(u.proc)), None)
@@ -704,23 +1029,73 @@ class Units:
                 h.kill, h.fails, h.error, h.ok = False, 0, "", True
                 self.log(f"{run.cid}: {ur.uid} back from drain (no other unit)")
                 new = ur.uid
-        if new != run.active:
-            self._switch_to(run, new)
+                why = (R_DRAIN, f"{ur.uid} back from drain: no other unit works")
+        # decided against what the front REALLY routes to (a stale `active` never hides a front left in block)
+        if new != run.active or new != self._routed(run):
+            self._switch_to(run, new, why)
 
-    def _switch_to(self, run: _Run, new: Optional[str]) -> None:
-        """The front to unit `new` (None - block): the API override, else a restart of the front; the roles are
-        swapped and stored (the new active one is the main one)."""
-        old = run.active
-        run.active = new
-        if run.front is not None and not self._do_switch(run, new):
-            self.log(f"{run.cid}: api bo did not answer - the front restarts")
-            run.front_sig = ""
-            self._ensure_front(run)
-        self.log(f"{run.cid}: switch {old or 'block'} -> {new or 'block'}")
+    def _switch_why(self, run: _Run, old: Optional[str], new: Optional[str]) -> tuple:
+        """(reason code, text) of a switch old -> new found by _choose."""
+        def out(uid):
+            h = run.health.get(uid)
+            code, text = run.why.get(uid) or (R_KILL, (h.error if h is not None else "") or "not eligible")
+            return code, text
         if new is None:
-            run.error = "все единицы лежат - killswitch цепочки, узел ждёт"
+            rows = []
+            for uid in run.order:
+                h = run.health.get(uid)
+                if h is not None:
+                    rows.append(f"{uid}: {(run.why.get(uid) or ('', h.error or 'no probe yet'))[1]}")
+            code = out(old)[0] if old else R_KILL
+            return code, "no unit works - " + "; ".join(rows)
+        if old is None:
+            h = run.health.get(new)
+            return R_REPICK, f"{new} works again ({h.ms if h is not None else '?'} ms)"
+        h = run.health.get(old)
+        if h is None:
+            return R_MANUAL, f"{old} is gone"
+        if not h.eligible():
+            code, text = out(old)
+            return code, f"{old} out: {text}"
+        return R_MANUAL, f"{new} chosen"
+
+    def _switch_to(self, run: _Run, new: Optional[str], why: Optional[tuple] = None) -> None:
+        """The front to unit `new` (None - block): the API override (only when the front routes elsewhere), else
+        a restart of the front; the roles are swapped and stored (the new active one is the main one)."""
+        old = self._routed(run)
+        if why is None:
+            why = self._switch_why(run, old, new)
+        run.active = new
+        if run.front is not None and run.front_target != new:
+            if self._do_switch(run, new):
+                run.front_target = new
+            else:
+                self.log(f"{run.cid}: api bo did not answer - the front restarts; reason={R_API}: {run.api_error}")
+                run.front_why = f"reason={R_API}: {run.api_error}"
+                run.front_sig = ""
+                self._ensure_front(run)
+        if old == new:                             # the front already routes there: nothing changed for traffic
+            if new is not None:
+                run.error = ""
+            return
+        down = ""
+        if new is None:
+            if run.down_since is None:
+                run.down_since, run.down_wall = self.w.clock(), time.time()
+        elif run.down_since is not None:
+            since = time.strftime("%H:%M:%S", time.localtime(run.down_wall)) if run.down_wall else "?"
+            down = f", downtime {fmt_downtime(self.w.clock() - run.down_since)} (no traffic since {since})"
+            run.down_since = run.down_wall = None
+        self.log(f"{run.cid}: switch {old or 'block'} -> {new or 'block'}{down}; reason={why[0]}: {why[1]}")
+        if new is None:
+            run.error = BLOCK_ERROR
             return
         run.error = ""
+        restarted = False
+        if old is None and run.node_pending and run.node and self._routed(run) == new:
+            pending, run.node_pending = run.node_pending, ""
+            self._node_restart(run, f"{pending}; deferred while the front was in block")
+            restarted = True
         if run.order and run.order[0] != new:
             self._edit(run.cid, lambda d, c: chains_failover.swap(c, new))
             stored = chains_model.find(self._load() or {}, run.cid)
@@ -728,12 +1103,19 @@ class Units:
                 run.chain = stored
                 run.order = [u["id"] for u in chains_failover.units(stored)] or run.order
         node = run.node
-        if node and node[2] in ("wireguard", "amneziawg"):
+        if node and node[2] in UDP_NODES and not restarted:
             run.node_watch = self.w.clock() + NODE_WATCH_S
+            run.node_watch_why = f"the switch {old} -> {new}"
 
     def _node_watch(self, run: _Run) -> None:
         """A WireGuard / AmneziaWG node after a switch: back by itself (its own socket answers) or restarted."""
         if run.node_watch is None or not run.node:
+            return
+        act = run.health.get(run.active) if run.active else None
+        if self._routed(run) is None or act is None or not act.eligible():
+            # the front routes to block / to a unit that does not work: the node cannot answer - never restarted
+            # for that; the watch counts again from when the path works
+            run.node_watch = max(run.node_watch, self.w.clock() + NODE_WATCH_S)
             return
         ok, _ms = self.measure(run.node[1], ("probe", 0), PROBE_S)
         if ok:
@@ -741,11 +1123,12 @@ class Units:
             return
         if self.w.clock() >= run.node_watch:
             run.node_watch = None
-            self.log(f"{run.cid}: the node {run.node[0]} did not come back after the switch - NODE_RESTART")
-            try:
-                self.w._restart_exit_node(run.node[0], run.node[1])
-            except Exception as e:
-                self.log(f"{run.cid}: NODE_RESTART: {e}")
+            code, text = self._probe_fail(run.node[1])
+            why = (f"reason={R_NODE_WATCH}: the node did not come back within {NODE_WATCH_S:g} s after"
+                   f" {run.node_watch_why or 'the switch'} while {run.active} works ({text})")
+            self.log(f"{run.cid}: the node {run.node[0]} did not come back after {run.node_watch_why or 'the switch'}"
+                     " - NODE_RESTART")
+            self._node_restart(run, why)
 
     # ── re-pick of a unit in killswitch ──
     def _start_repick(self, run: _Run, uid: str) -> None:
@@ -794,16 +1177,23 @@ class Units:
         if not pool:
             with run.lock:
                 h.error = "killswitch: нет живого моста в пуле"
+                self._say(run, uid, R_POOL_EMPTY, f"{cid}: {uid} repick: no running free bridge in its pool;"
+                                                  f" reason={R_POOL_EMPTY}")
             return False
         # a server target: the handshake through the candidate's own socket; else generate_204 through it
         cand_target = target if target and target[0] == "server" else ("probe", 0)
         res = self._many([int(c["port"]) for c in pool], cand_target)
         good = [(res.get(int(c["port"]), (False, None))[1], c) for c in pool
                 if res.get(int(c["port"]), (False, None))[0]]
+        answered = f"{len(good)}/{len(pool)}"
         if not good:
             with run.lock:
                 h.error = "killswitch: ни один мост пула не отвечает"
+                names = ", ".join(str(c["sid"]) for c in pool[:6]) + (", ..." if len(pool) > 6 else "")
+                self._say(run, uid, R_POOL_SILENT, f"{cid}: {uid} repick: pool silent: {answered} candidates answered"
+                                                   f" ({names}); reason={R_POOL_SILENT}")
             return False
+        old_ref = ur.ref
         good.sort(key=lambda x: (x[1]["sid"] in bad, x[1]["sid"] in others, x[0] if x[0] is not None else 10 ** 9))
         for _ms, c in good[:3]:
             with run.lock:
@@ -833,16 +1223,31 @@ class Units:
                 if not ok:
                     run.bad.setdefault(uid, {})[c["sid"]] = self.w.clock()
                     h.error = f"killswitch: мост {c['sid']} не довозит - подбирает дальше"
+                    self._say(run, uid, f"e2e:{c['sid']}",
+                              f"{cid}: {uid} repick: bridge {c['sid']} answers ({_ms} ms) but the path past it does"
+                              f" not ({self._probe_fail(port)[1]}) - next; reason={R_REPICK}")
                     continue
                 chains_failover.lift(h, ms)
                 if not self._start_unit(run, ur, False):
                     h.kill, h.ok = True, False
                     continue
-                self.log(f"{cid}: {uid}: bridge {c['sid']} works ({ms} ms) - killswitch lifted")
+                dropped = (run.why.get(uid) or ("", h.error or "?"))[1]
+                how = (f"{old_ref} -> {c['sid']} ({old_ref} dropped: {dropped})" if old_ref != c["sid"]
+                       else f"the same bridge {c['sid']} works again (it failed: {dropped})")
+                self.log(f"{cid}: {uid}: bridge {c['sid']} works ({ms} ms) - killswitch lifted; reason={R_REPICK}:"
+                         f" {how}; {answered} pool candidates answered")
+                run.repick_said.pop(uid, None)
+                run.why.pop(uid, None)
                 self._choose(run)
                 self._publish(run, store=True)
                 return True
         return False
+
+    def _say(self, run: _Run, uid: str, key: str, msg: str) -> None:
+        """A re-pick state line - only when it changed (the worker tries every REPICK_S)."""
+        if run.repick_said.get(uid) != key:
+            run.repick_said[uid] = key
+            self.log(msg)
 
     # ── state ──
     def state(self, cid: str) -> dict:
@@ -927,6 +1332,16 @@ def _exclusive(chain: dict, uid: str) -> bool:
 def _rt_pure():
     from vless2socks import chain_runtime
     return chain_runtime
+
+
+def _port_open(port: int, timeout: float = 0.5) -> bool:
+    """Something listens on 127.0.0.1:port (the probe port of a unit)."""
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def _alive(proc) -> bool:

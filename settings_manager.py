@@ -14,6 +14,7 @@ Stores persistent user preferences in settings.json:
 - backup_dir: Folder for saving .hbak backups
 - last_backup_time: Timestamp of last successful backup
 - backup_password: Master encryption password
+- awg_bind_interface ("" by default): AmneziaWG to its server directly via "auto-physical" / an interface alias
 """
 
 from __future__ import annotations
@@ -70,6 +71,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "workspaces": [],
     # WorkSpace shown in the GUI and watched by the Watcher ("" = all proxies)
     "workspace_current": "",
+    # AmneziaWG (vless2socks.amneziawg.resolve_bind_interface): WireGuard UDP to the AWG server straight through the
+    # home router, past Happ / v2s-apps TUN and any VPN. "" = off (routing table, as before), "auto-physical" = the
+    # real adapter of the default route (Wi-Fi / Ethernet), else an interface alias. Only direct dialing (no bridge).
+    "awg_bind_interface": "",
 }
 
 

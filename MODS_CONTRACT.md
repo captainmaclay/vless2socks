@@ -1402,8 +1402,8 @@ its own STABLE internal ports. A FRONT xray holds the public ports and points at
   into the running front, a removed one -> `remove_unit` once it is not active (a removed active unit is switched
   away first): no restart, no connection breaks, no NODE_RESTART (`Units._sync_front`, injectable `handler`). An
   API failure -> logged ("api ado|rmo <uid> failed - the front restarts") and the front restarts with every unit as
-  before. After a front (re)start in node mode the running node gets NODE_RESTART (as the plain path after a chain
-  restart).
+  before. After a front (re)start in node mode a WireGuard / AmneziaWG node gets NODE_RESTART, a TCP node is only
+  watched (11.11.2026, below).
 - `tick` (thread `chains-units-<id>`, every TICK_S 2 s): every open unit probed in parallel (PROBE_S 4 s): node mode
   with a VLESS / SOCKS5 node - `bridge.measure_server` (TLS handshake / SOCKS5 greeting with the node's server)
   through the unit's `probe-node`; a WireGuard / AmneziaWG node - generate_204 through `probe-<ni>` (up to the hop
@@ -1434,7 +1434,7 @@ its own STABLE internal ports. A FRONT xray holds the public ports and points at
 
 **Not done / deviations from 15.8 C.**
 - Adding / removing a sub no longer restarts the front nor the node (HandlerService `ado` / `rmo`, above); only
-  when that API call fails the front restarts and in node mode the node gets NODE_RESTART.
+  when that API call fails the front restarts (NODE_RESTART only for a WireGuard / AmneziaWG node, 11.11.2026).
 - In the sub-chains mode hops 2..N are fixed: no auto-pick / "fast" of hops 2..N (no candidates in the unit
   configs), "fast" of hop 1 is not used (the units pick their bridges), reserved hops are refused (`sub_problem`).
   A broken hop 2..N fails every unit - the front goes to block.
@@ -1496,3 +1496,61 @@ killswitch; ado + bo to the new tag, rmo, a held connection that survives them, 
   `system_profile_chains(data, nodes)` (ids).
 - Runner: `keep` / `repick` use `bridge_pool(..., uid=uid)` per unit; exclusivity per unit hop; the unit config's
   hop 1 is only kind / ref / type (its pool never restarts it). Tests: tests/test_chains_units_hop.py.
+
+**Front target, `api bo`, NODE_RESTART, reasons in chains.log (11.11.2026).** `mods/chains/chains_units.py`,
+`chains_watcher.py`, `vless2socks/chain_front.py`; tests/test_chains_reasons.py, tests/test_chains_downtime.py.
+- Front target (fix A1): `_Run.front_target` - what the RUNNING front routes to (`None` - block, `NO_FRONT` - never
+  started); set by a front start and by a passed `api bo` only. `_choose` switches when the wanted unit differs from
+  `active` OR from `front_target` (`_routed`). `keep` picks the main unit only at the very first start (no front
+  yet) - it no longer resets `active` of a chain in block, and keeps the block error (`BLOCK_ERROR`) while the front
+  routes to block. Was: every keep (~20-36 s) set `active` to the main unit while the front stayed in block; a
+  re-pick that lifted that unit before the next tick never sent `api bo` - state OK, all traffic dropped, and
+  "switch unit-N -> block" repeated every keep.
+- `api bo` (fix A2): sent only when `front_target` differs from the wanted target; a failure is tried again
+  (`API_RETRY_S` 0.5 s, 1.5 s - 3 tries) before the front restarts. `chain_front.last_error()` (per thread) gives
+  the rc / stderr / timeout of the last failed `bo` / `ado` / `rmo`; it goes to the log and to the restart reason.
+  Was (13:58 11.11.2026): one try under the load of 243 xray starts failed, every front restarted, every exit node
+  got NODE_RESTART - twice in 25 s.
+- A unit whose bridge still answers fails while no other unit works: it stays active without touching the front
+  (no `api bo` to block and back).
+- NODE_RESTART after a front (re)start in node mode (decision 11.11.2026): needed only for a WireGuard /
+  AmneziaWG node (`UDP_NODES`) - its UDP session dies with the old front and does not come back by itself (live
+  08.11.2026, the reason of the rule of the plain path). A TCP node (VLESS / SOCKS5 - the exit nodes of the
+  SystemProfiles are SOCKS5) is NOT restarted: the front comes back on the same public bridge port and the node's
+  next connections dial it again; a restart only cut the profile's live connections once more. Such a node is
+  watched instead (`node_watch`, NODE_WATCH_S 12 s): NODE_RESTART only when it does not answer through its own
+  socket while the chain works. Never while the front routes to block (the node cannot answer then): a WireGuard
+  node's restart is deferred (`node_pending`) and done once when the front leaves block; the watch counts only while
+  the active unit works. The plain path (a chain without subs) keeps NODE_RESTART after every chain restart.
+- Every outage / restart line of chains.log carries `reason=<code>` and the data (transitions only, never every
+  probe). Codes: `e2e_timeout` (the end-to-end probe got no answer in PROBE_S), `e2e_fail` (it failed at once:
+  refused / reset), `port_closed` (the unit's probe port does not listen), `bridge_dead` (hop 1 of the unit does
+  not answer its own probe either), `bridge_gone` (the bridge left the pool / not running), `proc_exit` (an xray
+  exited, its code), `sig_changed` (the config changed - the changed fields are named), `killswitch` / `lift`
+  (a unit restarted closed / open), `api_failed` (the front API, rc / stderr), `pool_silent` (no pool candidate
+  answered, N/M), `pool_empty`, `warmup`, `repick`, `drain`, `manual`, `start`, `node_watch`; the plain path:
+  `autopick`, `fast`, `check_failed`. A killswitch says bridge alive vs. dead (its hop-1 probe), fails N/3 and the
+  last OK time; NODE_RESTART names the chain, the reason and the SystemProfiles it cuts (`system_profiles.json`
+  "pinned_port" -> "logical", `chains_units.profiles_of_port`). Examples:
+
+      chain-14: unit-1 failed 3 probes - killswitch; reason=bridge_dead: bridge (hop 1, Proxy-1 :1262) dead - its own probe failed too; end-to-end probe: no answer in 6 s (timeout); fails 3/3, last OK 13:57:10
+      chain-14: unit-1 failed 3 probes - killswitch; reason=e2e_timeout: bridge alive (hop 1, Proxy-1 :1262, 50 ms), path past it dead - end-to-end probe: no answer in 6 s (timeout); fails 3/3, last OK 13:57:10
+      chain-14: unit-1 killswitch -> draining 120 s (its bridge answers): live connections finish, new ones go to unit-2, then repaired; reason=e2e_timeout
+      chain-14: switch unit-1 -> unit-2, downtime 4.5 s (no traffic since 13:57:12); reason=e2e_timeout: unit-1 out: bridge alive (...)
+      chain-14: unit-1 repick: pool silent: 0/3 candidates answered (Proxy-1, Proxy-2, Proxy-3); reason=pool_silent
+      chain-14: unit-1: bridge Proxy-2 works (60 ms) - killswitch lifted; reason=repick: Proxy-1 -> Proxy-2 (Proxy-1 dropped: bridge (...) dead ...); 1/3 pool candidates answered
+      chain-14: api bo did not answer - the front restarts; reason=api_failed: api bo -> block failed 3 tries, last: bal-chain -> block: rc=1, stderr: ...
+      chain-14: front on :1902, bridge :2002 -> block; reason=api_failed: ...
+      chain-14: NODE_RESTART Proxy-240 deferred: the front routes to block - once it leaves block; affects profile 6 (:1340)
+      chain-14: node Proxy-243 :1313 (socks5, TCP) not restarted after the front restart: its next connections dial the same bridge :2002; watched 12 s, NODE_RESTART only if it does not answer
+      chain-14: unit-2 started via :1316 on :1914, bridge :2013; reason=sig_changed: config changed: hop 1: ref; via 1310 -> 1316
+      chain-8: started via :1161 on :1905, node hop 2 :1030, bridge :2005; reason=fast: hop 1 Proxy-11 -> Proxy-12 (240 ms -> 90 ms)
+      chain-8: NODE_RESTART Proxy-7 :1030 (the chain restarted (reason=fast: ...)); affects no system profile (:1030): ok
+
+- Downtime: the switch of a chain from a failed unit to a working one (and block -> unit) carries `downtime <t> (no
+  traffic since HH:MM:SS)`, counted from the FIRST failed probe of the active unit (a probe that passes again
+  before the switch cancels it - a blip; a warm-up failure does not start it) or from the switch to block;
+  `ok: False -> True` of a chain carries the time since its `ok: True -> False`. Format `12.3 s` / `2 min 08 s`
+  (`fmt_downtime`), monotonic clock. Accuracy: the start is when the failed probe ENDED (up to PROBE_S 6 s after
+  the traffic really stopped) on a tick grid of TICK_S 2 s, so the real outage is longer by up to ~PROBE_S +
+  TICK_S; the `ok` downtime follows the state updates (the Watcher step, 20 s) - a rough figure.

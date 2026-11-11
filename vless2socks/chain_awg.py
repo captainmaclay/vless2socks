@@ -11,6 +11,11 @@ Files: <runtime>/mods/chains/<chain id>/awg-<hop>-<n>/ - config.yaml (holds the 
 read it, and on stop), pid (chain_runtime.kill_orphans kills a mihomo left by a past run). The processes live while
 the chain process lives: stopped with it, restarted with it (their WireGuard session goes through the chain's xray).
 Never logs the URL or the key; errors are masked.
+
+Setting `awg_bind_interface` (amneziawg.resolve_bind_interface, default "" = off): a copy started WITHOUT a bridge
+(via_port 0) binds its WireGuard UDP to the physical interface (Wi-Fi / Ethernet), past Happ / v2s-apps TUN; no such
+interface -> PrivateAWGError "нет физического интерфейса для AWG" (the chain's failover takes over). With a bridge
+(the usual reserved hop) UDP goes to 127.0.0.1:<bridge port> and nothing is bound.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from .logging_setup import get_logger
 from .noconsole import no_window_kwargs
 from .url import AmneziaWGServer, ConfigError, parse_proxy_url
 
@@ -34,6 +40,8 @@ PRIVATE_PREFIX = "awg-"                 # == chain_runtime.PRIVATE_PREFIX
 CONFIG_NAME = "config.yaml"
 PID_NAME = "pid"
 LOG_NAME = "mihomo.log"
+
+log = get_logger("chain_awg")
 
 
 class PrivateAWGError(RuntimeError):
@@ -76,7 +84,7 @@ class PrivateAWG:
 
     def __init__(self, chain_dir: Path, name: str, exe: Optional[Path] = None, popen=subprocess.Popen,
                  port_open: Callable[[int], bool] = _port_open, clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep, bind_interface: Optional[str] = None) -> None:
         self.dir = Path(chain_dir) / f"{PRIVATE_PREFIX}{name}"
         self.exe = Path(exe) if exe else None
         self._popen = popen
@@ -86,6 +94,10 @@ class PrivateAWG:
         self._proc = None
         self.port = 0
         self.pid: Optional[int] = None
+        #: None - by the setting awg_bind_interface; "" - never bind; else a value as in the setting
+        self.bind_interface = bind_interface
+        self.interface = ""
+        self.route = ""
 
     def _exe(self) -> Path:
         if self.exe is None:
@@ -97,20 +109,29 @@ class PrivateAWG:
         return self.exe
 
     def launch(self, url: str, via_port: int, port: int = 0) -> int:
-        """Start mihomo (no wait): the config goes to <dir>/config.yaml, the pid to <dir>/pid. Returns the port."""
-        from .amneziawg import build_mihomo_config
+        """Start mihomo (no wait): the config goes to <dir>/config.yaml, the pid to <dir>/pid. Returns the port.
+        via_port 0 - straight to the server (then the setting awg_bind_interface applies)."""
+        from .amneziawg import AmneziaWGError, build_mihomo_config, resolve_bind_interface
         self.stop()
         server = parse_awg(url)
         exe = self._exe()
+        via = f"127.0.0.1:{int(via_port)}" if via_port else ""
+        self.interface = ""
+        if not via:
+            try:
+                self.interface = resolve_bind_interface(self.bind_interface)
+            except AmneziaWGError as e:
+                raise PrivateAWGError(f"AmneziaWG: {e}") from None
+        self.route = (f"bridge {via}" if via else f"interface «{self.interface}»" if self.interface else "routes")
         self.port = int(port or free_port())
         self.dir.mkdir(parents=True, exist_ok=True)
-        cfg = build_mihomo_config(server, self.port, via=f"127.0.0.1:{int(via_port)}")
+        cfg = build_mihomo_config(server, self.port, via=via, interface=self.interface)
         cfg["log-level"] = "warning"
         (self.dir / CONFIG_NAME).write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
         try:
-            with open(self.dir / LOG_NAME, "wb") as log:
+            with open(self.dir / LOG_NAME, "wb") as out:
                 self._proc = self._popen([str(exe), "-d", str(self.dir), "-f", str(self.dir / CONFIG_NAME)],
-                                         stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                         stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                          cwd=str(self.dir), **no_window_kwargs())
         except OSError as err:
             self._proc = None
@@ -121,7 +142,18 @@ class PrivateAWG:
             (self.dir / PID_NAME).write_text(str(self.pid or ""), encoding="utf-8")
         except OSError:
             pass
+        log.info("private AmneziaWG %s: SOCKS5 127.0.0.1:%d, to the server via %s", self.dir.name, self.port,
+                 self.route)
         return self.port
+
+    def problems(self) -> list[str]:
+        """warning / error / fatal lines of its mihomo.log (no keys there), the last 5."""
+        from .amneziawg import mihomo_problems
+        try:
+            text = (self.dir / LOG_NAME).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+        return [ln[:300] for ln in mihomo_problems(text.splitlines())][-5:]
 
     def wait(self, timeout: float = START_TIMEOUT_S) -> None:
         """Until its SOCKS5 port opens; then the config with the key is removed. PrivateAWGError - it did not."""
@@ -136,6 +168,12 @@ class PrivateAWG:
                 break
             self._sleep(0.1)
         exited = self._proc is None or self._proc.poll() is not None
+        bad = self.problems()
+        log.warning("private AmneziaWG %s did not start (via %s): %s", self.dir.name, self.route or "?",
+                    " | ".join(bad) if bad else "no mihomo warnings")
+        if self.interface:
+            from .amneziawg import invalidate_interface_cache
+            invalidate_interface_cache()
         self.stop()
         raise PrivateAWGError("mihomo AmneziaWG завершился" if exited
                               else f"mihomo AmneziaWG не открыл порт за {timeout:g} с")

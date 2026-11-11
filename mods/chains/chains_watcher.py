@@ -196,6 +196,9 @@ class Watcher:
         self.held: set[str] = set()              # stopped by hand: not kept up until a hand start
         self._fails: dict[str, int] = {}
         self._retry_at: dict[str, float] = {}
+        self._down_at: dict[str, float] = {}     # chain id -> clock of ok: True -> False (the downtime in the log)
+        self._restart_why: dict[str, str] = {}   # chain id -> "reason=<code>: ..." of its next (re)start (the log)
+        self.sig_parts: dict[str, dict] = {}     # chain id -> what its running process was built of (the log)
         self._ip_at: dict[str, float] = {}
         self._started_at: dict[str, float] = {}  # node sid -> clock of the last NODE_START
         self._bridged: dict[str, tuple] = {}     # node sid -> (chain id, bridge port, clock) of the last set
@@ -265,13 +268,21 @@ class Watcher:
             st = self.chain_state.setdefault(cid, {})
             moved = [f"{k}: {st.get(k)!r} -> {kw[k]!r}" for k in ("running", "ok", "error")
                      if k in kw and st.get(k) != kw[k] and (k != "error" or kw[k] or st.get(k))]
+            down = ""
+            if "ok" in kw and st.get("ok") != kw["ok"]:
+                if st.get("ok") is True and kw["ok"] is False:
+                    self._down_at[cid] = self.clock()
+                elif kw["ok"] is True and cid in self._down_at:
+                    sec = self.clock() - self._down_at.pop(cid)
+                    down = ", downtime " + (f"{sec:.1f} s" if sec < 60 else
+                                            "{} min {:02d} s".format(*divmod(int(round(sec)), 60)))
             st.update(kw)
         if kw.get("ok") is True:
             self._boot_ok(cid)
         if moved:                                       # transitions only: the log shows when and why it fell
             try:
                 ms = kw.get("ping_ms")
-                self.log(f"{cid}: " + "; ".join(moved) + (f" ({ms} ms)" if ms else ""))
+                self.log(f"{cid}: " + "; ".join(moved) + (f" ({ms} ms)" if ms else "") + down)
             except Exception:
                 pass
 
@@ -384,6 +395,7 @@ class Watcher:
         self.probe_ports.pop(cid, None)
         self.started_hops.pop(cid, None)
         self.cand_ports.pop(cid, None)
+        self._restart_why.pop(cid, None)          # a reason of a restart that will not come (stopped)
         self._stop_privates(cid)
         if proc is not None:
             try:
@@ -712,9 +724,22 @@ class Watcher:
                                 candidate_urls=cand_urls, **extra)
         restarted = False
         if self._privates_dead(cid):                  # a private mihomo died: the chain starts again with it
-            self.log(f"{cid}: a private AmneziaWG copy exited - restart")
+            self.log(f"{cid}: a private AmneziaWG copy exited - restart; reason=proc_exit")
+            self._restart_why[cid] = "reason=proc_exit: a private AmneziaWG copy exited"
             self.sigs.pop(cid, None)
         if not self.is_running(cid) or self.sigs.get(cid) != sig:
+            parts = self._plain_parts(chain, via, urls, exit_p, bridge, ni, cand_urls, extra)
+            why = self._restart_why.pop(cid, "")
+            old = self.procs.get(cid)
+            if why:
+                pass
+            elif old is None:
+                why = "reason=start: no process was running (first start / stopped before)"
+            elif not _alive(old):
+                code = chains_units._exit_code(old)
+                why = f"reason=proc_exit: the chain xray exited (code {code})"
+            else:
+                why = f"reason=sig_changed: {chains_units._diff(self.sig_parts.get(cid) or {}, parts)}"
             self._stop_chain(cid)
             probe_ports = [self.rt.free_port() for _ in chain["hops"]]
             cand_ports = {i: [(sid, self.rt.free_port()) for sid, _u in items] for i, items in cands.items()}
@@ -773,6 +798,7 @@ class Watcher:
                 self._failed(cid, str(e) or type(e).__name__)
                 return
             self.procs[cid], self.sigs[cid], self.probe_ports[cid] = proc, sig, probe_ports
+            self.sig_parts[cid] = parts
             self.started_hops[cid] = self._hops_key(chain)
             self.cand_ports[cid] = cand_ports
             self.via[cid] = via
@@ -789,11 +815,29 @@ class Watcher:
             self.log(f"{cid}: started via :{via} on :{chain['port']}"
                      + (f", node hop {ni + 1} :{exit_p}, bridge :{bridge}" if exit_p else "")
                      + "".join(f", socket hop {i + 1} :{p}" for i, p in sorted(socket_ports.items()))
-                     + (f", private AmneziaWG: {len(launch)}" if launch else ""))
+                     + (f", private AmneziaWG: {len(launch)}" if launch else "") + f"; {why}")
             if exit_p:                                  # its WireGuard session died with the old chain process
-                self._restart_exit_node(str(chain["hops"][ni].get("ref") or ""), int(exit_p))
+                self._restart_exit_node(str(chain["hops"][ni].get("ref") or ""), int(exit_p),
+                                        why=f"the chain restarted ({why})", cid=cid)
         self._put(cid, reserved=sorted(s for s, c in self._reserved.items() if c == cid))
         self._check(cid, chain, via, restarted)
+
+    @staticmethod
+    def _plain_parts(chain: dict, via, urls: list, exit_p, bridge, ni, cand_urls: list, extra: dict) -> dict:
+        """What the chain process is built of, readable (chains_units._diff names the changed ones)."""
+        import hashlib
+
+        def h(items) -> str:
+            return hashlib.sha256("\n".join(map(str, items or [])).encode("utf-8")).hexdigest()[:8]
+        out: dict = {}
+        for i, hop in enumerate(chain.get("hops") or []):
+            out[f"hop {i + 1}"] = {str(k): json.dumps(v, sort_keys=True, ensure_ascii=False)
+                                   for k, v in (hop or {}).items()}
+        out.update({"via": via, "port": chain.get("port") or 0, "hop URLs": h(urls), "exit node port": exit_p or 0,
+                    "bridge": bridge or 0, "node hop": ni or 0, "candidates": h(cand_urls),
+                    "socket hops": str(sorted((extra.get("socket_ports") or {}).items())),
+                    "node server": str(extra.get("bridge_dests") or ""), "private": h(extra.get("private"))})
+        return out
 
     def _start_socket_node(self, hop: dict, nodes: list) -> str:
         """A socket hop whose node is stopped: a proxy of CHAIN_PROTOS is dialled by the chain ("" - go on with its
@@ -914,7 +958,9 @@ class Watcher:
         chain["hops"][index]["ref"] = sid
         self._save_data(data)
         self._notify()
-        self.log(f"{cid}: auto-pick hop {index + 1}: {old} -> {sid}")
+        self._restart_why[cid] = f"reason=autopick: hop {index + 1} {old} -> {sid}"
+        self.log(f"{cid}: auto-pick hop {index + 1}: {old} -> {sid} - the chain restarts with it"
+                 + (" (and its exit node)" if chains_model.node_index(chain) else "") + "; reason=autopick")
         return True
 
     def _repick_hop1(self, data: dict, chain: dict, nodes: list, apps) -> Optional[int]:
@@ -980,6 +1026,8 @@ class Watcher:
             return None
         data = self.load()
         new = str((chains_model.find(data, cid) or {}).get("hops", [{}])[0].get("ref") or "")
+        self._restart_why[cid] = (f"reason=autopick: the bridge {current} answers but does not carry the node"
+                                  f" (hop 2) -> {new or '?'}")
         with self._lock:
             self._force.add(cid)
         self._retry_at.pop(cid, None)
@@ -1083,6 +1131,7 @@ class Watcher:
                 self.log(f"{cid}: fast: {type(e).__name__}: {e}")
         else:
             self.sigs.pop(cid, None)              # after the back-off: started again
+            self._restart_why.setdefault(cid, f"reason=check_failed: the chain did not answer ({error})")
             with self._lock:
                 repicked = cid in self._force
             if repicked:                          # auto-pick chose another proxy: no back-off, restart now
@@ -1152,7 +1201,11 @@ class Watcher:
             if chains_model.bridge_taken(data, fresh, best[1]) or not self._set_hop_ref(cid, 0, best[1], data):
                 return via
         self._fast_at[(cid, 0)] = self.clock()
-        self.log(f"{cid}: fast hop 1: {cur_ms if cur_ok else '-'} ms -> {best[0]} ms")
+        self._restart_why[cid] = (f"reason=fast: hop 1 {current} -> {best[1]}"
+                                  f" ({cur_ms if cur_ok else '-'} ms -> {best[0]} ms)")
+        self.log(f"{cid}: fast hop 1: {current} -> {best[1]}, {cur_ms if cur_ok else '-'} ms -> {best[0]} ms - the"
+                 " chain restarts" + (" (and its exit node)" if chains_model.node_index(chain) else "")
+                 + "; reason=fast")
         return int(best[2])
 
     def _fast_hops(self, cid: str, chain: dict) -> Optional[str]:
@@ -1183,7 +1236,11 @@ class Watcher:
             if not self._set_hop_ref(cid, i, best[1]):
                 continue
             self._fast_at[(cid, i)] = self.clock()
-            self.log(f"{cid}: fast hop {i + 1}: {cur_ms if cur_ok else '-'} ms -> {best[0]} ms, restart")
+            self._restart_why[cid] = (f"reason=fast: hop {i + 1} {h.get('ref') or '-'} -> {best[1]}"
+                                      f" ({cur_ms if cur_ok else '-'} ms -> {best[0]} ms)")
+            self.log(f"{cid}: fast hop {i + 1}: {h.get('ref') or '-'} -> {best[1]}, {cur_ms if cur_ok else '-'} ms ->"
+                     f" {best[0]} ms, restart" + (" (and its exit node)" if chains_model.node_index(chain) else "")
+                     + "; reason=fast")
             with self._lock:
                 self._force.add(cid)
             self.sigs.pop(cid, None)
@@ -1434,10 +1491,10 @@ class Watcher:
             self.sleep(NODE_POLL_S)
         return node
 
-    def _restart_exit_node(self, sid: str, port: int) -> bool:
+    def _restart_exit_node(self, sid: str, port: int, why: str = "", cid: str = "") -> bool:
         """After a (re)start of the chain: the running exit node is restarted (NODE_RESTART) and waited for, so that
         its WireGuard session goes through the new chain process. A stopped node is left alone (NODE_START starts it
-        on the running chain)."""
+        on the running chain). The log names `why` and the SystemProfiles the restart cuts (11.11.2026)."""
         node = self._wait_node(sid, lambda x: not x.get("transitioning"))
         if node is None or not node.get("running") or node.get("transitioning"):
             return False
@@ -1447,7 +1504,12 @@ class Watcher:
             self.log(f"NODE_RESTART {sid}: {e}")
             return False
         done = bool((reply or {}).get("ok"))
-        self.log(f"NODE_RESTART {sid} :{port} (exit node, the chain was restarted): {'ok' if done else reply}")
+        try:
+            hits = self.units.affects(port)
+        except Exception:
+            hits = f"(:{port})"
+        why = why or "exit node, the chain was restarted"
+        self.log((f"{cid}: " if cid else "") + f"NODE_RESTART {sid} :{port} ({why}); {hits}: {'ok' if done else reply}")
         if not done:
             return False
         self.sleep(NODE_POLL_S)

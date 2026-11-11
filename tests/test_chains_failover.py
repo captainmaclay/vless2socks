@@ -250,7 +250,9 @@ class RunnerBase(unittest.TestCase):
             notify=lambda src: None, clock=self.clock, now_text=lambda: "2026-11-10T12:00:00",
             port_free=lambda p: True, sleep=lambda s: None,
             units={"threads": threads, "switch": switch, "measure": measure, "xray": "xray.exe", "tick_s": 0.05,
-                   "handler": self.handler, "warmup_s": warmup_s})     # warm-up: tests/test_chains_warmup.py
+                   "handler": self.handler, "warmup_s": warmup_s,     # warm-up: tests/test_chains_warmup.py
+                   # no real socket (a refused connect takes ~1 s on Windows) / no real system_profiles.json
+                   "port_open": lambda p: True, "profiles": lambda p: {1377: [5], 1340: [6]}.get(p, [])})
         self.u = self.w.units
         self.u.log = self.logs.append
         return self.w
@@ -665,7 +667,7 @@ class RunnerTest(RunnerBase):
         self.u.tick(self.cid())
         run = self.u.runs[self.cid()]
         api = run.api_port
-        run.active = "unit-3"                       # (as after a switch not stored yet)
+        run.active = run.front_target = "unit-3"    # (as after a switch not stored yet: the front routes there)
         cf.remove_sub(self.chain(), "unit-3")
         self.w.check()
         self.w.step()
@@ -781,7 +783,10 @@ class ServiceRunnerTest(RunnerBase):
         self.assertEqual((cfg["exit_port"], cfg["bridge_port"]), (1377, units[0]["bridge_port"]))
         self.assertEqual(cfg["dests"], {1: [("5.6.7.8", 1080)]})
         self.assertIn("probe-node", [i["tag"] for i in cfg["inbounds"]])
-        self.assertEqual(self.host.restarts, [1377])                     # the front started: the node once
+        # the front started: a TCP (SOCKS5) node is NOT restarted (its next connections dial the same bridge
+        # port, 11.11.2026), only watched; a WireGuard node is (test_wireguard_node_...)
+        self.assertEqual(self.host.restarts, [])
+        self.assertIsNotNone(self.u.runs[cid].node_watch)
         self.u.tick(cid)
         # the probe of a unit: a SOCKS5 greeting with the node's server through probe-node
         self.assertTrue(self.measured)
@@ -791,7 +796,7 @@ class ServiceRunnerTest(RunnerBase):
         self.u.tick(cid)
         api = self.u.runs[cid].api_port
         self.assertEqual(self.switches, [(api, "unit-2", True)])        # both balancers
-        self.assertEqual(self.host.restarts, [1377])                     # a switch never restarts the node
+        self.assertEqual(self.host.restarts, [])                         # a switch never restarts the node
         self.assertEqual(self.host.bridges[-1][2], c["bridge_port"])     # bridgeVia of the node unchanged
         # the re-pick measures the candidates through their own sockets (the handshake with the node's server)
         self.measured.clear()
@@ -805,24 +810,24 @@ class ServiceRunnerTest(RunnerBase):
         self.w.step()
         cid = self.cid()
         api = self.u.runs[cid].api_port
-        self.assertEqual((self.fronts(), self.host.restarts), (1, [1377]))
+        self.assertEqual((self.fronts(), self.host.restarts), (1, []))    # a TCP node: never restarted
         self.add_subs(1)
         self.w.check()
         self.w.step()
         s3 = next(s for s in self.chain()["subs"] if s["id"] == "unit-3")
         self.assertEqual(self.handler.calls, [("ado", api, "unit-3", s3["port"], s3["bridge_port"], True, False)])
-        self.assertEqual((self.fronts(), self.host.restarts), (1, [1377]))   # no front restart, no NODE_RESTART
+        self.assertEqual((self.fronts(), self.host.restarts), (1, []))   # no front restart, no NODE_RESTART
         cf.remove_sub(self.chain(), "unit-3")
         self.w.check()
         self.w.step()
         self.assertEqual(self.handler.calls[-1], ("rmo", api, "unit-3", True))
-        self.assertEqual((self.fronts(), self.host.restarts), (1, [1377]))
-        # the API fails: the front restarts and the node gets NODE_RESTART as before
+        self.assertEqual((self.fronts(), self.host.restarts), (1, []))
+        # the API fails: the front restarts; the TCP node is not restarted (watched; WireGuard: test_chains_reasons)
         self.handler.ok = False
         self.add_subs(1)
         self.w.check()
         self.w.step()
-        self.assertEqual((self.fronts(), self.host.restarts), (2, [1377, 1377]))
+        self.assertEqual((self.fronts(), self.host.restarts), (2, []))
         bin_ = next(i for i in self.front_cfg()["inbounds"] if i["tag"] == "bridge-in")
         self.assertEqual(bin_["port"], self.chain()["bridge_port"])     # the public bridge port and its lock
         self.assertEqual([r for r in self.front_cfg()["routing"]["rules"] if r["inboundTag"] == ["bridge-in"]][-1],

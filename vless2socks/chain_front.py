@@ -33,6 +33,7 @@ import copy
 import hashlib
 import json
 import subprocess
+import threading
 from typing import Any, Callable, Optional
 
 from . import chain_runtime
@@ -41,7 +42,7 @@ from .noconsole import no_window_kwargs
 
 __all__ = ["BAL_CHAIN", "BAL_BRIDGE", "API_TAG", "PROBE_NODE", "API_SERVICES", "unit_tag", "unit_outbounds",
            "build_front_config", "front_units", "unit_config", "api_bo_args", "api_ado_args", "api_rmo_args",
-           "switch", "add_unit", "remove_unit", "front_signature", "front_dir", "unit_dir"]
+           "switch", "add_unit", "remove_unit", "front_signature", "front_dir", "unit_dir", "last_error"]
 
 BAL_CHAIN = "bal-chain"
 BAL_BRIDGE = "bal-bridge"
@@ -213,13 +214,41 @@ def api_rmo_args(xray: Any, api_port: int, tags: list) -> list[str]:
     return [str(xray), "api", "rmo", f"--server=127.0.0.1:{int(api_port)}"] + [str(t) for t in tags]
 
 
+_last = threading.local()                               # the detail of the last failed API call (per thread)
+
+
+def last_error() -> str:
+    """Why the last API call of THIS thread failed ("" - it passed): the return code and stderr of xray, or the
+    timeout / exception (chains.log: the reason of a front restart, 11.11.2026)."""
+    return str(getattr(_last, "err", "") or "")
+
+
+def _detail(args: list, res: Any = None, exc: Optional[BaseException] = None) -> str:
+    what = " ".join(str(a) for a in list(args)[1:4])          # api bo --server=...
+    if exc is not None:
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return f"{what}: no answer in {API_TIMEOUT_S:g} s (timeout)"
+        return f"{what}: {type(exc).__name__}: {str(exc)[:160]}"
+    rc = getattr(res, "returncode", None)
+    err = getattr(res, "stderr", b"") or getattr(res, "stdout", b"") or b""
+    if isinstance(err, bytes):
+        err = err.decode("utf-8", "replace")
+    err = " ".join(str(err).split())[:200]
+    return f"{what}: rc={rc}" + (f", stderr: {err}" if err else "")
+
+
 def _call(run: Callable[..., Any], args: list, data: Optional[bytes] = None) -> bool:
     kw: dict = {"input": data} if data is not None else {"stdin": subprocess.DEVNULL}
+    _last.err = ""
     try:
         res = run(args, capture_output=True, timeout=API_TIMEOUT_S, **kw, **no_window_kwargs())
-        return getattr(res, "returncode", 1) == 0
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        _last.err = _detail(args, exc=e)
         return False
+    if getattr(res, "returncode", 1) == 0:
+        return True
+    _last.err = _detail(args, res)
+    return False
 
 
 def add_unit(xray: Any, api_port: int, uid: str, port: int, bridge_port: int = 0, bridge: bool = False,
@@ -249,11 +278,10 @@ def switch(xray: Any, api_port: int, active: Optional[str], bridge: bool,
     answered 0. Never raises."""
     pairs = [(BAL_CHAIN, _target(active, "c"))] + ([(BAL_BRIDGE, _target(active, "b"))] if bridge else [])
     ok = True
+    errs = []
     for bal, target in pairs:
-        try:
-            res = run(api_bo_args(xray, api_port, bal, target), capture_output=True, timeout=API_TIMEOUT_S,
-                      stdin=subprocess.DEVNULL, **no_window_kwargs())
-            ok = ok and getattr(res, "returncode", 1) == 0
-        except (OSError, subprocess.SubprocessError, ValueError):
+        if not _call(run, api_bo_args(xray, api_port, bal, target)):
             ok = False
+            errs.append(f"{bal} -> {target}: " + last_error().split(": ", 1)[-1])
+    _last.err = "; ".join(errs)
     return ok
