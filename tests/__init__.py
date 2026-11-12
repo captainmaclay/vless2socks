@@ -165,6 +165,8 @@ def _isolate_data_files() -> None:
     backup_manager.IP_HISTORY_FILE = tmp / "ip_history.json"
     import ip_history
     ip_history.STORE_FILE = tmp / "ip_history.json"
+    import server_health                  # server status history of the status sweep: never APP_DIR/runtime
+    server_health.STORE_FILE = tmp / "runtime" / "server_health.json"
     import mod_host                       # host-side mod caches (node tags, cards): never APP_DIR/runtime
     mod_host.RUNTIME_ROOT = tmp / "runtime" / "mods"
     # modules of mod "profiles" (mods/profiles/, on sys.path above): their data files point into tmp too

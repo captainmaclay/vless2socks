@@ -45,6 +45,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "start_minimized_tray": False,
     "launch_at_startup": False,
     "auto_reconnect": True,
+    # server-status sweep (gui.VlessApp._start_status_sweep): one parallel sweep every N seconds, steady cadence
+    "status_poll_interval_s": 5,
     "reconnect_intervals": DEFAULT_RECONNECT_INTERVALS,
     "auto_backup_enabled": False,
     "backup_interval_hours": 24,
