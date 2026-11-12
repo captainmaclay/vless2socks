@@ -211,7 +211,8 @@ Main application window inheriting from `tk.Tk`.
 
 | Method | Description |
 |--------|-------------|
-| `_poll_loop()` | Every 3 seconds: poll all proxy health, update overview, check auto-backup |
+| `_poll_loop()` | Every 4 seconds housekeeping (auto-backup and more); starts the status sweep when its slot is due |
+| `_start_status_sweep()` | Status sweep on its own steady cadence (`status_poll_interval_s`, default 5 s, 2..600): no overlapping sweeps, checks in a background pool, results applied in one batch via `after(0)`, every result recorded in `server_health`; idle proxies get `server_health.check_pool` (SYSTEM_PROFILE_SPEC.md 28) |
 | `start_all()` | Start every proxy instance sequentially |
 | `stop_all()` | Stop every proxy instance |
 | `refresh_overview()` | Rebuild overview dashboard grid |
@@ -398,6 +399,17 @@ instances.json + config.json + settings.json + .env
 
 - `SORT_DEFAULT_KEY = "sort_default"` (settings.json, shared by the GUI and the Пульт), `is_default(get_setting)`, `sort_key(dnd_pos, number, default, tie)`, `reorder(displayed, section_new)` -> `{key: position}`, `move(keys, src, dst)`.
 - Positions: proxies `cfg["dnd_pos"]` (instances.json), profiles `dnd_pos` (system_profiles.json, `display_ordered` / `set_positions`, written by the mod). Drag and drop in the Overview: `overview_view.OverviewView.on_card_reorder` -> `VlessApp.on_card_reorder`; inside a mod section the host turns ⇅ off and sends the section's `reorder_action` with the keys in the new order.
+- Running on top (12.11.2026, SYSTEM_PROFILE_SPEC.md 22.2): `RUNNING_FIRST_KEY = "running_first"` (default on, Overview filter menu), `is_running_first(get_setting)`, `running_first(items, is_running)` (stable: running first, the user order inside each part), `drop_order(section_new, base, is_running)` (a drop in that view saved back in the user order, `dnd_pos` never stores "on top").
+
+### `auto_rotation.py` — Watcher mode Auto-Rotation (SYSTEM_PROFILE_SPEC.md 27)
+
+- No Tk. Keeps up only the best N VLESS + M AmneziaWG of the current WorkSpace (`auto_rotation_vless_count` 15, `auto_rotation_awg_count` 5, 0..200; on/off `auto_rotation_enabled`) plus the always-watched proxies; state per WorkSpace in `runtime/auto_rotation.json`.
+- Pure planner `compute_plan` (drop / promote / start / stop, hysteresis), `snapshot` (GUI thread) + `RotationEngine.plan` (worker) + `apply`, `prime` (start-up / switch-on fill), `outside_pool`, `is_member`, `counts` (Watcher pill); `Health` adapts `server_health`. Driven by `VlessApp._auto_rotation_tick` (30 s) and `proxy_watcher.is_watched` / `pills`.
+
+### `server_health.py` — Server status history and ranking (SYSTEM_PROFILE_SPEC.md 28)
+
+- No Tk. `server_key` (`scheme://host:port`), `HealthStore` (`runtime/server_health.json`, 50 samples per server, debounced atomic writes, `stats` / `score` 0..100 / `rank`), `probe_tcp`, `probe_target` (None for UDP: WireGuard, AmneziaWG, OpenVPN-UDP), `AsyncChecker`, `check_pool` (rate-limited TCP probe of idle proxies: 6 per call, a server at most every 300 s).
+- Fed by the GUI status sweep (`VlessApp._start_status_sweep`, every `status_poll_interval_s`); read by `auto_rotation`.
 
 ### `vendor_c_active.py` - Registry of active Vendor C profiles (SYSTEM_PROFILE_SPEC.md 24) - to be implemented
 
@@ -644,7 +656,9 @@ Package exports: `XrayProcess`, `XrayStartupError`, `build_xray_config`, `XRAY`.
 > | Groups (`proxy_groups`), group tabs, Overview view (`overview_view_mode`) | `settings.json` | yes |
 > | WorkSpaces (`workspaces`), "SystemProfile - pin on top" (`sp_pin_top`) | `settings.json` | yes |
 > | Per-proxy flags and memberships (`system_proxy`, `telegram_proxy`, `work_proxy`, `bridge`, `on_bridge`, `killswitch`, `groups`, `workspaces`, `order`, `name`) | `instances.json` | yes |
-> | Proxy IP history (60 days) | `ip_history.json` | yes |
+> | Watcher Auto-Rotation (`auto_rotation_enabled`, `auto_rotation_vless_count`, `auto_rotation_awg_count`), status sweep period (`status_poll_interval_s`), Overview "Running on top" (`running_first`) | `settings.json` | yes |
+| Proxy IP history (60 days) | `ip_history.json` | yes |
+| Auto-Rotation set (`runtime/auto_rotation.json`), server status history (`runtime/server_health.json`) | `runtime/` | no (runtime state) |
 > | Master password | `.env` | yes |
 > | GUI profiles (SystemProfile): numbers, pins, names, e-mails | `system_profiles.json` | yes, as a `backup_files` entry of mod "profiles" (the backup is encrypted; only while the mod is installed) |
 

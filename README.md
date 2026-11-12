@@ -146,6 +146,8 @@ The application has **7 main tabs**. Screenshots show the current version with d
 Real-time dashboard showing all configured SOCKS5 proxies with their status, ports, country flags, and quick actions:
 - Start/Stop All buttons and Refresh Geo for batch operations.
 - **Copy TG_socks** quick button on any proxy instance flagged with `TelegramProxy`.
+- Each card names the upstream type before its ports: `AmneziaWG · SOCKS5: 127.0.0.1:1324 | HTTP: ...` (SOCKS5 / HTTP are the local inbound of every proxy).
+- **Running on top** (filter menu, default on): running proxies are listed above the others; inside each part (and inside each group) your order stays.
 - **RestartServices Widget** with live health status indicator and slide-down context menu showing the active TelegramProxy upstream socket (`TelegramProxy ({active_socket})`).
 
 ### 🛡️ Proxies
@@ -270,6 +272,8 @@ vless2socks/
 │       ├── config_builder.py # Xray JSON config generator
 │       └── runner.py       # Xray process manager
 │
+├── auto_rotation.py       # Watcher mode Auto-Rotation: best N VLESS + M AmneziaWG of the WorkSpace
+├── server_health.py       # Server status history, score/rank, TCP probes (runtime/server_health.json)
 ├── proxy_watcher.py       # Watcher: which proxies start with the program and are kept up
 │   ├── __init__.py
 │   ├── core.py             # Watcher core, state machine & backoff scheduler
@@ -359,6 +363,10 @@ One service decides which proxies are kept up (it replaces the former Zapret2 Wa
 - **Program start:** only the watched proxies are started (nothing when the Watcher is off).
 - **Keeping them up:** a watched proxy that goes down (and was not stopped by you) is brought back with growing pauses (Options → Watcher pauses, default `10 → 15 → 30 → 60 → 120 → 180 → 30` s). When TelegramProxy is watched, its dispatcher is kept running too.
 - **Status pills** right of the button: TelegramProxy, SystemProxy and every selected group as running/total.
+- **⟳ Auto-Rotation** (menu row): only the best N VLESS + M AmneziaWG servers of the current WorkSpace (Options, default 15 + 5) plus SystemProxy / WorkProxy / Bridge / TelegramProxy are kept up; failed members are replaced by the best of the rest by reliability and ping. The set survives restarts (`runtime/auto_rotation.json`), members carry an "⟳ AR" badge. Details: `SYSTEM_PROFILE_SPEC.md` 27.
+  - While it is on, the **All / group rows are unchecked and greyed** ("not active with Auto-Rotation"); your selection is kept and comes back when the rotation is switched off. Clicking a grey row switches the rotation off. Switching it on while other proxies run asks **"Stop N proxies outside the Auto-Rotation pool?"** (stopped 6 at a time; "No" leaves them running, unwatched).
+  - Limits: AmneziaWG servers cannot be checked by a TCP probe (UDP), so idle AWG candidates are verified only by starting them; switching the rotation off stops nothing.
+- **Server status:** the proxies are checked on a steady cadence (`status_poll_interval_s` in `settings.json`, default 5 s, 2..600), never overlapping and off the UI thread; every result goes into a per-server history (`runtime/server_health.json`, last 50 checks) that ranks servers by reliability and ping. Idle proxies get a cheap, rate-limited TCP probe (6 servers per sweep, each at most every 5 min). Details: `SYSTEM_PROFILE_SPEC.md` 28.
 
 ---
 
@@ -698,6 +706,8 @@ GUI поднимает каждый прокси отдельным процес
 Панель мониторинга со всеми настроенными прокси: статус, порты, флаги стран, кнопки управления:
 - Групповые операции «Запустить все» / «Остановить все» и «Обновить GeoIP».
 - Быстрая кнопка **Copy TG_socks** на карточках прокси, отмеченных флагом `TelegramProxy`.
+- Карточка показывает тип вышестоящего сервера перед портами: `AmneziaWG · SOCKS5: 127.0.0.1:1324 | HTTP: ...` (SOCKS5 / HTTP — локальный вход любого прокси).
+- **Включённые сверху** (меню фильтра, по умолчанию вкл.): запущенные прокси — над остальными; внутри каждой части (и каждой группы) сохраняется ваш порядок.
 - Виджет **RestartServices** с живым индикатором состояния и выпадающим меню со строкой активного сокета `TelegramProxy ({активный_сокет})` (или `не выбрано`).
 
 ### 🛡️ Прокси (Proxies)
@@ -816,6 +826,10 @@ GUI поднимает каждый прокси отдельным процес
 - **Старт программы:** запускаются только выбранные прокси (при выключенном Watcher — никакие).
 - **Подъём после падения:** упавший выбранный прокси (если его не остановили вы) поднимается с нарастающими паузами (Опции → паузы Watcher, по умолчанию `10 → 15 → 30 → 60 → 120 → 180 → 30` с). Если выбран TelegramProxy, Watcher держит запущенным и его диспетчер.
 - **Индикаторы** справа от кнопки: TelegramProxy, SystemProxy и каждая выбранная группа — сколько из скольких работает.
+- **⟳ Авто-ротация** (строка меню): поддерживаются только лучшие N VLESS + M AmneziaWG текущего WorkSpace (Опции, по умолчанию 15 + 5) и SystemProxy / WorkProxy / Bridge / TelegramProxy; упавшие участники заменяются лучшими из остальных по надёжности и пингу. Набор переживает перезапуск (`runtime/auto_rotation.json`), у участников бейдж «⟳ АР». Подробно: `SYSTEM_PROFILE_SPEC.md` 27.
+  - Пока она включена, **строки «Все» и групп сняты и серые** («не действует при Авто-ротации»); ваш выбор сохраняется и возвращается при выключении ротации. Клик по серой строке выключает ротацию. Включение при других запущенных прокси спрашивает **«Остановить N прокси вне пула Авто-ротации?»** (останавливаются по 6; «Нет» — работают дальше, но не поднимаются).
+  - Ограничения: серверы AmneziaWG нельзя проверить TCP-пробой (UDP), поэтому неработающие кандидаты AWG проверяются только запуском; выключение ротации ничего не останавливает.
+- **Статус серверов:** прокси опрашиваются с ровным шагом (`status_poll_interval_s` в `settings.json`, по умолчанию 5 с, 2..600), без наложения опросов и вне потока интерфейса; каждый результат попадает в историю сервера (`runtime/server_health.json`, последние 50 проверок), по ней серверы ранжируются по надёжности и пингу. Неработающие прокси получают дешёвую TCP-пробу с лимитом (6 серверов за опрос, каждый не чаще раза в 5 мин). Подробно: `SYSTEM_PROFILE_SPEC.md` 28.
 
 ---
 

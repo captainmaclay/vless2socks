@@ -44,6 +44,7 @@
 ## Правила для сабагентов тестов
 - Файлы проекта не править, ничего не чинить и не коммитить - только прогон и отчёт.
 - `instances.json` и `settings.json` пользователя не трогать (тесты работают на временных данных, `tests/__init__.py`).
+- То же для `runtime/server_health.json` и `runtime/auto_rotation.json` (12.11.2026): `tests/__init__.py` уводит `server_health.STORE_FILE` во временную папку, а состояние авто-ротации лежит рядом с временным `settings.json` (`auto_rotation.state_path`). Новые модули: `tests/test_server_health.py`, `tests/test_auto_rotation.py`, `tests/test_overview_running_first.py` (SYSTEM_PROFILE_SPEC.md 28, 27, 22.2).
 - Рабочую программу vless2socks и её моды не запускать, не останавливать и не перезапускать; убивать только
   свои процессы.
 - GUI-тесты - только в фоне (скилл gui-background-tests), никаких снимков экрана.
