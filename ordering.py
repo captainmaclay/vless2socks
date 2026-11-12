@@ -46,3 +46,39 @@ def move(keys: list, src: int, dst: int) -> list:
     item = keys.pop(src)
     keys.insert(max(0, min(dst, len(keys))), item)
     return keys
+
+
+# ── running proxies first (Overview, user 12.11.2026) ──
+#: settings.json: the Overview shows the running proxies above the others (default on); the order inside each part
+#: stays the user's (drag positions / # / by type), so it is the first key of every sort, never a sort of its own
+RUNNING_FIRST_KEY = "running_first"
+
+
+def is_running_first(get_setting: Callable[[str, Any], Any]) -> bool:
+    return bool(get_setting(RUNNING_FIRST_KEY, True))
+
+
+def running_first(items: Iterable[Any], is_running: Callable[[Any], bool]) -> list:
+    """items with the running ones first; stable: the order inside the running and the stopped part stays."""
+    items = list(items)
+    flags = [bool(is_running(i)) for i in items]
+    return [i for i, f in zip(items, flags) if f] + [i for i, f in zip(items, flags) if not f]
+
+
+def drop_order(section_new: list, base: Iterable[Hashable], is_running: Callable[[Any], bool]) -> list:
+    """A drop in a running-first view, back in the user's order. section_new: the section's keys as dropped
+    (running ones shown first); base: the keys in the user's order (without running-first). The running keys of
+    the section take the places of the section's running keys in `base` in their new order, the stopped ones the
+    places of its stopped keys - so a proxy that stops later goes back where the user put it among the stopped."""
+    run = [k for k in section_new if is_running(k)]
+    rest = [k for k in section_new if not is_running(k)]
+    section = set(section_new)
+    out: list = []
+    seen: set = set()
+    for k in base:
+        if k in section and k not in seen:
+            seen.add(k)
+            q = run if is_running(k) else rest
+            if q:
+                out.append(q.pop(0))
+    return out + [k for k in run + rest if k not in out]

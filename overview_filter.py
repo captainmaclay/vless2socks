@@ -89,6 +89,13 @@ def type_title(proto: str) -> tuple[str, str]:
     return (cat["icon"], cat["name"]) if cat else ("❔", "")
 
 
+def ports_text(inst: Any, host: str, port: Any, tail: str) -> str:
+    """The ports line of an Overview card: the upstream type first ("AmneziaWG · SOCKS5: 127.0.0.1:1324  |  ..."),
+    since "SOCKS5:" / "HTTP:" are the local inbound of every proxy, not its type; no type for an unknown link."""
+    name = type_title(proto_of(inst))[1]
+    return f"{name + ' · ' if name else ''}SOCKS5: {host}:{port}  |  {tail}"
+
+
 # ── favorites sets of the mod "chains" ──
 def user_sets(chains_data: Any) -> list[dict]:
     """The user favorites sets (chains_model normalized data "sets"): [{"id", "name", "types", "proxies"}]."""

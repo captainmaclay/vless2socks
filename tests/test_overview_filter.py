@@ -95,6 +95,20 @@ class ProtoTests(unittest.TestCase):
         self.assertEqual(ovf.TYPE_ORDER, tuple(c["proto"] for c in proxy_groups.TYPE_CATEGORIES))
         self.assertIn("amneziawg", ovf.TYPE_ORDER)
 
+    def test_ports_text_names_the_upstream_type(self):
+        """The card line: SOCKS5/HTTP is the local inbound of every proxy; the type (AmneziaWG...) goes first."""
+        tail = "HTTP: 127.0.0.1:11324"
+        line = lambda url: ovf.ports_text(Inst("p", url), "127.0.0.1", 1324, tail)
+        self.assertEqual(line("amneziawg://185.107.56.153:51820/?pk=x"),
+                         "AmneziaWG · SOCKS5: 127.0.0.1:1324  |  HTTP: 127.0.0.1:11324")
+        self.assertTrue(line("awg://h:1").startswith("AmneziaWG · "))
+        self.assertTrue(line(AWG_CONF).startswith("AmneziaWG · "))
+        self.assertTrue(line(WG_CONF).startswith("WireGuard · "))
+        self.assertTrue(line("wireguard://h:1").startswith("WireGuard · "))
+        self.assertTrue(line("vless://a").startswith("VLESS · "))
+        self.assertTrue(line("socks5://h:1").startswith("SOCKS5 · SOCKS5: "))
+        self.assertEqual(line("trojan://zzz"), "SOCKS5: 127.0.0.1:1324  |  HTTP: 127.0.0.1:11324")   # unknown
+
 
 class FilterTests(unittest.TestCase):
     def test_all_keeps_pool_and_order(self):
