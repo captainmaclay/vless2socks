@@ -12,6 +12,11 @@ It replaces the separate Zapret2 Watcher and the per-proxy "auto reconnect" swit
 * While the Watcher is on, a watched proxy that is down (and was not stopped by the
   user) is brought back up, with pauses between attempts from the reconnect intervals.
 * Status pills: TelegramProxy, SystemProxy, WorkProxy, Bridge and every selected group, as running/total.
+* Auto-Rotation (auto_rotation.py, setting ``auto_rotation_enabled``): the selection is set aside and, inside
+  the scope, only the rotation set (N VLESS + M AmneziaWG, members and pending candidates) is watched; the
+  always-watched flags above stay watched. The pills then show one "Auto-Rotation" pill instead of All / groups.
+  The rotation and the selection are exclusive in the menu (shown_checked, pick_while_rotating): the selection is
+  kept while the rotation is on and comes back when it is switched off.
 
 This module has no Tk code; the GUI drives it (see VlessApp).
 """
@@ -22,6 +27,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional, Sequence
 
+import auto_rotation
 import proxy_groups
 import settings_manager
 
@@ -145,6 +151,23 @@ def toggle(targets: Sequence[str], key: str, known_group_ids: Optional[Iterable[
     return normalize(current, known_group_ids)
 
 
+def pick_while_rotating(targets: Sequence[str], key: str,
+                        known_group_ids: Optional[Iterable[str]] = None) -> list[str]:
+    """A target row clicked while Auto-Rotation is on (the rows are greyed, the rotation is switched off by the
+    click): the saved selection comes back with `key` checked - kept as it is when `key` is in it already,
+    otherwise `key` is toggled in (``all`` alone for ``all``)."""
+    saved = normalize(targets, known_group_ids)
+    if str(key) in saved:
+        return saved
+    return toggle(saved, key, known_group_ids)
+
+
+def shown_checked(targets: Sequence[str], key: str, rotation_on: bool) -> bool:
+    """The check mark of a target row in the Watcher menu: Auto-Rotation and the selection (All / groups) are
+    exclusive - while the rotation is on no target row is checked (the selection is kept for later)."""
+    return (not rotation_on) and key in targets
+
+
 # ── membership ──
 def has_url(cfg: dict[str, Any]) -> bool:
     return str(cfg.get("url", "")).strip().startswith(PROXY_SCHEMES)
@@ -183,6 +206,9 @@ def is_watched(inst: Any, targets: Sequence[str], ws: Any = _UNSET) -> bool:
         import workspaces
         if not workspaces.contains(ws, inst.cfg):
             return False
+    if auto_rotation.is_enabled():
+        # Auto-Rotation: only the rotation set of the scope (members and candidates being verified)
+        return auto_rotation.is_member(inst, ws["id"] if ws is not None else "", include_pending=True)
     if ALL in targets:
         return True
     if FLAG_TELEGRAM in targets and inst.is_telegram_proxy():
@@ -236,6 +262,10 @@ def pills(instances: Sequence[Any], targets: Sequence[str], groups: Sequence[dic
            Pill(FLAG_WORK, "WorkProxy", *_count(instances, _is_work)),
            Pill(FLAG_BRIDGE, "Bridge", *_count(instances, _is_bridge))]
     scope = scope_ws()
+    if auto_rotation.is_enabled():
+        up, total = auto_rotation.counts(instances, scope["id"] if scope is not None else "")
+        out.append(Pill(auto_rotation.PILL_KEY, "Auto-Rotation", up, total))
+        return out
     if scope is not None:
         import workspaces
         instances = [i for i in instances if workspaces.contains(scope, i.cfg)]

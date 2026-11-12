@@ -414,6 +414,8 @@ class TestHealthSweep(unittest.TestCase):
     def setUp(self):
         _App._poll_loop = gui.VlessApp._poll_loop
         _App._apply_poll_results = gui.VlessApp._apply_poll_results
+        for name in ("_start_status_sweep", "_schedule_status_poll", "_status_poll_interval_s"):
+            setattr(_App, name, getattr(gui.VlessApp, name))
         self.app = _App()
         _SlowProxy.active = _SlowProxy.peak = 0
 
@@ -463,6 +465,41 @@ class TestHealthSweep(unittest.TestCase):
             started = time.monotonic()
             self.app._poll_loop()
             self.assertLess(time.monotonic() - started, 0.2)   # returns at once; work is in the background
+
+    def test_steady_cadence_and_server_health(self):
+        """Sweeps follow status_poll_interval_s from slot to slot; a slot meeting a running sweep is skipped;
+        results of running proxies land in server_health under the server key."""
+        import server_health
+        store = server_health.HealthStore(Path(tempfile.mkdtemp(prefix="srv_h_")) / "h.json", debounce_s=60)
+        proxy = _SlowProxy(0.05)
+        proxy.running, proxy.is_transitioning = True, False
+        proxy.cfg = {"url": "vless://u@sweep.example:443#x"}
+        self.app.instances = [proxy]
+        with mock.patch.object(server_health, "get_store", return_value=store), \
+                mock.patch.object(server_health, "check_pool", return_value=[]), \
+                mock.patch.object(gui.settings_manager, "get_setting",
+                                  side_effect=lambda k, d=None: 15 if k == "status_poll_interval_s" else d):
+            self.app._status_poll_next_at = 0.0
+            self.app._start_status_sweep()
+            slot = self.app._status_poll_next_at
+            self.assertAlmostEqual(slot - time.monotonic(), 15, delta=1)
+            self.app._start_status_sweep()                        # not due yet: nothing
+            self.assertEqual(self.app._status_poll_next_at, slot)
+            end = time.monotonic() + 5
+            while time.monotonic() < end and not proxy.applied:
+                self.app.update()
+                time.sleep(0.01)
+            self.assertEqual(proxy.applied, [True])
+            st = store.stats("vless://sweep.example:443")
+            self.assertEqual((st["samples"], st["success_rate"]), (1, 1.0))
+            # overdue slot while a sweep "runs": skipped, next slot one interval ahead
+            self.app._poll_sweep_running = True
+            self.app._status_poll_next_at = time.monotonic() - 1
+            self.app._start_status_sweep()
+            self.assertGreater(self.app._status_poll_next_at, time.monotonic() + 13)
+            self.assertEqual(proxy.applied, [True])
+            self.app._poll_sweep_running = False
+        store._timer and store._timer.cancel()
 
 
 class TestStartupCoalescing(unittest.TestCase):

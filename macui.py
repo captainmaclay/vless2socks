@@ -670,6 +670,16 @@ class MacCheckRow(tk.Frame):
             self.checked = bool(value)
             self._draw()
 
+    def set_dimmed(self, dimmed: bool, note: str = "") -> None:
+        """Grey the row (it does not apply now) and show `note` in place of the hint; it stays clickable."""
+        if not hasattr(self, "_label_fg"):
+            self._label_fg = self.label.cget("fg")
+            self._hint_text = self.hint.cget("text") if self.hint is not None else ""
+        self.dimmed = bool(dimmed)
+        self.label.configure(fg=MAC["label_3"] if dimmed else self._label_fg)
+        if self.hint is not None:
+            self.hint.configure(text=(note or self._hint_text) if dimmed else self._hint_text)
+
 
 # ── Material "refresh" icon (header ⟳ button, 03.11.2026) ─────────
 # A text glyph (⟳) comes from a fallback font and sits off-centre; a drawn image is centred exactly by

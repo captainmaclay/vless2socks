@@ -60,6 +60,8 @@ import tab_drag
 import settings_manager
 import subscriptions
 import proxy_watcher
+import auto_rotation                  # Watcher mode Auto-Rotation (auto_rotation.py)
+import server_health
 import updater
 from macui import MAC, MacButton, MacCheckRow, MacDivider, MacSegmented, MacTabChip, refresh_icon, ui_font
 import responsive
@@ -466,6 +468,10 @@ TG_PORT_MIN = 1024
 EXIT_TIMEOUT_S = 8.0
 #: Proxy health checks run in parallel during one status sweep
 HEALTH_CHECK_WORKERS = 16
+#: Status sweep period (setting status_poll_interval_s) and its bounds
+STATUS_POLL_INTERVAL_S = 5.0
+STATUS_POLL_MIN_S = 2.0
+STATUS_POLL_MAX_S = 600.0
 #: Grace period during which a newly started proxy is warming up, initializing its core,
 #: and binding its listening port. Health checks during this window will not trigger
 #: error state or self-recovery restarts.
@@ -7020,6 +7026,13 @@ class VlessApp(tk.Tk):
         view = getattr(self, "overview_view", None)
         if view is None or not dirty:
             return
+        shown_run = getattr(self, "_overview_run_shown", None) or {}
+        if (any(i in shown_run and shown_run[i] != bool(getattr(i, "running", False)) for i in dirty)
+                and ordering.is_running_first(settings_manager.get_setting)):
+            # a proxy started / stopped: its place in the running-first order changed - one coalesced redraw
+            # (refresh_overview) re-sorts the list and draws the new state; a burst of starts costs one redraw
+            self.refresh_overview()
+            return
         names = None
         if self.overview_view_mode == proxy_groups.VIEW_LIST:
             names = {g["id"]: g["name"] for g in proxy_groups.load_groups()}
@@ -7283,6 +7296,8 @@ class VlessApp(tk.Tk):
             badges.append((f" {t('badge_work_proxy')} ", C["teal"]))
         if inst.is_telegram_proxy():
             badges.append((f" {t('badge_telegram_proxy')} ", C["peach"]))
+        if auto_rotation.is_enabled() and auto_rotation.is_member(inst):        # member of the rotation set
+            badges.append((f" {t('badge_auto_rotation')} ", C["green"]))
         # Bridge (15): a bridge for others / On-Bridge (goes through one)
         badge_clicks = {}
         if inst.rides_chain() or inst.has_onbridge_chain():
@@ -7335,10 +7350,8 @@ class VlessApp(tk.Tk):
             if b.fg == "#cdd6f4":
                 b.fg = MAC["label"]
 
-        if sp_line:
-            ports_text = f"SOCKS5: {h}:{port}  |  {sp_line}"
-        else:
-            ports_text = f"SOCKS5: {h}:{port}  |  HTTP: {h}:{http_port}"
+        # upstream type first: "SOCKS5:" / "HTTP:" are the local inbound of every proxy (AmneziaWG too)
+        ports_text = overview_filter.ports_text(inst, h, port, sp_line or f"HTTP: {h}:{http_port}")
 
         selecting = getattr(self, "_selection_mode", False)
         return CardModel(
@@ -8975,9 +8988,16 @@ class VlessApp(tk.Tk):
             self._log(f"🎛 [Mods] {mod_id}: " + t("dnd_saved_log"))
             return
         proxies = [k for k in shown if not isinstance(k, tuple)]
+        keys = list(keys)
+        base = getattr(self, "_overview_base_order", None)
+        if base is not None and ordering.is_running_first(settings_manager.get_setting):
+            # running-first view: save the drop in the user's order (running first is not stored in dnd_pos)
+            run = getattr(self, "_overview_run_shown", None) or {}
+            keys = ordering.drop_order(keys, base, lambda i: run.get(i, False))
+            proxies = list(base)
         # proxies of other WorkSpaces / views keep their order after the shown ones
         proxies += [i for i in self._overview_ordered(self.instances) if i not in proxies]
-        for inst, pos in ordering.reorder(proxies, list(keys)).items():
+        for inst, pos in ordering.reorder(proxies, keys).items():
             inst.cfg["dnd_pos"] = pos
         self.save_all()
         self._log("📦 " + t("dnd_saved_log"))
@@ -8997,6 +9017,12 @@ class VlessApp(tk.Tk):
         out = overview_filter.apply(pool, ref, by_type, groups, sets, member_ids.get)
         self._overview_filter_shown = (overview_filter.resolve(ref, groups, sets), len(out), by_type)
         self._style_overview_filter_btn()
+        # running proxies above the others (default on): the first key, the order above stays inside each part;
+        # the groups view keeps it inside every group (proxy_groups.partition keeps the pool order)
+        self._overview_run_shown = {inst: bool(getattr(inst, "running", False)) for inst in out}
+        self._overview_base_order = out
+        if ordering.is_running_first(settings_manager.get_setting):
+            out = ordering.running_first(out, self._overview_run_shown.get)
         return out
 
     def _style_overview_filter_btn(self) -> None:
@@ -9042,6 +9068,10 @@ class VlessApp(tk.Tk):
         menu.add_separator()
         menu.add_command(label=("✓ " if by_type else "    ") + t("ovf_sort_type"),
                          command=lambda: self.set_overview_filter(None, not by_type))
+        run_first = ordering.is_running_first(settings_manager.get_setting)
+        menu.add_command(label=("✓ " if run_first else "    ") + t("ovf_running_first"),
+                         command=lambda: (settings_manager.set_setting(ordering.RUNNING_FIRST_KEY, not run_first),
+                                          self._render_overview(reset_scroll=True)))
         btn = getattr(self, "overview_filter_btn", None)
         try:
             x, y = (btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height()) if btn is not None \
@@ -9078,6 +9108,19 @@ class VlessApp(tk.Tk):
         if not self.watcher_enabled:
             self._log("👁 [Watcher] Off: no proxies are started automatically.")
         else:
+            if auto_rotation.is_enabled():
+                # Auto-Rotation: the persisted set (or, with none yet, the best N + M by the health ranking) is
+                # filled now, so the start below brings up only it and the always-watched ones - never the
+                # whole WorkSpace and not empty until the first rotation tick
+                try:
+                    plan = auto_rotation.prime(self.instances, proxy_watcher.get_scope(), proxy_watcher.scope_ws(),
+                                               exclude=node_reserved)
+                    if plan.start or plan.promote:
+                        self._log(f"⟳ [Auto-Rotation] Startup set: {len(auto_rotation.state().active(proxy_watcher.get_scope()))} "
+                                  f"proxy(ies) ({auto_rotation.get_count('vless')} VLESS + "
+                                  f"{auto_rotation.get_count('awg')} AmneziaWG).")
+                except Exception as err:
+                    self._log(f"⚠️ [Auto-Rotation] {err}")
             to_start = proxy_watcher.startup_set(self.instances, self.watcher_targets)
             # the nodes the chains wait for first (hop 1 / bridges, other hops, exits), then the ones Claude
             # sessions, Telegram and On-Bridge proxies depend on (02.11.2026), then the rest in their order
@@ -9097,6 +9140,10 @@ class VlessApp(tk.Tk):
                 self._update_header_stats()
         self._update_telegram_dispatcher_pool()
         self.watcher_refresh()
+        loop = getattr(self, "_auto_rotation_loop", None)          # minimal test apps have none
+        if callable(loop) and not getattr(self, "_auto_rotation_loop_on", False):
+            self._auto_rotation_loop_on = True
+            self.after(auto_rotation.FIRST_TICK_MS, loop)
 
     def _watcher_tick(self):
         """After every health sweep: bring watched proxies that are down back up (with
@@ -9133,16 +9180,189 @@ class VlessApp(tk.Tk):
 
     def toggle_watcher_target(self, key: str):
         known = [g["id"] for g in proxy_groups.load_groups()]
-        self.watcher_targets = proxy_watcher.set_targets(
-            proxy_watcher.toggle(self.watcher_targets, key, known), known)
-        for k, row in getattr(self, "_watcher_rows", {}).items():
-            try:
-                row.set_checked(k in self.watcher_targets)
-            except tk.TclError:
-                pass
+        if auto_rotation.is_enabled():
+            # Auto-Rotation and All / groups are exclusive: a (greyed) target row clicked while rotating switches
+            # the rotation off and brings the saved selection back with this row checked
+            self.watcher_targets = proxy_watcher.set_targets(
+                proxy_watcher.pick_while_rotating(self.watcher_targets, key, known), known)
+            self.toggle_auto_rotation(False)
+        else:
+            self.watcher_targets = proxy_watcher.set_targets(
+                proxy_watcher.toggle(self.watcher_targets, key, known), known)
+        self._sync_watcher_rows()
         self.watcher_refresh()
         if self.watcher_enabled:
             self.after(0, self._watcher_tick)
+
+    def _sync_watcher_rows(self):
+        """Check marks of the Watcher menu: Auto-Rotation on -> its row checked, All / groups unchecked and greyed
+        ("not active with Auto-Rotation"); off -> the saved selection (watcher_targets, kept meanwhile)."""
+        on = auto_rotation.is_enabled()
+        row = getattr(self, "_auto_rotation_row", None)
+        if row is not None:
+            try:
+                row.set_checked(on)
+            except tk.TclError:
+                pass
+        for k, row in getattr(self, "_watcher_rows", {}).items():
+            try:
+                row.set_checked(proxy_watcher.shown_checked(self.watcher_targets, k, on))
+                row.set_dimmed(on, t("watcher_rotation_inactive"))
+            except (tk.TclError, AttributeError):
+                pass
+
+    # ── Auto-Rotation (auto_rotation.py): only N VLESS + M AmneziaWG of the WorkSpace are kept up ──
+    def toggle_auto_rotation(self, enabled: Optional[bool] = None, confirm: bool = True):
+        was = auto_rotation.is_enabled()
+        on = (not was) if enabled is None else bool(enabled)
+        auto_rotation.set_enabled(on)
+        self._log(f"⟳ [Auto-Rotation] {'On' if on else 'Off'} ({auto_rotation.get_count('vless')} VLESS + "
+                  f"{auto_rotation.get_count('awg')} AmneziaWG).")
+        self._sync_watcher_rows()
+        self.watcher_refresh()
+        if on and not was and self.watcher_enabled:
+            self._auto_rotation_switched_on(confirm)
+        elif on and self.watcher_enabled:
+            self.after(0, self._auto_rotation_tick)
+        self._auto_rotation_cards()
+
+    def _auto_rotation_switched_on(self, confirm: bool = True):
+        """Rotation just switched on: fill the set now (running healthy proxies adopted first), start the new
+        places, then offer to stop the running proxies outside the pool (never the always-watched ones). No ->
+        they keep running, the Watcher just no longer keeps them up."""
+        scope, scope_ws = proxy_watcher.get_scope(), proxy_watcher.scope_ws()
+        try:
+            plan = auto_rotation.prime(self.instances, scope, scope_ws,
+                                       attempts=self.watcher_reviver.attempts, exclude=node_reserved)
+        except Exception as err:
+            self._log(f"⚠️ [Auto-Rotation] {err}")
+            plan = None
+        if plan is not None and plan.start:
+            by_sid = {auto_rotation.member_id(i): i for i in self.instances}
+            to_start = [by_sid[s] for s in plan.start if s in by_sid and not by_sid[s].running]
+            if to_start:
+                self._log("⟳ [Auto-Rotation] Starting " + ", ".join(i.get_display_name() for i in to_start) + ".")
+                self.start_proxies_throttled(to_start)
+        self._auto_rotation_cards()
+        self.watcher_refresh()
+        outside = auto_rotation.outside_pool(self.instances, scope, scope_ws)
+        if outside and confirm:
+            self.close_watcher_menu()                    # the topmost menu would cover the question
+            pool = len(auto_rotation.state().active(scope))
+            if self._ask_stop_outside_pool(len(outside), pool):
+                self.stop_outside_pool(outside)
+            else:
+                self._log(f"⟳ [Auto-Rotation] {len(outside)} proxy(ies) outside the pool left running, not watched.")
+        self.after(0, self._auto_rotation_tick)
+
+    def _ask_stop_outside_pool(self, n: int, pool: int) -> bool:
+        return bool(messagebox.askyesno(
+            t("ar_stop_outside_title"),
+            t("ar_stop_outside_confirm", n=n, pool=pool, vless=auto_rotation.get_count("vless"),
+              awg=auto_rotation.get_count("awg")), icon=messagebox.QUESTION, parent=self))
+
+    AR_STOP_BATCH = 6          # proxies stopped at once when leaving the rotation pool
+    AR_STOP_GAP_MS = 300
+
+    def stop_outside_pool(self, insts: list) -> int:
+        """Stop the given proxies a few at a time (stop_async does the work in a worker thread). Not a user's
+        stop: they stay candidates for the rotation later. Always-watched ones are never stopped."""
+        queue = [i for i in insts if not auto_rotation.is_pinned(i)]
+        self._log(f"⟳ [Auto-Rotation] Stopping {len(queue)} proxy(ies) outside the pool.")
+        ref = weakref.ref(self)
+
+        def batch(rest):
+            app = ref()
+            if app is None:
+                return
+            for inst in rest[:app.AR_STOP_BATCH]:
+                if inst.running and not inst.is_transitioning and not auto_rotation.is_member(inst, include_pending=True):
+                    app.watcher_reviver.forget(inst)
+                    inst.stop_async(callback=lambda i=inst: setattr(i, "_manual_stop", False))
+            if rest[app.AR_STOP_BATCH:]:
+                app.after(app.AR_STOP_GAP_MS, batch, rest[app.AR_STOP_BATCH:])
+            else:
+                app.update_tray_icon()
+                app._update_header_stats()
+
+        batch(queue)
+        return len(queue)
+
+    def _auto_rotation_loop(self):
+        try:
+            self._auto_rotation_tick()
+        except Exception as err:
+            self._log(f"⚠️ [Auto-Rotation] {err}")
+        self.after(auto_rotation.TICK_MS, self._auto_rotation_loop)
+
+    def _auto_rotation_tick(self):
+        """Snapshot on the GUI thread, plan (health check of a few candidates included) in the background pool,
+        apply back here (_auto_rotation_apply)."""
+        if not (self.watcher_enabled and auto_rotation.is_enabled()):
+            return
+        engine = getattr(self, "_auto_rotation_engine", None)
+        if engine is None:
+            engine = self._auto_rotation_engine = auto_rotation.RotationEngine()
+        if engine.busy:
+            return
+        scope = proxy_watcher.get_scope()
+        snap = auto_rotation.snapshot(list(self.instances), scope, proxy_watcher.scope_ws(), engine.health,
+                                      attempts=self.watcher_reviver.attempts, exclude=node_reserved)
+        engine.busy = True
+        ref = weakref.ref(self)
+
+        def work():
+            plan, err = None, None
+            try:
+                plan = engine.plan(snap)
+            except Exception as e:
+                err = e
+            app = ref()
+            if app is None:
+                engine.busy = False
+                return
+            app.after(0, app._auto_rotation_apply, scope, snap, plan, err)
+
+        submit_background(work)
+
+    def _auto_rotation_apply(self, scope, snap, plan, err=None):
+        engine = getattr(self, "_auto_rotation_engine", None)
+        if engine is not None:
+            engine.busy = False
+        if err is not None:
+            self._log(f"⚠️ [Auto-Rotation] {err}")
+        if (plan is None or plan.empty or not auto_rotation.is_enabled() or not self.watcher_enabled
+                or scope != proxy_watcher.get_scope()):
+            return                                         # nothing to do, or a stale plan
+        by_sid = {auto_rotation.member_id(i): i for i in self.instances}
+        name = lambda sid: by_sid[sid].get_display_name() if sid in by_sid else sid
+        for sid in plan.drop:
+            self._log(f"⟳ [Auto-Rotation] {name(sid)} leaves the set ({plan.reasons.get(sid, '')}).")
+            if sid in by_sid:
+                self.watcher_reviver.forget(by_sid[sid])
+        for sid in plan.promote:
+            self._log(f"⟳ [Auto-Rotation] {name(sid)} joins the set ({plan.reasons.get(sid, '')}).")
+        for sid in plan.stop:                              # started by the rotation, out of the set now
+            inst = by_sid.get(sid)
+            if inst is not None and inst.running and not inst.is_transitioning and not auto_rotation.is_pinned(inst):
+                self._log(f"⟳ [Auto-Rotation] Stopping {name(sid)}: out of the rotation set.")
+                # not a user's stop: the proxy stays a candidate for later
+                inst.stop_async(callback=lambda i=inst: setattr(i, "_manual_stop", False))
+        to_start = [by_sid[s] for s in plan.start if s in by_sid and not by_sid[s].running]
+        auto_rotation.RotationEngine.apply(scope, plan)
+        if to_start:
+            self._log("⟳ [Auto-Rotation] Starting " + ", ".join(i.get_display_name() for i in to_start) + ".")
+            self.start_proxies_throttled(to_start)
+        self._auto_rotation_cards({by_sid[s] for s in plan.drop + plan.promote if s in by_sid})
+        self.watcher_refresh()
+
+    def _auto_rotation_cards(self, insts=None):
+        """Re-draw the cards whose "AR" badge may have changed (all of them when not told)."""
+        for inst in (insts if insts is not None else list(self.instances)):
+            try:
+                self.update_overview_card(inst)
+            except Exception:
+                pass
 
     def _build_watcher_bar(self, parent):
         bg = C["bg"]
@@ -9178,7 +9398,8 @@ class VlessApp(tk.Tk):
                    "down": ("#4a262a", "#f38ba8"), "none": ("#2f2f38", "#9399b2")}
     # no U+FE0F (emoji presentation): Tk draws it as a wide blank after the icon
     PILL_ICONS = {proxy_watcher.FLAG_TELEGRAM: "✈", proxy_watcher.FLAG_SYSTEM: "⚙",
-                  proxy_watcher.FLAG_WORK: "💼", proxy_watcher.FLAG_BRIDGE: "🌉", proxy_watcher.ALL: "◉"}
+                  proxy_watcher.FLAG_WORK: "💼", proxy_watcher.FLAG_BRIDGE: "🌉", proxy_watcher.ALL: "◉",
+                  auto_rotation.PILL_KEY: "⟳"}
 
     def watcher_refresh(self):
         """Re-read the status pills: TelegramProxy, SystemProxy, then All or each selected group."""
@@ -9255,6 +9476,15 @@ class VlessApp(tk.Tk):
         pool = workspaces.members(scope_ws, self.instances) if scope_ws is not None else list(self.instances)
         total = sum(1 for i in pool if proxy_watcher.has_url(i.cfg))
         all_label = t("watcher_all") if scope_ws is None else t("watcher_all_ws", name=scope_ws["name"])
+        # Auto-Rotation (auto_rotation.py): a mode of its own, kept apart from the targets (rows above)
+        n_vless, n_awg = auto_rotation.get_count("vless"), auto_rotation.get_count("awg")
+        self._auto_rotation_row = MacCheckRow(inner, text=t("watcher_auto_rotation"),
+                                              checked=auto_rotation.is_enabled(), bg=MAC["control"],
+                                              hint=f"{n_vless} + {n_awg}", command=self.toggle_auto_rotation)
+        self._auto_rotation_row.pack(fill=tk.X)
+        tk.Label(inner, text=t("watcher_auto_rotation_desc", vless=n_vless, awg=n_awg), font=ui_font(self, 7, False),
+                 fg=MAC["label_2"], bg=MAC["control"], justify=tk.LEFT, wraplength=int(300 * s),
+                 ).pack(anchor="w", padx=int(32 * s), pady=(0, int(4 * s)))
         add(proxy_watcher.ALL, f"◉  {all_label}", str(total))
         section(t("watcher_flags"))
         # TelegramProxy is always watched now (no row): it must not stay down after a narrow start
@@ -9271,6 +9501,7 @@ class VlessApp(tk.Tk):
                 continue                          # a WorkSpace lists only the groups it has proxies of
             add(proxy_watcher.group_key(g["id"]), f"📁  {g['name']}", str(counts.get(g["id"], 0)))
         self._watcher_rows = rows
+        self._sync_watcher_rows()                 # Auto-Rotation on: All / groups unchecked and greyed
         tk.Frame(inner, bg=MAC["separator"], height=1).pack(fill=tk.X, pady=(int(6 * s), int(4 * s)))
         self._watcher_menu_hint = tk.Label(inner, text=t("watcher_menu_hint"), font=ui_font(self, 7, False),
                                            fg=MAC["label_2"], bg=MAC["control"], justify=tk.LEFT)
@@ -9319,6 +9550,7 @@ class VlessApp(tk.Tk):
     def close_watcher_menu(self):
         self._watcher_menu_open = False
         self._watcher_rows = {}
+        self._auto_rotation_row = None
         arrow = getattr(self, "watcher_arrow", None)
         if arrow is not None:
             try:
@@ -11635,6 +11867,32 @@ class VlessApp(tk.Tk):
             fg=C["muted"], bg=C["card"], wraplength=700, justify=tk.LEFT,
         ).pack(anchor="w", padx=36, pady=(0, 10))
 
+        # 4.5. Watcher Auto-Rotation: size of the rotation set (auto_rotation.py)
+        card_ar = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
+        card_ar.pack(fill=tk.X, pady=6, padx=2)
+        tk.Label(card_ar, text=f"  ⟳ {t('opt_auto_rotation_title')}", font=("Segoe UI", 10, "bold"),
+                 fg=C["text"], bg=C["card"]).pack(anchor="w", padx=12, pady=(10, 2))
+        tk.Label(card_ar, text=t("opt_auto_rotation_desc"), font=("Segoe UI", 8), fg=C["subtext"], bg=C["card"],
+                 wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 6))
+        ar_row = tk.Frame(card_ar, bg=C["card"])
+        ar_row.pack(fill=tk.X, padx=36, pady=(2, 10))
+        self.auto_rotation_spins = {}
+        for kind, label in (("vless", "opt_auto_rotation_vless"), ("awg", "opt_auto_rotation_awg")):
+            tk.Label(ar_row, text=t(label), font=("Segoe UI", 9, "bold"), fg=C["text"], bg=C["card"]
+                     ).pack(side=tk.LEFT, padx=(0, 6))
+            var = tk.StringVar(value=str(auto_rotation.get_count(kind)))
+
+            def _save_count(*_a, k=kind, v=var):
+                if v.get().strip().isdigit():
+                    auto_rotation.set_count(k, v.get())
+
+            var.trace_add("write", _save_count)
+            spin = tk.Spinbox(ar_row, from_=0, to=auto_rotation.MAX_COUNT, textvariable=var, width=5,
+                              font=("Consolas", 10), justify=tk.CENTER, bg=C["overlay"], fg=C["text"],
+                              buttonbackground=C["overlay"], insertbackground=C["text"], relief=tk.FLAT)
+            spin.pack(side=tk.LEFT, padx=(0, 18), ipady=2)
+            self.auto_rotation_spins[kind] = spin
+
         # 5. TelegramProxy Virtual Socket Port
         card5 = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
         card5.pack(fill=tk.X, pady=6, padx=2)
@@ -13899,6 +14157,10 @@ class VlessApp(tk.Tk):
                 kill_process_trees([p.pid for p in procs])
             except Exception:
                 pass
+            try:
+                server_health.get_store().flush()     # the debounced write would be lost with the process
+            except Exception:
+                pass
             end = time.monotonic() + 3.0
             for proc in procs:
                 try:
@@ -13925,35 +14187,94 @@ class VlessApp(tk.Tk):
 
     # ── Background Poll Loop ──────────────────────────────────
     # ── Background Poll Loop (Non-blocking Asynchronous) ──────
-    def _poll_loop(self):
+    def _status_poll_interval_s(self) -> float:
+        try:
+            value = float(settings_manager.get_setting("status_poll_interval_s", STATUS_POLL_INTERVAL_S))
+        except (TypeError, ValueError):
+            value = STATUS_POLL_INTERVAL_S
+        return min(max(value, STATUS_POLL_MIN_S), STATUS_POLL_MAX_S)
+
+    def _schedule_status_poll(self) -> None:
+        """One timer aimed at the next sweep slot (the 4 s housekeeping tick would round it up)."""
+        if getattr(self, "_status_poll_job", None) is not None:
+            return
+        delay = getattr(self, "_status_poll_next_at", 0.0) - time.monotonic()
+
+        def fire():
+            self._status_poll_job = None
+            self._start_status_sweep()
+            self._schedule_status_poll()
+        try:
+            self._status_poll_job = self.after(max(50, int(delay * 1000)), fire)
+        except Exception:
+            self._status_poll_job = None
+
+    def _start_status_sweep(self) -> None:
+        """Server-status sweep on a steady cadence (status_poll_interval_s, slots counted from the previous slot,
+        not from when a sweep ended). Never blocks the GUI thread: the checks run in a background pool, their
+        results come back in one batch through after(). A slot that finds the previous sweep still running is
+        skipped (no overlapping sweeps). Every result of a running proxy goes to server_health (ok + tunnel
+        probe latency when a probe ran); servers of proxies that are not running get a rate-limited TCP probe."""
+        now = time.monotonic()
+        due = getattr(self, "_status_poll_next_at", 0.0)
+        if now < due:
+            return
+        interval = self._status_poll_interval_s()
+        nxt = due + interval
+        self._status_poll_next_at = nxt if nxt > now else now + interval
         # One sweep at a time: a sweep over dozens of proxies (up to 0.6 s port check plus a
         # 1 s tunnel probe each) used to outlast the 4 s period, so sweeps piled up as
         # parallel threads competing with the GUI thread.
-        if not getattr(self, "_poll_sweep_running", False):
-            self._poll_sweep_running = True
-            instances = list(self.instances)
+        if getattr(self, "_poll_sweep_running", False):
+            return
+        self._poll_sweep_running = True
+        instances = list(self.instances)
 
-            def _bg_poll():
-                statuses = []
-                try:
-                    from concurrent.futures import ThreadPoolExecutor
+        def _bg_poll():
+            statuses = []
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+                store = server_health.get_store()
 
-                    def check(inst):
-                        try:
-                            return inst, inst.check_health_sync(timeout=0.6)
-                        except Exception:
-                            return inst, None
-
-                    # Checks wait on sockets, not on the CPU: run them side by side
-                    with ThreadPoolExecutor(max_workers=HEALTH_CHECK_WORKERS, thread_name_prefix="health") as pool:
-                        statuses = [(inst, alive) for inst, alive in pool.map(check, instances) if alive is not None]
-                finally:
+                def check(inst):
+                    live = bool(getattr(inst, "running", False)) and not getattr(inst, "is_transitioning", False)
+                    probed_at = getattr(inst, "_last_tunnel_probe", None)
+                    started = time.perf_counter()
                     try:
-                        self.after(0, lambda: self._apply_poll_results(statuses))
+                        alive = inst.check_health_sync(timeout=0.6)
                     except Exception:
-                        self._poll_sweep_running = False
+                        return inst, None
+                    if live and alive is not None:
+                        try:
+                            # a tunnel probe ran in this check: its time is the latency through the server
+                            latency = None
+                            if (alive and getattr(inst, "_last_tunnel_probe", None) != probed_at
+                                    and not getattr(inst, "_upstream_failures", 0)):
+                                latency = (time.perf_counter() - started) * 1000.0
+                            store.record(server_health.server_key(inst), bool(alive), latency)
+                        except Exception:
+                            pass
+                    return inst, alive
 
-            threading.Thread(target=_bg_poll, daemon=True, name="health-sweep").start()
+                # Checks wait on sockets, not on the CPU: run them side by side
+                with ThreadPoolExecutor(max_workers=HEALTH_CHECK_WORKERS, thread_name_prefix="health") as pool:
+                    statuses = [(inst, alive) for inst, alive in pool.map(check, instances) if alive is not None]
+                try:
+                    server_health.check_pool(instances)       # idle proxies: cheap TCP probe, rate-limited
+                except Exception:
+                    pass
+            finally:
+                try:
+                    self.after(0, lambda: self._apply_poll_results(statuses))
+                except Exception:
+                    self._poll_sweep_running = False
+
+        threading.Thread(target=_bg_poll, daemon=True, name="health-sweep").start()
+
+    def _poll_loop(self):
+        # Server-status sweep: its own steady cadence (status_poll_interval_s); this 4 s tick is housekeeping
+        self._start_status_sweep()
+        self._schedule_status_poll()
 
         # Check periodic auto-backup asynchronously
         def _bg_backup():
