@@ -159,10 +159,37 @@ class CheckAndDownloadTest(unittest.TestCase):
         self.assertEqual(r.route, "http://127.0.0.1:11015")
 
 
+def _cmd_processes_under(folder: str) -> list:
+    """(pid, command line) of cmd.exe / conhost processes whose command line mentions `folder`."""
+    ps = ("Get-CimInstance Win32_Process -Filter \"Name='cmd.exe' or Name='conhost.exe' or Name='OpenConsole.exe'\" "
+          "| ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
+                             text=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    key = os.path.normcase(folder)
+    found = []
+    for line in out.splitlines():
+        pid, _, cmd = line.partition("\t")
+        if pid.strip().isdigit() and key in os.path.normcase(cmd):
+            found.append((int(pid), cmd))
+    return found
+
+
 class SwapScriptTest(unittest.TestCase):
+    def test_batch_target_starts_in_the_hidden_console(self):
+        """`start "" x.cmd` would open a visible `cmd /K x.cmd` window that stays as an interactive prompt."""
+        text = updater.swap_script(r"C:\t\new.cmd", r"C:\t\app.cmd", 1)
+        self.assertIn(r'start "" /b cmd.exe /d /c call "C:\t\app.cmd"', text)
+        self.assertNotIn(r'start "" "C:\t\app.cmd"', text)
+        self.assertIn(r'start "" "C:\t\app.exe"', updater.swap_script(r"C:\t\new.exe", r"C:\t\app.exe", 1))
+
     def test_swap_runs_for_real(self):
         """The batch file waits for the PID, keeps .old, moves the new file in, starts it."""
         d = tempfile.mkdtemp(prefix="v2s_swap_")
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        self.addCleanup(self._no_console_left, d)
         target = os.path.join(d, "app.cmd")
         new = os.path.join(d, "new.cmd")
         marker = os.path.join(d, "started.txt")
@@ -186,6 +213,20 @@ class SwapScriptTest(unittest.TestCase):
                 break
             time.sleep(0.25)
         self.assertFalse(os.path.exists(script), "the script did not delete itself")
+
+    def _no_console_left(self, folder: str) -> None:
+        """Fallback + loud guard: nothing the swap started may stay behind (an orphan interactive
+        cmd in the temp folder pops up on the desktop). Kill whatever is left, then fail."""
+        left = []
+        for _ in range(8):
+            left = _cmd_processes_under(folder)
+            if not left:
+                return
+            time.sleep(0.5)
+        for pid, _ in left:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        self.fail(f"the swap left console processes behind (killed): {left}")
 
 
 class UpdateUiTest(unittest.TestCase):

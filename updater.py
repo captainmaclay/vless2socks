@@ -190,6 +190,15 @@ def _remove(path: str) -> None:
         pass
 
 
+def _start_line(target_exe: str) -> str:
+    """The script line that starts the swapped-in program. `start "" x.cmd` opens a new visible
+    console running `cmd /K x.cmd`, which stays open as an interactive prompt after the batch
+    ends; a batch target therefore runs in the script's own hidden console (/b) and exits."""
+    if os.path.splitext(target_exe)[1].lower() in (".bat", ".cmd"):
+        return f'start "" /b cmd.exe /d /c call "{target_exe}"'
+    return f'start "" "{target_exe}"'
+
+
 def swap_script(new_exe: str, target_exe: str, pid: int) -> str:
     """Batch text: wait for `pid` to end, keep the old exe as .old, move the new one in,
     start it, delete itself. If the move fails the old exe is put back and started."""
@@ -197,11 +206,13 @@ def swap_script(new_exe: str, target_exe: str, pid: int) -> str:
         "@echo off",
         "chcp 65001 >nul",
         ":wait",
-        f'tasklist /FI "PID eq {pid}" /NH 2>nul | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)',
+        # System32 tools by full path: with Git's usr\bin on PATH `find`/`timeout` are the GNU ones and the wait is skipped
+        f'"%SystemRoot%\\System32\\tasklist.exe" /FI "PID eq {pid}" /NH 2>nul | "%SystemRoot%\\System32\\find.exe" "{pid}" >nul'
+        f' && ("%SystemRoot%\\System32\\timeout.exe" /t 1 /nobreak >nul & goto wait)',
         f'if exist "{target_exe}.old" del /f /q "{target_exe}.old"',
         f'move /y "{target_exe}" "{target_exe}.old" >nul',
         f'move /y "{new_exe}" "{target_exe}" >nul || move /y "{target_exe}.old" "{target_exe}" >nul',
-        f'start "" "{target_exe}"',
+        _start_line(target_exe),
         '(goto) 2>nul & del "%~f0"',
         "",
     ])
