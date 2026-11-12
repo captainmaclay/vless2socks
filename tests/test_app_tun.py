@@ -129,7 +129,7 @@ class StatusTest(unittest.TestCase):
         if sys.platform != "win32":
             self.skipTest("Windows only")
         with mock.patch("vless2socks.amneziawg.ensure_mihomo", return_value=Path("mihomo.exe")), \
-             mock.patch.object(A, "previous_egress", return_value="eth"), \
+             mock.patch.object(A, "choose_egress", return_value="eth"), \
              mock.patch.object(A.ctypes.windll.shell32, "ShellExecuteW", return_value=5):
             with self.assertRaises(A.AppTunError) as ctx:
                 self.m.start([A.AppRule(["Discord.exe"], 1309)])
@@ -249,7 +249,7 @@ class TaskModeTest(unittest.TestCase):
     def _patches(self, state="ok", rc=0):
         return (mock.patch.object(A, "task_state", return_value=state),
                 mock.patch.object(A, "_schtasks", return_value=rc),
-                mock.patch.object(A, "previous_egress", return_value="eth"))
+                mock.patch.object(A, "choose_egress", return_value="eth"))
 
     def test_dirs(self):
         self.assertTrue(self.m.use_task)
@@ -481,6 +481,116 @@ class PowerShellSyntaxTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, out)
         for name in scripts:
             self.assertIn(f"{name}=0", out, out)
+
+
+WIFI = A.NetIf("Беспроводная сеть", "RZ616 Wi-Fi 6E 160MHz", type=71, hardware=True, up=True)
+ETH = A.NetIf("Ethernet", "Realtek PCIe GbE", type=6, hardware=True, up=True)
+HAPP = A.NetIf("happ-xray", "Happ Tunnel", type=53, up=True)
+THRONE = A.NetIf("throne-tun", "sing-tun Tunnel", type=53, up=True)
+OURS = A.NetIf(A.TUN_NAME, "Meta Tunnel", type=53, up=True)
+OTHER_VPN = A.NetIf("OpenVPN TAP-Windows6", "TAP-Windows Adapter V9", type=53, up=True)
+
+
+def down(nif):
+    return A.NetIf(nif.alias, nif.desc, nif.type, nif.hardware, up=False)
+
+
+class EgressTest(unittest.TestCase):
+    """Выход app-TUN (LeakGuard SPEC §11 п.10): никогда не физический адаптер, пока работает VPN-клиент из
+    реестра VPN_CLIENTS; поднят TUN клиента - выход через него по приоритету."""
+
+    def choose(self, ifs, procs=(), prev="Беспроводная сеть", clients=None):
+        return A.choose_egress(previous=lambda: prev, ifs=ifs, procs=set(procs),
+                               clients=A.vpn_clients([]) if clients is None else clients)
+
+    def test_physical_detection(self):
+        self.assertTrue(WIFI.physical and ETH.physical)
+        for nif in (HAPP, THRONE, OURS, OTHER_VPN, A.NetIf("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", 6)):
+            self.assertFalse(nif.physical, nif)
+
+    def test_registry_happ_first_then_throne(self):
+        clients = A.vpn_clients([])
+        self.assertEqual([c.name for c in clients][:2], ["Happ", "Throne"])
+        self.assertTrue(clients[0].owns(HAPP) and clients[1].owns(THRONE))
+        self.assertFalse(clients[0].owns(OURS) or clients[1].owns(OURS))
+
+    def test_happ_tun_is_the_egress(self):
+        self.assertEqual(self.choose([WIFI, OURS, HAPP], ["happ.exe"]), "happ-xray")
+
+    def test_throne_tun_is_the_egress(self):
+        self.assertEqual(self.choose([WIFI, THRONE], ["throne.exe", "thronecore.exe"]), "throne-tun")
+
+    def test_both_up_priority_wins(self):
+        self.assertEqual(self.choose([WIFI, THRONE, HAPP]), "happ-xray")
+        clients = A.vpn_clients([{"name": "Throne", "processes": ["Throne.exe"], "interfaces": ["throne-tun"],
+                                  "priority": 1}])
+        self.assertEqual(self.choose([WIFI, HAPP, THRONE], clients=clients), "throne-tun")
+
+    def test_none_running_physical_is_fine(self):
+        self.assertEqual(self.choose([WIFI, ETH], ["chrome.exe"]), "Беспроводная сеть")
+        self.assertEqual(self.choose([WIFI], prev=""), "")                  # no VPN: auto-detect as before
+
+    def test_client_running_without_tun_refuses_physical(self):
+        for procs, ifs, who in ((["happ.exe"], [WIFI], "Happ"), (["thronecore.exe"], [WIFI], "Throne"),
+                                ([], [WIFI, down(HAPP)], "Happ")):
+            with self.assertRaises(A.EgressUnsafe) as ctx:
+                self.choose(ifs, procs)
+            self.assertIn(who, str(ctx.exception))
+        with self.assertRaises(A.EgressUnsafe):
+            self.choose([WIFI], ["happ.exe"], prev="")                     # auto-detect would pick Wi-Fi too
+
+    def test_client_running_other_vpn_egress_allowed(self):
+        self.assertEqual(self.choose([WIFI, OTHER_VPN], ["happ.exe"], prev="OpenVPN TAP-Windows6"),
+                         "OpenVPN TAP-Windows6")
+
+    def test_settings_add_a_client(self):
+        wg = A.NetIf("wg-home", "WireGuard Tunnel", type=53, up=True)
+        clients = A.vpn_clients([{"name": "WireGuard", "processes": "wireguard.exe", "interfaces": ["wg-home"],
+                                  "priority": 30}, {"bad": 1}, "x", {"name": "Bad", "priority": "high"}])
+        self.assertEqual([c.name for c in clients], ["Happ", "Throne", "WireGuard"])
+        self.assertEqual(self.choose([WIFI, wg], clients=clients), "wg-home")
+        with self.assertRaises(A.EgressUnsafe):
+            self.choose([WIFI], ["wireguard.exe"], clients=clients)
+
+    def test_egress_problem(self):
+        c = A.vpn_clients([])
+        self.assertEqual(A.egress_problem("happ-xray", [WIFI, HAPP, OURS], set(), c), "")
+        self.assertIn("happ-xray", A.egress_problem("Беспроводная сеть", [WIFI, HAPP, OURS], set(), c))
+        self.assertIn("happ-xray", A.egress_problem("throne-tun", [WIFI, HAPP, THRONE], set(), c))
+        self.assertIn("throne-tun", A.egress_problem("", [WIFI, THRONE], set(), c))
+        self.assertIn("Happ", A.egress_problem("Беспроводная сеть", [WIFI], {"happ.exe"}, c))
+        self.assertEqual(A.egress_problem("Беспроводная сеть", [WIFI], {"explorer.exe"}, c), "")
+
+    def test_manager_unknown_egress_not_checked(self):
+        m = A.AppTunManager(base_dir=Path(tempfile.gettempdir()) / "v2s-egress-test")
+        with mock.patch.object(A, "egress_problem", return_value="x") as ep:
+            self.assertEqual(m.egress_problem(), "")                       # not started by this process
+            m.rules, m.egress = [A.AppRule(["Discord.exe"], 1309)], "Беспроводная сеть"
+            self.assertEqual(m.egress_problem(), "x")
+        ep.assert_called_once_with("Беспроводная сеть")
+
+    def test_start_refused_writes_nothing(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        inbox = Path(tmp.name) / "in"
+        m = A.AppTunManager(base_dir=Path(tmp.name), use_task=True, in_dir=inbox)
+        with mock.patch.object(A, "task_state", return_value="ok"), \
+             mock.patch.object(A, "_schtasks", return_value=0) as run, \
+             mock.patch.object(A, "list_interfaces", return_value=[WIFI]), \
+             mock.patch.object(A, "process_names", return_value={"happ.exe"}), \
+             mock.patch.object(A, "vpn_clients", return_value=A.vpn_clients([])), \
+             mock.patch.object(A, "previous_egress", return_value="Беспроводная сеть"):
+            with self.assertRaises(A.EgressUnsafe):
+                m.start([A.AppRule(["Discord.exe"], 1309)])
+        run.assert_not_called()
+        self.assertFalse((inbox / "request.json").exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_native_readers(self):
+        ifs = A.list_interfaces()
+        self.assertTrue(ifs and all(isinstance(i.alias, str) and i.alias for i in ifs))
+        self.assertTrue(any(i.type == 24 and i.up for i in ifs))              # IF_TYPE_SOFTWARE_LOOPBACK
+        self.assertIn(Path(sys.executable).name.lower(), A.process_names())
 
 
 if __name__ == "__main__":

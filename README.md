@@ -389,7 +389,7 @@ One service decides which proxies are kept up (it replaces the former Zapret2 Wa
 
 ### New in 1.5.0
 - **AmneziaWG** as a proxy source (`amneziawg://`): the tunnel is held by mihomo in userspace, no driver and no admin rights; it is served as a local SOCKS5 with UDP.
-- **App TUN** - traffic of chosen programs (TCP and UDP, e.g. Discord voice) goes into a chosen proxy through the `v2s-apps` TUN adapter (mihomo, `PROCESS-NAME` rules); everything else goes direct through the interface that was the main one before.
+- **App TUN** - traffic of chosen programs (TCP and UDP, e.g. Discord voice) goes into a chosen proxy through the `v2s-apps` TUN adapter (mihomo, `PROCESS-NAME` rules); everything else goes direct through the interface that was the main one before - but never through the physical adapter while a VPN client (Happ, Throne, ...; registry `app_tun.VPN_CLIENTS`, extendable in `settings.json` `app_tun_vpn_clients`) runs: its tunnel is the egress, and the TUN is restarted onto it when the client comes up later (MODS_CONTRACT.md "Egress").
 - **WSL-Restart** on the Пульт профилей (grey button left of **☑**): the same clean restart as Restart Services in the GUI - terminate running distros, `wsl --shutdown` (`--force` when it hangs), wait, wake up. Fixes a hung WSLg when GUI profiles do not open. One implementation for both: `vless2socks/wsl_restart.py`.
 - **☑** (select) on the Пульт is compact in every size; **⬆ GUI_WSL** updates Claude Desktop in WSL of the checked profiles.
 - **Profile tails**: everything left on disk by a deleted SystemProfile is found, backed up, removed and checked, so its number can be reused.

@@ -460,6 +460,39 @@ it changed (user names do not count). Traffic report: `traffic_report(port, name
   `build_tun_config` (planned hardening: task.ps1 accepts only the keys build_tun_config writes and socks5
   proxies on 127.0.0.1, mihomo keeps file access inside its work dir).
 
+## Egress: never the physical adapter while a VPN client runs (12.11.2026)
+The TUN takes all IPv4 of the PC (four /2 routes). Its `MATCH,out` egress through Wi-Fi / Ethernet goes around the
+VPN, and LeakGuard StrictFirewall blocks it - the whole PC loses the network (incident 11.11.2026: the TUN came up
+before Happ, egress = Wi-Fi; LeakGuard SPEC §11 items 6 and 10). `vless2socks/app_tun.py`:
+- `choose_egress()` (both start paths, after the old TUN is stopped): the first tunnel that is Up of a registered VPN
+  client (by priority) is the egress; else `previous_egress()` (Find-NetRoute). A registered client is running (its
+  process or its TUN adapter in any state) but its tunnel is not up, and the egress would be a physical adapter or
+  auto-detect -> `EgressUnsafe` (an `AppTunError`): nothing is started or written, the old TUN stays down; the text
+  goes to the mod window ("Happ запущен, а его TUN не поднят - ... Повтор, когда VPN подключится").
+- `egress_problem(egress)` / `AppTunManager.egress_problem()`: a running TUN started by this process must be
+  restarted when a registered tunnel is up and is not its egress (the client started after the TUN, or a client with
+  a higher priority came up), or when its egress is physical while a client runs.
+- Watcher (`apps_watcher.py` step 6): checks `egress_problem()` on every step of a running TUN with unchanged rules
+  and restarts it (no back-off); after an `EgressUnsafe` refusal it retries at once when `app_tun.vpn_tunnel()`
+  sees a tunnel (not after the back-off).
+- Detection is native and cheap (every 10 s): `list_interfaces()` = GetIfTable2 (alias, description, type,
+  HardwareInterface, OperStatus Up); physical = HardwareInterface + type Ethernet (6) / 802.11 (71) and not virtual by
+  name / description (`amneziawg.is_virtual_adapter`); `process_names()` = Toolhelp snapshot.
+
+VPN client registry `app_tun.VPN_CLIENTS` (`VpnClient`: name, processes, interfaces = exact adapter aliases,
+descriptions = case-insensitive substrings of the adapter description, priority - lower wins):
+
+| name | processes | interfaces | descriptions | priority |
+|---|---|---|---|---|
+| Happ | `Happ.exe` (the service `happd.exe` runs while disconnected too - not counted) | `happ-xray` | `Happ Tunnel` | 10 |
+| Throne | `Throne.exe`, `ThroneCore.exe` | `throne-tun` (string in Throne.exe) | `throne`, `sing-tun` (sing-box default) | 20 |
+
+How to add a client: one `VpnClient(...)` entry in `VPN_CLIENTS` (+ a test in `tests/test_app_tun.py` EgressTest),
+or without a build - `settings.json` `"app_tun_vpn_clients": [{"name": "WireGuard", "processes": ["wireguard.exe"],
+"interfaces": ["wg-home"], "descriptions": [], "priority": 30}]`; an entry with the name of a built-in client replaces
+it (e.g. another priority). Our own `v2s-apps` is never a client's tunnel. The task scripts (`task.ps1`,
+`helper.ps1`) are unchanged: the installed scheduler task stays "ok"; the fix works after vless2socks restarts.
+
 ## Mod control protocol (port 10197)
 PING, SHOW, VERSION, QUIT, REFRESH, `EVENT <name> <json>` (backup_restored) as in stages 1-4, plus
 `FOCUS <app_sys>` -> `OK`: show the window and scroll to / highlight that application (the host sends it after

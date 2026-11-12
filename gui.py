@@ -14163,8 +14163,10 @@ class VlessApp(tk.Tk):
         """Server-status sweep on a steady cadence (status_poll_interval_s, slots counted from the previous slot,
         not from when a sweep ended). Never blocks the GUI thread: the checks run in a background pool, their
         results come back in one batch through after(). A slot that finds the previous sweep still running is
-        skipped (no overlapping sweeps). Every result of a running proxy goes to server_health (ok + tunnel
-        probe latency when a probe ran); servers of proxies that are not running get a rate-limited TCP probe."""
+        skipped (no overlapping sweeps). Every result of a running proxy goes to server_health as availability
+        only (no latency: this check has no trusted latency source, server_health.TRUSTED_PING_SOURCES); the ping
+        of the rating comes from server_health.check_pool - through the local SOCKS of a running proxy (socks),
+        TLS handshake / SOCKS5 greeting of an idle server (tls / greet)."""
         now = time.monotonic()
         due = getattr(self, "_status_poll_next_at", 0.0)
         if now < due:
@@ -14188,20 +14190,15 @@ class VlessApp(tk.Tk):
 
                 def check(inst):
                     live = bool(getattr(inst, "running", False)) and not getattr(inst, "is_transitioning", False)
-                    probed_at = getattr(inst, "_last_tunnel_probe", None)
-                    started = time.perf_counter()
                     try:
                         alive = inst.check_health_sync(timeout=0.6)
                     except Exception:
                         return inst, None
                     if live and alive is not None:
                         try:
-                            # a tunnel probe ran in this check: its time is the latency through the server
-                            latency = None
-                            if (alive and getattr(inst, "_last_tunnel_probe", None) != probed_at
-                                    and not getattr(inst, "_upstream_failures", 0)):
-                                latency = (time.perf_counter() - started) * 1000.0
-                            store.record(server_health.server_key(inst), bool(alive), latency)
+                            # availability only: the time of this check (port check + maybe a tunnel probe) has
+                            # no latency source the score trusts - the ping is check_pool's (socks / tls / greet)
+                            store.record(server_health.server_key(inst), bool(alive), None)
                         except Exception:
                             pass
                     return inst, alive
@@ -14210,7 +14207,7 @@ class VlessApp(tk.Tk):
                 with ThreadPoolExecutor(max_workers=HEALTH_CHECK_WORKERS, thread_name_prefix="health") as pool:
                     statuses = [(inst, alive) for inst, alive in pool.map(check, instances) if alive is not None]
                 try:
-                    server_health.check_pool(instances)       # idle proxies: cheap TCP probe, rate-limited
+                    server_health.check_pool(instances)       # ping: via SOCKS / TLS handshake, rate-limited
                 except Exception:
                     pass
             finally:

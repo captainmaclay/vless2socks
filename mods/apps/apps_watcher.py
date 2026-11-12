@@ -16,6 +16,11 @@ One step (`step()`, every INTERVAL s in its own thread and at once on `wake()`):
    the ONLY TUN start of the mod - and its result is awaited in the background.
 5. A failed start (or a TUN that did not come up) -> back off BACKOFF s (30, 60, 120, 300) before the next try;
    the text is in the state the window shows.
+6. Egress (vless2socks/app_tun.py choose_egress / egress_problem, LeakGuard SPEC §11 item 10): the TUN never goes
+   out through the physical adapter while a VPN client of app_tun.VPN_CLIENTS (Happ, Throne, ...) runs. A start
+   refused for that (EgressUnsafe) is retried at once when the client's tunnel comes up (not after the back-off);
+   a running TUN whose egress is not the tunnel of the highest-priority client that is up (the client started after
+   the TUN) is restarted onto it.
 
 All of it is testable with fakes: tun (status/start/stop/wait_started), host (node_list/node_start), load, clock,
 spawn (runs the wait in a thread; tests run it inline).
@@ -94,6 +99,7 @@ class Watcher:
         self._retry_at = 0.0
         self._waiting = False
         self._paused = False
+        self._egress_wait = False                # the last start was refused: a VPN client is up without its TUN
         self.state: dict[str, Any] = {"result": "", "watcher": False, "tun": "stopped", "msg": "", "error": "",
                                       "retry_at": 0.0, "apps": [], "host": None, "nodes": None}
 
@@ -188,6 +194,26 @@ class Watcher:
         except Exception as e:
             return "stopped", str(e)
 
+    def _egress_problem(self) -> str:
+        """Why the running TUN must be restarted because of its egress (app_tun.egress_problem: a VPN tunnel came up,
+        or the egress is the physical adapter while a VPN client runs); "" - keep it. Fakes without it - ""."""
+        fn = getattr(self.tun, "egress_problem", None)
+        if not callable(fn):
+            return ""
+        try:
+            return str(fn() or "")
+        except Exception as e:
+            self.log(f"egress check: {e}")
+            return ""
+
+    def _egress_ready(self) -> bool:
+        """After an EgressUnsafe refusal: has a tunnel of a VPN client come up (then retry at once)?"""
+        try:
+            from vless2socks import app_tun
+            return bool(app_tun.vpn_tunnel())
+        except Exception:
+            return False
+
     def step(self) -> str:
         """One pass; returns what it did: paused, off, host_down, empty, kept, backoff, started, error, waiting."""
         with self._lock:
@@ -236,21 +262,30 @@ class Watcher:
             if self._waiting:
                 self._set(result="waiting", watcher=True, tun=state, msg=msg, apps=labels, host=True, nodes=nodes)
                 return "waiting"
+            problem = ""
             if state in ("running", "starting") and sig == self._sig:
-                self._set(result="kept", watcher=True, tun=state, msg=msg, apps=labels, host=True, nodes=nodes)
-                return "kept"
-            if self.clock() < self._retry_at:
+                problem = self._egress_problem() if state == "running" else ""
+                if not problem:
+                    self._set(result="kept", watcher=True, tun=state, msg=msg, apps=labels, host=True, nodes=nodes)
+                    return "kept"
+                self.log(f"TUN: {problem} - restart")
+            elif self._egress_wait and self._egress_ready():
+                self._retry_at = 0.0             # the VPN tunnel came up: no need to wait for the back-off
+            if not problem and self.clock() < self._retry_at:
                 self._set(result="backoff", watcher=True, tun=state, msg=msg, apps=labels, host=True, nodes=nodes)
                 return "backoff"
             try:
                 self.tun.start(app_rules(rules))
             except Exception as e:
+                self._egress_wait = type(e).__name__ == "EgressUnsafe"
+                self._sig = None
                 self._failed(str(e) or type(e).__name__)
                 self._set(result="error", watcher=True, tun="stopped", apps=labels, host=True, nodes=nodes)
                 return "error"
             self._sig = sig
             self._owned = True
             self._waiting = True
+            self._egress_wait = False
             self.log("TUN: " + "; ".join(f"{r.label} -> {r.ports}" for r in rules))
             self._set(result="started", watcher=True, tun="starting", msg="", error="", apps=labels, host=True,
                       nodes=nodes)

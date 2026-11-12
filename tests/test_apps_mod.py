@@ -332,6 +332,77 @@ class WatcherTest(unittest.TestCase):
 
 
 # ── host client ──
+class EgressTun(FakeTun):
+    """FakeTun with the egress check of AppTunManager: `problem` - what egress_problem() says, `unsafe` - start()
+    refuses like choose_egress (a VPN client is up without its tunnel)."""
+
+    def __init__(self):
+        super().__init__()
+        self.problem = ""
+        self.unsafe = False
+
+    def egress_problem(self):
+        return self.problem
+
+    def start(self, rules):
+        if self.unsafe:
+            self.state = "stopped"                               # the old TUN is already down: never kept on Wi-Fi
+            raise app_tun.EgressUnsafe("Happ запущен, а его TUN не поднят")
+        super().start(rules)
+
+
+class WatcherEgressTest(unittest.TestCase):
+    """Watcher step 6: the app-TUN never goes out through Wi-Fi while a VPN client runs (LeakGuard SPEC §11 item 10)."""
+
+    def setUp(self):
+        self.data = demo_data()
+        self.tun = EgressTun()
+        self.clock = Clock()
+        self.logs = []
+        self.w = apps_watcher.Watcher(self.tun, FakeHost(NODES), load=lambda: json.loads(json.dumps(self.data)),
+                                      clock=self.clock, spawn=lambda fn: fn(), log=self.logs.append)
+
+    def test_vpn_tunnel_appeared_restarts_the_tun(self):
+        self.assertEqual(self.w.step(), "started")
+        self.assertEqual(self.w.step(), "kept")
+        self.tun.problem = "поднят TUN Happ - выход TUN Wi-Fi -> happ-xray"
+        self.assertEqual(self.w.step(), "started")
+        self.assertEqual(len(self.tun.starts), 2)
+        self.assertTrue(any("happ-xray" in m and "restart" in m for m in self.logs))
+        self.tun.problem = ""
+        self.assertEqual(self.w.step(), "kept")
+
+    def test_restart_ignores_the_back_off(self):
+        self.w.step()
+        self.w._retry_at = self.clock.now + 300
+        self.tun.problem = "x"
+        self.assertEqual(self.w.step(), "started")
+
+    def test_refused_start_waits_and_retries_when_the_tunnel_is_up(self):
+        self.tun.unsafe = True
+        with mock.patch.object(app_tun, "vpn_tunnel", return_value=""):
+            self.assertEqual(self.w.step(), "error")
+            self.assertIn("Happ", self.w.snapshot()["error"])
+            self.assertEqual(self.w.step(), "backoff")
+        self.tun.unsafe = False
+        with mock.patch.object(app_tun, "vpn_tunnel", return_value="happ-xray"):
+            self.assertEqual(self.w.step(), "started")          # at once, not after the back-off
+        self.assertFalse(self.w._egress_wait)
+
+    def test_physical_egress_with_client_running_is_not_kept(self):
+        self.w.step()
+        self.tun.problem = "Happ запущен, а выход TUN - Wi-Fi (физический адаптер)"
+        self.tun.unsafe = True
+        self.assertEqual(self.w.step(), "error")
+        self.assertEqual(self.tun.state, "stopped")
+
+    def test_starting_tun_is_not_checked(self):
+        self.w.step()
+        self.tun.state = "starting"
+        self.tun.problem = "x"
+        self.assertEqual(self.w.step(), "kept")
+
+
 class HostApiTest(unittest.TestCase):
     def test_node_list_and_down(self):
         sent = []

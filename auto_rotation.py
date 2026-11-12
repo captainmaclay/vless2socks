@@ -227,8 +227,11 @@ class Health:
             return 0.0
 
     def probe(self, instances: list, timeout_s: float = 30.0) -> None:
-        """Economical TCP check of non-running candidates; results land in the health store. Blocks (worker
-        thread) until every instance answered or timeout_s passed."""
+        """Rate-limited server probes of the candidates (server_health.check_pool): a running proxy - a request
+        through its local SOCKS (source "socks"), an idle TLS / Reality server - TCP connect + TLS handshake
+        ("tls"), an idle SOCKS5 server - its greeting ("greet"); a plain connect ("tcp") counts for availability
+        only (spec §27.3 / §27.5 / §28). Results land in the health store. Blocks (worker thread) until every
+        queued instance answered or timeout_s passed."""
         if not instances:
             return
         if self._probe_fn is not None:

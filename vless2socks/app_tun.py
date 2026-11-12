@@ -39,6 +39,8 @@ from .paths import APP_DIR
 log = get_logger("app_tun")
 
 __all__ = ["AppRule", "AppTunError", "AppTunManager", "TUN_NAME", "build_tun_config", "parse_apps", "previous_egress",
+           "EgressUnsafe", "NetIf", "VpnClient", "VPN_CLIENTS", "vpn_clients", "vpn_tunnel", "choose_egress", "egress_problem",
+           "list_interfaces", "process_names",
            "task_state", "install_task", "uninstall_task", "TASK_NAME", "TASK_USABLE"]
 
 TUN_NAME = "v2s-apps"
@@ -56,6 +58,10 @@ FALLBACK_INTERVAL = 30
 
 class AppTunError(RuntimeError):
     """TUN не включился; текст — для пользователя."""
+
+
+class EgressUnsafe(AppTunError):
+    """Выход TUN был бы физическим адаптером (Wi-Fi / Ethernet), а VPN-клиент запущен: TUN не поднимается."""
 
 
 @dataclass
@@ -124,6 +130,232 @@ def previous_egress() -> str:
         return ""
     alias = r.stdout.decode("utf-8", "replace").strip().lstrip("﻿")
     return "" if alias == TUN_NAME else alias
+
+
+# ── выход TUN: никогда не физический адаптер, пока работает VPN-клиент (12.11.2026, LeakGuard SPEC §11 п.10) ──
+# app-TUN забирает весь IPv4 ПК (четыре /2). Выход "прямо" через Wi-Fi / Ethernet идёт мимо VPN, и StrictFirewall
+# LeakGuard его режет - у всего ПК пропадает сеть (11.11.2026: TUN стартовал раньше Happ, выход = Wi-Fi). Поэтому:
+# поднят TUN известного VPN-клиента (VPN_CLIENTS, по приоритету) -> выход через него; клиент запущен, а его TUN нет
+# (подключается) -> TUN не поднимается (повтор позже), а не через Wi-Fi; TUN клиента появился позже -> перезапуск.
+
+@dataclass(frozen=True)
+class VpnClient:
+    """VPN-клиент со своим TUN. Добавить клиента - одна запись в VPN_CLIENTS (или в settings.json
+    "app_tun_vpn_clients": та же форма, запись с тем же name заменяет встроенную)."""
+
+    name: str
+    #: имена процессов клиента (нижний регистр не обязателен): запущен хотя бы один - клиент "работает"
+    processes: tuple[str, ...] = ()
+    #: точные имена (alias) адаптеров его TUN
+    interfaces: tuple[str, ...] = ()
+    #: подстроки описания адаптера (без учёта регистра), если имя меняется
+    descriptions: tuple[str, ...] = ()
+    #: меньше - выше: при двух поднятых TUN выход - через клиента с меньшим приоритетом
+    priority: int = 100
+
+    def owns(self, nif: "NetIf") -> bool:
+        alias, desc = nif.alias.lower(), nif.desc.lower()
+        return (alias in {i.lower() for i in self.interfaces}
+                or any(d.lower() in desc for d in self.descriptions if d))
+
+    def running(self, procs: set[str]) -> bool:
+        return any(p.lower() in procs for p in self.processes)
+
+
+#: Встроенные клиенты. Служба Happ (happd.exe) работает и без подключения, поэтому "Happ запущен" = клиент Happ.exe.
+#: Throne (sing-box): адаптер "throne-tun" (строка в Throne.exe; sing-box по умолчанию - "sing-tun").
+VPN_CLIENTS: tuple[VpnClient, ...] = (
+    VpnClient("Happ", processes=("Happ.exe",), interfaces=("happ-xray",), descriptions=("Happ Tunnel",), priority=10),
+    VpnClient("Throne", processes=("Throne.exe", "ThroneCore.exe"), interfaces=("throne-tun",),
+              descriptions=("throne", "sing-tun"), priority=20),
+)
+VPN_CLIENTS_SETTING = "app_tun_vpn_clients"
+#: IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211: физические адаптеры (вместе с флагом HardwareInterface)
+_PHYSICAL_TYPES = (6, 71)
+
+
+def _tuple(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        value = [value]
+    return tuple(str(v) for v in (value or []) if str(v).strip())
+
+
+def vpn_clients(extra: Any = None) -> list[VpnClient]:
+    """VPN_CLIENTS + записи settings.json "app_tun_vpn_clients" (список объектов name / processes / interfaces /
+    descriptions / priority; то же name заменяет встроенного клиента), по приоритету. Неверные записи пропускаются."""
+    if extra is None:
+        extra = _setting(VPN_CLIENTS_SETTING)
+    by_name = {c.name.lower(): c for c in VPN_CLIENTS}
+    for item in extra if isinstance(extra, list) else []:
+        if not isinstance(item, dict) or not str(item.get("name") or "").strip():
+            continue
+        try:
+            client = VpnClient(name=str(item["name"]).strip(), processes=_tuple(item.get("processes")),
+                               interfaces=_tuple(item.get("interfaces")), descriptions=_tuple(item.get("descriptions")),
+                               priority=int(item.get("priority", 100)))
+        except (TypeError, ValueError):
+            continue
+        by_name[client.name.lower()] = client
+    return sorted(by_name.values(), key=lambda c: c.priority)
+
+
+def _setting(key: str) -> Any:
+    try:
+        import settings_manager
+        return settings_manager.get_setting(key, None)
+    except Exception:
+        try:
+            data = json.loads((APP_DIR / "settings.json").read_text(encoding="utf-8"))
+            return data.get(key) if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+
+@dataclass
+class NetIf:
+    alias: str
+    desc: str = ""
+    type: int = 0
+    hardware: bool = False
+    up: bool = False
+
+    @property
+    def physical(self) -> bool:
+        if not self.hardware or self.type not in _PHYSICAL_TYPES:
+            return False
+        from .amneziawg import is_virtual_adapter
+        return not is_virtual_adapter({"Name": self.alias, "InterfaceDescription": self.desc})
+
+
+#: MIB_IF_ROW2 (netioapi.h): размер и смещения нужных полей (x86 и x64 одинаковы - выравнивание по 8)
+_ROW2_SIZE, _ROW2_ALIAS, _ROW2_DESC, _ROW2_TYPE, _ROW2_FLAGS, _ROW2_OPER = 1352, 28, 542, 1128, 1152, 1156
+
+
+def list_interfaces() -> list[NetIf]:
+    """Сетевые интерфейсы Windows нативно (GetIfTable2, миллисекунды - можно звать каждые 10 с). Не Windows / ошибка - []."""
+    if sys.platform != "win32":
+        return []
+    out: list[NetIf] = []
+    try:
+        ip = ctypes.WinDLL("iphlpapi")
+        table = ctypes.c_void_p()
+        if ip.GetIfTable2(ctypes.byref(table)) != 0 or not table.value:
+            return []
+        try:
+            count = ctypes.c_ulong.from_address(table.value).value
+            for i in range(count):
+                row = table.value + 8 + i * _ROW2_SIZE
+                out.append(NetIf(alias=ctypes.wstring_at(row + _ROW2_ALIAS),
+                                 desc=ctypes.wstring_at(row + _ROW2_DESC),
+                                 type=ctypes.c_ulong.from_address(row + _ROW2_TYPE).value,
+                                 hardware=bool(ctypes.c_ubyte.from_address(row + _ROW2_FLAGS).value & 1),
+                                 up=ctypes.c_ulong.from_address(row + _ROW2_OPER).value == 1))
+        finally:
+            ip.FreeMibTable(table)
+    except (OSError, AttributeError, ValueError):
+        return []
+    return out
+
+
+def process_names() -> set[str]:
+    """Имена запущенных процессов (нижний регистр), нативно (Toolhelp). Не Windows / ошибка - пустое множество."""
+    if sys.platform != "win32":
+        return set()
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG), ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    names: set[str] = set()
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if snap in (None, wintypes.HANDLE(-1).value):
+            return set()
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                names.add(entry.szExeFile.lower())
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+    except (OSError, AttributeError):
+        return set()
+    return names
+
+
+def _vpn_tun(ifs: list[NetIf], clients: list[VpnClient]) -> tuple[str, str]:
+    """(клиент, имя адаптера) поднятого TUN клиента с наивысшим приоритетом или ("", "")."""
+    for c in clients:
+        for nif in ifs:
+            if nif.up and nif.alias != TUN_NAME and c.owns(nif):
+                return c.name, nif.alias
+    return "", ""
+
+
+def vpn_tunnel() -> str:
+    """Имя поднятого TUN VPN-клиента с наивысшим приоритетом или "" (нативно, дёшево)."""
+    return _vpn_tun(list_interfaces(), vpn_clients())[1]
+
+
+def _vpn_running(ifs: list[NetIf], procs: set[str], clients: list[VpnClient]) -> list[str]:
+    """Работающие клиенты: запущен их процесс или есть адаптер их TUN (в любом состоянии)."""
+    return [c.name for c in clients if c.running(procs) or any(c.owns(n) for n in ifs if n.alias != TUN_NAME)]
+
+
+def _unsafe(egress: str, ifs: list[NetIf]) -> bool:
+    """Выход - физический адаптер (или автовыбор mihomo, который выберет его же)."""
+    if not egress:
+        return True
+    return any(i.alias == egress and i.physical for i in ifs)
+
+
+def choose_egress(previous=None, ifs: Optional[list[NetIf]] = None, procs: Optional[set[str]] = None,
+                  clients: Optional[list[VpnClient]] = None) -> str:
+    """Выход "прочего" трафика TUN: поднятый TUN VPN-клиента (по приоритету), иначе прежний основной интерфейс.
+
+    Клиент запущен, а его TUN не поднят (подключается) и прежний выход - физический адаптер или автовыбор ->
+    EgressUnsafe: TUN не поднимается через Wi-Fi (весь ПК мимо VPN; при StrictFirewall LeakGuard - без сети)."""
+    ifs = list_interfaces() if ifs is None else ifs
+    clients = vpn_clients() if clients is None else clients
+    _, tun = _vpn_tun(ifs, clients)
+    if tun:
+        return tun
+    prev = (previous or previous_egress)()
+    if _unsafe(prev, ifs):
+        running = _vpn_running(ifs, process_names() if procs is None else procs, clients)
+        if running:
+            raise EgressUnsafe(f"{', '.join(running)} запущен, а его TUN не поднят - TUN для приложений не включается "
+                               f"с выходом через {prev or 'физический адаптер'} (весь трафик ПК пошёл бы мимо VPN). "
+                               "Повтор, когда VPN подключится")
+    return prev
+
+
+def egress_problem(egress: str, ifs: Optional[list[NetIf]] = None, procs: Optional[set[str]] = None,
+                   clients: Optional[list[VpnClient]] = None) -> str:
+    """Почему работающий TUN с выходом `egress` надо перезапустить ("" - не надо): поднят TUN VPN-клиента
+    (с наивысшим приоритетом), а выход другой; или выход - физический адаптер при запущенном клиенте."""
+    ifs = list_interfaces() if ifs is None else ifs
+    clients = vpn_clients() if clients is None else clients
+    name, tun = _vpn_tun(ifs, clients)
+    if tun:
+        return "" if egress == tun else f"поднят TUN {name} - выход TUN {egress or 'авто'} -> {tun}"
+    if _unsafe(egress, ifs):
+        running = _vpn_running(ifs, process_names() if procs is None else procs, clients)
+        if running:
+            return f"{', '.join(running)} запущен, а выход TUN - {egress or 'автовыбор'} (физический адаптер)"
+    return ""
 
 
 def build_tun_config(rules: list[AppRule], egress: str = "") -> dict[str, Any]:
@@ -379,7 +611,10 @@ def _same_mihomo(installed: Path) -> bool:
     """Копия в защищённой папке равна mihomo программы; своего mihomo нет (не скачан) - сравнивать не с чем."""
     from .amneziawg import find_mihomo
     exe = find_mihomo()
-    return exe is None or filecmp.cmp(exe, installed, shallow=False)
+    if exe is None:
+        return True
+    filecmp.clear_cache()     # the cache keys on (size, mtime): a rebuilt exe of the same size written within one tick
+    return filecmp.cmp(exe, installed, shallow=False)
 
 
 def task_state() -> str:
@@ -534,7 +769,7 @@ class AppTunManager:
         if self.status().state in ("running", "starting"):
             self.stop(wait=8.0)
 
-        self.egress = previous_egress()
+        self.egress = choose_egress()      # EgressUnsafe: прежний TUN уже погашен, через Wi-Fi не поднимаем
         self.rules = rules
         self.dir.mkdir(parents=True, exist_ok=True)
         (self.dir / "config.yaml").write_text(
@@ -572,7 +807,7 @@ class AppTunManager:
             if self.status().state in ("running", "starting"):
                 # задача стоит с IgnoreNew: /Run при живом помощнике молча ничего не сделает
                 raise AppTunError("прежний TUN ещё не погас - повторю позже")
-        self.egress = previous_egress()
+        self.egress = choose_egress()      # EgressUnsafe: прежний TUN уже погашен, через Wi-Fi не поднимаем
         self.rules = rules
         self.in_dir.mkdir(parents=True, exist_ok=True)
         (self.in_dir / "config.yaml").write_text(
@@ -589,6 +824,13 @@ class AppTunManager:
         if _schtasks("/Run", "/TN", TASK_NAME) != 0:
             self._starting_since = 0.0
             raise AppTunError("задача планировщика не запустилась (schtasks /Run)")
+
+    def egress_problem(self) -> str:
+        """Работающий TUN надо перезапустить из-за выхода (см. egress_problem); "" - всё в порядке или TUN поднимал
+        не этот процесс (его выход неизвестен)."""
+        if not self.rules:
+            return ""
+        return egress_problem(self.egress)
 
     def wait_started(self, timeout: float = 30.0) -> TunStatus:
         """Дождаться, пока TUN заработает или помощник сообщит об ошибке."""

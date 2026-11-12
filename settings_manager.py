@@ -15,6 +15,8 @@ Stores persistent user preferences in settings.json:
 - last_backup_time: Timestamp of last successful backup
 - backup_password: Master encryption password
 - awg_bind_interface ("" by default): AmneziaWG to its server directly via "auto-physical" / an interface alias
+- app_tun_vpn_clients (absent by default): extra / replacing VPN clients of the app-TUN egress registry
+  (vless2socks/app_tun.py VPN_CLIENTS; list of {name, processes, interfaces, descriptions, priority})
 """
 
 from __future__ import annotations
