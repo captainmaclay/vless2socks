@@ -1,7 +1,8 @@
 """Server health history and ranking (no Tk).
 
 Every status check of a proxy's remote server (the periodic GUI sweep through the local SOCKS of a running
-proxy, a cheap TCP connect to the server of a proxy that is not running) is recorded here per *server*:
+proxy, a timed request through that SOCKS, an application-level probe of the server of a proxy that is not
+running) is recorded here per *server*:
 ``server_key`` names the remote end (``scheme://host:port``), so two proxies on the same server share one
 history. ``HealthStore.score`` / ``rank`` turn that history into an order (reliable and fast first) that
 Auto-Rotation (auto_rotation.py) uses to pick the next server.
@@ -9,18 +10,29 @@ Auto-Rotation (auto_rotation.py) uses to pick the next server.
 The store lives in ``runtime/server_health.json``: loaded on first use, written atomically, debounced
 (at most once per ``SAVE_DEBOUNCE_S``), a corrupt file is ignored.
 
-Public API: server_key, HealthStore (record / stats / score / rank / flush), get_store, probe_tcp,
-probe_target, AsyncChecker (start / stop / submit), get_checker, check_pool.
+Every sample carries the *source* of its latency. Only the sources in ``TRUSTED_PING_SOURCES`` count towards
+the ping part of the score: on a machine whose IPv4 goes through an app TUN (mihomo fake-ip / local stack) a
+plain TCP connect is completed by the local stack (0.4-3 ms "to the USA"), so ``tcp`` and unlabelled samples
+(the GUI sweep, old files) count for availability only. Trusted: ``socks`` (time to the first answer of a
+request through the local SOCKS of a running proxy), ``tls`` (connect + time to the first TLS record of the
+server - the local stack cannot answer it), ``greet`` (connect + the SOCKS5 greeting answer of a SOCKS5
+server). A latency below ``MIN_PLAUSIBLE_MS`` to a non-LAN address is dropped as the local stack.
+
+Public API: server_key, HealthStore (record / stats / score / rank / flush / last_ts / note_attempt),
+get_store, probe_tcp, probe_tls, probe_socks5_greet, probe_via_socks, probe_target, probe_spec, AsyncChecker
+(start / stop / submit), get_checker, check_pool.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
 import queue
 import re
 import socket
+import ssl
 import threading
 import time
 from collections import deque
@@ -34,8 +46,9 @@ try:
 except Exception:  # pragma: no cover - the module is used without the package only in odd test setups
     APP_DIR = Path(__file__).resolve().parent
 
-__all__ = ["server_key", "HealthStore", "get_store", "probe_tcp", "probe_target", "AsyncChecker",
-           "get_checker", "check_pool", "STORE_FILE"]
+__all__ = ["server_key", "HealthStore", "get_store", "probe_tcp", "probe_tls", "probe_socks5_greet",
+           "probe_via_socks", "probe_target", "probe_spec", "AsyncChecker", "get_checker", "check_pool",
+           "STORE_FILE", "TRUSTED_PING_SOURCES", "MIN_PLAUSIBLE_MS"]
 
 STORE_FILE = APP_DIR / "runtime" / "server_health.json"
 #: samples kept per server
@@ -55,6 +68,14 @@ FAIL_PENALTY = 0.6
 FAIL_PENALTY_MAX = 6
 #: keys kept in the file at most (the least recently checked go first)
 MAX_KEYS = 5000
+#: latency sources (the 4th field of a sample); only the trusted ones count towards the ping part of the score
+SRC_SOCKS = "socks"      # through the local SOCKS of a running proxy: real round trip through the server
+SRC_TLS = "tls"          # idle TLS / Reality server: TCP connect + the first TLS record of the server
+SRC_GREET = "greet"      # idle SOCKS5 server: TCP connect + its SOCKS5 greeting answer
+SRC_TCP = "tcp"          # idle, plain TCP connect: a TUN local stack completes it - availability only
+TRUSTED_PING_SOURCES = frozenset({SRC_SOCKS, SRC_TLS, SRC_GREET})
+#: a latency below this to a non-LAN address is a local stack (app TUN, fake-ip), not the server
+MIN_PLAUSIBLE_MS = 2.0
 
 _SCHEME_ALIASES = {"socks": "socks5", "socks5h": "socks5", "wireguard": "wg", "amneziawg": "awg",
                    "ovpn": "openvpn"}
@@ -164,10 +185,46 @@ def probe_target(inst_or_cfg: Any) -> tuple[str, int] | None:
     return ep[1], ep[2]
 
 
+_SECURITY_RE = re.compile(r"[?&]security=(tls|reality|xtls)\b", re.I)
+_SNI_RE = re.compile(r"[?&](?:sni|serverName|peer)=([^&#]+)", re.I)
+
+
+@lru_cache(maxsize=4096)
+def _tls_of_url(url: str) -> tuple[bool, str]:
+    """(server speaks TLS / Reality, SNI) of a proxy URL."""
+    try:
+        from vless2socks.url import parse_proxy_url
+        srv = parse_proxy_url(url, strict=False)
+        sec = str(getattr(srv, "security", "") or "").lower()
+        if sec:
+            return sec in ("tls", "reality", "xtls"), str(getattr(srv, "sni", "") or "")
+    except Exception:
+        pass
+    m = _SNI_RE.search(url)
+    tls = bool(_SECURITY_RE.search(url)) or url.lower().startswith(("trojan://", "https://"))
+    return tls, (m.group(1) if m else "")
+
+
+def probe_spec(inst_or_cfg: Any) -> tuple[str, str, int, str] | None:
+    """How the server of a proxy that is not running is probed: ``(source, host, port, sni)`` - SRC_TLS for a
+    TLS / Reality server (probe_tls), SRC_GREET for a SOCKS5 server (probe_socks5_greet), SRC_TCP otherwise
+    (plain connect: availability only, and not even that under an app TUN); None like probe_target."""
+    ep = _endpoint(inst_or_cfg)
+    if not ep or ep[3] == "udp":
+        return None
+    scheme, host, port, _net = ep
+    if scheme == "socks5":
+        return SRC_GREET, host, port, ""
+    url = inst_or_cfg if isinstance(inst_or_cfg, str) else str(_cfg_of(inst_or_cfg).get("url", "") or "")
+    tls, sni = _tls_of_url(url.strip()) if url.strip() else (False, "")
+    return (SRC_TLS if tls else SRC_TCP), host, port, sni
+
+
 # ── store ──
 
 class HealthStore:
-    """Thread-safe per-server history: last HISTORY_LEN samples ``(ts, ok, latency_ms|None)``."""
+    """Thread-safe per-server history: last HISTORY_LEN samples ``(ts, ok, latency_ms|None, source)``
+    (``samples()`` gives the first three, ``samples(with_source=True)`` all four)."""
 
     def __init__(self, path: str | os.PathLike | None = None, debounce_s: float = SAVE_DEBOUNCE_S):
         self.path = Path(path) if path is not None else STORE_FILE
@@ -176,6 +233,7 @@ class HealthStore:
         self._data: dict[str, deque] = {}
         self._dirty = False
         self._timer: threading.Timer | None = None
+        self._attempts: dict[tuple[str, str], float] = {}     # (key, source) -> last probe that recorded nothing
         self._load()
 
     # persistence
@@ -195,9 +253,10 @@ class HealthStore:
                 try:
                     ts, ok, lat = float(s[0]), bool(s[1]), s[2]
                     lat = None if lat is None else float(lat)
+                    src = str(s[3]) if len(s) > 3 and s[3] else ""     # old files: no source (ping untrusted)
                 except Exception:
                     continue
-                dq.append((ts, ok, lat))
+                dq.append((ts, ok, lat, src))
             if dq:
                 self._data[key] = dq
 
@@ -211,8 +270,8 @@ class HealthStore:
                 return
             items = sorted(self._data.items(), key=lambda kv: kv[1][-1][0] if kv[1] else 0.0, reverse=True)
             payload = {"version": 1,
-                       "servers": {k: [[round(ts, 3), ok, None if lat is None else round(lat, 1)]
-                                       for ts, ok, lat in dq] for k, dq in items[:MAX_KEYS]}}
+                       "servers": {k: [[round(ts, 3), ok, None if lat is None else round(lat, 1), src]
+                                       for ts, ok, lat, src in dq] for k, dq in items[:MAX_KEYS]}}
             self._dirty = False
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -243,11 +302,14 @@ class HealthStore:
         timer.start()
 
     # data
-    def record(self, key: str, ok: bool, latency_ms: float | None, ts: float | None = None) -> None:
+    def record(self, key: str, ok: bool, latency_ms: float | None, ts: float | None = None,
+               source: str = "") -> None:
+        """One check. ``source`` says where the latency came from (SRC_*); without one (the GUI sweep, any
+        caller that does not say) the sample counts for availability, its latency not (TRUSTED_PING_SOURCES)."""
         if not key:
             return
         sample = (float(ts if ts is not None else time.time()), bool(ok),
-                  None if latency_ms is None else float(latency_ms))
+                  None if latency_ms is None else float(latency_ms), str(source or ""))
         with self._lock:
             dq = self._data.get(key)
             if dq is None:
@@ -256,19 +318,45 @@ class HealthStore:
             self._dirty = True
             self._schedule_save()
 
-    def samples(self, key: str) -> list[tuple[float, bool, float | None]]:
+    def samples(self, key: str, with_source: bool = False) -> list[tuple]:
+        """``(ts, ok, latency_ms|None)`` oldest first; ``with_source``: ``(ts, ok, latency_ms|None, source)``."""
         with self._lock:
-            return list(self._data.get(key, ()))
+            got = list(self._data.get(key, ()))
+        return got if with_source else [s[:3] for s in got]
 
     def keys(self) -> list[str]:
         with self._lock:
             return list(self._data)
 
+    def note_attempt(self, key: str, source: str, ts: float | None = None) -> None:
+        """A probe that recorded nothing (a failed SOCKS probe of a running proxy: its up / down is the GUI
+        sweep's to record) still counts for the rate limit of check_pool. In memory only."""
+        if key:
+            with self._lock:
+                self._attempts[(key, source)] = float(ts if ts is not None else time.time())
+
+    def last_ts(self, key: str, source: str) -> float | None:
+        """Time of the last sample (or noted attempt) of that source, None when there is none."""
+        with self._lock:
+            got = [s[0] for s in self._data.get(key, ()) if s[3] == source]
+            att = self._attempts.get((key, source))
+        if att is not None:
+            got.append(att)
+        return max(got, default=None)
+
+    @staticmethod
+    def _trusted_ping(sample: tuple) -> float | None:
+        """The latency of an OK sample when its source is trusted (TRUSTED_PING_SOURCES), else None."""
+        _ts, ok, lat, src = sample
+        return lat if ok and lat is not None and src in TRUSTED_PING_SOURCES else None
+
     def stats(self, key: str) -> dict:
-        samples = self.samples(key)
+        """``avg_ping_ms`` / ``ping_samples`` / ``last_ping_ts`` / ``ping_source``: trusted latencies only;
+        ``samples`` / ``success_rate`` / ``consecutive_fails`` / ``last_*_ts``: every sample."""
+        samples = self.samples(key, with_source=True)
         n = len(samples)
         oks = [s for s in samples if s[1]]
-        pings = [s[2] for s in oks if s[2] is not None]
+        pinged = [s for s in oks if self._trusted_ping(s) is not None]
         fails = 0
         for s in reversed(samples):
             if s[1]:
@@ -277,7 +365,10 @@ class HealthStore:
         return {
             "samples": n,
             "success_rate": (len(oks) / n) if n else 0.0,
-            "avg_ping_ms": (sum(pings) / len(pings)) if pings else None,
+            "avg_ping_ms": (sum(s[2] for s in pinged) / len(pinged)) if pinged else None,
+            "ping_samples": len(pinged),
+            "last_ping_ts": pinged[-1][0] if pinged else None,
+            "ping_source": pinged[-1][3] if pinged else None,
             "last_ok_ts": max((s[0] for s in oks), default=None),
             "last_check_ts": max((s[0] for s in samples), default=None),
             "consecutive_fails": fails,
@@ -285,16 +376,19 @@ class HealthStore:
 
     def score(self, key: str, now: float | None = None) -> float:
         """Higher is better (0..100). Reliability: success rate with exponential decay of old samples, pulled
-        towards PRIOR_SUCCESS while there are few samples; ping (decayed average of OK samples) scales it by
-        0.7..1.0; every failure in a row costs FAIL_PENALTY. An unknown server scores ~26 (neutral-low)."""
-        samples = self.samples(key)
+        towards PRIOR_SUCCESS while there are few samples; ping (decayed average of the OK samples with a
+        trusted latency source - TRUSTED_PING_SOURCES; none: the neutral middle) scales it by 0.7..1.0; every
+        failure in a row costs FAIL_PENALTY. An unknown server scores ~26 (neutral-low)."""
+        samples = self.samples(key, with_source=True)
         now = time.time() if now is None else now
         w_sum = w_ok = p_sum = p_w = 0.0
-        for ts, ok, lat in samples:
+        for sample in samples:
+            ts, ok = sample[0], sample[1]
             w = 0.5 ** (max(0.0, now - ts) / HALF_LIFE_S)
             w_sum += w
             if ok:
                 w_ok += w
+                lat = self._trusted_ping(sample)
                 if lat is not None:
                     p_sum += w * lat
                     p_w += w
@@ -347,31 +441,156 @@ def _resolve(host: str, port: int, timeout: float) -> list:
     return box[0] if box else []
 
 
-def probe_tcp(host: str, port: int, timeout: float = 2.0) -> float | None:
-    """TCP connect latency to host:port in ms (name resolution not counted), None when it does not connect."""
+_LAN_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8",
+    "::1/128", "fc00::/7", "fe80::/10"))
+
+
+def _is_lan(ip: str) -> bool:
+    """Loopback, link-local or a private LAN range. NOT LAN: 198.18.0.0/15 (fake-ip of an app TUN - Python
+    calls it private), CGNAT 100.64.0.0/10, public addresses, names."""
+    try:
+        addr = ipaddress.ip_address(str(ip).strip("[]").split("%", 1)[0])
+    except ValueError:
+        return str(ip).strip().lower() == "localhost"
+    if getattr(addr, "ipv4_mapped", None):
+        addr = addr.ipv4_mapped
+    return any(addr in net for net in _LAN_NETS if net.version == addr.version)
+
+
+def plausible_ms(ms: float | None, ip: str) -> float | None:
+    """``ms`` unless it is too fast to have reached a non-LAN address (below MIN_PLAUSIBLE_MS: the local
+    stack of an app TUN answered) - then None."""
+    if ms is None or ms >= MIN_PLAUSIBLE_MS or _is_lan(ip):
+        return ms
+    return None
+
+
+def _connect(host: str, port: int, timeout: float):
+    """Yields (socket, ip, perf_counter at connect start) for each address that connects, until the deadline;
+    the caller closes the socket. Name resolution is not timed."""
     deadline = time.monotonic() + timeout
     try:
         infos = _resolve(host, int(port), timeout)
     except (ValueError, TypeError):
-        return None
+        return
     for family, stype, proto, _canon, addr in infos:
         left = deadline - time.monotonic()
         if left <= 0:
-            return None
+            return
         sock = socket.socket(family, stype, proto)
         try:
             sock.settimeout(left)
             started = time.perf_counter()
             sock.connect(addr)
-            return (time.perf_counter() - started) * 1000.0
         except OSError:
+            sock.close()
             continue
+        yield sock, str(addr[0]), started
+
+
+def _tcp_connect(host: str, port: int, timeout: float) -> tuple[float | None, str]:
+    for sock, ip, started in _connect(host, port, timeout):
+        try:
+            return (time.perf_counter() - started) * 1000.0, ip
         finally:
-            try:
-                sock.close()
-            except OSError:
-                pass
-    return None
+            sock.close()
+    return None, ""
+
+
+def probe_tcp(host: str, port: int, timeout: float = 2.0) -> float | None:
+    """TCP connect latency to host:port in ms (name resolution not counted), None when it does not connect.
+    NOT a ping under an app TUN (its local stack completes the connect) - check_pool records it as SRC_TCP."""
+    return _tcp_connect(host, port, timeout)[0]
+
+
+def _timed_answer(host: str, port: int, timeout: float, payload: bytes,
+                  accept: Callable[[bytes], bool]) -> tuple[bool, float | None]:
+    """Connect, send ``payload``, wait for the first bytes of the answer. (ok, ms): ok - the server answered
+    and ``accept`` liked it; ms - connect start to the first answer byte (the local stack of an app TUN can
+    complete a connect, never answer for the server), None when implausible or not ok."""
+    for sock, ip, started in _connect(host, port, timeout):
+        try:
+            sock.sendall(payload)
+            first = sock.recv(16)
+            ms = (time.perf_counter() - started) * 1000.0
+        except OSError:
+            return False, None                     # connected, no answer: the server (or its route) is dead
+        finally:
+            sock.close()
+        if not first or not accept(first):
+            return False, None
+        return True, plausible_ms(ms, ip)
+    return False, None
+
+
+def _client_hello(sni: str) -> bytes:
+    """A real TLS ClientHello (the ssl module's own; the handshake is never finished)."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    out = ssl.MemoryBIO()
+    obj = ctx.wrap_bio(ssl.MemoryBIO(), out, server_hostname=sni or None)
+    try:
+        obj.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    return out.read()
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(str(host).strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def probe_tls(host: str, port: int, sni: str = "", timeout: float = 3.0) -> tuple[bool, float | None]:
+    """TLS / Reality server: ClientHello (SNI ``sni``, else the host name) and the time from connect start to
+    the first TLS record of the answer (ServerHello or an alert - either way the server spoke). (ok, ms)."""
+    name = sni or ("" if _is_ip(host) else str(host))
+    try:
+        hello = _client_hello(name)
+    except (ssl.SSLError, ValueError):
+        hello = _client_hello("")
+    return _timed_answer(host, port, timeout, hello,
+                         lambda b: len(b) >= 2 and b[0] in (0x15, 0x16) and b[1] == 0x03)
+
+
+def probe_socks5_greet(host: str, port: int, timeout: float = 2.0) -> tuple[bool, float | None]:
+    """SOCKS5 server: greeting (no auth / user-pass offered) and the time to its answer ``05 xx``. (ok, ms)."""
+    return _timed_answer(host, port, timeout, b"\x05\x02\x00\x02", lambda b: b[0] == 0x05)
+
+
+def probe_via_socks(socks_host: str, socks_port: int, timeout: float = 4.0,
+                    server_host: str = "") -> tuple[bool, float | None]:
+    """Through the local SOCKS5 of a running proxy: CONNECT to a fast target and a real request / answer
+    (tunnel_probe.DEEP_TARGETS: HTTP HEAD to 1.1.1.1:80, else DNS over TCP) - the time from the CONNECT to the
+    answer is the round trip through the server. The local SOCKS itself is not in the time (xray answers the
+    CONNECT before reaching the server, the answer must come back through it). (ok, ms); ms below
+    MIN_PLAUSIBLE_MS for a non-LAN ``server_host`` is dropped."""
+    from vless2socks.tunnel_probe import DEEP_TARGETS, _exchange, _recv_some
+    host = "127.0.0.1" if socks_host in ("", "0.0.0.0", "::", "[::]") else socks_host
+    for target_ip, target_port in DEEP_TARGETS:
+        try:
+            with socket.create_connection((host, int(socks_port)), timeout=timeout) as s:
+                s.settimeout(timeout)
+                s.sendall(b"\x05\x01\x00")
+                if _recv_some(s, 2) != b"\x05\x00":
+                    return False, None
+                started = time.perf_counter()
+                s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(target_ip) + target_port.to_bytes(2, "big"))
+                reply = _recv_some(s, 10)
+                if len(reply) < 2 or reply[1] != 0:
+                    continue
+                if not _exchange(s, target_port):
+                    continue
+                ms = (time.perf_counter() - started) * 1000.0
+                return True, plausible_ms(ms, server_host or "0.0.0.0")
+        except (OSError, ValueError):
+            continue
+    return False, None
 
 
 # ── background checks ──
@@ -387,8 +606,10 @@ def _default_key(item: Any) -> str:
 class AsyncChecker:
     """Runs checks off the caller's thread: a daemon dispatcher thread feeds a small pool (at most
     ``max_workers`` checks at once). Items whose key is already queued or in flight are dropped.
-    Each result is recorded in the store (under the item's server key) and passed to ``on_result(item, ok,
-    latency_ms)`` - called from a worker thread: a Tk caller marshals it with ``root.after``."""
+    ``check_fn(item)`` returns ``(ok, latency_ms)``, ``(ok, latency_ms, source)`` (SRC_*, see HealthStore.record)
+    or None (record nothing). Each result is recorded in the store (under the item's server key) and passed to
+    ``on_result(item, ok, latency_ms)`` - called from a worker thread: a Tk caller marshals it with
+    ``root.after``."""
 
     def __init__(self, store: HealthStore | None = None,
                  on_result: Callable[[Any, bool, float | None], None] | None = None,
@@ -469,15 +690,21 @@ class AsyncChecker:
 
     def _run(self, item, key, check_fn, on_result, slots) -> None:
         try:
+            source, skip = "", False
             try:
-                ok, latency = check_fn(item)
-                ok = bool(ok)
-                latency = None if latency is None or not ok else float(latency)
+                got = check_fn(item)
+                if got is None:                         # nothing to record (the check says so)
+                    ok, latency, skip = False, None, True
+                else:
+                    ok, latency = got[0], got[1]
+                    source = str(got[2]) if len(got) > 2 and got[2] else ""
+                    ok = bool(ok)
+                    latency = None if latency is None or not ok else float(latency)
             except Exception:
                 ok, latency = False, None
-            if isinstance(key, str) and key:
+            if isinstance(key, str) and key and not skip:
                 try:
-                    self._store().record(key, ok, latency)
+                    self._store().record(key, ok, latency, source=source)
                 except Exception:
                     pass
             for cb in (on_result, self.on_result):
@@ -511,40 +738,94 @@ POOL_MIN_INTERVAL_S = 300.0
 def check_pool(instances: Iterable[Any], on_result: Callable[[Any, bool, float | None], None] | None = None,
                *, max_per_cycle: int = POOL_MAX_PER_CYCLE, min_interval_s: float = POOL_MIN_INTERVAL_S,
                timeout: float = 2.0, store: HealthStore | None = None,
-               checker: AsyncChecker | None = None) -> list[Any]:
-    """Cheap TCP probe of the servers of proxies that are NOT running (``inst.running`` false). Rate-limited:
-    servers checked within ``min_interval_s`` are skipped, the longest unchecked go first, at most
-    ``max_per_cycle`` per call; one probe per server. UDP servers (wg / awg) are skipped. Non-blocking:
-    returns the instances whose probe was queued."""
+               checker: AsyncChecker | None = None, socks_timeout: float = 4.0) -> list[Any]:
+    """Latency / availability probes of the servers of the pool, rate-limited: a server probed within
+    ``min_interval_s`` is skipped, the longest unprobed go first, at most ``max_per_cycle`` per call, one
+    probe per server. Non-blocking: returns the instances whose probe was queued.
+
+    - running and healthy proxy (not in transition, not TelegramProxy - its SOCKS may serve Telegram only):
+      probe_via_socks through its local SOCKS (``get_listen()``), SRC_SOCKS - the real round trip through the
+      server. Only a success is recorded (up / down of a running proxy is the GUI sweep's), a failure only
+      counts for the rate limit. Rate limit by the last SRC_SOCKS sample (the sweep records every few s).
+    - not running: probe_spec - TLS / Reality: probe_tls (SRC_TLS); SOCKS5 server: probe_socks5_greet
+      (SRC_GREET); else a plain connect (SRC_TCP, latency not trusted); a connect faster than MIN_PLAUSIBLE_MS
+      to a non-LAN address is the local stack of an app TUN - it proves nothing and is not recorded.
+    - UDP servers (wg / awg / OpenVPN over UDP) are skipped."""
     checker = checker if checker is not None else get_checker()
     store = store if store is not None else checker._store()      # results are recorded in the checker's store
     now = time.time()
-    picked: dict[str, tuple[float, Any]] = {}
-    for inst in instances:
-        if getattr(inst, "running", False):
-            continue
+    picked: dict[str, tuple[float, Any, tuple]] = {}
+    insts = list(instances)
+    # running proxies first: a server one of them is on is measured through it, not probed from outside
+    for inst in sorted(insts, key=lambda i: not getattr(i, "running", False)):
         try:
-            if probe_target(inst) is None:
-                continue
             key = server_key(inst)
+            if not key or key in picked:
+                continue
+            if getattr(inst, "running", False):
+                listen = _socks_listen(inst)
+                if listen is None:
+                    continue
+                last = store.last_ts(key, SRC_SOCKS)
+                plan: tuple = (SRC_SOCKS, listen[0], listen[1], probe_target(inst) or ("", 0))
+            else:
+                spec = probe_spec(inst)
+                if spec is None:
+                    continue
+                last = max((t for t in (store.stats(key)["last_check_ts"], store.last_ts(key, SRC_TCP))
+                            if t is not None), default=None)
+                plan = spec
         except Exception:
             continue
-        if not key or key in picked:
-            continue
-        last = store.stats(key)["last_check_ts"]
         if last is not None and now - last < min_interval_s:
             continue
-        picked[key] = (last or 0.0, inst)
+        picked[key] = (last or 0.0, inst, plan)
     order = sorted(picked.values(), key=lambda p: p[0])[:max(0, int(max_per_cycle))]
-    items = [inst for _last, inst in order]
+    items = [inst for _last, inst, _plan in order]
     if not items:
         return []
+    plans = {id(inst): plan for _last, inst, plan in order}
 
     def check(inst):
-        target = probe_target(inst)
-        if target is None:
+        plan = plans.get(id(inst))
+        if plan is None:
             return False, None
-        ms = probe_tcp(target[0], target[1], timeout=timeout)
-        return ms is not None, ms
+        source, host, port = plan[0], plan[1], plan[2]
+        key = server_key(inst)
+        if source == SRC_SOCKS:
+            ok, ms = probe_via_socks(host, port, timeout=socks_timeout, server_host=plan[3][0])
+            if not ok:
+                store.note_attempt(key, SRC_SOCKS)
+                return None
+            return True, ms, SRC_SOCKS
+        if source == SRC_TLS:
+            ok, ms = probe_tls(host, port, sni=plan[3], timeout=timeout)
+            return ok, ms, SRC_TLS
+        if source == SRC_GREET:
+            ok, ms = probe_socks5_greet(host, port, timeout=timeout)
+            return ok, ms, SRC_GREET
+        ms, ip = _tcp_connect(host, port, timeout)
+        if ms is not None and plausible_ms(ms, ip) is None:
+            store.note_attempt(key, SRC_TCP)        # the local stack answered: nothing known about the server
+            return None
+        return ms is not None, ms, SRC_TCP
 
     return checker.submit(items, check, on_result=on_result)
+
+
+def _socks_listen(inst: Any) -> tuple[str, int] | None:
+    """(host, port) of the local SOCKS of a running, healthy proxy that can be measured through it."""
+    if getattr(inst, "is_transitioning", False) or not getattr(inst, "healthy", True):
+        return None
+    try:
+        tg = getattr(inst, "is_telegram_proxy", None)
+        if callable(tg) and tg():
+            return None
+        get_listen = getattr(inst, "get_listen", None)
+        if get_listen is None:
+            return None
+        h, p = get_listen()
+        port = int(p)
+    except Exception:
+        return None
+    return (str(h or "127.0.0.1"), port) if 0 < port < 65536 else None
