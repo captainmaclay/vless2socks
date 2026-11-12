@@ -4,7 +4,9 @@ With Auto-Rotation on, the Watcher keeps up ONLY
 * the rotation set of the current WorkSpace (proxy_watcher.get_scope): N VLESS + M AmneziaWG servers
   (Options: ``auto_rotation_vless_count`` = 15, ``auto_rotation_awg_count`` = 5);
 * the always-watched proxies (proxy_watcher.always_watched: SystemProxy = the SystemProfile flag, WorkProxy,
-  Bridge, TelegramProxy) - they never count toward the set and are never stopped by the rotation.
+  Bridge, TelegramProxy) - they never count toward the set and are never stopped by the rotation;
+* the nodes the chains kept up need (chains_model.needed_nodes: bridges, hops, exits) - kept up and, like the
+  nodes a chain reserved, never rotated or stopped (is_pinned).
 Everything else of the WorkSpace is neither started nor revived (a running one is left alone, unless the
 rotation itself started it: rotation-started proxies that leave the set are stopped to save resources).
 
@@ -126,12 +128,41 @@ def member_id(inst_or_cfg: Any) -> str:
     return sid or f"listen:{str(cfg.get('listen') or '').strip()}"
 
 
-def is_pinned(inst: Any) -> bool:
+def chain_nodes(instances: Iterable[Any]) -> set:
+    """sids of the nodes the chains kept up need (chains_model.needed_nodes: hops, pools, sets, bridges of
+    service chains, exits riding a chain); an empty set when the chains cannot be read."""
+    try:
+        import chains_model
+        return chains_model.needed_nodes(instances)
+    except Exception:
+        return set()
+
+
+def is_chain_node(inst: Any, chain_sids: Optional[set] = None) -> bool:
+    """A node a chain kept up needs (12.11.2026: the chain bridges stayed down under the rotation and the chains
+    sat in killswitch). `chain_sids`: chain_nodes() of all proxies, taken once by a caller checking many."""
+    if chain_sids is None:
+        chain_sids = chain_nodes([inst])
+    sid = str((getattr(inst, "cfg", None) or {}).get("sid") or "")
+    return bool(sid) and sid in chain_sids
+
+
+def _reserved(inst: Any) -> bool:
+    """A node a chain reserved (ProxyInstance.is_reserved; gui.node_reserved)."""
+    fn = getattr(inst, "is_reserved", None)
+    try:
+        return callable(fn) and fn() is True
+    except Exception:
+        return False
+
+
+def is_pinned(inst: Any, chain_sids: Optional[set] = None) -> bool:
     """Kept up whatever the rotation: the Watcher's always-watched flags (SystemProxy = the SystemProfile flag,
-    WorkProxy, Bridge, TelegramProxy). They never count toward the set and are never stopped by it."""
+    WorkProxy, Bridge, TelegramProxy), the nodes the chains need (is_chain_node) and the nodes a chain reserved.
+    They never count toward the set and are never stopped by it."""
     import proxy_watcher
     try:
-        return bool(proxy_watcher.always_watched(inst))
+        return bool(proxy_watcher.always_watched(inst)) or _reserved(inst) or is_chain_node(inst, chain_sids)
     except Exception:
         return False
 
@@ -257,12 +288,14 @@ def snapshot(instances: Iterable[Any], scope: str, scope_ws: Any, health: Health
     started automatically (e.g. a chain's reserved exit)."""
     import workspaces
     snap = Snapshot(scope=scope or "", cands=[])
+    instances = list(instances)
+    chain_sids = chain_nodes(instances)
     for inst in instances:
         sid = member_id(inst)
         running = bool(getattr(inst, "running", False))
         if running:
             snap.running.add(sid)
-        if is_pinned(inst):
+        if is_pinned(inst, chain_sids):
             snap.pinned.add(sid)
             continue
         cfg = getattr(inst, "cfg", {}) or {}
@@ -659,7 +692,7 @@ def prime(instances: Iterable[Any], scope: str, scope_ws: Any, health: Optional[
 
 def outside_pool(instances: Iterable[Any], scope: Optional[str] = None, scope_ws: Any = None) -> list:
     """Running proxies of the scope that the rotation does not keep up: not a member / pending candidate and not
-    always-watched (those are never stopped). What the "stop proxies outside the pool?" question offers to
+    pinned (always-watched, chain nodes, reserved - those are never stopped). What the "stop proxies outside the pool?" question offers to
     stop when the rotation is switched on. `scope_ws` None = all proxies."""
     if scope is None:
         import proxy_watcher
@@ -669,8 +702,11 @@ def outside_pool(instances: Iterable[Any], scope: Optional[str] = None, scope_ws
     with _LOCK:
         active = st.active(scope)
     out = []
+    instances = list(instances)
+    chain_sids = chain_nodes(instances)
     for inst in instances:
-        if not getattr(inst, "running", False) or getattr(inst, "is_transitioning", False) or is_pinned(inst):
+        if (not getattr(inst, "running", False) or getattr(inst, "is_transitioning", False)
+                or is_pinned(inst, chain_sids)):
             continue
         if scope_ws is not None and not workspaces.contains(scope_ws, getattr(inst, "cfg", {}) or {}):
             continue

@@ -411,5 +411,83 @@ class TestStartupAndExclusion(Base):
         self.assertEqual(pw.pick_while_rotating([pw.ALL], g1, ["g1"]), [g1])
 
 
+
+class ChainInst(FakeInst):
+    """A proxy with the chain extras of ProxyInstance: an exit riding a chain, a node a chain reserved."""
+
+    def __init__(self, n, kind="vless", cb=None, reserved=False, **kw):
+        super().__init__(n, kind, **kw)
+        self.cb, self.reserved = cb, reserved
+
+    def chain_bridge(self):
+        return self.cb
+
+    def is_reserved(self):
+        return self.reserved
+
+
+class TestChainNodes(Base):
+    """12.11.2026: with Auto-Rotation on the nodes the chains kept up need (bridges / hops without the Bridge
+    flag, not in the pool) were not watched: the start brought up 56 proxies instead of ~180, the chains sat in
+    killswitch for minutes; switching the rotation on offered to stop them. They are pinned now."""
+
+    def setUp(self):
+        super().setUp()
+        settings_manager.set_setting(ar.VLESS_COUNT_KEY, 1)
+        settings_manager.set_setting(ar.AWG_COUNT_KEY, 0)
+        settings_manager.set_setting("chains", {"version": 1, "counter": 2, "chains": [
+            {"id": "chain-1", "name": "Auto", "auto": True, "port": 1901,
+             "hops": [{"kind": "proxy", "ref": "Proxy-2", "pool": ["Proxy-3"]}, {"kind": "proxy", "ref": "Proxy-11"}]},
+            {"id": "chain-2", "name": "Manual", "auto": False, "port": 1902,
+             "hops": [{"kind": "proxy", "ref": "Proxy-4"}, {"kind": "proxy", "ref": "Proxy-5"}]}]})
+        self.v = [ChainInst(n) for n in range(1, 6)]
+        self.awg = ChainInst(11, "awg")
+        self.exit = ChainInst(6, cb={"chain": "chain-1", "port": 2001})
+        self.res = ChainInst(7, reserved=True)
+        self.all = self.v + [self.awg, self.exit, self.res]
+        self.chain_sids = {"Proxy-2", "Proxy-3", "Proxy-11", "Proxy-6"}
+        self.health = FakeHealth(scores={"Proxy-2": 99, "Proxy-1": 50})
+
+    def sids(self, insts):
+        return sorted(ar.member_id(i) for i in insts)
+
+    def test_chain_nodes_are_started_and_revived_under_rotation(self):
+        ar.set_enabled(True)
+        ar.prime(self.all, "", None, self.health, now=NOW)
+        self.assertEqual(ar.state().active(""), {"Proxy-1"})               # a chain node never takes a place
+        self.assertEqual(self.sids(pw.startup_set(self.all, [pw.ALL])),
+                         ["Proxy-1", "Proxy-11", "Proxy-2", "Proxy-3", "Proxy-6"])
+        self.assertTrue(pw.is_watched(self.v[1], [pw.ALL]))                # one by one, without chain_sids
+        self.assertFalse(pw.is_watched(self.v[3], [pw.ALL]))               # a node of a manual chain: no
+        clock = [0.0]
+        rv = pw.Reviver(clock=lambda: clock[0])
+        rv.due(self.all, [pw.ALL], True)
+        clock[0] = 10_000
+        self.assertIn(self.v[2], rv.due(self.all, [pw.ALL], True))
+
+    def test_chain_and_reserved_nodes_are_pinned(self):
+        self.assertEqual(ar.chain_nodes(self.all), self.chain_sids)
+        self.assertEqual({ar.member_id(i) for i in self.all if ar.is_pinned(i)}, self.chain_sids | {"Proxy-7"})
+        snap = ar.snapshot(self.all, "", None, self.health)
+        self.assertEqual(snap.pinned, self.chain_sids | {"Proxy-7"})
+        self.assertEqual(sorted(c.sid for c in snap.cands), ["Proxy-1", "Proxy-4", "Proxy-5"])
+
+    def test_outside_pool_never_offers_chain_or_reserved_nodes(self):
+        for i in self.all:
+            i.running = True
+        ar.prime(self.all, "", None, self.health, now=NOW)
+        self.assertEqual(self.sids(ar.outside_pool(self.all, "")), ["Proxy-4", "Proxy-5"])
+
+    def test_rotation_never_stops_a_chain_node_it_started(self):
+        ar.RotationEngine.apply("", ar.Plan(promote=["Proxy-2"], kinds={"Proxy-2": VLESS}), NOW)
+        ar.state().started.add("Proxy-2")
+        self.v[1].running = True
+        plan = ar.compute_plan(ar.snapshot(self.all, "", None, self.health), sc(), {"Proxy-2"}, LIM,
+                               self.health, NOW)
+        self.assertNotIn("Proxy-2", plan.stop)
+
+    def test_off_keeps_the_old_rules(self):
+        self.assertEqual(pw.watched(self.all, [pw.group_key("g1")]), [])
+
 if __name__ == "__main__":
     unittest.main()

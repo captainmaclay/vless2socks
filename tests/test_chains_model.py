@@ -241,6 +241,61 @@ class AppsLinksTest(unittest.TestCase):
         self.assertEqual(cm.needed(self.d, apps(chain_ids=["chain-9"])), ["chain-2"])
 
 
+class _Node:
+    """A live proxy as start_tiers sees it (duck typed): cfg sid, is_bridge_node, chain_bridge."""
+
+    def __init__(self, sid, bridge=False, cb=None):
+        self.cfg, self.bridge, self.cb = {"sid": sid}, bridge, cb
+
+    def is_bridge_node(self):
+        return self.bridge
+
+    def chain_bridge(self):
+        return self.cb
+
+
+class StartTiersTest(unittest.TestCase):
+    """12.11.2026: which nodes the chains kept up need (moved from gui.chain_start_tiers) - Auto-Rotation keeps
+    them up (chains_model.needed_nodes), the start brings them up first (tiers)."""
+
+    def data(self):
+        return {"version": 1, "counter": 3, "set_counter": 1,
+                "sets": [{"id": "set-1", "name": "Fav", "type": "vless", "proxies": ["s-fav"]}],
+                "chains": [
+                    {"id": "chain-1", "name": "Auto", "auto": True, "port": 1901,
+                     "hops": [{"kind": "proxy", "ref": "s-hop1", "pool": ["s-pool"], "sets": ["set-1"]},
+                              {"kind": "proxy", "ref": "s-hop2"}]},
+                    {"id": "chain-2", "name": "Manual", "auto": False, "port": 1902,
+                     "hops": [{"kind": "proxy", "ref": "s-manual"}, {"kind": "proxy", "ref": "s-manual2"}]},
+                    {"id": "chain-3", "name": "All", "auto": True, "port": 1903,
+                     "hops": [{"kind": "proxy", "ref": "s-hop1", "sets": ["all:vless"]},
+                              {"kind": "proxy", "ref": "s-hop2"}]}]}
+
+    def test_tiers_of_needed_chains_only(self):
+        nodes = [_Node("s-exit", cb={"chain": "chain-1", "port": 2001}),
+                 _Node("s-exit2", cb={"chain": "chain-2", "port": 2002}), _Node("s-plain")]
+        self.assertEqual(cm.start_tiers(cm.normalize(self.data()), None, nodes),
+                         {"s-hop1": cm.TIER_HOP1, "s-pool": 0, "s-fav": 0, "s-hop2": cm.TIER_HOP,
+                          "s-exit": cm.TIER_EXIT})
+
+    def test_apps_chain_counts_when_the_apps_watcher_is_on(self):
+        d = cm.empty()
+        cm.new_chain(d, [cm.hop("proxy", "Proxy-1"), WG], auto=False)            # chain-1, used by Discord
+        self.assertEqual(cm.start_tiers(d, apps(), ()), {"Proxy-1": 0, "Proxy-240": 1})
+        self.assertEqual(cm.start_tiers(d, apps(watcher=False), ()), {})
+
+    def test_garbage_gives_nothing(self):
+        self.assertEqual(cm.start_tiers("garbage", None, ()), {})
+        self.assertEqual(cm.start_tiers(None, None, ()), {})
+
+    def test_needed_nodes_reads_the_settings(self):
+        got = {"chains": self.data(), "apps": None}
+        with mock.patch("settings_manager.get_setting", side_effect=lambda k, d=None: got.get(k, d)):
+            self.assertEqual(cm.needed_nodes([_Node("s-exit", cb={"chain": "chain-3", "port": 2003})]),
+                             {"s-hop1", "s-pool", "s-fav", "s-hop2", "s-exit"})
+        self.assertEqual(cm.needed_nodes((), data=cm.empty(), apps_data=None), set())
+
+
 class StateTest(unittest.TestCase):
     def test_state_round_trip_in_the_mod_runtime_dir(self):
         tmp = Path(tempfile.mkdtemp(prefix="v2s_chains_state_"))

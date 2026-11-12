@@ -4695,71 +4695,21 @@ def chain_name_of(cid: str) -> str:
 
 
 #: start tiers of the nodes the chains need (startup order): hop 1 candidates / bridges, other hops, exit nodes
-CHAIN_TIER_HOP1, CHAIN_TIER_HOP, CHAIN_TIER_EXIT = 0, 1, 2
+CHAIN_TIER_HOP1, CHAIN_TIER_HOP, CHAIN_TIER_EXIT = 0, 1, 2          # = chains_model.TIER_*
 
 
 def chain_start_tiers(instances, data: Optional[dict] = None, apps_data=None) -> dict:
-    """{sid: tier} of the nodes the chains kept up (chains_model.needed: auto chains + the ones apps use) wait for:
-    hop 1 refs / pools / user favorites sets / apps group members and the bridges of service chains (tier 0), the
-    refs and pools of hops 2..N and the node of a service chain (1), the exit nodes riding such a chain (2). The
-    built-in sets "all:<type>" are not expanded (every proxy of a type). {} when the data cannot be read."""
+    """{sid: tier} of the nodes the chains kept up wait for (chains_model.start_tiers: hop 1 / bridges 0, other
+    hops and service nodes 1, exits 2). {} when the data cannot be read."""
     try:
         import chains_model
         if data is None:
             data = chains_model.load()
         if apps_data is None:
             apps_data = apps_model.load()
-        keep = set(chains_model.needed(data, apps_data))
     except Exception:
         return {}
-    tiers: dict = {}
-
-    def add(sid, tier):
-        if isinstance(sid, str) and sid and tier < tiers.get(sid, 99):
-            tiers[sid] = tier
-
-    def add_hop(h, tier):
-        if h.get("kind") == "group":
-            sub = chains_model._group_sub(apps_data, h.get("ref", ""))[2]
-            for sid in (sub or {}).get("proxies") or []:
-                add(sid, tier)
-            return
-        if h.get("kind") != "proxy" or h.get("reserve"):      # reserved hops run private copies
-            return
-        add(h.get("ref"), tier)
-        add(h.get("pref"), tier)
-        for sid in h.get("pool") or []:
-            add(sid, tier)
-        for ref in chains_model.hop_sets(h):
-            s = chains_model.find_set(data, ref)
-            if s and not s.get("builtin"):
-                for sid in s.get("proxies") or []:
-                    add(sid, tier)
-
-    try:
-        for c in data.get("chains", []) or []:
-            if c.get("id") not in keep:
-                continue
-            hops = list(c.get("hops") or [])
-            first = hops[0] if hops else {}
-            for i, h in enumerate(hops):
-                add_hop(h, CHAIN_TIER_HOP1 if i == 0 else CHAIN_TIER_HOP)
-            for h in chains_model._sub_hops(c):               # hop 1 of failover sub-chains
-                add_hop(h, CHAIN_TIER_HOP1)
-            if chains_model.is_service(c):
-                add(c.get("node"), CHAIN_TIER_HOP)
-                if (first.get("pool_source") == chains_model.POOL_BRIDGE
-                        and chains_model.bridge_source(first) != chains_model.BRIDGE_SRC_SETS):
-                    for inst in instances:                    # bridges of the group 🌉 Bridge
-                        if getattr(inst, "is_bridge_node", lambda: False)():
-                            add(inst.cfg.get("sid"), CHAIN_TIER_HOP1)
-        for inst in instances:
-            cb = getattr(inst, "chain_bridge", lambda: None)()
-            if cb and cb.get("chain") in keep:
-                add(inst.cfg.get("sid"), CHAIN_TIER_EXIT)
-    except Exception:
-        pass
-    return tiers
+    return chains_model.start_tiers(data, apps_data, instances)
 
 
 def startup_log_file(line: str) -> None:

@@ -398,6 +398,43 @@ class AutoRotationGuiTest(unittest.TestCase):
         other = next(i for i in self.app.instances if pw.has_url(i.cfg) and not pw.always_watched(i)
                      and self.ar.member_id(i) not in active)
         self.assertFalse(self.app.watcher_allows(other))
+    def with_chain_nodes(self):
+        """Two rotatable proxies become the hops of an auto chain (no Bridge flag, outside the pool, 12.11.2026)."""
+        nodes = [i for i in self.app.instances if pw.has_url(i.cfg) and not pw.always_watched(i)][-2:]
+        old, old_chains = [(i, i.cfg.get("sid")) for i in nodes], settings_manager.get_setting("chains", None)
+        for n, i in enumerate(nodes):
+            i.cfg["sid"] = i.cfg.get("sid") or f"Proxy-chain-{n}"
+        settings_manager.set_setting("chains", {"version": 1, "counter": 1, "chains": [
+            {"id": "chain-1", "name": "Auto", "auto": True, "port": 1901,
+             "hops": [{"kind": "proxy", "ref": nodes[0].cfg["sid"]}, {"kind": "proxy", "ref": nodes[1].cfg["sid"]}]}]})
+
+        def undo():
+            settings_manager.set_setting("chains", old_chains)
+            for i, sid in old:
+                if sid is None:
+                    i.cfg.pop("sid", None)
+        self.addCleanup(undo)
+        return {i.get_listen()[1] for i in nodes}
+
+    def test_startup_with_rotation_starts_the_chain_nodes(self):
+        chain_ports = self.with_chain_nodes()
+        self.ar.set_enabled(True)
+        self.app.watcher_enabled = True
+        self.app.watcher_initial_start()
+        self.sb.settle(30)
+        started = {p for kind, p in self.sb.start_attempts if kind == "start_async"}
+        active = self.ar.state().active(pw.get_scope())
+        pool = {i.get_listen()[1] for i in self.app.instances if self.ar.member_id(i) in active}
+        self.assertEqual(len(active), 3)
+        self.assertFalse(pool & chain_ports)                              # chain nodes take no place
+        self.assertEqual(started, self.pinned_ports() | pool | chain_ports)
+
+    def test_switch_on_never_offers_to_stop_the_chain_nodes(self):
+        chain_ports = self.with_chain_nodes()
+        self.run_switch_on(True)
+        self.assertTrue(self.stopped)
+        self.assertFalse(set(self.stopped) & chain_ports)
+
 
 if __name__ == "__main__":
     unittest.main()

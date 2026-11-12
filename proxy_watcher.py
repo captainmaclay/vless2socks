@@ -14,7 +14,8 @@ It replaces the separate Zapret2 Watcher and the per-proxy "auto reconnect" swit
 * Status pills: TelegramProxy, SystemProxy, WorkProxy, Bridge and every selected group, as running/total.
 * Auto-Rotation (auto_rotation.py, setting ``auto_rotation_enabled``): the selection is set aside and, inside
   the scope, only the rotation set (N VLESS + M AmneziaWG, members and pending candidates) is watched; the
-  always-watched flags above stay watched. The pills then show one "Auto-Rotation" pill instead of All / groups.
+  always-watched flags above and the nodes the chains kept up need (bridges, hops, exits) stay watched. The
+  pills then show one "Auto-Rotation" pill instead of All / groups.
   The rotation and the selection are exclusive in the menu (shown_checked, pick_while_rotating): the selection is
   kept while the rotation is on and comes back when it is switched off.
 
@@ -195,9 +196,10 @@ def always_watched(inst: Any) -> bool:
     return bool(inst.is_system_proxy()) or _is_work(inst) or _is_bridge(inst) or _is_telegram(inst)
 
 
-def is_watched(inst: Any, targets: Sequence[str], ws: Any = _UNSET) -> bool:
+def is_watched(inst: Any, targets: Sequence[str], ws: Any = _UNSET, chain_sids: Optional[set] = None) -> bool:
     """Always-watched flags first; then the scope (a WorkSpace or all); inside it ``all`` or the selected
-    flags / groups. Pass `ws` (scope_ws()) when checking many proxies - it reads the settings once."""
+    flags / groups. Pass `ws` (scope_ws()) when checking many proxies - it reads the settings once; the same for
+    `chain_sids` (auto_rotation.chain_nodes of all proxies), used only while Auto-Rotation is on."""
     if always_watched(inst):
         return True
     if ws is _UNSET:
@@ -207,7 +209,10 @@ def is_watched(inst: Any, targets: Sequence[str], ws: Any = _UNSET) -> bool:
         if not workspaces.contains(ws, inst.cfg):
             return False
     if auto_rotation.is_enabled():
-        # Auto-Rotation: only the rotation set of the scope (members and candidates being verified)
+        # Auto-Rotation: only the rotation set of the scope (members and candidates being verified) and the nodes
+        # the chains kept up need (bridges / hops / exits, 12.11.2026 - else the chains sit in killswitch)
+        if auto_rotation.is_chain_node(inst, chain_sids):
+            return True
         return auto_rotation.is_member(inst, ws["id"] if ws is not None else "", include_pending=True)
     if ALL in targets:
         return True
@@ -223,9 +228,16 @@ def is_watched(inst: Any, targets: Sequence[str], ws: Any = _UNSET) -> bool:
     return False
 
 
+def _chain_sids(instances: Sequence[Any]) -> Optional[set]:
+    """auto_rotation.chain_nodes once for a loop over many proxies (None while Auto-Rotation is off: not used)."""
+    return auto_rotation.chain_nodes(instances) if auto_rotation.is_enabled() else None
+
+
 def watched(instances: Iterable[Any], targets: Sequence[str]) -> list[Any]:
     ws = scope_ws()
-    return [i for i in instances if is_watched(i, targets, ws)]
+    instances = list(instances)
+    chain_sids = _chain_sids(instances)
+    return [i for i in instances if is_watched(i, targets, ws, chain_sids)]
 
 
 def startup_set(instances: Iterable[Any], targets: Sequence[str]) -> list[Any]:
@@ -312,6 +324,8 @@ class Reviver:
         """Watched proxies that are down and whose pause is over; schedules the next pause."""
         now = self._clock()
         ws = scope_ws()
+        instances = list(instances)
+        chain_sids = _chain_sids(instances) if enabled else None
         out = []
         for inst in instances:
             key = id(inst)
@@ -319,7 +333,7 @@ class Reviver:
                 self._next_try.pop(key, None)       # up again: the next failure starts from the
                 self._attempts.pop(key, None)       # shortest pause
                 continue
-            if not enabled or not is_watched(inst, targets, ws) or not self.needs_reviving(inst):
+            if not enabled or not is_watched(inst, targets, ws, chain_sids) or not self.needs_reviving(inst):
                 continue
             if key not in self._next_try:
                 self._next_try[key] = now + self._intervals()[0]   # first sight of it down: wait one pause
