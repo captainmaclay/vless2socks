@@ -566,13 +566,13 @@ def probe_socks5_greet(host: str, port: int, timeout: float = 2.0) -> tuple[bool
 def probe_via_socks(socks_host: str, socks_port: int, timeout: float = 4.0,
                     server_host: str = "") -> tuple[bool, float | None]:
     """Through the local SOCKS5 of a running proxy: CONNECT to a fast target and a real request / answer
-    (tunnel_probe.DEEP_TARGETS: HTTP HEAD to 1.1.1.1:80, else DNS over TCP) - the time from the CONNECT to the
+    (tunnel_probe.PING_TARGETS: HTTP HEAD to 1.1.1.1:80, else DNS over TCP) - the time from the CONNECT to the
     answer is the round trip through the server. The local SOCKS itself is not in the time (xray answers the
     CONNECT before reaching the server, the answer must come back through it). (ok, ms); ms below
     MIN_PLAUSIBLE_MS for a non-LAN ``server_host`` is dropped."""
-    from vless2socks.tunnel_probe import DEEP_TARGETS, _exchange, _recv_some
+    from vless2socks.tunnel_probe import PING_TARGETS, _exchange, _recv_some
     host = "127.0.0.1" if socks_host in ("", "0.0.0.0", "::", "[::]") else socks_host
-    for target_ip, target_port in DEEP_TARGETS:
+    for target_ip, target_port in PING_TARGETS:
         try:
             with socket.create_connection((host, int(socks_port)), timeout=timeout) as s:
                 s.settimeout(timeout)

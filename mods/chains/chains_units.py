@@ -71,6 +71,9 @@ WARMUP_S = 180.0                                 # after the runner of a chain s
                                                  # - the pool is still starting (36 AmneziaWG mihomo take 1-2 min;
                                                  # 11.11.2026: chains 13..20 went to killswitch at every start)
 WORKERS = 8
+POOL_WORKERS = 40                                # re-pick: the whole pool at once (13.11.2026: 31 of 35 AmneziaWG
+                                                 # servers of chain-20 dead - each one takes the full probe timeout,
+                                                 # 8 at a time made one re-pick round ~30 s while the traffic waited)
 SOCKET_SCHEME = "socket:"
 API_RETRY_S = (0.5, 1.5)                         # pauses before the 2nd / 3rd try of a failed `api bo` (13:58
                                                  # 11.11.2026: one try under the load of 243 xray starts failed and
@@ -932,13 +935,13 @@ class Units:
         res = self._many(list(via.values()), ("probe", 0))
         return {uid for uid, p in via.items() if not res.get(int(p), (False, None))[0]}
 
-    def _many(self, ports: list, target) -> dict:
+    def _many(self, ports: list, target, workers: int = WORKERS) -> dict:
         ports = [int(p) for p in dict.fromkeys(ports) if p]
         if not ports:
             return {}
         if len(ports) == 1 or not self.threads:
             return {p: self.measure(p, target) for p in ports}
-        with ThreadPoolExecutor(max_workers=min(WORKERS, len(ports))) as ex:
+        with ThreadPoolExecutor(max_workers=min(workers, len(ports))) as ex:
             return dict(zip(ports, ex.map(lambda p: self.measure(p, target), ports)))
 
     def _killswitch(self, run: _Run, ur: _Unit, h, why: str, diag: Optional[tuple] = None) -> None:
@@ -1182,7 +1185,7 @@ class Units:
             return False
         # a server target: the handshake through the candidate's own socket; else generate_204 through it
         cand_target = target if target and target[0] == "server" else ("probe", 0)
-        res = self._many([int(c["port"]) for c in pool], cand_target)
+        res = self._many([int(c["port"]) for c in pool], cand_target, workers=POOL_WORKERS)
         good = [(res.get(int(c["port"]), (False, None))[1], c) for c in pool
                 if res.get(int(c["port"]), (False, None))[0]]
         answered = f"{len(good)}/{len(pool)}"
@@ -1271,6 +1274,13 @@ class Units:
         ok = False if act is None else None if act.ok is None and not act.kill else act.eligible()
         upd: dict = dict(units=st.get("units", []), active=st.get("active"), running=self.running(run.cid),
                          port=(run.chain or {}).get("port"))
+        if run.error or ok is not None:
+            # a verdict of this round: "проверено" moves (13.11.2026: it stayed at the last plain-chain check,
+            # a day old, while the units were probed every tick - the card looked checked and healthy)
+            try:
+                upd["at"] = self.w.now_text()
+            except Exception:
+                pass
         if run.error:
             upd.update(ok=False, ping_ms=None, error=run.error, hops=[None] * n)
         elif ok is True:

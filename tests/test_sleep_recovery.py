@@ -100,6 +100,49 @@ class TestTunnelProbe(unittest.TestCase):
             server.close()
 
 
+class TestResumeByTimeGap(unittest.TestCase):
+    """Modern Standby sends no PBT_APMRESUME* to windows (13.11.2026): the wake-up is seen by the time gap."""
+
+    def _watcher(self):
+        self.t = [1000.0]
+        self.m = [50.0]
+        self.calls = []
+        return PowerBroadcastWatcher(on_resume=lambda: self.calls.append(1), gap_tick_s=5.0, gap_s=45.0,
+                                     clock=lambda: self.t[0], mono=lambda: self.m[0])
+
+    def test_regular_ticks_are_not_a_resume(self):
+        w = self._watcher()
+        w.gap_tick()
+        for _ in range(10):
+            self.t[0] += 5.5
+            self.m[0] += 5.5
+            self.assertFalse(w.gap_tick())
+        self.assertEqual(self.calls, [])
+
+    def test_frozen_process_gap_fires_resume_once(self):
+        w = self._watcher()
+        w.gap_tick()
+        self.t[0] += 5 * 3600                     # slept the night
+        self.m[0] += 5 * 3600
+        self.assertTrue(w.gap_tick())
+        self.assertEqual(self.calls, [1])
+        self.t[0] += 5.0
+        self.assertFalse(w.gap_tick())
+
+    def test_broadcast_and_gap_are_one_recovery(self):
+        w = self._watcher()
+        self.assertTrue(w._fire_resume("WM_POWERBROADCAST"))
+        w.gap_tick()
+        self.t[0] += 600
+        self.m[0] += 10                           # the gap is seen 10 s after the broadcast: debounced
+        self.assertFalse(w.gap_tick())
+        self.assertEqual(self.calls, [1])
+        self.m[0] += 3600                         # the next night - a new recovery
+        self.t[0] += 3600
+        self.assertTrue(w.gap_tick())
+        self.assertEqual(self.calls, [1, 1])
+
+
 class TestIpcServer(unittest.TestCase):
     """Tests for SingleInstanceIpcServer."""
 

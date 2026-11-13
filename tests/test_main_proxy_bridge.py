@@ -99,11 +99,38 @@ class BridgeModuleTest(unittest.TestCase):
         self.assertIn(cat, proxy_groups.FLAG_CATEGORIES)
 
 
-def _socks_server(answer_data: bool):
-    """Local SOCKS5 that accepts CONNECT like xray does; answer_data: the 'upstream' replies."""
+def _socks_server(answer_data, hijack: bool = False):
+    """Local SOCKS5 that accepts CONNECT like xray does (before reaching the upstream). answer_data: True - the
+    'upstream' gives every deep target its right answer; a set of host names - only those answer; False - none.
+    hijack: every host gets 200 "redirected" (an interceptor / captive portal answering in the upstream's place)."""
+    from vless2socks import tunnel_probe
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
     srv.listen(8)
+    right = {h: (code, text) for h, _p, code, text in tunnel_probe.DEEP_TARGETS}
+
+    def serve_one(conn):
+        with conn:
+            try:
+                conn.recv(3)
+                conn.sendall(b"\x05\x00")
+                head = conn.recv(4)
+                if head[3] == 3:
+                    host = conn.recv(conn.recv(1)[0]).decode()
+                else:
+                    host = socket.inet_ntoa(conn.recv(4))
+                conn.recv(2)
+                conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                data = conn.recv(512)
+                if not data.startswith(b"GET"):
+                    return
+                if hijack:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nredirected")
+                elif answer_data is True or (answer_data and host in answer_data):
+                    code, text = right.get(host, ("404", ""))
+                    conn.sendall(f"HTTP/1.1 {code} X\r\nContent-Length: {len(text)}\r\n\r\n{text}".encode())
+            except OSError:
+                pass
 
     def serve():
         while True:
@@ -111,19 +138,7 @@ def _socks_server(answer_data: bool):
                 conn, _ = srv.accept()
             except OSError:
                 return
-            with conn:
-                try:
-                    conn.recv(3)
-                    conn.sendall(b"\x05\x00")
-                    conn.recv(10)
-                    conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
-                    data = conn.recv(512)
-                    if answer_data and data.startswith(b"HEAD"):
-                        conn.sendall(b"HTTP/1.1 301 Moved\r\n\r\n")
-                    elif answer_data and len(data) > 4:
-                        conn.sendall(data[:4] + b"\x81\x80")   # same id back
-                except OSError:
-                    pass
+            threading.Thread(target=serve_one, args=(conn,), daemon=True).start()
     threading.Thread(target=serve, daemon=True).start()
     return srv
 
@@ -148,6 +163,33 @@ class DeepProbeTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_half_dead_upstream_fails_deep(self):
+        # 13.11.2026: a half-dead AmneziaWG path let only www.gstatic.com through - it passed for hours
+        srv = _socks_server(answer_data={"www.gstatic.com"})
+        try:
+            ok, reason = probe_socks5_tunnel("127.0.0.1", srv.getsockname()[1], timeout=0.5, deep=True)
+            self.assertFalse(ok)
+            self.assertIn("half-dead", reason)
+            self.assertIn("www.gstatic.com", reason)
+        finally:
+            srv.close()
+
+    def test_quorum_tolerates_one_dead_host(self):
+        from vless2socks import tunnel_probe
+        hosts = {h for h, *_r in tunnel_probe.DEEP_TARGETS[:tunnel_probe.DEEP_QUORUM]}
+        srv = _socks_server(answer_data=hosts)
+        try:
+            self.assertTrue(probe_socks5_tunnel("127.0.0.1", srv.getsockname()[1], timeout=0.5, deep=True)[0])
+        finally:
+            srv.close()
+
+    def test_interceptor_answers_do_not_count(self):
+        srv = _socks_server(answer_data=False, hijack=True)
+        try:
+            self.assertFalse(probe_socks5_tunnel("127.0.0.1", srv.getsockname()[1], timeout=0.5, deep=True)[0])
+        finally:
+            srv.close()
+
 
 class HealthCounterTest(_Base):
     def test_alive_polls_between_probes_do_not_reset_probe_failures(self):
@@ -165,6 +207,15 @@ class HealthCounterTest(_Base):
         hop = self.add_proxy(1191, "bridge", system=False)
         hop.cfg["bridge"] = True
         self.assertEqual([n._deep_probe() for n in (node, plain, flagged, hop)], [True, False, True, True])
+
+    def test_deep_probe_for_amneziawg_and_wireguard_nodes(self):
+        # 13.11.2026: mihomo of a dead AmneziaWG server answered CONNECT - the shallow probe said "healthy"
+        awg = self.add_proxy(1182, "awg", system=False)
+        awg.cfg["url"] = "amneziawg://212.8.253.22:51820/?pk=x&peer_pk=y#NL"
+        wg = self.add_proxy(1183, "wg", system=False)
+        wg.cfg["url"] = "wireguard://1.2.3.4:51820/?pk=x#WG"
+        plain = self.add_proxy(1184, "plain2", system=False)
+        self.assertEqual([n._deep_probe() for n in (awg, wg, plain)], [True, True, False])
 
     def test_system_proxy_node_turns_unhealthy(self):
         node = self.add_proxy(1019, "SystemProxy5")

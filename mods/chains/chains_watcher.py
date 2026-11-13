@@ -115,7 +115,9 @@ SOCKET_SCHEME = "socket:"                         # == chain_runtime.SOCKET_SCHE
 FAST_GAIN_PCT = chains_model.FAST_GAIN_PCT        # "fast": faster by more than 30 %
 FAST_GAIN_MS = chains_model.FAST_GAIN_MS          # ... and by more than 100 ms
 FAST_HOLD_S = chains_model.FAST_HOLD_S            # ... at most every 300 s per hop (a failure: at once)
-PROBE_WORKERS = 16
+PROBE_WORKERS = 40
+                                                  # 13.11.2026: 16 -> 40 - a pool of mostly dead servers (31/35) waits the
+                                                  # full probe budget each; the whole pool is measured in one round
 PARALLEL = True                                   # the wanted chains of one step are kept up in parallel
 CHAIN_WORKERS = 8                                 # ... by at most this many threads
 STARTUP_REPORT_S = 300.0                          # "startup: K of N up after 300 s" when not all are up by then

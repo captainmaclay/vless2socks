@@ -47,6 +47,16 @@ HTTP_OFFSET = 10000                      # == chains_model.HTTP_OFFSET (no impor
 PROBE_HOST = "www.gstatic.com"
 PROBE_PATH = "/generate_204"
 PROBE_URL = f"http://{PROBE_HOST}{PROBE_PATH}"
+# probe(): one answering host is not "the path works". A half-dead tunnel (13.11.2026: AmneziaWG server gone,
+# the old mihomo still let www.gstatic.com and 1.1.1.1 through and nothing else) passed the single-target probe
+# for hours - the failover never switched. Now: hosts of independent providers, PROBE_QUORUM must answer.
+# (host, path, expected status code, a text the body must contain or "")
+PROBE_TARGETS = (
+    (PROBE_HOST, PROBE_PATH, "204", ""),
+    ("www.msftconnecttest.com", "/connecttest.txt", "200", "Microsoft Connect Test"),
+    ("captive.apple.com", "/hotspot-detect.html", "200", "Success"),
+)
+PROBE_QUORUM = 2
 START_TIMEOUT_S = 5.0                    # the chain-in port must open within this
 STOP_TIMEOUT_S = 3.0
 CONFIG_NAME = "config.json"
@@ -644,26 +654,61 @@ def _kill_private(chain_dir: Path) -> int:
 
 # ── probes ──
 def probe(port: int, timeout: float = 8.0) -> tuple[bool, Optional[int]]:
-    """GET http://www.gstatic.com/generate_204 through the SOCKS5 on 127.0.0.1:port: (answered 204, ms)."""
+    """End-to-end probe through the SOCKS5 on 127.0.0.1:port: (ok, ms).
+
+    PROBE_QUORUM hosts of PROBE_TARGETS (independent providers) must answer as expected. All are asked in
+    parallel and the probe ends as soon as the quorum is reached (the rest cancelled) or can no longer be
+    reached - so it never takes longer than one `timeout`. ms - how long the first right answer took."""
     from .socks_client import http_get_via_socks5
 
-    async def run():
-        return await asyncio.wait_for(
-            http_get_via_socks5("127.0.0.1", int(port), host=PROBE_HOST, port=80, path=PROBE_PATH,
-                                timeout=timeout), timeout + 1.0)
-
     started = time.monotonic()
+
+    async def one(target) -> Optional[float]:
+        host, path, code, text = target
+        try:
+            status, body = await asyncio.wait_for(
+                http_get_via_socks5("127.0.0.1", int(port), host=host, port=80, path=path, timeout=timeout),
+                timeout + 1.0)
+        except Exception:
+            return None
+        parts = str(status).split()
+        # the body is checked: a captive page / an interceptor answers 200 with its own (or nothing)
+        if len(parts) < 2 or parts[1] != code or (text and text not in str(body)):
+            return None
+        return time.monotonic() - started
+
+    async def run() -> list:
+        tasks = [asyncio.ensure_future(one(t)) for t in PROBE_TARGETS]
+        need = min(PROBE_QUORUM, len(tasks))
+        done: list = []
+        failed = 0
+        try:
+            for fut in asyncio.as_completed(tasks):
+                took = await fut
+                if took is None:
+                    failed += 1
+                    if len(tasks) - failed < need:
+                        break                           # the quorum can no longer be reached
+                else:
+                    done.append(took)
+                    if len(done) >= need:
+                        break
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return done if len(done) >= need else []
+
     loop = asyncio.new_event_loop()
     try:
-        status, _body = loop.run_until_complete(run())
+        done = loop.run_until_complete(run())
     except Exception:
         return False, None
     finally:
         loop.close()
-    parts = str(status).split()
-    if len(parts) >= 2 and parts[1] == "204":
-        return True, max(1, int(round((time.monotonic() - started) * 1000)))
-    return False, None
+    if not done:
+        return False, None
+    return True, max(1, int(round(min(done) * 1000)))
 
 
 def exit_ip(port: int, timeout: float = 10.0) -> dict:

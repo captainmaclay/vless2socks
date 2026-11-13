@@ -4484,8 +4484,15 @@ class ProxyInstance:
         return BRIDGE_FALLBACK_THRESHOLD if self._bridge_route_active() else SELF_RECOVERY_FAIL_THRESHOLD
 
     def _deep_probe(self) -> bool:
-        """End-to-end probe (8.5): SystemProfile nodes, On-Bridge nodes and the bridges themselves."""
-        return self.is_system_proxy() or self.is_on_bridge() or self.is_bridge_node() or self.rides_chain()
+        """End-to-end probe (8.5): SystemProfile nodes, On-Bridge nodes and the bridges themselves; and the
+        AmneziaWG / WireGuard nodes (13.11.2026): their mihomo answers CONNECT and outlives a dead server - an
+        NL-FREE node behind Discord's chain stayed "healthy" on the shallow probe with almost nothing passing."""
+        return (self.is_system_proxy() or self.is_on_bridge() or self.is_bridge_node() or self.rides_chain()
+                or self._userspace_tunnel())
+
+    def _userspace_tunnel(self) -> bool:
+        url = str(self.cfg.get("url") or "").lstrip().lower()
+        return url.startswith(("amneziawg://", "awg://", "wireguard://", "wg://"))
 
     def _runtime_cfg(self) -> dict:
         """What goes into instances/.instance_<id>.json for main.py: the saved cfg, plus "bridgeVia"

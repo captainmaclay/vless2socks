@@ -415,10 +415,14 @@ class ProcessTest(unittest.TestCase):
 
 
 class FakeSocks5:
-    """A local SOCKS5 server answering every CONNECT with a fixed HTTP status line."""
+    """A local SOCKS5 server. status None - the right answer of every probe target (a working path); a status
+    line - that status to every host; `answers` {host: (status, body)} - per host, others get nothing."""
 
-    def __init__(self, status="204 No Content"):
+    def __init__(self, status=None, answers=None):
         self.status = status
+        if answers is None and status is None:
+            answers = {h: (f"{code} X", text) for h, _p, code, text in cr.PROBE_TARGETS}
+        self.answers = answers
         self.targets = []
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
@@ -443,7 +447,13 @@ class FakeSocks5:
                     self.targets.append((head[1], host, port))
                     conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
                     conn.recv(4096)                              # the GET
-                    conn.sendall(f"HTTP/1.1 {self.status}\r\nContent-Length: 0\r\n\r\n".encode())
+                    if self.answers is None:
+                        status, body = self.status, ""
+                    elif host in self.answers:
+                        status, body = self.answers[host]
+                    else:
+                        continue                                 # this host does not answer
+                    conn.sendall(f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n\r\n{body}".encode())
                 except OSError:
                     pass
 
@@ -459,7 +469,28 @@ class ProbeTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIsInstance(ms, int)
         self.assertGreaterEqual(ms, 1)
-        self.assertEqual(srv.targets, [(1, "www.gstatic.com", 80)])
+        hosts = sorted(h for _c, h, _p in srv.targets)
+        self.assertEqual(len(hosts), len(cr.PROBE_TARGETS))   # all asked at once ...
+        self.assertTrue(all(t[0] == 1 and t[2] == 80 for t in srv.targets))
+        self.assertEqual(hosts, sorted(h for h, *_r in cr.PROBE_TARGETS))
+
+    def test_one_answering_host_is_not_ok(self):
+        # 13.11.2026: a half-dead AmneziaWG path let only www.gstatic.com through - the old probe said "works"
+        srv = FakeSocks5(answers={"www.gstatic.com": ("204 No Content", "")})
+        self.addCleanup(srv.close)
+        self.assertEqual(cr.probe(srv.port, timeout=1), (False, None))
+
+    def test_quorum_tolerates_one_dead_host(self):
+        good = {h: (f"{code} X", text) for h, _p, code, text in cr.PROBE_TARGETS[:cr.PROBE_QUORUM]}
+        srv = FakeSocks5(answers=good)
+        self.addCleanup(srv.close)
+        self.assertTrue(cr.probe(srv.port, timeout=1)[0])
+
+    def test_wrong_body_does_not_count(self):
+        answers = {h: (f"{code} X", "captive portal" if text else "") for h, _p, code, text in cr.PROBE_TARGETS}
+        srv = FakeSocks5(answers=answers)
+        self.addCleanup(srv.close)
+        self.assertEqual(cr.probe(srv.port, timeout=1), (False, None))
 
     def test_other_status_or_nothing_is_not_ok(self):
         srv = FakeSocks5("200 OK")
