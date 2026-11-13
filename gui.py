@@ -14500,6 +14500,9 @@ def main():
     scrub_session_env()
     # Если запущен с аргументами командной строки (фоновый прокси от GUI или прямой запуск)
     argv = sys.argv[1:]
+    if "--webui" in argv:                            # web UI of a tab in its own process (main.run_webui)
+        import main as cli_module
+        return cli_module.run_webui(argv)
     if "--mod-restart" in argv:                      # "Обновить" in a mod's window: restart it from outside
         return mod_host.restart_cli(argv)
     if "--mod" in argv:                              # a mod in its own process (frozen exe, MODS_CONTRACT.md)

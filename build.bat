@@ -54,6 +54,46 @@ echo       OK
 
 :pyi_ok
 
+REM ---------- 2b. Web UI (webui_proto\frontend -> dist, vshivaetsya v exe: --webui chains) ----------
+echo [2b/4] Sobirayu web UI (npm)...
+if not exist "webui_proto\frontend\package.json" (
+    echo       [!] webui_proto\frontend\package.json ne najden
+    goto :fail
+)
+where npm >nul 2>&1
+if errorlevel 1 (
+    echo       [!] npm ne najden - postavte Node.js LTS ^(nodejs.org^)
+    goto :fail
+)
+pushd "webui_proto\frontend"
+REM npm ci tolko esli node_modules net ili package-lock.json novee nego
+set "NEED_CI=1"
+if exist "node_modules\.package-lock.json" (
+    for /f %%R in ('powershell -NoProfile -Command "if ((Get-Item package-lock.json).LastWriteTime -le (Get-Item node_modules\.package-lock.json).LastWriteTime) { 0 } else { 1 }"') do set "NEED_CI=%%R"
+)
+if "%NEED_CI%"=="1" (
+    call npm ci
+    if errorlevel 1 (
+        popd
+        echo       [!] npm ci ne udalsya
+        goto :fail
+    )
+) else (
+    echo       node_modules svezhie - npm ci propuskayu
+)
+call npm run build
+if errorlevel 1 (
+    popd
+    echo       [!] npm run build ne udalsya
+    goto :fail
+)
+popd
+if not exist "webui_proto\frontend\dist\index.html" (
+    echo       [!] posle sborki net webui_proto\frontend\dist\index.html
+    goto :fail
+)
+echo       OK
+
 REM ---------- 3. Sborka ----------
 echo [3/4] Sobirayu dva exe (minuta-dve)...
 "%VPY%" -m PyInstaller vless2socks.spec --noconfirm

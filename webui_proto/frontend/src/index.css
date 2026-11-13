@@ -1,0 +1,116 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  --background: #f6f7f9;
+  --foreground: #1b1e26;
+  --card: #ffffff;
+  --card-foreground: #1b1e26;
+  --popover: #ffffff;
+  --popover-foreground: #1b1e26;
+  --primary: #3b6fe0;
+  --primary-foreground: #ffffff;
+  --secondary: #eceef2;
+  --secondary-foreground: #1b1e26;
+  --muted: #eceef2;
+  --muted-foreground: #646b7a;
+  --accent: #e7eaf0;
+  --accent-foreground: #1b1e26;
+  --destructive: #d43d55;
+  --border: #dde1e8;
+  --input: #d5d9e1;
+  --ring: #3b6fe0;
+  --ok: #1f9d55;
+  --slow: #c98a00;
+  --dead: #d43d55;
+  --unknown: #8a90a0;
+  --peach: #d9752f;
+  --purple: #8a55d6;
+  --flow-bg: #f0f2f5;
+  --flow-dot: #cfd4dd;
+  --radius: 0.6rem;
+}
+.dark {
+  --background: #111318;
+  --foreground: #dfe3ec;
+  --card: #181b22;
+  --card-foreground: #dfe3ec;
+  --popover: #1b1f27;
+  --popover-foreground: #dfe3ec;
+  --primary: #7aa2f7;
+  --primary-foreground: #0d1017;
+  --secondary: #222631;
+  --secondary-foreground: #dfe3ec;
+  --muted: #1e222b;
+  --muted-foreground: #8b93a5;
+  --accent: #262b37;
+  --accent-foreground: #e8ecf4;
+  --destructive: #f07189;
+  --border: #2a2f3b;
+  --input: #303644;
+  --ring: #7aa2f7;
+  --ok: #7bd88f;
+  --slow: #f2c55c;
+  --dead: #f07189;
+  --unknown: #6b7385;
+  --peach: #f5a97f;
+  --purple: #c3a6ff;
+  --flow-bg: #14171d;
+  --flow-dot: #262a34;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-ok: var(--ok);
+  --color-slow: var(--slow);
+  --color-dead: var(--dead);
+  --color-unknown: var(--unknown);
+  --color-peach: var(--peach);
+  --color-purple: var(--purple);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+}
+
+@layer base {
+  * { @apply border-border outline-ring/50; }
+  html, body, #root { height: 100%; }
+  body { @apply bg-background text-foreground antialiased; font-family: var(--font-sans); overflow: hidden; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
+  ::-webkit-scrollbar-track { background: transparent; }
+}
+
+/* unlayered + higher specificity than the inline no-flash <style> in index.html */
+html:root, :root body { background: var(--background); }
+
+.react-flow__node { pointer-events: all !important; }
+.react-flow { --xy-background-color: var(--flow-bg); --xy-edge-stroke: var(--muted-foreground); }
+.react-flow__attribution { display: none; }
+.react-flow__handle { opacity: 0; pointer-events: none; }
+.tabular { font-variant-numeric: tabular-nums; }
+
+/* the graph must not scroll inside (scrollIntoView of a hop card would shift it) */
+.react-flow, .react-flow__renderer, .react-flow__pane { overflow: clip !important; }

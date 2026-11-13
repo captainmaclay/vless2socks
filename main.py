@@ -411,10 +411,69 @@ async def run_doctor(config: AppConfig, probe: str | None) -> int:
     return 2 if any(r.failed for r in results) else 0
 
 
+WEBUI_TABS = ("chains",)                      # tabs that have a web UI (webui_proto/, MODS_CONTRACT.md "web UI")
+
+
+def webui_backend_dir() -> Path:
+    """webui_proto/backend of the project (dev); frozen - its modules are bundled (vless2socks.spec)."""
+    return Path(__file__).resolve().parent / "webui_proto" / "backend"
+
+
+def _webui_streams() -> None:
+    """The windowed exe (console=False) has sys.stdout / sys.stderr = None: uvicorn's log config calls
+    .isatty() on them and print() fails. Point them at logs/webui.log next to the exe (devnull if it fails)."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        logs = Path(sys.executable).resolve().parent / "logs"
+        logs.mkdir(exist_ok=True)
+        stream = open(logs / "webui.log", "a", encoding="utf-8", buffering=1)
+    except OSError:
+        import os
+        stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
+def run_webui(argv: list[str]) -> int:
+    """``--webui <tab> [--mode live|sandbox] [--server-only] [--port N]``: the web window of a tab in THIS process.
+
+    Always its own process (pywebview wants the main thread, as Tk does): the chains window starts
+    ``vless2socks.exe --webui chains``; no main GUI, no tray. app_window is single-instance itself."""
+    i = argv.index("--webui")
+    tab = argv[i + 1] if i + 1 < len(argv) else ""
+    if tab not in WEBUI_TABS:
+        print(f"--webui: неизвестная вкладка {tab!r} (есть: {', '.join(WEBUI_TABS)})", file=sys.stderr)
+        return 2
+    rest = argv[:i] + argv[i + 2:]
+    mode, port = "live", 8765
+    if "--mode" in rest and rest.index("--mode") + 1 < len(rest):
+        mode = rest[rest.index("--mode") + 1]
+    if "--port" in rest and rest.index("--port") + 1 < len(rest):
+        try:
+            port = int(rest[rest.index("--port") + 1])
+        except ValueError:
+            print("--port: нужно число", file=sys.stderr)
+            return 2
+    if not getattr(sys, "frozen", False):
+        backend = str(webui_backend_dir())
+        if backend not in sys.path:
+            sys.path.insert(0, backend)
+    _webui_streams()
+    import app_window
+    rc = app_window.run(mode=mode, port=port, server_only="--server-only" in rest)
+    return int(rc or 0)
+
+
 def main(argv: list[str] | None = None) -> int:
     # Первым делом — до любого print: имя профиля в ссылке вполне может
     # содержать эмодзи, а консоль Windows живёт в cp866/cp1251.
     configure_console()
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if "--webui" in raw:                      # the web UI of a tab (as gui.py "--mod"): no proxy, no GUI, no tray
+        return run_webui(raw)
     args = build_parser().parse_args(argv)
 
     if args.init_config:

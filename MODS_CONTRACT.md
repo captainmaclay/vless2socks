@@ -677,6 +677,23 @@ PING, SHOW, VERSION, QUIT, REFRESH, `EVENT <name> <json>` as in stages 1-4, plus
 - Bottom line: the total globe, ping of the last check in ms, exit IP with flag, time of the check; an error of the
   last check in red ("bridge1 не отвечает", "выход: нет handshake").
 
+## Web UI of the tab (webui_proto/, step 6, 14.11.2026)
+- The window header has "🌐 Новый интерфейс" (`chains_texts` `webui_btn`): it starts the web UI of the tab in a
+  SEPARATE process (pywebview and Tk both want the main thread) and never waits on it
+  (`chains_console.webui_command()` / `open_webui()`, `subprocess.Popen`, CREATE_NO_WINDOW):
+  dev - `<webui_proto/.venv or .venv>/Scripts/pythonw.exe webui_proto/backend/app_window.py --mode live`;
+  frozen - `vless2socks.exe --webui chains`. A second click is handled by app_window itself (single instance:
+  it reuses its running server on 8765). No venv / no built `webui_proto/frontend/dist` -> the status line says
+  how to build it, nothing starts.
+- `--webui <tab> [--mode live|sandbox] [--server-only] [--port N]` (`main.run_webui`, dispatched first in `gui.py`
+  main and in `main.main`, as `--mod`): imports `app_window` (dev: from `webui_proto/backend`, frozen: bundled)
+  and calls `app_window.run(mode, port, server_only)`; no main GUI, no tray, no proxy. Tabs: `chains` only.
+- Packaging: `vless2socks.spec` bundles `webui_proto/backend/*.py` (not tests, not `backend/data/`) as hidden
+  imports, `frontend/dist` as data -> `webui/dist` (`<exe dir>/webui/dist` wins over `sys._MEIPASS/webui/dist`),
+  pywebview (WinForms + EdgeChromium via pythonnet) through the hooks of pyinstaller-hooks-contrib;
+  `build.bat` builds the frontend (`npm ci` when node_modules is stale, `npm run build`) before PyInstaller and
+  stops on failure. Pins (fastapi, uvicorn, sse-starlette, pywebview) in `requirements.txt` = `webui_proto/.venv`.
+
 ## Mod apps: a chain inside an application (decision of the user 08.11.2026)
 - apps_model: a new subgroup type `("chain", "Цепочка")` in `PROTOS`; `{"proto": "chain", "proxies": ["chain-3"]}`
   holds chain ids (not proxy sids); service name `discord1.chain`, shown `Discord · ⛓ Цепочка`, its items shown by

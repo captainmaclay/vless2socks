@@ -93,9 +93,47 @@ MOD_IMPORTS = [
     'runpy',
 ]
 
+# Web UI of the chains tab (webui_proto/, MODS_CONTRACT.md "web UI"): "vless2socks.exe --webui chains" ->
+# main.run_webui -> app_window.run (pywebview window + FastAPI/uvicorn server) in its own process. The backend
+# modules (webui_proto/backend/*.py, not the tests) are hidden imports found through pathex; the built SPA
+# (webui_proto/frontend/dist, build.bat runs npm first) ships as data -> sys._MEIPASS/webui/dist (a webui/dist
+# folder next to the exe wins). backend/data/ (sandbox copies of the user's settings) is NOT bundled.
+# pywebview on Windows = WinForms + EdgeChromium (WebView2) via pythonnet: hook-webview / hook-clr /
+# hook-uvicorn of pyinstaller-hooks-contrib collect the DLLs and the uvicorn submodules; the platform modules
+# are imported lazily by webview.guilib, so they are listed here (pywebview docs, "Freezing").
+WEBUI_BACKEND = os.path.join(root, 'webui_proto', 'backend')
+WEBUI_DIST = os.path.join(root, 'webui_proto', 'frontend', 'dist')
+WEBUI_PATHS = [WEBUI_BACKEND] if os.path.isdir(WEBUI_BACKEND) else []
+WEBUI_IMPORTS = sorted(
+    name[:-3] for name in (os.listdir(WEBUI_BACKEND) if WEBUI_PATHS else [])
+    if name.endswith('.py') and not name.startswith('test_')
+) + [
+    'fastapi',
+    'fastapi.staticfiles',
+    'fastapi.responses',
+    'starlette',
+    'sse_starlette',
+    'sse_starlette.sse',
+    'uvicorn',
+    'webview',
+    'webview.platforms.winforms',
+    'webview.platforms.edgechromium',
+    'clr',
+    'clr_loader',
+    'pythonnet',
+]
+WEBUI_DATAS = []
+if os.path.isfile(os.path.join(WEBUI_DIST, 'index.html')):
+    for folder, dirs, files in os.walk(WEBUI_DIST):
+        rel = os.path.join('webui', 'dist', os.path.relpath(folder, WEBUI_DIST))
+        for name in files:
+            WEBUI_DATAS.append((os.path.join(folder, name), os.path.normpath(rel)))
+else:
+    print('WARNING: webui_proto/frontend/dist is not built - "--webui" will have no UI (build.bat builds it)')
+
 a = Analysis(
     [os.path.join(root, 'gui.py')],
-    pathex=[root] + MOD_PATHS,
+    pathex=[root] + MOD_PATHS + WEBUI_PATHS,
     binaries=[],
     datas=[
         (os.path.join(root, 'config.example.json'), '.'),
@@ -103,7 +141,7 @@ a = Analysis(
         (os.path.join(root, 'settings.example.json'), '.'),
         (os.path.join(root, 'app_icon.ico'), '.'),
         (os.path.join(root, 'v2s.ico'), '.'),        # Пульт профилей: window, taskbar and tray icon (SPEC 20)
-    ] + MOD_DATAS,
+    ] + MOD_DATAS + WEBUI_DATAS,
     hiddenimports=[
         'backup_manager',
         'geo_ip',
@@ -123,7 +161,7 @@ a = Analysis(
         'mod_host',
         'mod_cards',
         'mod_nodes',
-    ] + CORE_IMPORTS + MOD_IMPORTS,
+    ] + CORE_IMPORTS + MOD_IMPORTS + WEBUI_IMPORTS,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

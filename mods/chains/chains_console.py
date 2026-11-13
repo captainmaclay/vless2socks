@@ -168,6 +168,81 @@ def show_main_gui(show=request_show_running_instance, popen=subprocess.Popen) ->
     return "started"
 
 
+# ── "🌐 Новый интерфейс": the web UI of the tab (webui_proto/, MODS_CONTRACT.md "web UI") ──
+# Always a SEPARATE process: pywebview and Tk both want the main thread. app_window is single-instance (a second
+# start reuses its running server / window), so a second click needs no bookkeeping here.
+WEBUI_TAB = "chains"
+WEBUI_UI_KEY = "chains_ui"      # settings.json: "web" (default, 14.11.2026) - SHOW opens the web window; "tk" - the Tk one
+
+
+def webui_default(get=None) -> bool:
+    """The web window is the default view of the tab unless settings.json "chains_ui" is "tk"."""
+    try:
+        raw = (get or settings_manager.get_setting)(WEBUI_UI_KEY, "web")
+    except Exception:
+        return True
+    return str(raw or "web").strip().lower() != "tk"
+
+
+def webui_dist_dirs(frozen: Optional[bool] = None) -> list:
+    """Where the built SPA (index.html) may be: frozen - <exe dir>/webui/dist, sys._MEIPASS/webui/dist."""
+    frozen = getattr(sys, "frozen", False) if frozen is None else frozen
+    if frozen:
+        out = [Path(sys.executable).resolve().parent / "webui" / "dist"]
+        if getattr(sys, "_MEIPASS", None):
+            out.append(Path(sys._MEIPASS) / "webui" / "dist")
+        return out
+    return [HERE / "webui_proto" / "frontend" / "dist"]
+
+
+def webui_command(frozen: Optional[bool] = None, root: Optional[Path] = None) -> tuple:
+    """(argv, None) to start the web window, or (None, (text key, path)) when it cannot start.
+
+    frozen - ``<exe> --webui chains``; dev - ``<pythonw of webui_proto/.venv or .venv> webui_proto/backend/
+    app_window.py --mode live``."""
+    frozen = getattr(sys, "frozen", False) if frozen is None else frozen
+    if frozen:
+        if not any((d / "index.html").is_file() for d in webui_dist_dirs(True)):
+            return None, ("webui_no_dist", str(webui_dist_dirs(True)[0]))
+        return [sys.executable, "--webui", WEBUI_TAB], None
+    root = HERE if root is None else Path(root)
+    script = root / "webui_proto" / "backend" / "app_window.py"
+    dist = root / "webui_proto" / "frontend" / "dist"
+    candidates = [root / "webui_proto" / ".venv" / "Scripts" / "pythonw.exe",
+                  root / ".venv" / "Scripts" / "pythonw.exe"]
+    exe = next((p for p in candidates if p.is_file()), None)
+    if exe is None:
+        return None, ("webui_no_python", str(candidates[0]))
+    if not script.is_file():
+        return None, ("webui_failed", str(script))
+    if not (dist / "index.html").is_file():
+        return None, ("webui_no_dist", str(dist))
+    return [str(exe), str(script), "--mode", "live"], None
+
+
+def open_webui(popen=None, frozen: Optional[bool] = None, root: Optional[Path] = None) -> tuple:
+    """Start the web window, never wait on it. (started, status text)."""
+    cmd, err = webui_command(frozen=frozen, root=root)
+    if cmd is None:
+        key, path = err
+        return False, (t(key, path=path) if key != "webui_failed" else t(key, err=path))
+    popen = popen or subprocess.Popen
+    flags = 0
+    if sys.platform == "win32":
+        flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200))
+    cwd = Path(cmd[0]).parent if (frozen if frozen is not None else getattr(sys, "frozen", False)) else \
+        (HERE if root is None else Path(root))
+    try:
+        popen(cmd, cwd=str(cwd), close_fds=True, creationflags=flags,
+              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        log(f"webui: start failed: {exc}")
+        return False, t("webui_failed", err=exc)
+    log(f"webui: started {cmd}")
+    return True, t("webui_started")
+
+
 def icon_path() -> Optional[str]:
     for base in (HERE, Path(getattr(sys, "_MEIPASS", HERE)), Path(sys.executable).parent):
         p = base / "v2s.ico"
@@ -554,6 +629,10 @@ class ChainsConsole:
         self.btn_settings = self._button(head, t("settings_btn"), C["subtext"], self.open_settings, font=10, pad=6,
                                          tip=lambda: t("settings_tip"))
         self.btn_settings.pack(side=tk.RIGHT, padx=px(4), pady=px(8), before=self.btn_sets)
+        # "🌐 Новый интерфейс": the web UI of this tab in its own process (step 6 of webui_proto, 14.11.2026)
+        self.btn_webui = self._button(head, t("webui_btn"), C["blue"], self.open_webui, font=9, pad=8,
+                                      tip=lambda: t("webui_tip"))
+        self.btn_webui.pack(side=tk.RIGHT, padx=px(4), pady=px(8), before=self.btn_settings)
         # "Выбор": the checks on the cards and the actions on the selected chains (decision of the user 10.11.2026)
         self.select_var = tk.BooleanVar(master=self.root, value=False)
         self.cb_select = tk.Checkbutton(head, text=t("select_mode"), variable=self.select_var,
@@ -595,6 +674,11 @@ class ChainsConsole:
             self.page.scroll(int(-e.delta / 120))
             return
         self.canvas.yview_scroll(int(-e.delta / 120), "units")
+
+    def open_webui(self) -> None:
+        """Header "🌐 Новый интерфейс": start the web window (a separate process), never wait on it."""
+        _ok, text = open_webui()
+        self.status(text)
 
     def status(self, text: str) -> None:
         self.lbl_status.configure(text=text)
@@ -2637,6 +2721,9 @@ class ChainsConsole:
         if verb == "VERSION":
             return CODE_STAMP
         if verb == "SHOW":
+            self._ui(self.show_default)
+            return "OK"
+        if verb == "SHOW_TK":                        # the old (Tk) view: the web window's "Старый вид"
             self._ui(self.show)
             return "OK"
         if verb == "QUIT":
@@ -2729,6 +2816,15 @@ class ChainsConsole:
             return
         self.root.withdraw()
 
+    def show_default(self) -> None:
+        """SHOW / tray "Показать": the web window when it is the default view and can start, else the Tk one."""
+        if webui_default():
+            ok, text = open_webui()
+            if ok:
+                return
+            log(f"webui: {text} - the Tk window instead")
+        self.show()
+
     def show(self) -> None:
         self.root.deiconify()
         self.root.state("normal")
@@ -2807,7 +2903,8 @@ class ChainsConsole:
             return lambda icon=None, item=None: self._ui(fn)
 
         menu = pystray.Menu(
-            pystray.MenuItem(t("tray_show"), later(self.show), default=True),
+            pystray.MenuItem(t("tray_show"), later(self.show_default), default=True),
+            pystray.MenuItem(t("tray_show_tk"), later(self.show)),
             pystray.MenuItem(t("tray_check"), later(self.check_all)),
             pystray.MenuItem(t("tray_main"), later(self.go_main)),
             pystray.Menu.SEPARATOR,
@@ -2883,12 +2980,15 @@ def main(argv: Optional[list] = None) -> int:
     background = "--background" in args
     if send_console("PING" if background else "SHOW") == "OK":
         return 0
+    web = not background and webui_default()
     try:
-        app = ChainsConsole(background=background)
+        app = ChainsConsole(background=background or web)   # web default: the Tk window stays hidden
     except OSError:                                  # port taken by a window starting right now
         if not background:
             send_console("SHOW")
         return 0
+    if web:
+        app.root.after(0, app.show_default)
     app.root.mainloop()
     return 0
 

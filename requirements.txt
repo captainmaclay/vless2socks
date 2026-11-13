@@ -1,3 +1,8 @@
 cryptography>=41.0.0
 pystray>=0.19.5
 Pillow>=10.0.0
+# web UI (webui_proto/, "🌐 Новый интерфейс" of the chains window): versions of webui_proto/.venv
+fastapi==0.162.7
+uvicorn==0.54.0
+sse-starlette==3.7.0
+pywebview==6.2.1

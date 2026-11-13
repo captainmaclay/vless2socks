@@ -1,0 +1,16 @@
+{
+  "name": "chains-webui-e2e",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "test": "node run.mjs",
+    "test:ui": "node run.mjs --project ui",
+    "test:api": "node run.mjs --project api"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3"
+  }
+}
