@@ -69,6 +69,9 @@ class ModManifest:
     service: bool = False                         # api 2: started with --background at host start
     backup_files: tuple = ()                      # api 2: paths relative to APP_DIR, "/" separators
     ipc_commands: tuple = ()                      # api 2: host IPC names relayed to the mod
+    # the mod carries live traffic (chains, the TUN of applications): newer code on disk never restarts it by itself
+    # (open_mod only shows it) - the user restarts it from its window when it suits him (13.11.2026)
+    carries_traffic: bool = False
 
     def title(self, lang: str) -> str:
         return _pick(self.name, lang) or self.id
@@ -148,6 +151,9 @@ def load_manifest(mod_dir: Path) -> ModManifest:
     service = data.get("service", False)
     if not isinstance(service, bool):
         raise ModError("'service' must be true or false")
+    carries = data.get("carries_traffic", False)
+    if not isinstance(carries, bool):
+        raise ModError("'carries_traffic' must be true or false")
     files = data.get("backup_files") or []
     if not isinstance(files, list):
         raise ModError("'backup_files' must be a list")
@@ -164,7 +170,8 @@ def load_manifest(mod_dir: Path) -> ModManifest:
         description=_texts(data.get("description"), "description", False),
         icon=str(data.get("icon") or "🧩"), entry=entry, control_port=port,
         autostart_setting=autostart, dir=mod_dir, service=service,
-        backup_files=tuple(dict.fromkeys(files)), ipc_commands=tuple(dict.fromkeys(commands)))
+        backup_files=tuple(dict.fromkeys(files)), ipc_commands=tuple(dict.fromkeys(commands)),
+        carries_traffic=carries)
 
 
 def valid_backup_path(f) -> bool:
@@ -376,24 +383,73 @@ def _inside_bundle(m: ModManifest) -> bool:
         return False
 
 
+RESTART_WAIT_S = 20.0           # QUIT -> the port free: a mod with traffic stops its processes first (chains ~8 s)
+UPDATE_PENDING = "shown (newer code waits - its connections are kept)"
+
+
 def open_mod(m: ModManifest, popen=subprocess.Popen, wait=time.sleep) -> str:
-    """Bring the mod's window up; start it when it is not running; a copy running older code is
-    closed and started anew so an update reaches the screen without closing it by hand."""
+    """Bring the mod's window up; start it when it is not running. A copy running older code: a mod without
+    traffic is closed and started anew (an update reaches the screen without closing it by hand); a mod that
+    carries traffic (manifest "carries_traffic": chains, the TUN) is only shown - restarting it would drop every
+    working connection (13.11.2026: opening "Цепочки" rebuilt all 8 chains); its window offers the update."""
     if m.control_port and send_control(m, "PING") == "OK":
         if _inside_bundle(m) or send_control(m, "VERSION") == code_stamp(m):
             send_control(m, "SHOW")
             return "shown"
-        if send_control(m, "QUIT") != "OK":               # cannot be asked to close
+        if m.carries_traffic:
             send_control(m, "SHOW")
-            return "shown (old version)"
-        for _ in range(30):                                 # until its port is free (<= 3 s)
-            wait(0.1)
-            if send_control(m, "PING", timeout=0.3) != "OK":
-                break
-        _start(m, popen)
-        return "restarted (newer code)"
+            return UPDATE_PENDING
+        return restart_mod(m, popen=popen, wait=wait, show_on_fail=True)
     _start(m, popen)
     return "started"
+
+
+def restart_mod(m: ModManifest, popen=subprocess.Popen, wait=time.sleep, extra: Sequence[str] = (),
+                show_on_fail: bool = False, wait_s: float = 3.0) -> str:
+    """QUIT the running copy, wait until its control port is free (<= wait_s), start it anew (with `extra`,
+    e.g. ["--background"]). A copy that cannot be asked to close is left running."""
+    if send_control(m, "QUIT") != "OK":                   # cannot be asked to close
+        if show_on_fail:
+            send_control(m, "SHOW")
+        return "shown (old version)"
+    for _ in range(max(1, int(wait_s / 0.1))):            # until its port is free
+        wait(0.1)
+        if send_control(m, "PING", timeout=0.3) != "OK":
+            break
+    popen(launch_command(m, extra=extra), cwd=str(APP_DIR), close_fds=True)
+    return "restarted (newer code)"
+
+
+def restart_command(mod_id: str, background: bool = False, frozen: Optional[bool] = None,
+                    executable: Optional[str] = None) -> list:
+    """The helper process that restarts mod `mod_id` from OUTSIDE (a mod cannot start itself after its own QUIT):
+    frozen - ``vless2socks.exe --mod-restart <id> [--background]``; dev - ``pythonw mod_host.py --mod-restart ...``."""
+    frozen = FROZEN if frozen is None else frozen
+    tail = ["--mod-restart", mod_id] + (["--background"] if background else [])
+    exe = executable or sys.executable
+    if frozen:
+        return [exe, *tail]
+    pyw = APP_DIR / ".venv" / "Scripts" / "pythonw.exe"
+    exe = str(pyw) if pyw.exists() else exe.replace("python.exe", "pythonw.exe")
+    return [exe, str(APP_DIR / "mod_host.py"), *tail]
+
+
+def restart_cli(argv: Sequence[str], popen=subprocess.Popen, wait=time.sleep) -> int:
+    """``--mod-restart <id> [--background]``: restart that mod (the user pressed "Обновить" in its window)."""
+    args = list(argv)
+    try:
+        mod_id = args[args.index("--mod-restart") + 1]
+    except (ValueError, IndexError):
+        return 2
+    m = next((x for x in discover() if x.id == mod_id), None)
+    if m is None or not m.control_port:
+        return 2
+    extra = ["--background"] if "--background" in args else []
+    if send_control(m, "PING") != "OK":
+        popen(launch_command(m, extra=extra), cwd=str(APP_DIR), close_fds=True)
+        return 0
+    restart_mod(m, popen=popen, wait=wait, extra=extra, wait_s=RESTART_WAIT_S)
+    return 0
 
 
 def run_mod_in_process(mod_id: str, mods_dir: Optional[Path] = None, rest: Optional[Sequence[str]] = None) -> int:
@@ -444,3 +500,7 @@ def ipc_reply(name: str, args: list, app_version: str = "", mods_dir: Optional[P
                 for m in discover(mods_dir)]
         return reply(True, mods=mods)
     return reply(False, error="unknown command")
+
+
+if __name__ == "__main__":                          # dev: the helper of restart_command
+    sys.exit(restart_cli(sys.argv[1:]))

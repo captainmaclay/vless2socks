@@ -11,6 +11,7 @@
   "entry": "main.py",
   "control_port": 10197,
   "service": true,
+  "carries_traffic": true,
   "backup_files": [],
   "ipc_commands": []
 }

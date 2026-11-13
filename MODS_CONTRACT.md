@@ -50,7 +50,13 @@ def send_control(m, cmd: str, timeout: float = 1.0) -> Optional[str]   # one lin
 def open_mod(m, popen=subprocess.Popen, wait=time.sleep) -> str
     # control_port set and PING == "OK":
     #     VERSION == code_stamp(m) -> SHOW, return "shown"
+    #     else a mod with "carries_traffic" -> SHOW only, return UPDATE_PENDING (13.11.2026: never drop working
+    #         connections for newer code - the mod offers "Обновить сейчас" itself, mod_update.py)
     #     else QUIT (if != "OK": SHOW, return "shown (old version)"), wait until PING stops (<=3 s), start, return "restarted (newer code)"
+def restart_mod(m, popen, wait, extra=(), show_on_fail=False, wait_s=3.0) -> str    # QUIT, wait for the port, start
+def restart_command(mod_id, background=False) -> list   # helper: frozen `vless2socks.exe --mod-restart <id> [--background]`,
+                                                         # dev `pythonw mod_host.py --mod-restart <id> [--background]`
+def restart_cli(argv) -> int                             # the helper itself (QUIT waits up to RESTART_WAIT_S = 20 s)
     # otherwise start: popen(launch_command(m), cwd=APP_DIR, close_fds=True) -> "started"
 def code_stamp(m) -> str                  # str(int(mtime)) of the newest *.py in the mod folder ("0" on error)
 def run_mod_in_process(mod_id: str, mods_dir=None) -> int
@@ -190,6 +196,12 @@ commands stay as they are" are superseded by this addendum.
   "ipc_commands": ["GET_SYSTEM_PROFILES","SP_SET_EMAIL","SP_PIN","SP_UNPIN","SP_SET_NAME","SP_SET_ORDER","SP_CHECK_IP","SP_CHECK_IP_BRIDGE","SP_DELETE"] }
 ```
 - `service`: host starts the mod with `--background` at start (+1.5 s after the IPC server) when enabled and not running.
+- `carries_traffic` (optional, default false; 13.11.2026): the mod holds live connections (chains, the TUN of
+  applications). Newer code on disk is never applied by itself: open_mod only shows it; the mod compares its loaded
+  code stamp with the disk every ~10 s (mod_update.is_stale) and shows a line "code updated, working connections kept"
+  with "Обновить сейчас" - after a question it starts the detached helper (mod_update.spawn_restart ->
+  `--mod-restart <id>`) that QUITs it and starts it again (`--background` when its window was hidden).
+  Set for "chains" and "apps".
 - `backup_files`: relative to APP_DIR, "/" separators, no "..", no drive/absolute — an invalid entry makes the manifest invalid.
 - `ipc_commands`: `[A-Z][A-Z0-9_]*`; names the host handles itself are ignored with a warning; on a clash the first mod by id wins.
 - `ModManifest` gains `service: bool`, `backup_files: tuple[str, ...]`, `ipc_commands: tuple[str, ...]`.

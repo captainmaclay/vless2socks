@@ -53,6 +53,7 @@ for _p in (str(HERE), str(MOD_DIR)):
 
 import app_list_page  # noqa: E402
 import app_paths  # noqa: E402
+import mod_update  # noqa: E402
 import chain_strip  # noqa: E402
 import chains_failover  # noqa: E402
 import chains_subs_ui  # noqa: E402
@@ -321,6 +322,10 @@ class ChainsConsole:
         self.root.geometry(self._saved_geometry())
         self._build_chrome()
         self.page_host = app_list_page.PageHost(self.root)
+        # newer code on disk is never applied by itself (mod_update): the line + "Обновить сейчас"
+        self.update_notice = mod_update.UpdateNotice(
+            self.root, self.body, C, px, t("update_note"), t("update_btn"), self.update_now,
+            button=lambda parent, text, color, cmd: self._button(parent, text, color, cmd, font=9, pad=8))
         self._big_icons = ico if background else None
         if ico and not background:
             self.root.update_idletasks()
@@ -403,6 +408,9 @@ class ChainsConsole:
                         self.reload(outside=True)
                     if tick % NODES_EVERY == 0:
                         self.fetch_nodes()
+                    if tick % max(1, int(mod_update.CHECK_EVERY_S / WATCH_S)) == 0:
+                        stale = mod_update.is_stale(CODE_STAMP, code_stamp)
+                        self._ui(lambda: self.update_notice.set(stale))
                 except Exception as e:
                     log(f"watch: {e}")
                 tick += 1
@@ -1951,6 +1959,16 @@ class ChainsConsole:
             return
         self.page, self.page_cid = None, ""
         self.page_host.pop()
+        self.update_notice.refresh()
+
+    def update_now(self, ask: Optional[Callable[[], bool]] = None, spawn=None) -> Optional[bool]:
+        """"Обновить сейчас": after the question the helper restarts the mod (every chain comes up again)."""
+        background = self.root.state() == "withdrawn"
+        ok = mod_update.ask_and_restart(MOD_ID, self.root, t("update_btn"), t("update_ask"), background,
+                                        ask=ask, spawn=spawn)
+        if ok is not None:
+            self.status(t("update_started") if ok else t("update_failed"))
+        return ok
 
     def _page_subtitle(self, cid: str, n: int) -> str:
         chain = self.chain(cid) or {}

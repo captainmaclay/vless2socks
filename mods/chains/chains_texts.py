@@ -197,6 +197,13 @@ TEXTS: dict[str, dict[str, str]] = {
         "not_started": "цепочка не запущена",
         "backup_restored": "Восстановлен бэкап - данные перечитаны",
         "changed_outside": "settings.json изменён снаружи - данные перечитаны",
+        "update_note": "Код мода обновлён. Работающие цепочки не трогаю: новый код применится при следующем "
+                       "запуске мода или по кнопке (цепочки переподнимутся, разрыв на несколько секунд).",
+        "update_btn": "Обновить сейчас",
+        "update_ask": "Обновить мод \"Цепочки\" сейчас?\n\nВсе цепочки будут переподняты: соединения через них "
+                      "прервутся на несколько секунд.",
+        "update_started": "Обновляю мод - окно откроется заново",
+        "update_failed": "Не удалось запустить обновление мода",
         "created": "Создана цепочка {name}",
         "err_title": "Цепочки",
         "tray_show": "Показать",
@@ -535,6 +542,13 @@ TEXTS: dict[str, dict[str, str]] = {
         "not_started": "the chain is not running",
         "backup_restored": "A backup was restored - data re-read",
         "changed_outside": "settings.json changed outside - data re-read",
+        "update_note": "The mod's code was updated. The working chains are kept: the new code is applied at the next "
+                       "start of the mod or by the button (the chains come up again, a break of a few seconds).",
+        "update_btn": "Update now",
+        "update_ask": "Update the mod \"Chains\" now?\n\nEvery chain is brought up again: the connections through them "
+                      "break for a few seconds.",
+        "update_started": "Updating the mod - the window opens again",
+        "update_failed": "Could not start the update of the mod",
         "created": "Chain {name} created",
         "err_title": "Chains",
         "tray_show": "Show",

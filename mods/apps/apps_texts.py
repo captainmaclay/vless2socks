@@ -79,6 +79,13 @@ TEXTS: dict[str, dict[str, str]] = {
         "remove_sub": "✕",
         "backup_restored": "Восстановлен бэкап - данные перечитаны",
         "changed_outside": "settings.json изменён снаружи - данные перечитаны",
+        "update_note": "Код мода обновлён. Работающий TUN не трогаю: новый код применится при следующем запуске "
+                       "мода или по кнопке (TUN переподнимется, разрыв на несколько секунд).",
+        "update_btn": "Обновить сейчас",
+        "update_ask": "Обновить мод \"Приложения\" сейчас?\n\nTUN приложений переподнимется: соединения программ "
+                      "прервутся на несколько секунд.",
+        "update_started": "Обновляю мод - окно откроется заново",
+        "update_failed": "Не удалось запустить обновление мода",
         "tray_show": "Показать",
         "tray_watcher": "Watcher",
         "tray_main": "⌂ Открыть vless2socks",
@@ -257,6 +264,13 @@ TEXTS: dict[str, dict[str, str]] = {
         "remove_sub": "✕",
         "backup_restored": "A backup was restored - data re-read",
         "changed_outside": "settings.json changed outside - data re-read",
+        "update_note": "The mod's code was updated. The working TUN is kept: the new code is applied at the next start "
+                       "of the mod or by the button (the TUN comes up again, a break of a few seconds).",
+        "update_btn": "Update now",
+        "update_ask": "Update the mod \"Applications\" now?\n\nThe TUN of the applications comes up again: the "
+                      "connections of the programs break for a few seconds.",
+        "update_started": "Updating the mod - the window opens again",
+        "update_failed": "Could not start the update of the mod",
         "tray_show": "Show",
         "tray_watcher": "Watcher",
         "tray_main": "⌂ Open vless2socks",

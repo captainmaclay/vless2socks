@@ -460,6 +460,54 @@ class OpenModTest(_TempMods):
         self.assertEqual(self.open(), "started")
         self.assert_started()
 
+    # ── a mod that carries traffic (13.11.2026: opening "Цепочки" rebuilt all 8 working chains) ──
+    def traffic_mod(self):
+        return mod_host.load_manifest(self.make_mod("trafficmod", data=_manifest(
+            "trafficmod", control_port=40998, service=True, carries_traffic=True)))
+
+    def test_traffic_mod_with_old_code_is_only_shown(self):
+        m = self.traffic_mod()
+        self.version = "1"
+        self.assertTrue(m.carries_traffic)
+        self.assertEqual(mod_host.open_mod(m, popen=self.popen, wait=lambda s: None), mod_host.UPDATE_PENDING)
+        self.assertIn("SHOW", self.sent)
+        self.assertNotIn("QUIT", self.sent)
+        self.popen.assert_not_called()
+
+    def test_traffic_mod_not_running_is_started(self):
+        m = self.traffic_mod()
+        self.running = False
+        self.assertEqual(mod_host.open_mod(m, popen=self.popen, wait=lambda s: None), "started")
+        self.popen.assert_called_once()
+
+    def test_carries_traffic_is_a_bool(self):
+        with self.assertRaises(mod_host.ModError):
+            mod_host.load_manifest(self.make_mod("bad", data=_manifest("bad", carries_traffic="yes")))
+        self.assertFalse(self.m.carries_traffic)                     # default: off
+
+    def test_restart_cli_restarts_with_background(self):
+        m = self.traffic_mod()
+        self.version = "1"
+        with mock.patch.object(mod_host, "discover", return_value=[m]):
+            self.assertEqual(mod_host.restart_cli(["--mod-restart", "trafficmod", "--background"],
+                                                  popen=self.popen, wait=lambda s: None), 0)
+        self.assertIn("QUIT", self.sent)
+        args, _kw = self.popen.call_args
+        self.assertEqual(args[0], mod_host.launch_command(m, extra=["--background"]))
+
+    def test_restart_cli_unknown_mod(self):
+        with mock.patch.object(mod_host, "discover", return_value=[]):
+            self.assertEqual(mod_host.restart_cli(["--mod-restart", "nope"], popen=self.popen), 2)
+        self.assertEqual(mod_host.restart_cli(["--mod-restart"], popen=self.popen), 2)
+        self.popen.assert_not_called()
+
+    def test_restart_command(self):
+        self.assertEqual(mod_host.restart_command("chains", True, frozen=True, executable="v.exe"),
+                         ["v.exe", "--mod-restart", "chains", "--background"])
+        dev = mod_host.restart_command("apps", frozen=False)
+        self.assertEqual(dev[-2:], ["--mod-restart", "apps"])
+        self.assertTrue(dev[-3].endswith("mod_host.py"))
+
     def test_no_control_port_is_started(self):
         m = mod_host.load_manifest(self.make_mod("plain"))
         self.assertEqual(mod_host.open_mod(m, popen=self.popen, wait=lambda s: None), "started")
