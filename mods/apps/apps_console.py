@@ -59,6 +59,8 @@ for _p in (str(HERE), str(MOD_DIR)):
         sys.path.insert(0, _p)
 
 import apps_model  # noqa: E402
+import app_list_page  # noqa: E402
+import app_paths  # noqa: E402
 import apps_host  # noqa: E402
 import apps_picker  # noqa: E402
 import apps_chain_chooser  # noqa: E402
@@ -286,6 +288,12 @@ class AppsConsole:
         self.set_picker: Optional[Callable[..., Optional[dict]]] = None
         self.confirm: Optional[Callable[[str], bool]] = None
         self.widgets: dict[str, Any] = {}
+        # the page "Приложения цепочки" (app_list_page, 13.11.2026): on the whole window, paths found in threads
+        self.page: Optional[app_list_page.AppListPage] = None
+        self.page_cid = ""
+        self.page_host: Optional[app_list_page.PageHost] = None
+        self.paths = app_paths.PathResolver(lambda key, found: self._ui(lambda: self._page_path(key, found)))
+        self.reveal = app_list_page.reveal          # tests put a fake here
         self._tray = None
         self._start_server()                     # first: a taken port (second start) fails before any window
         _set_app_id()
@@ -306,6 +314,7 @@ class AppsConsole:
         self.root.minsize(px(420), px(300))
         self.root.geometry(self._saved_geometry())
         self._build_chrome()
+        self.page_host = app_list_page.PageHost(self.root)
         self._big_icons = ico if background else None
         if ico and not background:
             self.root.update_idletasks()
@@ -793,10 +802,16 @@ class AppsConsole:
                 return                                # the picker scrolls itself
         except (AttributeError, self.tk.TclError, KeyError):
             return
+        if self.page is not None:                     # the page "Приложения цепочки" is on the window
+            self.page.scroll(int(-e.delta / 120))
+            return
         self.canvas.yview_scroll(int(-e.delta / 120), "units")
 
     def status(self, text: str) -> None:
         self.lbl_status.configure(text=text)
+        if self.page is not None:                     # the window shows the page: its own status line
+            self.page.set_status(text)
+            return
         if text:
             self.lbl_status.pack(fill=self.tk.X, padx=px(10), pady=px((4, 0)), before=self.body)
         else:
@@ -906,6 +921,7 @@ class AppsConsole:
         self.list.update_idletasks()
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
         self.canvas.yview_moveto(y)
+        self._page_refresh()
 
     def _name_label(self, parent, text, bg, font, on_rename):
         lbl = self.tk.Label(parent, text=text, bg=bg, fg=C["text"], font=font, cursor="xterm")
@@ -1296,6 +1312,111 @@ class AppsConsole:
             inst["auto"] = bool(on)
             self.commit()
 
+    # ── the page "Приложения цепочки" (app_list_page, 13.11.2026) ──
+    def open_chain_apps(self, cid: str) -> Optional[app_list_page.AppListPage]:
+        """"+ App.exe" of a chain: the programs going through it, on the whole window; "‹ Приложения" - back."""
+        chain = chains_model.find(self.chains, cid) if chains_model is not None else None
+        if chain is None:
+            self.status(t("chain_error", error=t("chain_missing")))
+            return None
+        if self.page is not None:
+            self.close_chain_apps()
+        import apps_texts
+        page = app_list_page.AppListPage(
+            self.root, colors=C, title="", subtitle="", back_text=t("capps_back"), on_back=self.close_chain_apps,
+            on_add=lambda anchor: self.chain_apps_add_menu(cid, anchor),
+            on_detach=lambda key: self.chain_apps_detach(cid, key), on_reveal=self.reveal_path,
+            text=app_list_page.texts(apps_texts.settings_language()), scale=SCALE)
+        self.page, self.page_cid = page, cid
+        self.page_host.push(page.frame)
+        self._page_refresh(force=True)
+        return page
+
+    def close_chain_apps(self) -> None:
+        if self.page is None:
+            return
+        self.page, self.page_cid = None, ""
+        self.page_host.pop()
+
+    def _page_subtitle(self, cid: str, n: int) -> str:
+        chain = chains_model.find(self.chains, cid) if chains_model is not None else None
+        return t("capps_sub", name=(chain or {}).get("name") or cid, port=(chain or {}).get("port") or "—", n=n)
+
+    def _page_refresh(self, force: bool = False) -> None:
+        """The open page follows the data: new / removed / renamed programs (the paths it knows stay)."""
+        page = self.page
+        if page is None:
+            return
+        rows = app_list_page.rows_of(self.data, self.page_cid)
+        page.set_subtitle(self._page_subtitle(self.page_cid, len(rows)))
+        if page.set_rows(rows) or force:
+            for r in page.rows:
+                found = self.paths.request(r.key, r.exe, r.stored)      # never waits: the answer comes later
+                if found is not None:
+                    page.set_path(r.key, found)
+
+    def _page_path(self, key: str, found) -> None:
+        if self.page is not None:
+            self.page.set_path(key, found)
+
+    def reveal_path(self, path: str) -> None:
+        self._bg(lambda: self.reveal(path), "apps-reveal")
+
+    def chain_apps_add_menu(self, cid: str, anchor) -> None:
+        tk = self.tk
+        menu = tk.Menu(self.root, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"])
+        menu.add_command(label=t("add_program_file"), command=lambda: self.chain_apps_add_file(cid))
+        menu.add_command(label=t("add_program_name"), command=lambda: self.chain_apps_add_typed(cid))
+        try:
+            menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def chain_apps_add_file(self, cid: str) -> None:
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self.root, title=t("add_program_file"),
+                                          filetypes=[(t("exe_filter"), "*.exe"), ("*", "*.*")])
+        if path:
+            self.attach_to_chain(cid, path)
+
+    def chain_apps_add_typed(self, cid: str) -> None:
+        from tkinter import simpledialog
+        text = simpledialog.askstring(t("err_title"), t("ask_program"), parent=self.root)
+        if text and text.strip():
+            self.attach_to_chain(cid, text)
+
+    def attach_to_chain(self, cid: str, exe: str) -> Optional[dict]:
+        """The program goes through `cid`: a known one (same .exe) gets the chain first, else a new application in
+        the instance of the chain's owner (apps_model.attach_chain)."""
+        chain = chains_model.find(self.chains, cid) if chains_model is not None else None
+        if chain is None or chains_model.is_service(chain):
+            self.status(t("chain_error", error=t("chain_missing")))
+            return None
+        owner_inst, _ = apps_model.find_app(self.data, str(chain.get("owner") or ""))
+        try:
+            app, _created = apps_model.attach_chain(self.data, cid, exe, iid=(owner_inst or {}).get("id", ""))
+        except ValueError as e:
+            log(f"attach to chain: {e}")
+            return None
+        self.paths.forget(app["sys"])
+        self.commit()
+        self.notify_chains()                      # the mod "chains" keeps the chains used by applications up
+        self.status(t("capps_attached", app=app["name"], name=chain.get("name") or cid))
+        return app
+
+    def chain_apps_detach(self, cid: str, sys_name: str, ask: Optional[Callable[[], bool]] = None) -> bool:
+        _, app = apps_model.find_app(self.data, sys_name)
+        chain = chains_model.find(self.chains, cid) if chains_model is not None else None
+        name = (chain or {}).get("name") or cid
+        if app is None or not self._ask(ask, t("capps_ask_detach", app=app["name"], name=name)):
+            return False
+        if not apps_model.detach_chain(app, cid):
+            return False
+        self.commit()
+        self.notify_chains()
+        self.status(t("capps_detached", app=app["name"], name=name))
+        return True
+
     def add_program_menu(self, iid: str, anchor) -> None:
         tk = self.tk
         menu = tk.Menu(self.root, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"])
@@ -1503,6 +1624,16 @@ class AppsConsole:
         b_fav.pack(side=tk.RIGHT, padx=px((0, 3)))
         Tooltip(b_fav, lambda: t("fav_wizard_tip"))
         self.widgets[f"chain_fav:{sys_name}"] = b_fav
+        if chain is not None:
+            # "+ App.exe": the page of the programs going through this chain (13.11.2026)
+            cid = chain["id"]
+            # on the right of the "Итог:" line: the head of the editor is full and a narrow window cuts its left end
+            n_apps = len(apps_model.apps_of_chain(self.data, cid))
+            b_apps = self._button(strip.total, t("capps_btn") + (f" · {n_apps}" if n_apps else ""), C["green"],
+                                  lambda: self.open_chain_apps(cid), font=8, pad=5)
+            b_apps.pack(side=tk.RIGHT, before=strip.lbl_total_head)  # packed first: never squeezed by the total
+            Tooltip(b_apps, lambda: t("capps_btn_tip", n=len(apps_model.apps_of_chain(self.data, cid))))
+            self.widgets[f"chain_apps:{sys_name}"] = b_apps
         if chain is None:
             hint = t("chain_draft_hint") if self.draft_hops(app) else t("chain_draft_no_bridge")
             if choices:
@@ -1658,13 +1789,7 @@ class AppsConsole:
     @staticmethod
     def _put_chain_first(app: dict, cid: str) -> None:
         """The chain subgroup goes FIRST in the app's fallback order, with `cid` first in it."""
-        sub = next((s for s in app["subs"] if s["proto"] == apps_model.CHAIN), None)
-        if sub is None:
-            sub = {"proto": apps_model.CHAIN, "proxies": []}
-        else:
-            app["subs"].remove(sub)
-        app["subs"].insert(0, sub)
-        sub["proxies"] = [cid] + [c for c in sub["proxies"] if c != cid]
+        apps_model.put_chain_first(app, cid)
 
     def chain_choices(self, sys_name: str) -> list:
         """Existing chains of "chains" for the mini editor menu "Выбрать цепочку": [(id, label, current)], label =

@@ -51,6 +51,8 @@ for _p in (str(HERE), str(MOD_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import app_list_page  # noqa: E402
+import app_paths  # noqa: E402
 import chain_strip  # noqa: E402
 import chains_failover  # noqa: E402
 import chains_subs_ui  # noqa: E402
@@ -290,6 +292,12 @@ class ChainsConsole:
         self.select_mode = False                 # "Выбор" in the head: checks on the cards
         self.selected: list[str] = []            # the chain ids checked (in the order of the list)
         self.settings_dialog = None
+        # the page "Приложения цепочки" (app_list_page, 13.11.2026): on the whole window, paths found in threads
+        self.page: Optional[app_list_page.AppListPage] = None
+        self.page_cid = ""
+        self.page_host: Optional[app_list_page.PageHost] = None
+        self.paths = app_paths.PathResolver(lambda key, found: self._ui(lambda: self._page_path(key, found)))
+        self.reveal = app_list_page.reveal          # tests put a fake here
         self._tray = None
         self._big_icons = None
         self._start_server()                     # first: a taken port (second start) fails before any window
@@ -312,6 +320,7 @@ class ChainsConsole:
         self.root.minsize(px(480), px(300))
         self.root.geometry(self._saved_geometry())
         self._build_chrome()
+        self.page_host = app_list_page.PageHost(self.root)
         self._big_icons = ico if background else None
         if ico and not background:
             self.root.update_idletasks()
@@ -574,10 +583,16 @@ class ChainsConsole:
                 return                                # the picker scrolls itself
         except (AttributeError, self.tk.TclError, KeyError):
             return
+        if self.page is not None:                     # the page "Приложения цепочки" is on the window
+            self.page.scroll(int(-e.delta / 120))
+            return
         self.canvas.yview_scroll(int(-e.delta / 120), "units")
 
     def status(self, text: str) -> None:
         self.lbl_status.configure(text=text)
+        if self.page is not None:                     # the window shows the page: its own status line
+            self.page.set_status(text)
+            return
         if text:
             self.lbl_status.pack(fill=self.tk.X, padx=px(12), pady=px((4, 0)), before=self.body)
         else:
@@ -597,6 +612,7 @@ class ChainsConsole:
                  "lit": self.highlight == cid, "select": self.select_mode,
                  "view": chain_strip.view_to_dict(chain_strip.view_of(chain, {}, nodes, self.apps, data=self.data)),
                  "owner": owner_label(self.apps, chain.get("owner", "")),
+                 "apps_n": self._apps_count(cid),
                  "service": self.node_title(chain.get("node", "")) if chains_model.is_service(chain) else None,
                  "add": list(chains_subs_ui.add_state(chain, nodes, self.apps)),
                  "std": list(chains_subs_ui.standard_state(chain, nodes, self.apps))}
@@ -675,6 +691,7 @@ class ChainsConsole:
         self.list.update_idletasks()
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
         self.canvas.yview_moveto(y)
+        self._page_refresh()
 
     def _order_list(self, cards: list) -> None:
         """Pack the list as [empty text] + cards (data order) + the tail; re-packed only when the order differs."""
@@ -758,6 +775,14 @@ class ChainsConsole:
                           tip=lambda: t("copy_tip"))
         cp.pack(side=tk.LEFT, padx=px(2))
         self.widgets[f"copy:{cid}"] = cp
+        if not chains_model.is_service(chain):       # a service On-Bridge chain is made from the Overview only
+            # "+ App.exe": the page of the programs going through this chain (13.11.2026)
+            n_apps = self._apps_count(cid)
+            capps = self._button(bar, t("capps_btn_n", n=n_apps) if n_apps else t("capps_btn"), C["green"],
+                                 lambda: self.open_chain_apps(cid), font=9, pad=6,
+                                 tip=lambda: t("capps_btn_tip", n=self._apps_count(cid)))
+            capps.pack(side=tk.LEFT, padx=px(2))
+            self.widgets[f"capps:{cid}"] = capps
         # failover sub-chains (15.8 C): the units under the picture, "＋ Сабцепочка" at the foot of the card
         # (decision of the user 10.11.2026): every sub-chain - a mini strip of its own hops, editable as the big one
         if chains_failover.has_subs(chain):
@@ -1899,6 +1924,138 @@ class ChainsConsole:
             self.status(t("reserve_on", n=index + 1) + (t("reserve_socket_off") if socket_was else ""))
         else:
             self.status(t("reserve_off", n=index + 1))
+        return True
+
+    # ── the page "Приложения цепочки" (app_list_page, 13.11.2026) ──
+    def _apps_count(self, cid: str) -> int:
+        return len(app_list_page.rows_of(self.apps, cid))
+
+    def open_chain_apps(self, cid: str) -> Optional[app_list_page.AppListPage]:
+        """"+ App.exe" of a card: the programs going through the chain, on the whole window; "‹ Цепочки" - back."""
+        if self.chain(cid) is None:
+            return None
+        if self.page is not None:
+            self.close_chain_apps()
+        page = app_list_page.AppListPage(
+            self.root, colors=C, title="", subtitle="", back_text=t("capps_back"), on_back=self.close_chain_apps,
+            on_add=lambda anchor: self.chain_apps_add_menu(cid, anchor),
+            on_detach=lambda key: self.chain_apps_detach(cid, key), on_reveal=self.reveal_path,
+            text=app_list_page.texts(chains_texts.settings_language()), scale=SCALE)
+        self.page, self.page_cid = page, cid
+        self.page_host.push(page.frame)
+        self._page_refresh(force=True)
+        return page
+
+    def close_chain_apps(self) -> None:
+        if self.page is None:
+            return
+        self.page, self.page_cid = None, ""
+        self.page_host.pop()
+
+    def _page_subtitle(self, cid: str, n: int) -> str:
+        chain = self.chain(cid) or {}
+        return t("capps_sub", name=chain.get("name") or cid, port=chain.get("port") or "—", n=n)
+
+    def _page_refresh(self, force: bool = False) -> None:
+        """The open page follows the data (settings "apps" re-read by the watch thread / changed here)."""
+        page = self.page
+        if page is None:
+            return
+        if self.chain(self.page_cid) is None:        # the chain was deleted meanwhile: back to the list
+            self.close_chain_apps()
+            return
+        rows = app_list_page.rows_of(self.apps, self.page_cid)
+        page.set_subtitle(self._page_subtitle(self.page_cid, len(rows)))
+        if page.set_rows(rows) or force:
+            for r in page.rows:
+                found = self.paths.request(r.key, r.exe, r.stored)      # never waits: the answer comes later
+                if found is not None:
+                    page.set_path(r.key, found)
+
+    def _page_path(self, key: str, found) -> None:
+        if self.page is not None:
+            self.page.set_path(key, found)
+
+    def reveal_path(self, path: str) -> None:
+        self._bg(lambda: self.reveal(path), "chains-reveal")
+
+    def chain_apps_add_menu(self, cid: str, anchor) -> None:
+        tk = self.tk
+        menu = tk.Menu(self.root, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"])
+        menu.add_command(label=t("capps_file"), command=lambda: self.chain_apps_add_file(cid))
+        menu.add_command(label=t("capps_name"), command=lambda: self.chain_apps_add_typed(cid))
+        try:
+            menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def chain_apps_add_file(self, cid: str) -> None:
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self.root, title=t("capps_file"),
+                                          filetypes=[("*.exe", "*.exe"), ("*", "*.*")])
+        if path:
+            self.attach_to_chain(cid, path)
+
+    def chain_apps_add_typed(self, cid: str) -> None:
+        from tkinter import simpledialog
+        text = simpledialog.askstring(t("capps_btn"), t("capps_name_prompt"), parent=self.root)
+        if text and text.strip():
+            self.attach_to_chain(cid, text)
+
+    def _edit_apps(self, change: Callable[[dict], Any]) -> Any:
+        """Change settings "apps" (fresh from settings.json: the mod "apps" owns them and may have changed them),
+        store it, tell the host and the mod "apps" (REFRESH). The result of `change`; None - nothing stored."""
+        import apps_model
+        apps = load_apps()
+        if not isinstance(apps, dict):
+            self.status(t("capps_error", error="settings"))
+            return None
+        try:
+            res = change(apps)
+        except (KeyError, ValueError) as e:
+            self.status(t("capps_error", error=str(e) or type(e).__name__))
+            return None
+        if res is None or res is False:
+            return res
+        self.apps = apps_model.save(apps)
+        self._apps_json = _dump(self.apps)
+        self._bg(lambda: chains_model.notify(chains_model.MOD_ID), "chains-apps-notify")
+        self.watcher.wake()
+        self.render()
+        return res
+
+    def attach_to_chain(self, cid: str, exe: str) -> Optional[dict]:
+        """The program goes through `cid` (apps_model.attach_chain: a known .exe gets the chain first, else a new
+        application in the instance of the chain's owner)."""
+        import apps_model
+        chain = self.chain(cid)
+        if chain is None or chains_model.is_service(chain):
+            return None
+
+        def change(apps):
+            owner_inst, _ = apps_model.find_app(apps, str(chain.get("owner") or ""))
+            app, _created = apps_model.attach_chain(apps, cid, exe, iid=(owner_inst or {}).get("id", ""))
+            return app
+        app = self._edit_apps(change)
+        if app:
+            self.paths.forget(app["sys"])
+            self.status(t("capps_attached", app=app["name"], name=chain.get("name") or cid))
+        return app or None
+
+    def chain_apps_detach(self, cid: str, sys_name: str, ask: Optional[Callable[[str], bool]] = None) -> bool:
+        import apps_model
+        chain = self.chain(cid) or {}
+        name = chain.get("name") or cid
+        _, app = apps_model.find_app(self.apps or apps_model.empty(), sys_name)
+        if app is None or not self._ask(ask, t("capps_ask_detach", app=app["name"], name=name)):
+            return False
+
+        def change(apps):
+            _, a = apps_model.find_app(apps, sys_name)
+            return a is not None and apps_model.detach_chain(a, cid)
+        if not self._edit_apps(change):
+            return False
+        self.status(t("capps_detached", app=app["name"], name=name))
         return True
 
     def copy_chain(self, cid: str) -> Optional[dict]:

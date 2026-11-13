@@ -89,6 +89,17 @@ def exe_name(raw: Any) -> str:
     return name if name.lower().endswith(".exe") else name + ".exe"
 
 
+def exe_path(raw: Any) -> str:
+    """The full path of a program when `raw` is one ('C:\\...\\Discord.exe'), else '' (a bare name is no path)."""
+    text = str(raw or "").strip().strip('"')
+    if not text or not exe_name(text) or ("\\" not in text and "/" not in text):
+        return ""
+    p = Path(text)
+    if not p.is_absolute():
+        return ""
+    return str(p) if p.suffix.lower() == ".exe" else str(p.with_name(exe_name(text)))
+
+
 def stem_of(exe: str) -> str:
     """'Discord.exe' -> 'discord'; anything but a-z 0-9 _ - dropped; trailing digits too (so that the number of the
     service name is never ambiguous: 'app2.exe' -> 'app'); '' -> 'app'."""
@@ -188,8 +199,12 @@ def normalize(raw: Any) -> dict:
                     if isinstance(sid, str) and sid and sid not in proxies:
                         proxies.append(sid)
                 subs.append({"proto": sub["proto"], "proxies": proxies})
-            item["apps"].append({"sys": sys_name, "exe": exe,
-                                 "name": clean_name(app.get("name"), default_app_name(exe)), "subs": subs})
+            entry = {"sys": sys_name, "exe": exe, "name": clean_name(app.get("name"), default_app_name(exe)),
+                     "subs": subs}
+            path = exe_path(app.get("path"))
+            if path and exe_name(path).lower() == exe.lower():        # "path" only when known (old data has none)
+                entry["path"] = path
+            item["apps"].append(entry)
             m = _SYS_RE.match(sys_name)
             stem, num = m.group(1), int(m.group(2))
             out["counters"][stem] = max(out["counters"].get(stem, 0), num)
@@ -266,8 +281,20 @@ def add_app(data: dict, iid: str, exe_raw: str, name: str = "") -> dict:
     m = _SYS_RE.match(sys_name)
     data["counters"][m.group(1)] = int(m.group(2))
     app = {"sys": sys_name, "exe": exe, "name": clean_name(name, default_app_name(exe)), "subs": []}
+    path = exe_path(exe_raw)
+    if path:
+        app["path"] = path
     inst["apps"].append(app)
     return app
+
+
+def set_path(app: dict, raw: Any) -> bool:
+    """Remember where the program lives (the same .exe only). True when it changed."""
+    path = exe_path(raw)
+    if not path or exe_name(path).lower() != str(app.get("exe") or "").lower() or app.get("path") == path:
+        return False
+    app["path"] = path
+    return True
 
 
 def add_sub(app: dict, proto: str) -> dict:
@@ -313,6 +340,55 @@ def remove_app(data: dict, sys_name: str) -> bool:
         if len(inst["apps"]) != before:
             return True
     return False
+
+
+# ── the applications of a chain (the page "Приложения цепочки" of both mods, 13.11.2026) ──
+def put_chain_first(app: dict, cid: str) -> None:
+    """The chain subgroup goes FIRST in the app's fallback order, with `cid` first in it."""
+    sub = next((s for s in app["subs"] if s["proto"] == CHAIN), None)
+    if sub is None:
+        sub = {"proto": CHAIN, "proxies": []}
+    else:
+        app["subs"].remove(sub)
+    app["subs"].insert(0, sub)
+    sub["proxies"] = [cid] + [c for c in sub["proxies"] if c != cid]
+
+
+def apps_of_chain(data: dict, cid: str) -> list[tuple[dict, dict]]:
+    """(instance, app) of every application whose chain subgroup holds `cid`, in the stored order."""
+    return [(inst, app) for inst in data["instances"] for app in inst["apps"] if cid in chain_ids(app)]
+
+
+def attach_chain(data: dict, cid: str, exe_raw: str, iid: str = "", name: str = "") -> tuple[dict, bool]:
+    """"+ App.exe" of a chain: the program goes through `cid` - its chain subgroup first, the chain first in it.
+    A program already known (the same .exe; the one in instance `iid` first) gets the chain; else a new application
+    in instance `iid` (else the first one, else a new instance). Returns (app, created). ValueError - no program."""
+    exe = exe_name(exe_raw)
+    if not exe:
+        raise ValueError("empty program name")
+    known = [(inst, app) for inst in data["instances"] for app in inst["apps"] if app["exe"].lower() == exe.lower()]
+    known.sort(key=lambda pair: pair[0]["id"] != iid)
+    if known:
+        app, created = known[0][1], False
+        set_path(app, exe_raw)
+    else:
+        inst = instance(data, iid) if iid else None
+        if inst is None:
+            inst = data["instances"][0] if data["instances"] else add_instance(data)
+        app, created = add_app(data, inst["id"], exe_raw, name), True
+    put_chain_first(app, cid)
+    return app, created
+
+
+def detach_chain(app: dict, cid: str) -> bool:
+    """The program no longer goes through `cid` (its chain subgroup without it; an empty one goes away)."""
+    sub = next((s for s in app["subs"] if s["proto"] == CHAIN), None)
+    if sub is None or cid not in sub["proxies"]:
+        return False
+    sub["proxies"] = [c for c in sub["proxies"] if c != cid]
+    if not sub["proxies"]:
+        app["subs"].remove(sub)
+    return True
 
 
 def remove_instance(data: dict, iid: str) -> bool:
