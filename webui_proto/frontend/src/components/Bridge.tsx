@@ -5,16 +5,72 @@ import { cn } from "@/lib/utils";
 import { api, useAct, useAppState } from "@/hooks";
 import { useUi } from "@/store";
 import { T } from "@/texts";
-import type { BridgeInfo, Chain, Hop } from "@/types";
+import type { Chain, Hop } from "@/types";
 import { CountryChip, PingBadge } from "./bits";
 
-/** Bridge of a service chain: Chain.bridge, or derived from hop 1 (pool / sets) when the backend has no field. */
-export function bridgeOf(chain: Chain): BridgeInfo {
-  if (chain.bridge) return chain.bridge;
+/** The bridge view the panel renders: every id is a string, every name resolved. */
+export interface BridgeView {
+  source: "group" | "sets";
+  sets: { id: string; name: string }[];
+  /** the bridges of the source plus the excluded ones */
+  items: { sid: string; name: string; excluded: boolean; exclude_problem: string | null }[];
+  excluded: string[];
+  pool: string[];
+  current: string | null;
+  currentName: string | null;
+  drop_problem: string | null;
+  remove_set_problem: string | null;
+}
+
+type Named = { id?: unknown; sid?: unknown; name?: unknown };
+const str = (x: unknown): string => (x == null ? "" : typeof x === "string" ? x : String(x));
+/** An id from a bare string or a `{id|sid, name}` object (server.bridge_json sends objects). */
+const idOf = (x: unknown): string => (x && typeof x === "object" ? str((x as Named).sid ?? (x as Named).id) : str(x));
+const nameOf = (x: unknown): string | null => (x && typeof x === "object" && (x as Named).name != null ? str((x as Named).name) : null);
+const arr = (x: unknown): unknown[] => (Array.isArray(x) ? x : []);
+
+/** Bridge of a service chain: Chain.bridge (objects as API.md, or bare ids), or derived from hop 1 (pool / sets)
+ *  when the backend has no field. Never returns an object where the panel renders text. */
+export function bridgeOf(chain: Chain, nodeName: (sid: string) => string = (s) => s, setName: (id: string) => string = (s) => s): BridgeView {
+  const raw = chain.bridge as unknown as Record<string, unknown> | null | undefined;
   const h = chain.hops[0];
-  const sets = h?.sets ?? [];
-  const pool = h?.pool?.length ? h.pool : h ? [h.ref] : [];
-  return { source: sets.length ? "sets" : "group", sets, sources: pool, excluded: [], pool, current: h?.ref ?? null };
+  if (!raw || typeof raw !== "object") {
+    const sets = (h?.sets ?? []).map(String);
+    const pool = h?.pool?.length ? h.pool.map(String) : h ? [h.ref] : [];
+    return {
+      source: sets.length ? "sets" : "group",
+      sets: sets.map((id) => ({ id, name: setName(id) })),
+      items: pool.map((sid) => ({ sid, name: nodeName(sid), excluded: false, exclude_problem: null })),
+      excluded: [], pool, current: h?.ref ?? null, currentName: h?.ref ? nodeName(h.ref) : null,
+      drop_problem: null, remove_set_problem: null,
+    };
+  }
+  const excluded = arr(raw.excluded).map(idOf).filter(Boolean);
+  const pool = arr(raw.pool).map(idOf).filter(Boolean);
+  const sets = arr(raw.sets).map((x) => { const id = idOf(x); return { id, name: nameOf(x) ?? setName(id) }; }).filter((x) => x.id);
+  const items: BridgeView["items"] = [];
+  const seen = new Set<string>();
+  for (const x of [...arr(raw.sources), ...excluded]) {
+    const sid = idOf(x);
+    if (!sid || seen.has(sid)) continue;
+    seen.add(sid);
+    const o = x && typeof x === "object" ? (x as Record<string, unknown>) : {};
+    items.push({
+      sid,
+      name: nameOf(x) ?? nodeName(sid),
+      excluded: typeof o.excluded === "boolean" ? o.excluded : excluded.includes(sid),
+      exclude_problem: o.exclude_problem ? str(o.exclude_problem) : null,
+    });
+  }
+  const cur = raw.current;
+  const current = cur ? idOf(cur) || null : null;
+  return {
+    source: raw.source === "sets" ? "sets" : "group",
+    sets, items, excluded, pool, current,
+    currentName: current ? nameOf(cur) ?? nodeName(current) : null,
+    drop_problem: raw.drop_problem ? str(raw.drop_problem) : null,
+    remove_set_problem: raw.remove_set_problem ? str(raw.remove_set_problem) : null,
+  };
 }
 
 /** The bridge menu of hop 1 of a service On-Bridge chain (chains_console bridge items). */
@@ -22,10 +78,11 @@ export function BridgePanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; on
   const act = useAct();
   const { pickSets, ask } = useUi();
   const state = useAppState().data;
-  const b = bridgeOf(chain);
   const nodeName = (sid: string | null) => state?.nodes.find((n) => n.id === sid)?.name ?? sid ?? "—";
   const nodeCc = (sid: string) => state?.nodes.find((n) => n.id === sid)?.country ?? null;
   const setName = (id: string) => state?.sets.find((s) => s.id === id)?.name ?? id;
+  const b = bridgeOf(chain, nodeName, setName);
+  const setIds = b.sets.map((s) => s.id);
   const own = chain.service_node ? nodeName(chain.service_node) : chain.name;
   const poolN = (c: unknown) => ((c as Chain)?.bridge?.pool ?? b.pool).length;
 
@@ -34,7 +91,7 @@ export function BridgePanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; on
     pickSets({
       title: T.bridge_mode_sets.replace("…", ""),
       hint: T.bridge_mode_sets_tip,
-      initial: b.sets,
+      initial: setIds,
       min: 1,
       ok: T.save,
       onOk: (ids) => act(() => api.bridgeSource(chain.id, "sets", ids), (r) => T.bridge_source_sets(own, ids.map(setName).join(", "), poolN(r))),
@@ -44,18 +101,18 @@ export function BridgePanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; on
       title: T.bridge_add_sets.replace("＋ ", "").replace("…", ""),
       initial: [],
       min: 1,
-      allowed: state?.sets.filter((s) => !b.sets.includes(s.id)).map((s) => s.id),
+      allowed: state?.sets.filter((s) => !setIds.includes(s.id)).map((s) => s.id),
       why: "уже в источнике",
       ok: "Добавить",
-      onOk: (ids) => act(() => api.bridgeAddSets(chain.id, ids), (r) => T.bridge_source_sets(own, [...b.sets, ...ids].map(setName).join(", "), poolN(r))),
+      onOk: (ids) => act(() => api.bridgeAddSets(chain.id, ids), (r) => T.bridge_source_sets(own, [...setIds, ...ids].map(setName).join(", "), poolN(r))),
     });
-  const removeSet = (id: string) => act(() => api.bridgeRemoveSet(chain.id, id), (r) => T.bridge_source_sets(own, b.sets.filter((x) => x !== id).map(setName).join(", "), poolN(r)));
+  const removeSet = (id: string) => act(() => api.bridgeRemoveSet(chain.id, id), (r) => T.bridge_source_sets(own, setIds.filter((x) => x !== id).map(setName).join(", "), poolN(r)));
   const exclude = (sid: string, on: boolean) =>
     act(() => api.bridgeExclude(chain.id, sid, on), (r) => (on ? T.bridge_excluded(nodeName(sid), poolN(r)) : T.bridge_included(nodeName(sid), poolN(r))));
   const drop = () => {
     onDone?.();
     ask({
-      title: T.ask_bridge_drop(nodeName(b.current)),
+      title: T.ask_bridge_drop(b.currentName ?? "—"),
       text: T.ask_bridge_drop_text,
       action: "Удалить мост",
       testid: "dlg-confirm-bridge-drop",
@@ -66,7 +123,6 @@ export function BridgePanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; on
         }),
     });
   };
-  const all = [...new Set([...b.sources, ...b.excluded])];
   const last = b.pool.length <= 1;
 
   return (
@@ -97,10 +153,10 @@ export function BridgePanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; on
             <span>Наборы</span>
             <Button size="xs" variant="ghost" data-testid="btn-bridge-add-sets" onClick={addSets}><Plus />{T.bridge_add_sets.replace("＋ ", "")}</Button>
           </div>
-          {b.sets.map((id) => (
+          {b.sets.map(({ id, name }) => (
             <div key={id} className="flex items-center gap-2 rounded px-2 py-1 text-[13px] hover:bg-accent/50">
-              <span className="min-w-0 flex-1 truncate">⭐ {setName(id)}</span>
-              <Tip text={b.sets.length <= 1 ? T.bridge_remove_set_last(setName(id)) : T.bridge_remove_set}>
+              <span className="min-w-0 flex-1 truncate">⭐ {name}</span>
+              <Tip text={b.sets.length <= 1 ? T.bridge_remove_set_last(name) : T.bridge_remove_set}>
                 <span>
                   <Button size="icon-xs" variant="ghost" data-testid="btn-bridge-remove-set" disabled={b.sets.length <= 1} onClick={() => void removeSet(id)}><Minus /></Button>
                 </span>
@@ -114,19 +170,19 @@ export function BridgePanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; on
       <div className="flex flex-col gap-0.5">
         <span className="text-xs text-muted-foreground">Мосты пула: {b.pool.length}</span>
         <ul className="max-h-[180px] overflow-y-auto">
-          {all.map((sid) => {
-            const ex = b.excluded.includes(sid);
+          {b.items.map(({ sid, name, excluded: ex, exclude_problem }) => {
             const cur = sid === b.current;
+            const noEx = last || !!exclude_problem;
             return (
               <li key={sid} data-testid="bridge-item" className={cn("flex items-center gap-2 rounded px-2 py-1 text-[13px] hover:bg-accent/50", ex && "opacity-50")}>
                 <CountryChip cc={nodeCc(sid)} />
-                <span className={cn("min-w-0 flex-1 truncate", ex && "line-through")}>{nodeName(sid)}</span>
+                <span className={cn("min-w-0 flex-1 truncate", ex && "line-through")}>{name}</span>
                 {cur && <span className="text-[11px] text-primary">сейчас</span>}
                 {ex ? (
                   <Tip text={T.bridge_include}><Button size="icon-xs" variant="ghost" data-testid="btn-bridge-include" onClick={() => void exclude(sid, false)}><Undo2 /></Button></Tip>
                 ) : (
-                  <Tip text={last ? T.bridge_exclude_last(nodeName(sid)) : T.bridge_exclude}>
-                    <span><Button size="icon-xs" variant="ghost" data-testid="btn-bridge-exclude" disabled={last} onClick={() => void exclude(sid, true)}><Ban className="text-destructive" /></Button></span>
+                  <Tip text={noEx ? T.bridge_exclude_last(name) : T.bridge_exclude}>
+                    <span><Button size="icon-xs" variant="ghost" data-testid="btn-bridge-exclude" disabled={noEx} onClick={() => void exclude(sid, true)}><Ban className="text-destructive" /></Button></span>
                   </Tip>
                 )}
               </li>
@@ -134,8 +190,8 @@ export function BridgePanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; on
           })}
         </ul>
       </div>
-      <Button size="xs" variant="destructive" data-testid="btn-bridge-drop" disabled={last || !b.current} onClick={drop} title={last ? T.bridge_drop_last : undefined}>
-        <Trash2 />{last ? T.bridge_drop_last.replace("🗑 ", "") : T.bridge_drop_current(nodeName(b.current)).replace("🗑 ", "")}
+      <Button size="xs" variant="destructive" data-testid="btn-bridge-drop" disabled={last || !b.current || !!b.drop_problem} onClick={drop} title={last ? T.bridge_drop_last : undefined}>
+        <Trash2 />{last ? T.bridge_drop_last.replace("🗑 ", "") : T.bridge_drop_current(b.currentName ?? "—").replace("🗑 ", "")}
       </Button>
     </div>
   );

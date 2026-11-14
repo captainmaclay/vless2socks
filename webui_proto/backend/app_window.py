@@ -95,12 +95,159 @@ def pick_port(port: int) -> tuple[int, bool]:
     return free_port(), False
 
 
+# ── diagnostics + recovery of the native window (14.11.2026, "чёрный экран в цепочке") ──
+# The mod starts the window with stdout / stderr = DEVNULL, so print() and pywebview's own logger never reached a
+# file: logs/webui.log stayed empty. A dark window with a live title bar is what the form shows when the WebView2
+# browser process is gone (reproduced: kill msedgewebview2 -> 98% of the client area = BG, forever, pywebview has
+# no ProcessFailed handler). It is recreated below; a dead renderer is reloaded (else "This page is having a
+# problem"). CalculateNativeWinOcclusion off: a WebView2 created in a hidden window (hidden=True) may never bring up
+# its surface (WebView2Feedback #1077, #1094). V2S_WEBUI_DEVTOOLS=<port>: CDP on that port for a live look.
+OCCLUSION_FEATURE = "CalculateNativeWinOcclusion"
+MAX_RECREATE = 3
+_log = None
+
+
+def _logger():
+    global _log
+    if _log is None:
+        import logging
+        _log = logging.getLogger("webui")
+        _log.setLevel(logging.INFO)
+        try:
+            d = (APP_DIR if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[2]) / "logs"
+            d.mkdir(exist_ok=True)
+            h = logging.FileHandler(d / "webui.log", encoding="utf-8")
+            h.setFormatter(logging.Formatter("%(asctime)s %(process)d %(name)s %(levelname)s %(message)s"))
+            for name in ("webui", "pywebview"):
+                logging.getLogger(name).addHandler(h)
+        except OSError:
+            pass
+    return _log
+
+
+def browser_args(current: str) -> str:
+    """WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS with the occlusion feature off; WebView2 merges it with pywebview's
+    own --disable-features=ElasticOverscroll (checked on the browser command line)."""
+    if OCCLUSION_FEATURE in current:
+        return current
+    if "--disable-features=" in current:
+        return current.replace("--disable-features=", f"--disable-features={OCCLUSION_FEATURE},", 1)
+    return (current + f" --disable-features={OCCLUSION_FEATURE}").strip()
+
+
+_JS_DIAG = r"""(() => { if (window.__v2sDiag) return; window.__v2sDiag = 1;
+  const q = [];
+  const flush = () => { try { const api = window.pywebview && window.pywebview.api;
+    if (api && api.log) while (q.length) api.log(q.shift()); } catch (e) {} };
+  const send = m => { q.push(String(m).slice(0, 2000)); flush(); };
+  addEventListener('pywebviewready', flush);
+  addEventListener('error', e => send('js error: ' + (e.message || e) + ' @ ' + (e.filename || '') + ':' + (e.lineno || '')));
+  addEventListener('unhandledrejection', e => send('js unhandled rejection: ' + ((e.reason && (e.reason.stack || e.reason.message)) || e.reason)));
+  document.addEventListener('visibilitychange', () => send('visibility ' + document.visibilityState));
+})();"""
+
+
+class _JsLog:
+    """js_api of the window: page errors -> webui.log (capped, an error loop must not fill the disk)."""
+    left = 300
+
+    def log(self, msg):
+        if _JsLog.left > 0:
+            _JsLog.left -= 1
+            _logger().warning("page: %s", str(msg)[:2000])
+
+
+def _on_process_failed(win, state, args) -> None:
+    """GUI thread. BrowserProcessExited: the control is dead (dark form) - a new WebView2 in the same form;
+    RenderProcessExited / Unresponsive: reload."""
+    kind = str(getattr(args, "ProcessFailedKind", "?"))
+    extra = {k: str(getattr(args, k, "")) for k in ("Reason", "ExitCode", "ProcessDescription")}
+    _logger().warning("WebView2 process failed: %s %s", kind, extra)
+    try:
+        if kind == "BrowserProcessExited":
+            if state["recreated"] >= MAX_RECREATE:
+                _logger().error("WebView2 browser process exited %d times, not recreating", state["recreated"])
+                return
+            state["recreated"] += 1
+            from System import Action
+            win.native.BeginInvoke(Action(lambda: _recreate(win)))
+        elif kind in ("RenderProcessExited", "RenderProcessUnresponsive"):
+            win.native.webview.CoreWebView2.Reload()
+    except Exception as e:
+        _logger().error("WebView2 recovery failed: %r", e)
+
+
+def _recreate(win) -> None:
+    """GUI thread: drop the dead control, a new pywebview EdgeChrome in the same form (navigates to the window url;
+    its NavigationCompleted fires `loaded`, which hooks it again)."""
+    try:
+        from webview.platforms import edgechromium, winforms
+        form = win.native
+        old = form.webview
+        form.Controls.Remove(old)
+        try:
+            old.Dispose()
+        except Exception:
+            pass
+        form.browser = edgechromium.EdgeChrome(form, win, winforms.cache_dir)
+        form.webview = form.browser.webview
+        _logger().warning("WebView2 recreated")
+    except Exception as e:
+        _logger().error("WebView2 recreate failed: %r", e)
+
+
+def _hook(win, state) -> None:
+    """GUI thread, after each `loaded`: ProcessFailed + the page diagnostics on a WebView2 not hooked yet."""
+    wv = getattr(win.native, "webview", None)
+    if wv is None or state.get("wv") is wv:
+        return
+    state["wv"] = wv
+    core = wv.CoreWebView2
+    core.ProcessFailed += lambda _s, a: _on_process_failed(win, state, a)
+    core.AddScriptToExecuteOnDocumentCreatedAsync(_JS_DIAG)      # the next documents (reload, recreate)
+    core.ExecuteScriptAsync(_JS_DIAG)                            # the current one
+
+
+def _root_check(win) -> None:
+    """3 s after a load an empty #root = the SPA did not mount (frontend), not the native surface."""
+    time.sleep(3.0)
+    try:
+        n = win.evaluate_js("(document.getElementById('root') || {childElementCount: -1}).childElementCount")
+        if n == 0 or n == -1:
+            _logger().warning("page loaded but #root is empty (%s): the frontend did not mount", n)
+    except Exception as e:
+        _logger().warning("root check failed: %r", e)
+
+
 def open_window(port: int, on_closed=None) -> None:
     os.environ["WEBVIEW2_DEFAULT_BACKGROUND_COLOR"] = "FF111318"   # before the WebView2 is created
+    os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = browser_args(
+        os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", ""))
+    log = _logger()
     import webview
+    devtools = os.environ.get("V2S_WEBUI_DEVTOOLS", "")
+    if devtools.isdigit():
+        webview.settings["REMOTE_DEBUGGING_PORT"] = int(devtools)
     win = webview.create_window(TITLE, f"http://{HOST}:{port}/", width=1300, height=820, hidden=True,
-                                background_color=BG)
-    win.events.loaded += lambda: win.show()
+                                background_color=BG, js_api=_JsLog())
+    state = {"shown": False, "recreated": 0, "wv": None}
+
+    def on_loaded():
+        if not state["shown"]:                 # once: show() also activates - a reload must not steal the focus
+            state["shown"] = True
+            win.show()
+        try:
+            from System import Action
+            win.native.Invoke(Action(lambda: _hook(win, state)))
+        except Exception as e:                 # not WinForms / WebView2 (other platforms): no native hooks
+            log.info("native hooks unavailable: %r", e)
+        threading.Thread(target=_root_check, args=(win,), name="root-check", daemon=True).start()
+
+    win.events.loaded += on_loaded
+    for name in ("shown", "minimized", "restored", "closed"):
+        ev = getattr(win.events, name)
+        ev += lambda *_a, _n=name: log.info("window %s", _n)
+    log.info("window open: port %s, browser args %r", port, os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"])
     webview.start()
     if on_closed:
         on_closed()
@@ -150,26 +297,41 @@ def _single_window() -> bool:
         return True
 
 
-def _focus_existing() -> None:
-    """Bring the running web window up (best effort; Windows may only flash it in the taskbar)."""
+def _focus_existing() -> bool:
+    """Bring the running web window up (best effort; Windows may only flash it in the taskbar). False - no window,
+    or it is hidden: still loading (it shows itself on `loaded`) or closing (WebView2 already disposed). A hidden
+    form must not be restored from outside: it would show the bare dark form, no page in it."""
     if sys.platform != "win32":
-        return
+        return True
     try:
         import ctypes
         u32 = ctypes.windll.user32
         hwnd = u32.FindWindowW(None, TITLE)
-        if hwnd:
+        if hwnd and u32.IsWindowVisible(hwnd):
             u32.ShowWindow(hwnd, 9)              # SW_RESTORE
             u32.SetForegroundWindow(hwnd)
+            return True
+        _logger().info("single instance: the other window is %s", "hidden" if hwnd else "not found")
     except Exception:
-        pass
+        return True
+    return False
+
+
+def _wait_single_window(timeout: float = 8.0) -> bool:
+    """The other window process is closing: its mutex goes with it (and its server port), then start normally."""
+    end = time.time() + timeout
+    while time.time() < end:
+        time.sleep(0.25)
+        if _single_window():
+            return True
+    return False
 
 
 def run(mode: str = "live", port: int = PORT, server_only: bool = False, keep_sandbox: bool = False) -> int:
     _ensure_streams()
     if not server_only and not _single_window():
-        _focus_existing()
-        return 0
+        if _focus_existing() or not _wait_single_window():
+            return 0
     port, running = pick_port(int(port))
     if running:
         if server_only:

@@ -15,6 +15,7 @@ import { HOP_TYPES, protoTitle, roleOf, T } from "@/texts";
 import type { Chain, Hop, HopFlag, HopMenuState } from "@/types";
 import { CountryChip, nestedOf, PingBadge, statusText } from "./bits";
 import { BridgePanel } from "./Bridge";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { useGlobe } from "./globe";
 
 function useHopMenu(chain: Chain, hop: Hop) {
@@ -105,8 +106,13 @@ const conflictsOf = (m: HopMenuState | undefined, index: number) =>
 
 /** Popover body: header, the 4 toggles, sets mode, type, actions. Hop 1 of a service chain - the bridge panel. */
 export function HopPanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; onDone?: () => void }) {
-  if (chain.service && hop.index === 0) return <BridgePanel chain={chain} hop={hop} onDone={onDone} />;
-  return <HopPanelBody chain={chain} hop={hop} onDone={onDone} />;
+  return (
+    <ErrorBoundary scope="panel" resetKey={`${chain.id}|${hop.index}`}>
+      {chain.service && hop.index === 0
+        ? <BridgePanel chain={chain} hop={hop} onDone={onDone} />
+        : <HopPanelBody chain={chain} hop={hop} onDone={onDone} />}
+    </ErrorBoundary>
+  );
 }
 
 function HopPanelBody({ chain, hop, onDone }: { chain: Chain; hop: Hop; onDone?: () => void }) {
@@ -228,7 +234,7 @@ export function HopContextMenu({ chain, hop }: { chain: Chain; hop: Hop }) {
   return (
     <ContextMenuContent className="max-h-[var(--radix-context-menu-content-available-height)] w-80 overflow-y-auto">
       {chain.service && hop.index === 0 ? (
-        <div className="p-2"><BridgePanel chain={chain} hop={hop} /></div>
+        <div className="p-2"><ErrorBoundary scope="panel" resetKey={chain.id}><BridgePanel chain={chain} hop={hop} /></ErrorBoundary></div>
       ) : (
         <HopContextItems chain={chain} hop={hop} />
       )}

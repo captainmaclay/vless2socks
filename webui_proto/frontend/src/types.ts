@@ -65,15 +65,31 @@ export interface Unit {
   type?: string | null;
 }
 
-/** Hop 1 of a service On-Bridge chain: where the bridges come from. */
+/** Hop 1 of a service On-Bridge chain: where the bridges come from (API.md "Chain.bridge", server.bridge_json). */
+export interface BridgeSet {
+  id: string;
+  name: string;
+  size?: number | null;
+}
+export interface BridgeSource {
+  sid: string;
+  name: string;
+  excluded?: boolean;
+  in_pool?: boolean;
+  /** why "exclude" is off (the last bridge of the pool) */
+  exclude_problem?: string | null;
+}
 export interface BridgeInfo {
   source: "group" | "sets";
-  sets: string[];
+  sets: BridgeSet[];
   /** every bridge the source offers (before exclude) */
-  sources: string[];
+  sources: BridgeSource[];
   excluded: string[];
+  /** the effective pool (sids) */
   pool: string[];
-  current: string | null;
+  current: { sid: string; name: string } | null;
+  drop_problem?: string | null;
+  remove_set_problem?: string | null;
 }
 
 export interface ChainApp {

@@ -200,8 +200,24 @@ function bridgeInfo(c: Chain): BridgeInfo | null {
   const sources = b.source === "group"
     ? NODES.filter((n) => n.bridge && n.id !== own).map((n) => n.id)
     : [...new Set(b.sets.flatMap(setProxies))].filter((s) => s !== own && !NODES.find((n) => n.id === s)?.rides);
+  const all = [...new Set([...sources, ...b.excluded])];
   const pool = sources.filter((s) => !b.excluded.includes(s));
-  return { source: b.source, sets: [...b.sets], sources, excluded: [...b.excluded], pool, current: c.hops[0]?.ref ?? null };
+  const last = pool.length <= 1;
+  const ref = c.hops[0]?.ref ?? "";
+  // the wire shape of server.bridge_json (API.md "Chain.bridge"): objects, not bare ids
+  return {
+    source: b.source,
+    sets: b.sets.map((id) => ({ id, name: setById(id)?.name ?? id, size: setProxies(id).length })),
+    sources: all.map((sid) => ({
+      sid, name: nodeName(sid), excluded: b.excluded.includes(sid), in_pool: pool.includes(sid),
+      exclude_problem: !b.excluded.includes(sid) && last && pool.includes(sid) ? "последний мост пула" : null,
+    })),
+    excluded: [...b.excluded],
+    pool,
+    current: ref ? { sid: ref, name: nodeName(ref) } : null,
+    drop_problem: last && (pool.includes(ref) || !pool.length) ? "последний мост пула" : null,
+    remove_set_problem: b.sets.length === 1 ? "последний набор" : b.sets.length ? null : "источник - группа Bridge",
+  };
 }
 
 function applyBridge(c: MChain) {

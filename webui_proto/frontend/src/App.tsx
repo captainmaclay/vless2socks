@@ -7,6 +7,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { AppsPage } from "@/components/AppsPage";
 import { ChainDetail } from "@/components/ChainDetail";
 import { ChainList } from "@/components/ChainList";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ConfirmDialog, NodePicker, RenameDialog, ReserveDialog } from "@/components/Dialogs";
 import { SetEditor, SetsDialog, SetsPicker } from "@/components/Sets";
 import { SettingsDialog } from "@/components/Settings";
@@ -98,12 +99,16 @@ export default function App() {
         ) : q.isError ? (
           <div className="flex flex-1 items-center justify-center text-sm text-destructive">{(q.error as Error).message}</div>
         ) : appsChain ? (
-          <AppsPage chain={appsChain} />
+          <ErrorBoundary scope="panel" resetKey={`apps|${appsChain.id}`}>
+            <AppsPage chain={appsChain} />
+          </ErrorBoundary>
         ) : (
           <>
             <ChainList chains={chains} />
             {sel ? (
-              <ChainDetail chain={sel} />
+              <ErrorBoundary scope="panel" resetKey={`chain|${sel.id}`}>
+                <ChainDetail chain={sel} />
+              </ErrorBoundary>
             ) : (
               <div className="flex flex-1 items-center justify-center p-8 text-center text-sm text-muted-foreground">{T.empty}</div>
             )}
