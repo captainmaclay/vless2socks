@@ -267,6 +267,23 @@ def confirm_text(pids, data: Optional[dict] = None) -> tuple[str, bool]:
 
 
 # ── Tk: confirmation + progress window (main GUI and Пульт) ──
+AUTO_CLOSE_S = 10        # the progress window closes itself this many seconds after the result
+
+
+def _make_modal(win, master) -> None:
+    """The progress window is modal: over its owner, on top of other windows, input to the rest of the app blocked."""
+    import tkinter as tk
+    try:
+        if master is not None and master.winfo_viewable():
+            win.transient(master)
+        win.attributes("-topmost", True)
+        win.wait_visibility()
+        win.grab_set()
+        win.focus_force()
+    except tk.TclError:
+        pass
+
+
 def run_with_window(master, pids, colors: Optional[dict] = None, on_done: Optional[Callable[[Result], Any]] = None,
                     data: Optional[dict] = None):
     """Ask, then update in a thread with a small log window; returns the window or None (cancelled)."""
@@ -298,6 +315,7 @@ def run_with_window(master, pids, colors: Optional[dict] = None, on_done: Option
     close = tk.Button(win, text="Закрыть", state=tk.DISABLED, command=win.destroy, relief="flat",
                       bg=c["surface"], fg=c["text"], activebackground=c["surface"], padx=14)
     close.pack(anchor="e", padx=10, pady=(0, 8))
+    _make_modal(win, master)
 
     def add(line: str) -> None:
         def put():
@@ -318,10 +336,22 @@ def run_with_window(master, pids, colors: Optional[dict] = None, on_done: Option
             box.insert(tk.END, "\n" + "\n".join(res.lines) + "\n")
             box.see(tk.END)
             close.configure(state=tk.NORMAL)
+            tick(AUTO_CLOSE_S)
         except tk.TclError:
             pass
         if on_done is not None:
             on_done(res)
+
+    def tick(left: int) -> None:
+        """After the result: «Закрыть (N)» counts down, the window closes itself at 0."""
+        try:
+            if left <= 0:
+                win.destroy()
+                return
+            close.configure(text=f"Закрыть ({left})")
+            win.after(1000, lambda: tick(left - 1))
+        except tk.TclError:
+            pass
 
     def work():
         try:

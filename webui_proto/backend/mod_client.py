@@ -16,8 +16,9 @@ from typing import Any, Optional
 
 DEFAULT_PORT = 10196
 PORT_ENV = "V2S_MOD_PORT_CHAINS"
-CONNECT_S = 0.5
-READ_S = 3.0
+CONNECT_S = 2.0                    # 17.11.2026: 0.5 / 3.0 s - a live mod under load (40 probe threads, the GIL) was
+READ_S = 6.0                       # taken for a dead one: the false "Служба Цепочки не запущена" banner
+VIEWS_S = 8.0                      # VIEWS builds the view of every card
 CHECK_S = 45.0                     # CHECK waits for the probe of the chain
 MAX_REPLY = 32 * 1024 * 1024
 
@@ -30,7 +31,14 @@ def default_port() -> int:
 
 
 class ModError(RuntimeError):
-    """The mod is not reachable / did not answer."""
+    """The mod is not reachable / did not answer. ``refused``: the connection could not be made - nothing listens
+    on the port, the mod is gone (ConnectionRefusedError; on Windows a closed localhost port answers RST only after
+    ~2.5 s of SYN retries, so a connect timeout means the same: the kernel accepts for a live mod however busy it
+    is). Otherwise (refused False) the mod took the connection but timed out / broke the reply: alive but busy."""
+
+    def __init__(self, msg: str = "", refused: bool = False) -> None:
+        super().__init__(msg)
+        self.refused = refused
 
 
 class ModClient:
@@ -43,9 +51,13 @@ class ModClient:
 
     # ── raw ──
     def request(self, line: str, timeout: Optional[float] = None) -> str:
-        """One line -> the reply line (stripped). ModError when the mod is down / silent."""
+        """One line -> the reply line (stripped). ModError when the mod is down (refused=True) / silent."""
         try:
-            with socket.create_connection((self.host, self.port), timeout=self.connect_s) as s:
+            s = socket.create_connection((self.host, self.port), timeout=self.connect_s)
+        except OSError as e:
+            raise ModError(f"{type(e).__name__}: {e}", refused=True) from None
+        try:
+            with s:
                 s.settimeout(timeout or self.read_s)
                 s.sendall((line.strip() + "\n").encode("utf-8"))
                 buf = bytearray()
@@ -108,7 +120,7 @@ class ModClient:
         return d if isinstance(d, dict) else {}
 
     def views(self) -> list:
-        d = self.request_json("VIEWS", timeout=5.0)
+        d = self.request_json("VIEWS", timeout=VIEWS_S)
         if not isinstance(d, dict) or not d.get("ok"):
             raise ModError(str((d or {}).get("error") if isinstance(d, dict) else "bad VIEWS"))
         return [v for v in d.get("views") or [] if isinstance(v, dict)]

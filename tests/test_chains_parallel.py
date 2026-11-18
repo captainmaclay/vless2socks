@@ -110,6 +110,78 @@ class ParallelStepTest(Base):
         self.assertEqual(len(set(ports)), 2, ports)
 
 
+class HungChainTest(Base):
+    """One chain hangs in its keep-up (17.11.2026: 03:29-03:40 one slow chain held every other one): the step waits
+    for it at most step_wait, the next steps keep the others up and skip it while it is busy; stop() never hangs."""
+
+    def setUp(self):
+        self.make(two_auto_chains())
+        self.rt.alive.update({1903: 100, 1904: 100})
+        self.w.step_wait = 0.3
+        self.c1, self.c2 = self.ids()
+        self.release = threading.Event()
+        self.calls = {self.c1: 0, self.c2: 0}
+        self.inside = {self.c1: 0, self.c2: 0}
+        self.max_inside = 0
+        orig = self.w._keep_up
+
+        def keep_up(data, chain, nodes, apps):
+            cid = chain["id"]
+            self.calls[cid] += 1
+            self.inside[cid] += 1
+            self.max_inside = max(self.max_inside, self.inside[cid])
+            try:
+                if cid == self.c1:
+                    self.release.wait(10)
+                return orig(data, chain, nodes, apps)
+            finally:
+                self.inside[cid] -= 1
+        self.w._keep_up = keep_up
+
+    def tearDown(self):
+        self.release.set()
+
+    def test_hung_chain_does_not_hold_the_others(self):
+        t0 = time.monotonic()
+        self.w.step()
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertTrue(self.w.snapshot()["chains"][self.c2]["ok"])
+        self.assertTrue(any("left running alone" in x and self.c1 in x for x in self.logs), self.logs)
+        for _ in range(2):                                # the next steps: c2 again, c1 skipped (still busy)
+            self.w.check()
+            self.w.step()
+        self.assertEqual(self.calls, {self.c1: 1, self.c2: 3})
+        self.assertEqual(self.max_inside, 1)              # never two keep-ups of one chain at once
+        self.assertTrue(any("skipped: " + self.c1 in x for x in self.logs), self.logs)
+        self.release.set()                                # c1 ends: the next step takes it again
+        for _ in range(50):
+            if self.c1 not in self.w._busy:
+                break
+            time.sleep(0.05)
+        self.assertNotIn(self.c1, self.w._busy)
+        self.assertTrue(self.w.snapshot()["chains"][self.c1]["ok"])
+        self.w.check()
+        self.w.step()
+        self.assertEqual(self.calls[self.c1], 2)
+
+    def test_stop_does_not_hang(self):
+        self.w.step_wait = 30.0
+        th = threading.Thread(target=self.w.step, daemon=True)
+        th.start()
+        time.sleep(0.3)                                   # c1 is hanging in its keep-up, the step waits for it
+        t0 = time.monotonic()
+        self.w.stop()
+        th.join(5)
+        self.assertFalse(th.is_alive())
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.release.set()                                # c1 ends after stop(): its process is stopped again
+        for _ in range(50):
+            if self.c1 not in self.w._busy:
+                break
+            time.sleep(0.05)
+        self.assertFalse(self.w.is_running(self.c1))
+
+
 class SharedPickTest(Base):
     """Two favorites chains whose bridges are dead and one free live bridge: probed by both at once, given to one."""
 
@@ -152,6 +224,32 @@ class SharedPickTest(Base):
         self.assertEqual(sorted(got.values(), key=str), [1313, None], got)   # one chain got F3, the other none
         stored = [chains_model.onbridge_chain(self.data, s)["hops"][0]["ref"] for s in ("N", "M")]
         self.assertEqual(stored.count("F3"), 1, stored)
+
+
+class RepickParallelTest(Base):
+    """Hop 1 auto on a big pool of running dead proxies (the main node on "Главный узел - прямые", 17.11.2026): the
+    re-pick probes the candidates at once - the live one is found in about one probe, not after all the dead ones."""
+
+    NODES = [tm.node(f"P{i}", 1400 + i, f"p{i}") for i in range(8)]
+
+    def test_dead_candidates_are_probed_at_once(self):
+        d = chains_model.empty()
+        sids = [n["sid"] for n in self.NODES]
+        chains_model.new_chain(d, hops=[{"kind": "proxy", "ref": "P0", "auto": True, "pool": sids}], name="M",
+                               auto=True)
+        rt = SlowRuntime()
+        rt.alive = {1407: 50, 1405: 30}                   # P5 (30 ms) and P7 (50 ms) answer; the rest are dead
+        rt.slow = {1400 + i: 0.3 for i in range(8)}       # every probe try takes 0.3 s
+        w = self.make(chains_model.normalize(d), rt=rt)
+        mine = copy.deepcopy(self.data)
+        w._remember(mine)
+        t0 = time.monotonic()
+        port = w._repick_hop1(mine, mine["chains"][0], self.NODES, None)
+        took = time.monotonic() - t0
+        self.assertEqual(port, 1405)                      # the lowest ping wins, as before
+        self.assertEqual(self.data["chains"][0]["hops"][0]["ref"], "P5")
+        # one by one: 5 dead x 3 tries x 0.3 s + the live ones = 5 s; at once - about one dead probe (3 x 0.3 s)
+        self.assertLess(took, 2.0, took)
 
 
 class StartupLogTest(Base):

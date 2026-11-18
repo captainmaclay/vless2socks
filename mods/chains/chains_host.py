@@ -68,7 +68,16 @@ class HostAPI:
         sid = str(sid or "").strip()
         if not sid or any(c.isspace() for c in sid):
             return {"ok": False, "error": "bad sid"}
-        return self.request_json(f"NODE_CONF {sid}")
+        reply = self.request_json(f"NODE_CONF {sid}")
+        # the host is busy (17.11.2026: CPU 100 %, the GUI thread did not answer within the timeout / "gui busy"):
+        # the last good answer for this node - else every chain with a node hop fails with "нет данных прокси от
+        # vless2socks" (chain-26 WorkProxy :1030 was down for minutes). "no such node" is never covered up.
+        cache = self.__dict__.setdefault("_conf_cache", {})
+        if isinstance(reply, dict) and reply.get("ok"):
+            cache[sid] = reply
+        elif (reply is None or "busy" in str(reply.get("error") or "")) and sid in cache:
+            return dict(cache[sid])
+        return reply
 
     def node_chain_bridge(self, sid: str, cid: str, port: int) -> Optional[dict]:
         """NODE_CHAIN_BRIDGE <sid> <chain id> <port> (exit-node mode: the node rides the chain On-Bridge through the

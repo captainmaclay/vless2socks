@@ -53,3 +53,19 @@ backups/
 # tools/test_shards.py: last green run, module times
 tests/.last_green
 tests/.module_times.json
+
+# Packet duplication through the VPS: WireGuard keys (vless2socks/dup_vps_model.py)
+dup_vps.json
+dup_vps.json.tmp
+
+# local run outputs
+rerun.txt
+res1.txt
+shard_rerun.txt
+tests/rerun.txt
+tests/res1.txt
+tests/shard_rerun.txt
+logs/
+settings.json.*.tmp
+checkout.xml
+*.tsbuildinfo

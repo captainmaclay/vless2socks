@@ -199,6 +199,23 @@ class WireGuardXrayConfigTest(unittest.TestCase):
         self.assertIn(split["dns"]["tag"], rules[1]["inboundTag"])
         # Domains must reach WireGuard as IPs: its in-tunnel resolver can't reach public DNS
         self.assertEqual(by_tag["proxy"]["targetStrategy"], "ForceIPv4")
+        # The server's own domain is resolved by the system resolver, not through the fallback: a dead fallback
+        # must not keep the tunnel from coming up (17.11.2026, WorkProxy :1030)
+        self.assertEqual(split["dns"]["servers"][0], {"address": "localhost", "domains": ["full:wg.example.com"]})
+        self.assertEqual(split["dns"]["servers"][1:], ["tcp://8.8.8.8", "tcp://1.1.1.1"])
+
+        # On-Bridge node (decision of the user 17.11.2026): the rest leaves through its bridge with the bridge's IP,
+        # not through the System Proxy fallback
+        onb = build_xray_config(AppConfig(
+            server=WireGuardServer(address="wg.example.com", port=51820, secret_key="clientPrivateSecretKey=",
+                                   peer_public_key="serverPublicKeyExpected=", local_address=["10.0.0.2/32"],
+                                   allowed_ips=["10.200.2.0/24"]),
+            listen_host="127.0.0.1", listen_port=1030, killswitch=True, fallback_proxy="127.0.0.1:1015",
+            bridge_via="127.0.0.1:2005"))
+        ob = {o["tag"]: o for o in onb["outbounds"]}
+        self.assertEqual(ob["fallback"]["settings"]["servers"], [{"address": "127.0.0.1", "port": 2005}])
+        self.assertEqual(ob["proxy"]["streamSettings"]["sockopt"]["dialerProxy"], "bridge-hop")
+        self.assertEqual(onb["routing"]["rules"][1]["outboundTag"], "fallback")
 
         # No fallback configured, a full-tunnel profile, or a fallback pointing at itself: routing stays as before
         for cfg in (

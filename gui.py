@@ -61,6 +61,7 @@ import settings_manager
 import subscriptions
 import proxy_watcher
 import auto_rotation                  # Watcher mode Auto-Rotation (auto_rotation.py)
+import node_backoff                   # Watcher stop-list + back-off pause (runtime/watcher_backoff.json)
 import server_health
 import updater
 from macui import MAC, MacButton, MacCheckRow, MacDivider, MacSegmented, MacTabChip, refresh_icon, ui_font
@@ -271,8 +272,12 @@ def is_port_alive(host: str, port: int, timeout: float = 0.8) -> bool:
 
 
 def find_free_port(start: int = BASE_PORT, host: str = "127.0.0.1", exclude: set[int] | None = None) -> int:
-    """Find first available port."""
-    exclude = exclude or set()
+    """Find first available port (never the reserved socket of the main node, System TUN)."""
+    exclude = set(exclude or set())
+    try:
+        exclude |= settings_manager.reserved_service_ports()
+    except Exception:
+        pass
     for p in range(start, start + 500):
         if p not in exclude and is_port_free(p, host):
             return p
@@ -352,7 +357,7 @@ def _expand_to_proxy_supervisors(
     expanded = set()
     for pid in pids:
         target = pid
-        if table.get(pid, (0, ""))[1] == "xray.exe":
+        if table.get(pid, (0, ""))[1] in ("xray.exe", "xray-direct.exe"):
             for _ in range(3):
                 parent = table.get(target, (0, ""))[0]
                 if parent in protected or table.get(parent, (0, ""))[1] not in _SUPERVISOR_EXE_NAMES:
@@ -1911,6 +1916,21 @@ class ProxyInstance:
     def _on_killswitch_toggled(self):
         self._apply_killswitch(bool(self.killswitch_var.get() if self.killswitch_var else False))
 
+    def set_tun_bypass(self, on: bool) -> None:
+        """"Напрямую, мимо TUN" (instances.json "tun_bypass"): while the System TUN is on the node runs
+        bin/xray-direct.exe with sendThrough = the physical IP; VlessApp._system_tun_tick restarts it."""
+        if on:
+            self.cfg["tun_bypass"] = True
+        else:
+            self.cfg.pop("tun_bypass", None)
+        self.app.save_all()
+        self.app.update_overview_card(self)
+        self._log(f"↗ Напрямую, мимо TUN: {'вкл' if on else 'выкл'}")
+        try:
+            self.app._system_tun_tick()
+        except Exception:
+            pass
+
     def _apply_killswitch(self, val: bool) -> None:
         self.cfg["killswitch"] = val
         if self.ks_badge:
@@ -2965,7 +2985,8 @@ class ProxyInstance:
             port = int(self.get_listen()[1])
         except ValueError:
             port = 0
-        e = ip_history.entry(port) if port else {}
+        # 18.11.2026 (CPU): only the scalar fields (last_*, ip_since) - entry() copied all the records per card per poll
+        e = ip_history.last(port) if port else {}
         live = bool(self.geo_info.get("verified") and self.geo_info.get("ip") and self._ip_confirmed_at)
         return {
             "ip": self.geo_info.get("ip") if live else e.get("last_ip", ""),
@@ -3024,6 +3045,7 @@ class ProxyInstance:
             if self.running or (self.process and self.process.poll() is None):
                 self.stop(blocking=True)
             elif not self._tell_reserved():
+                self._user_start()
                 self.start(blocking=True)
         else:
             self.toggle_async()
@@ -3034,6 +3056,7 @@ class ProxyInstance:
         if self.running or (self.process and self.process.poll() is None):
             self.stop_async()
         elif not self._tell_reserved():          # reserved by a chain: the reason, no start
+            self._user_start()
             self.start_async()
 
     def free_port(self):
@@ -3261,6 +3284,7 @@ class ProxyInstance:
         self._consecutive_unhealthy = 0
         self._was_healthy = False
         self._log(f"Started (PID {proc.pid})")
+        self._backoff_note_start(True)
         self.app.request_save()
         self.app.update_tray_icon()
         self.app.update_overview_card(self)
@@ -3286,6 +3310,7 @@ class ProxyInstance:
     def _on_start_failed(self, err, callback=None):
         self.is_transitioning = False
         self._log(f"Launch error: {err}")
+        self._backoff_note_start(False)
         self._set_state("error")
         self.app.update_overview_card(self)
         if callback:
@@ -3293,6 +3318,27 @@ class ProxyInstance:
                 callback(False)
             except Exception:
                 pass
+
+    def _backoff_note_start(self, ok: bool) -> None:
+        """node_backoff: one more start of this node (the back-off counts starts without a stable run)."""
+        try:
+            node_backoff.note_start(self, ok)
+        except Exception:
+            pass
+
+    def _backoff_blocked(self) -> bool:
+        """On the Watcher stop-list or on a back-off pause: no automatic restart (node_backoff)."""
+        try:
+            return node_backoff.blocked(self)
+        except Exception:
+            return False
+
+    def _user_start(self) -> None:
+        """A start by the user (the tab's Start / the web UI): the back-off pause and its counter are cleared."""
+        try:
+            node_backoff.manual_start(self)
+        except Exception:
+            pass
 
     def _fetch_xray_then_start(self):
         """Скачать xray-core в фоне и повторить запуск, когда он появится."""
@@ -3622,6 +3668,10 @@ class ProxyInstance:
         if self._manual_stop:
             return
         self._log(f"Process terminated (exit code {code})")
+        try:
+            node_backoff.note_exit(self, code)
+        except Exception:
+            pass
         self.running = False
         self.process = None
         self.healthy = False
@@ -3754,6 +3804,7 @@ class ProxyInstance:
                         not self._manual_stop
                         and self.is_auto_reconnect_enabled()
                         and self._consecutive_unhealthy >= SELF_RECOVERY_FAIL_THRESHOLD
+                        and not self._backoff_blocked()          # stop-list / back-off pause (node_backoff)
                     ):
                         last_rec = getattr(self, "_last_recovery_restart", 0.0)
                         rec_count = getattr(self, "_recovery_restart_count", 0)
@@ -4495,6 +4546,23 @@ class ProxyInstance:
         return url.startswith(("amneziawg://", "awg://", "wireguard://", "wg://"))
 
     def _runtime_cfg(self) -> dict:
+        """_runtime_cfg_base + the System TUN binding (build/system_tun_brief.md, 16.11.2026): while it is on, auto
+        sendThrough is off for every node but the hops of the main node and the nodes with an explicit sendThrough
+        (config_builder.apply_system_tun). The mode is remembered: VlessApp._system_tun_tick restarts a node whose
+        binding changed."""
+        cfg = self._runtime_cfg_base()
+        try:
+            from vless2socks.xray import config_builder
+            on, direct = self.app._system_tun_direct()
+            exe = config_builder.ensure_direct_xray() if on else None
+            self._system_tun_mode = config_builder.apply_system_tun(
+                cfg, enabled=on, direct=str(self.cfg.get("sid") or "") in direct, direct_xray=str(exe or ""))
+        except Exception as err:
+            self._system_tun_mode = None
+            self._safe_log(f"⚠️ [System TUN] {err}")
+        return cfg
+
+    def _runtime_cfg_base(self) -> dict:
         """What goes into instances/.instance_<id>.json for main.py: the saved cfg, plus "bridgeVia"
         (local port of the bridge picked now) for a flagged node. Never written to instances.json."""
         from vless2socks import bridge
@@ -4680,11 +4748,8 @@ _chain_names_cache: Optional[tuple] = None
 def chain_names() -> dict:
     """{chain id: user name} of settings.json "chains" (chains_model); {} when it cannot be read."""
     global _chain_names_cache
-    try:
-        st = Path(settings_manager.SETTINGS_FILE).stat()
-        stamp = (str(settings_manager.SETTINGS_FILE), st.st_mtime_ns, st.st_size)
-    except OSError:
-        stamp = None
+    # 18.11.2026: settings_manager.file_stamp - the same (path, mtime_ns, size), one stat per read_scope (NODE_LIST)
+    stamp = settings_manager.file_stamp()
     if stamp is not None and _chain_names_cache is not None and _chain_names_cache[0] == stamp:
         return _chain_names_cache[1]
     try:
@@ -4707,16 +4772,19 @@ CHAIN_TIER_HOP1, CHAIN_TIER_HOP, CHAIN_TIER_EXIT = 0, 1, 2          # = chains_m
 
 def chain_start_tiers(instances, data: Optional[dict] = None, apps_data=None) -> dict:
     """{sid: tier} of the nodes the chains kept up wait for (chains_model.start_tiers: hop 1 / bridges 0, other
-    hops and service nodes 1, exits 2). {} when the data cannot be read."""
+    hops and service nodes 1, exits 2). {} when the data cannot be read. Lean startup (chains_model.lean_reserve,
+    16.11.2026): only the refs / prefs of the hops and units plus the spare candidates - the same set the Watcher
+    keeps up (auto_rotation.chain_nodes)."""
     try:
         import chains_model
         if data is None:
             data = chains_model.load()
         if apps_data is None:
             apps_data = apps_model.load()
+        reserve = chains_model.lean_reserve()
     except Exception:
         return {}
-    return chains_model.start_tiers(data, apps_data, instances)
+    return chains_model.start_tiers(data, apps_data, instances, reserve)
 
 
 def startup_log_file(line: str) -> None:
@@ -4825,11 +4893,9 @@ def onbridge_chains() -> tuple:
     """({node sid: service chain "On-Bridge · <node>"}, {chain id: that chain}) of settings.json "chains"; read
     again only when the file changed (every card asks at every redraw)."""
     global _onbridge_cache
-    try:
-        st = Path(settings_manager.SETTINGS_FILE).stat()
-        stamp = (str(settings_manager.SETTINGS_FILE), st.st_mtime_ns, st.st_size)
-    except OSError:
-        stamp = None
+    # 18.11.2026: settings_manager.file_stamp - the same (path, mtime_ns, size), one stat per read_scope (NODE_LIST);
+    # py-spy: this stat per node (several times per node) was ~8% of the GUI process
+    stamp = settings_manager.file_stamp()
     if stamp is not None and _onbridge_cache is not None and _onbridge_cache[0] == stamp:
         return _onbridge_cache[1], _onbridge_cache[2]
     by_node, by_id = {}, {}
@@ -5069,7 +5135,7 @@ class BridgeSetupDialog(tk.Toplevel):
         for b, port in zip(self.bridges, ports):
             state = app._bridge_state(port)
             mark = {"up": ("●", C["green"]), "starting": ("●", C["yellow"])}.get(state, ("●", C["red"]))
-            last = ip_history.entry(port)
+            last = ip_history.last(port)        # 18.11.2026: scalar fields only, no copy of the records
             ip = last.get("last_ip", "")
             label = f"{b.get_display_name()} :{port}" + (f" · {ip}" if ip else "")
             self._radio(box, str(port), label, C["text"], fam, mark=mark)
@@ -6240,6 +6306,7 @@ class VlessApp(tk.Tk):
         self.watcher_enabled = proxy_watcher.is_enabled()
         self.watcher_targets = proxy_watcher.get_targets([g["id"] for g in proxy_groups.load_groups()])
         self.watcher_reviver = proxy_watcher.Reviver()
+        self._load_watcher_backoff()
         self._watcher_menu_open = False
         self.watcher_menu_win = None
         self._build_main_ui()
@@ -6285,9 +6352,15 @@ class VlessApp(tk.Tk):
         except Exception:
             pass
 
-        # Startup Options: Start minimized to tray
-        if HAS_TRAY and settings_manager.get_setting("start_minimized_tray", True):
+        # Startup Options: Start minimized to tray. "webui_default" (SPEC main 15, 15.11.2026): the Tk window is not
+        # shown either - the web view opens instead, unless the start goes to the tray
+        from host_web import launch as _web_launch
+        start_tray = bool(settings_manager.get_setting("start_minimized_tray", True))
+        web_default = _web_launch.wants_web()
+        if HAS_TRAY and (start_tray or web_default):
             self.after(100, self._hide_to_tray)
+        if web_default and not start_tray:
+            self.after(self.WEBUI_START_MS, lambda: _web_launch.open_main_webui(self))
 
     def sort_instances(self):
         """Sort instances ascending by numeric order (>= 0), then by global_id."""
@@ -6393,6 +6466,13 @@ class VlessApp(tk.Tk):
         )
         self.add_conf_btn.pack(side=tk.RIGHT, padx=(0, 2), pady=8)
         Tooltip(self.add_conf_btn, lambda: t("cb_tip"))
+
+        # "🌐 Новый интерфейс": the main window web UI in its own process (host_web/launch.py)
+        from host_web import launch as _web_launch
+        self.webui_btn = MacButton(self.top_bar, text=_web_launch.text("btn"), variant="ghost",
+                                   command=lambda: _web_launch.open_main_webui(self))
+        self.webui_btn.pack(side=tk.RIGHT, padx=(0, 6), pady=8)
+        Tooltip(self.webui_btn, lambda: _web_launch.text("tip"))
 
         # RestartServices split button (directly adjacent to Add Button)
         self.restart_container = tk.Frame(self.top_bar, bg=C["surface"])
@@ -6708,29 +6788,106 @@ class VlessApp(tk.Tk):
         except Exception:
             return "Segoe UI"
 
+    WEBUI_START_MS = 1000              # host start with "webui_default": the web view opens this long after the IPC
+
     def open_mod(self, mod_id: str) -> None:
-        """Bring a mod's window up, start its process when it is not running (off the Tk thread)."""
+        """The user opens a mod (tab, "Открыть", tray, "▶ Запустить"): with "webui_default" (SPEC main 15) the web
+        view on "mods/<id>" and the mod started in the background when it is down; else its Tk window.
+        Mod "profiles" (15.11.2026, "меню профилей в отдельном окне"): its OWN web window (app_window --app profiles,
+        host_web/launch.window_app), not the main shell."""
         m = self._mod(mod_id)
         if m is None:
             self._log(f"🎛 [Mods] {mod_id}: {t('mod_not_installed')}")
             return
+        from host_web import launch as _web_launch
+        if _web_launch.open_mod_view(self, m.id, show_tk=lambda: self.show_mod_tk(m.id)) == "web":
+            self._start_service_mod(m)
+
+    def open_mod_window(self, mod_id: str) -> bool:
+        """The mod's own web window (host_web/launch.window_app: "profiles") + the mod started in the background;
+        web "⚙ → Пульт профилей в отдельном окне" (POST /api/main/mods/profiles/window) and the autostart.
+        False: not installed / no own window."""
+        from host_web import launch as _web_launch
+        m = self._mod(mod_id)
+        win = _web_launch.window_app(mod_id)
+        if m is None or win is None:
+            return False
+        _web_launch.open_main_webui(self, None, window=win)
+        self._start_service_mod(m)
+        return True
+
+    def show_mod_tk(self, mod_id: str, focus: str = "") -> bool:
+        """Always the mod's Tk window (web "Открыть окно мода (Tk)", the old view): mod_host.open_mod (+ FOCUS),
+        its process started when it is not running (off the Tk thread). False: the mod is not installed."""
+        if focus and mod_id == self.APPS_MOD_ID:
+            return self.open_apps_mod(focus, tk=True)
+        if focus and mod_id == self.CHAINS_MOD_ID:
+            return self.open_chains_mod(focus, tk=True)
+        m = self._mod(mod_id)
+        if m is None:
+            self._log(f"🎛 [Mods] {mod_id}: {t('mod_not_installed')}")
+            return False
+        show = "SHOW_TK"                     # SHOW of a mod = its default view (web); SHOW_TK = always its Tk window
 
         def work(say):
             try:
-                say(f"{m.icon} [{m.id}] {mod_host.open_mod(m)}")
+                say(f"{m.icon} [{m.id}] {mod_host.open_mod(m, show=show)}")
             except Exception as e:
                 say(f"{m.icon} [{m.id}] {e}")
         self._run_bg(f"mod-{mod_id}", work)
+        return True
+
+    def _open_mod_web(self, m, focus: str = "") -> None:
+        """open_apps_mod / open_chains_mod with "webui_default": the web view on "mods/<id>/<focus>"; the mod
+        runs in the background (--background, no window) - started when it does not answer PING."""
+        from host_web import launch as _web_launch
+        _web_launch.open_main_webui(self, _web_launch.mod_route(m.id, focus))
+        self._start_service_mod(m)
 
     def _start_mods(self) -> None:
         """At program start, MOD_SERVICE_START_MS after the IPC server came up: enabled mods with their autostart
         setting on open their window; other ``service`` mods start in the background (--background, tray only)
-        when not running. Disabled mods stay down; ensure_running blocks, so it never runs on the Tk thread."""
+        when not running. Disabled mods stay down; ensure_running blocks, so it never runs on the Tk thread.
+        "webui_default" (SPEC main 15): the autostart mods start in the background too - no Tk window; a mod with
+        its own web window (profiles, launch.window_app) opens that window as well (as its Tk console did)."""
+        from host_web import launch as _web_launch
+        web_default = _web_launch.wants_web()
         for m in getattr(self, "_mods", None) or []:
-            if m.autostart_setting and settings_manager.get_setting(m.autostart_setting, True):
+            if m.autostart_setting and settings_manager.get_setting(m.autostart_setting, True) and web_default:
+                if _web_launch.window_app(m.id):
+                    self.after(self.MOD_SERVICE_START_MS, lambda mod_id=m.id: self.open_mod_window(mod_id))
+                else:
+                    self.after(self.MOD_SERVICE_START_MS, lambda mod=m: self._start_service_mod(mod))
+            elif m.autostart_setting and settings_manager.get_setting(m.autostart_setting, True):
                 self.after(self.MOD_SERVICE_START_MS, lambda mod_id=m.id: self.open_mod(mod_id))
             elif m.service:
                 self.after(self.MOD_SERVICE_START_MS, lambda mod=m: self._start_service_mod(mod))
+        self._start_mod_watch()
+
+    def _start_mod_watch(self) -> None:
+        """The enabled service mods live as long as the program (16.11.2026): mod_host.ServiceWatch PINGs them
+        every WATCH_INTERVAL_S in a daemon thread and starts again (--background) the one that stopped
+        answering; _exit QUITs them (_stop_mod_services). Uses gui's mod_host reference (tests: no launches)."""
+        if getattr(self, "_service_watch", None) is not None:   # not "_mod_watch": that is the cards' Tk watch
+            return
+        watch = self._service_watch = mod_host.ServiceWatch(self._installed_mods(), ensure=mod_host.ensure_running,
+                                                            send=mod_host.send_control)
+        stop = self._service_watch_stop = threading.Event()
+
+        def work(say):
+            watch.log = say
+            watch.run(stop)
+        self._run_bg("mod-watch", work)
+
+    def _stop_mod_services(self) -> Optional[threading.Thread]:
+        """Exit: the watch ends and the service mods get QUIT, in a background thread (_exit waits for it)."""
+        watch = getattr(self, "_service_watch", None)
+        if watch is None:
+            return None
+        self._service_watch_stop.set()
+        th = threading.Thread(target=watch.stop_all, daemon=True, name="mod-quit")
+        th.start()
+        return th
 
     def _start_service_mod(self, m) -> None:
         def work(say):
@@ -7242,6 +7399,8 @@ class VlessApp(tk.Tk):
         badges = []
         if inst.cfg.get("killswitch", False):
             badges.append((" 🛡️ KS ", C["green"]))
+        if inst.cfg.get("tun_bypass") is True:               # "Напрямую, мимо TUN" (System TUN, 16.11.2026)
+            badges.append((" ↗ ", C["teal"] if settings_manager.system_tun_enabled() else C["muted"]))
 
         # the mods' node tags: badges and the label line (e.g. its SystemProfile, SYSTEM_PROFILE_SPEC.md 8.3)
         tags = self._node_tags_for(inst)
@@ -7911,7 +8070,8 @@ class VlessApp(tk.Tk):
             port = self._inst_port(b)
             out.append({"sid": sid, "name": b.get_display_name(), "port": port if port is not None else "",
                         "state": self._bridge_state(port) if port is not None else "down",
-                        "ip": ip_history.entry(port).get("last_ip", "") if port is not None else ""})
+                        # 18.11.2026: ip_history.last - scalar fields only, no copy of the records
+                        "ip": ip_history.last(port).get("last_ip", "") if port is not None else ""})
         return out
 
     def _onbridge_open_dialog(self, inst, show: bool = True):
@@ -8742,8 +8902,11 @@ class VlessApp(tk.Tk):
             return json.dumps({"ok": False, "error": "gui busy"})
         return box["reply"]
 
-    def _node_dict(self, inst) -> dict:
-        """NODE of the node API: what a mod needs to pin, show and check a node (+ the IP part of the tab)."""
+    def _node_dict(self, inst, wss: Optional[list] = None, known_groups: Optional[set] = None) -> dict:
+        """NODE of the node API: what a mod needs to pin, show and check a node (+ the IP part of the tab).
+        18.11.2026: NODE_LIST passes the WorkSpaces and the group ids read once for all nodes (were read per node)."""
+        if wss is None:
+            wss = workspaces.load()
         listen = str(inst.cfg.get("listen", ""))
         geo = inst.geo_info or {}
         out = {
@@ -8761,8 +8924,8 @@ class VlessApp(tk.Tk):
             "server_key": _node_server_key(inst.cfg.get("url")),
             # copies of AmneziaWG (11.11.2026): a short hash of the WireGuard / AmneziaWG private key, never the key
             "key_hash": _node_key_hash(inst.cfg.get("url")),
-            "groups": inst.get_group_ids(),
-            "workspaces": [w["id"] for w in workspaces.load() if workspaces.contains(w, inst.cfg)],
+            "groups": inst.get_group_ids(known_groups),
+            "workspaces": [w["id"] for w in wss if workspaces.contains(w, inst.cfg)],
         }
         # the IP part (ip_shown, ip_at, ip_confirmed; for On-Bridge nodes "on_bridge" and the "bridge" part)
         out.update(self._ipc_ip_fields(inst))
@@ -8777,13 +8940,24 @@ class VlessApp(tk.Tk):
         out["reserved"] = {"chain": res["chain"], "name": chain_reserve_name(res)} if res else None
         return out
 
+    def _ipc_node_list(self) -> str:
+        """NODE_LIST reply (on the GUI thread). 18.11.2026 (CPU of the GUI, py-spy: NODE_LIST ~50% of the process):
+        settings.json is stat-ed once for the whole reply (settings_manager.read_scope - it was stat-ed ~6 times per
+        node), the WorkSpaces and the group ids are read once for all nodes. The reply is the same: a write of this
+        process inside the reply is still seen at once, a write of another process - by the next poll."""
+        with settings_manager.read_scope():
+            wss = workspaces.load()
+            known = {g["id"] for g in proxy_groups.load_groups()}
+            nodes = [self._node_dict(i, wss, known) for i in list(self.instances)]
+        return json.dumps({"ok": True, "nodes": nodes}, ensure_ascii=False)
+
     def _ipc_node_command(self, name: str, args: list) -> str:
         """NODE_* / SERVICES_RESTART from the IPC thread; the work runs on the GUI thread."""
         def reply(ok: bool, **extra) -> str:
             return json.dumps({"ok": ok, **extra}, ensure_ascii=False)
 
         if name == "NODE_LIST":
-            return self._ipc_on_gui(lambda: reply(True, nodes=[self._node_dict(i) for i in list(self.instances)]))
+            return self._ipc_on_gui(self._ipc_node_list)
         if name == "SERVICES_RESTART":
             which = args[0].lower() if args else ""
             if len(args) != 1 or which not in ("wsl", "work", "system", "telegram"):
@@ -9079,6 +9253,20 @@ class VlessApp(tk.Tk):
                 except Exception as err:
                     self._log(f"⚠️ [Auto-Rotation] {err}")
             to_start = proxy_watcher.startup_set(self.instances, self.watcher_targets)
+            if auto_rotation.is_enabled():
+                # extra startup reserve beyond the model (settings "startup_extra_reserve", 16.11.2026): the next
+                # best candidates of the rotation ranking, a warm standby (not members: not revived, not stopped)
+                try:
+                    extra = auto_rotation.startup_extras(self.instances, proxy_watcher.get_scope(),
+                                                         proxy_watcher.scope_ws(), exclude=node_reserved)
+                    by_sid = {auto_rotation.member_id(i): i for i in self.instances}
+                    add = [by_sid[s] for s in extra if s in by_sid and by_sid[s] not in to_start]
+                    if add:
+                        to_start = list(to_start) + add
+                        self._log(f"⟳ [Auto-Rotation] Startup reserve beyond the model: {len(add)} proxy(ies) ("
+                                  + ", ".join(i.get_display_name() for i in add) + ").")
+                except Exception as err:
+                    self._log(f"⚠️ [Auto-Rotation] startup reserve: {err}")
             # the nodes the chains wait for first (hop 1 / bridges, other hops, exits), then the ones Claude
             # sessions, Telegram and On-Bridge proxies depend on (02.11.2026), then the rest in their order
             tiers = chain_start_tiers(self.instances)
@@ -9105,6 +9293,10 @@ class VlessApp(tk.Tk):
     def _watcher_tick(self):
         """After every health sweep: bring watched proxies that are down back up (with
         pauses), keep the TelegramProxy dispatcher running when it is watched."""
+        try:
+            node_backoff.sweep(self.instances)        # stable runs clear the back-off, repeat failures pause
+        except Exception as err:
+            self._log(f"⚠️ [Watcher] back-off: {err}")
         due = [i for i in self.watcher_reviver.due(self.instances, self.watcher_targets, self.watcher_enabled)
                if getattr(i, "_reconnect_timer_id", None) is None       # its own reconnect is pending
                and not node_reserved(i)]                                # reserved exit of a chain
@@ -9112,6 +9304,12 @@ class VlessApp(tk.Tk):
             for inst in due:
                 self._log(f"👁 [Watcher] Bringing up {inst.get_display_name()} "
                           f"(attempt {self.watcher_reviver.attempts(inst)}).")
+                try:
+                    node_backoff.log(f"revive: {inst.get_display_name()} ({inst.cfg.get('sid', '')} :"
+                                     f"{inst.get_listen()[1]}), attempt {self.watcher_reviver.attempts(inst)}",
+                                     gui=False)
+                except Exception:
+                    pass
             self.start_proxies_throttled(due)
         if self.watcher_enabled and any(i.is_telegram_proxy() and self.watcher_allows(i) for i in self.instances):
             try:
@@ -9126,6 +9324,52 @@ class VlessApp(tk.Tk):
             except Exception:
                 pass
         self.watcher_refresh()
+
+    def _load_watcher_backoff(self):
+        """Program start: load runtime/watcher_backoff.json (stop-list + pauses) and route its log to the GUI log."""
+        try:
+            node_backoff.reset_cache()
+            node_backoff.set_logger(self._log)
+            snap = node_backoff.snapshot()
+            if snap["stoplist"] or snap["paused"]:
+                node_backoff.log(f"loaded: stop-list {len(snap['stoplist'])} node(s) ("
+                                 + ", ".join(f"{e['sid']}:{e['port']}" for e in snap["stoplist"])
+                                 + f"), paused {len(snap['paused'])}")
+        except Exception as err:
+            self._log(f"⚠️ [Watcher] back-off state: {err}")
+
+    def watcher_hold_set(self, sid: str, action: str) -> dict:
+        """The web UI (host_web proxies.hold): "stop" / "unstop" (stop-list), "pause" (by hand, the first back-off
+        step), "unpause". Returns node_backoff.view of the node."""
+        inst = next((i for i in self.instances if i.cfg.get("sid", "") == sid), None)
+        name, port = "", 0
+        if inst is not None:
+            name = inst.get_display_name()
+            try:
+                port = int(inst.get_listen()[1] or 0)
+            except (TypeError, ValueError):
+                port = 0
+        if action == "stop":
+            node_backoff.set_stoplisted(sid, True, name, port, note="web UI")
+            if inst is not None:
+                self.watcher_reviver.forget(inst)
+        elif action == "unstop":
+            node_backoff.set_stoplisted(sid, False, name, port)
+        elif action == "unpause":
+            node_backoff.unpause(sid, name, port)
+        elif action == "pause":
+            node_backoff.pause(inst if inst is not None else sid, node_backoff.PAUSE_STEPS_S[0], "by the user",
+                               name, port)
+        else:
+            raise ValueError(action)
+        if action in ("unstop", "unpause") and getattr(self, "watcher_enabled", False):
+            self.after(0, self._watcher_tick)
+        if inst is not None:
+            try:
+                self.update_overview_card(inst)
+            except Exception:
+                pass
+        return node_backoff.view(sid)
 
     def set_watcher_enabled(self, enabled: bool):
         self.watcher_enabled = bool(enabled)
@@ -9309,7 +9553,11 @@ class VlessApp(tk.Tk):
         auto_rotation.RotationEngine.apply(scope, plan)
         if to_start:
             self._log("⟳ [Auto-Rotation] Starting " + ", ".join(i.get_display_name() for i in to_start) + ".")
+            node_backoff.log("rotation start: " + ", ".join(f"{i.get_display_name()} ({i.cfg.get('sid', '')})"
+                                                            for i in to_start), gui=False)
             self.start_proxies_throttled(to_start)
+        for sid in plan.drop:
+            node_backoff.log(f"rotation drop: {name(sid)} ({sid}) - {plan.reasons.get(sid, '')}", gui=False)
         self._auto_rotation_cards({by_sid[s] for s in plan.drop + plan.promote if s in by_sid})
         self.watcher_refresh()
 
@@ -9616,6 +9864,7 @@ class VlessApp(tk.Tk):
         rows = {}
         s = self._ui_scale()
         if hasattr(self, "btn_restart_services"):
+            from host_web import launch as _web_launch
             rows["top"] = AdaptiveRow(
                 items=[
                     Adaptive(self.title_badge, self._ws_badge_variants()),
@@ -9624,9 +9873,11 @@ class VlessApp(tk.Tk):
                     Adaptive(self.add_proxy_btn, variants(t("btn_new_tab"), t("short_new_tab"), "＋")),
                     # the last level: only when nothing else helps (narrowest window with the update button out)
                     Adaptive(self.add_conf_btn, variants(t("btn_conf_batch"), t("short_conf_batch")), hide_at=3),
+                    # "🌐 Новый интерфейс": only the globe (tooltip) once the header gets tight - it never hides
+                    Adaptive(self.webui_btn, variants(_web_launch.text("btn"), "🌐", "🌐")),
                 ],
                 fixed=[self.ws_add_btn, self.btn_restart_arrow, self.btn_update_version, self.btn_refresh_ui],
-                gap=int(62 * s), levels=4)
+                gap=int(68 * s), levels=4)      # +6: the padding of "🌐 Новый интерфейс"
         if hasattr(self, "start_all_btn"):
             rows["header"] = AdaptiveRow(
                 items=[
@@ -10046,7 +10297,8 @@ class VlessApp(tk.Tk):
     def _ip_updated_today(self, inst) -> bool:
         """The proxy's IP was confirmed today (local date) - IP history (16)."""
         try:
-            at = ip_history.entry(int(inst.get_listen()[1])).get("last_ok_at", 0)
+            # 18.11.2026: ip_history.last - scalar fields only (the Overview asks per card), no copy of the records
+            at = ip_history.last(int(inst.get_listen()[1])).get("last_ok_at", 0)
         except ValueError:
             return False
         return bool(at) and time.strftime("%Y-%m-%d", time.localtime(at)) == time.strftime("%Y-%m-%d")
@@ -10330,7 +10582,7 @@ class VlessApp(tk.Tk):
         finally:
             menu.grab_release()
 
-    def open_apps_mod(self, app_sys: str = "") -> bool:
+    def open_apps_mod(self, app_sys: str = "", tk: bool = False) -> bool:
         """Open the mod "Приложения" (mod_host.open_mod), then FOCUS on the application `app_sys`.
         All in a background thread: the Tk thread never waits for a mod. False: the mod is not installed."""
         m = self._installed_mod(self.APPS_MOD_ID)
@@ -10343,11 +10595,15 @@ class VlessApp(tk.Tk):
             except Exception:
                 pass
             return False
+        from host_web import launch as _web_launch
+        if not tk and _web_launch.wants_web():             # SPEC main 15: the web view on "mods/apps/<sys>"
+            self._open_mod_web(m, app_sys)
+            return True
         tries, pause = self.APPS_FOCUS_TRIES, self.APPS_FOCUS_PAUSE_S
 
         def work(say):
             try:
-                say(f"{m.icon} [{m.id}] {mod_host.open_mod(m)}")
+                say(f"{m.icon} [{m.id}] {mod_host.open_mod(m, show='SHOW_TK')}")
                 if app_sys:
                     for _ in range(tries):
                         if mod_host.send_control(m, f"FOCUS {app_sys}") is not None:
@@ -10362,7 +10618,7 @@ class VlessApp(tk.Tk):
 
     CHAINS_MOD_ID = "chains"
 
-    def open_chains_mod(self, chain_id: str = "") -> bool:
+    def open_chains_mod(self, chain_id: str = "", tk: bool = False) -> bool:
         """Open the mod "Цепочки" (mod_host.open_mod), then FOCUS on the chain `chain_id` (the On-Bridge badge
         of a node that rides a chain). In a background thread. False: the mod is not installed."""
         m = self._installed_mod(self.CHAINS_MOD_ID)
@@ -10375,11 +10631,16 @@ class VlessApp(tk.Tk):
             except Exception:
                 pass
             return False
+        from host_web import launch as _web_launch
+        if not tk and _web_launch.wants_web():             # SPEC main 15: the web view on "mods/chains/<cid>"
+            self._open_mod_web(m, chain_id)
+            return True
         tries, pause = self.APPS_FOCUS_TRIES, self.APPS_FOCUS_PAUSE_S
+        show = "SHOW_TK" if tk else "SHOW"                 # explicit Tk: chains' SHOW opens its own web window
 
         def work(say):
             try:
-                say(f"{m.icon} [{m.id}] {mod_host.open_mod(m)}")
+                say(f"{m.icon} [{m.id}] {mod_host.open_mod(m, show=show)}")
                 if chain_id:
                     for _ in range(tries):
                         if mod_host.send_control(m, f"FOCUS {chain_id}") is not None:
@@ -10415,6 +10676,14 @@ class VlessApp(tk.Tk):
         menu.add_separator()
         menu.add_checkbutton(label=f"🛡️ {t('ctx_killswitch')}", variable=ks_var,
                              command=lambda: inst.set_killswitch(bool(ks_var.get())))
+        # System TUN addendum 16.11.2026: the node goes out directly (bin/xray-direct.exe + the physical IP)
+        bp_var = tk.BooleanVar(value=inst.cfg.get("tun_bypass") is True)
+        menu._vars.append(bp_var)
+        bp_label = "↗ Напрямую, мимо TUN"
+        if not settings_manager.system_tun_enabled():
+            bp_label += " (действует при включённом главном узле TUN)"
+        menu.add_checkbutton(label=bp_label, variable=bp_var,
+                             command=lambda: inst.set_tun_bypass(bool(bp_var.get())))
         # On-Bridge via the node's own service chain (stage 2, SYSTEM_PROFILE_SPEC.md 15): ticked = the chain
         # exists; being a bridge is the 🌉 Bridge flag among the system categories below. The classic
         # "↪ On-Bridge" (_set_on_bridge_many) stays in the code for a roll back, not in the menu.
@@ -11769,6 +12038,22 @@ class VlessApp(tk.Tk):
             fg=C["subtext"], bg=C["card"], wraplength=700, justify=tk.LEFT,
         ).pack(anchor="w", padx=36, pady=(0, 10))
 
+        # 3a. Open the new interface (web view) by default (SPEC main 15, host_web/launch.py)
+        from host_web import launch as _web_launch
+        card3a = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
+        card3a.pack(fill=tk.X, pady=6, padx=2)
+        self.webui_default_var = tk.BooleanVar(value=_web_launch.wants_web())
+        tk.Checkbutton(
+            card3a, text=f"  {_web_launch.text('opt_title')}", variable=self.webui_default_var,
+            font=("Segoe UI", 10, "bold"), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
+            activebackground=C["card"], activeforeground=C["blue"],
+            command=lambda: self._set_webui_default(self.webui_default_var.get()),
+        ).pack(anchor="w", padx=12, pady=(10, 2))
+        tk.Label(
+            card3a, text=_web_launch.text("opt_desc"), font=("Segoe UI", 8),
+            fg=C["subtext"], bg=C["card"], wraplength=700, justify=tk.LEFT,
+        ).pack(anchor="w", padx=36, pady=(0, 10))
+
         # 4. Auto-Reconnect on Failure (Watchdog)
         card4 = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
         card4.pack(fill=tk.X, pady=6, padx=2)
@@ -12193,6 +12478,9 @@ class VlessApp(tk.Tk):
             # Startup flags: checkboxes, tray menu and the Windows Run entry follow the backup
             if hasattr(self, "start_tray_var"):
                 self.start_tray_var.set(bool(settings_manager.get_setting("start_minimized_tray", False)))
+            if hasattr(self, "webui_default_var"):
+                from host_web import launch as _web_launch
+                self.webui_default_var.set(_web_launch.wants_web())
             if hasattr(self, "launch_at_startup_var"):
                 self.launch_at_startup_var.set(bool(settings_manager.get_setting("launch_at_startup", False)))
             try:
@@ -13607,8 +13895,11 @@ class VlessApp(tk.Tk):
     # ── System Tray ───────────────────────────────────────────
     def _build_tray_menu(self):
         """Build tray context menu with RestartServices and its settings submenu."""
+        from host_web import launch as _web_launch       # "🌐 Новый интерфейс" (main window web UI)
         return pystray.Menu(
             pystray.MenuItem(t("tray_show"), self._show_from_tray, default=True),
+            pystray.MenuItem(_web_launch.text("btn"), lambda: self.after(0, lambda: _web_launch.open_main_webui(self))),
+            pystray.MenuItem(_web_launch.text("old_view"), self._show_tk_from_tray),
             pystray.MenuItem(f"🎛 {t('tray_mods')}", pystray.Menu(*self._tray_mod_items()),
                              visible=lambda _: bool(getattr(self, "_mods", None))),
             pystray.Menu.SEPARATOR,
@@ -13692,6 +13983,15 @@ class VlessApp(tk.Tk):
         if not ok and autostart.is_supported():
             self._log(f"⚠️ {t('opt_launch_at_startup_failed')}")
         self._tray_refresh_menu()
+
+    def _set_webui_default(self, enabled: bool):
+        """Settings "Открывать новый интерфейс по умолчанию" (settings.json "webui_default", SPEC main 15)."""
+        from host_web import launch as _web_launch
+        settings_manager.set_setting(_web_launch.SETTING, bool(enabled))
+        var = getattr(self, "webui_default_var", None)
+        if var is not None and bool(var.get()) != bool(enabled):
+            var.set(bool(enabled))
+        self._log(f"🌐 [GUI] {_web_launch.SETTING} = {bool(enabled)}")
 
     def _set_start_minimized_tray(self, enabled: bool):
         """Persist "Start in tray"; keep checkbox and tray in sync."""
@@ -13824,7 +14124,7 @@ class VlessApp(tk.Tk):
 
     def _ipc_on_show(self):
         try:
-            self.after(0, self._do_show)
+            self.after(0, self._show_main_view)          # a second start / SHOW: web or Tk (SPEC main 15)
         except Exception:
             pass
 
@@ -13866,6 +14166,9 @@ class VlessApp(tk.Tk):
             if parsed is None:
                 return json.dumps({"ok": False, "error": "bad arguments"})
             return self._ipc_on_gui(lambda: self._ipc_node_reserve(*parsed))
+        if name == "WEB":                                 # the main window web UI (host_web/, webui_proto)
+            import host_web
+            return host_web.handle(self, args[0] if args else "")
         if name == "NODE_DELETE":
             sids = [str(a) for a in args]
             if not sids or any(not s or any(c.isspace() for c in s) for s in sids):
@@ -14004,7 +14307,18 @@ class VlessApp(tk.Tk):
         self.after(600, self.update_tray_icon)
 
     def _show_from_tray(self, icon=None, item=None):
+        """Tray "Показать окно" / double click: the web view with "webui_default" (SPEC main 15), else Tk."""
+        self.after(0, self._show_main_view)
+
+    def _show_tk_from_tray(self, icon=None, item=None):
+        """Tray "Старый вид (Tk)": always the Tk window."""
         self.after(0, self._do_show)
+
+    def _show_main_view(self, route: Optional[str] = None) -> str:
+        """The user wants the main window (tray, IPC SHOW = a second start): web or Tk by "webui_default".
+        _do_show stays the Tk window always (web "Старый вид" = app.show, NODE_SHOW)."""
+        from host_web import launch as _web_launch
+        return _web_launch.open_view(self, route, show_tk=self._do_show)
 
     def _do_show(self):
         try:
@@ -14036,6 +14350,11 @@ class VlessApp(tk.Tk):
         self.after(0, self._exit)
 
     def _exit(self):
+        try:                                   # the web windows hide on X (16.11.2026): "Выход" closes them for real
+            from host_web import launch as _web_launch
+            _web_launch.quit_webui()
+        except Exception:
+            pass
         if getattr(self, "_power_watcher", None):
             try:
                 self._power_watcher.stop()
@@ -14056,7 +14375,12 @@ class VlessApp(tk.Tk):
                 self.restart_hud_win.close()
             except Exception:
                 pass
+        mods_quit = self._stop_mod_services()       # the service mods go down with vless2socks (16.11.2026)
         self.save_all()
+        try:                                   # the System TUN goes down with vless2socks (never left behind)
+            self._system_tun_stop()
+        except Exception:
+            pass
         # Out of sight at once: the proxies go down in the background, all together
         try:
             self.withdraw()
@@ -14066,7 +14390,8 @@ class VlessApp(tk.Tk):
         deadline = time.monotonic() + EXIT_TIMEOUT_S
 
         def finish():
-            if shutdown.is_alive() and time.monotonic() < deadline:
+            busy = shutdown.is_alive() or (mods_quit is not None and mods_quit.is_alive())
+            if busy and time.monotonic() < deadline:
                 self.after(50, finish)
                 return
             if self._tray_icon:
@@ -14245,12 +14570,597 @@ class VlessApp(tk.Tk):
         if refresh_topology and time.monotonic() - getattr(self, "_topology_at", -1e9) >= TOPOLOGY_PERIOD_S:
             refresh_topology(self)
 
+        # System TUN / the main node (16.11.2026): the chain, the node bindings, the TUN, runtime/system_tun.json
+        tun_tick = getattr(type(self), "_system_tun_tick", None)
+        if tun_tick:
+            try:
+                tun_tick(self)
+            except Exception as err:
+                self._log(f"⚠️ [System TUN] {err}")
+
         # nodes tagged keep_fresh by a live mod: fresh IP check + On-Bridge auto-rotation (04.11.2026)
         upkeep = getattr(type(self), "_tagged_upkeep", None)
         if upkeep and time.monotonic() - getattr(self, "_tagged_upkeep_at", -1e9) >= FRESH_UPKEEP_PERIOD_S:
             upkeep(self)
 
         self.after(4000, self._poll_loop)
+
+    # ── System TUN / the main node (build/system_tun_brief.md, decision of the user 16.11.2026) ──
+    SYSTEM_TUN_RESTART_GAP_S = 60.0           # a node whose binding changed: restarted at most once per this
+    SYSTEM_TUN_URGENT_GAP_S = 8.0             # ... the main node rides it now and it must go direct: this gap
+    SYSTEM_TUN_RETRY_S = 60.0                 # the TUN that went down (no physical adapter, ...): started again
+    SYSTEM_TUN_STATE_EVERY_S = 300.0          # runtime/system_tun.json: written at least this often (DNS changes)
+    SYSTEM_TUN_START_TRIES = 2                # failed starts in a row (each one = a UAC prompt), then no more starts
+    SYSTEM_TUN_IPS_WAIT_S = 20.0              # the first start waits for the address of the hop 1 server this long
+    SYSTEM_TUN_RELOAD_GAP_S = 30.0            # a new config to the running TUN (reload): at most once per this
+    SYSTEM_TUN_RELOAD_RETRY_S = 300.0         # a refused reload: tried again not before this
+
+    _system_tun_now = staticmethod(time.monotonic)      # the clock of the TUN supervisor (replaced in the tests)
+
+    @staticmethod
+    def _system_tun_module():
+        """vless2socks.system_tun (imported lazily: the host works without it), None when missing."""
+        try:
+            from vless2socks import system_tun
+            return system_tun
+        except Exception:
+            return None
+
+    def _system_tun_nodes(self) -> list:
+        """NODE_LIST-like rows of the proxies for chains_model (sid, proto, port, running)."""
+        out = []
+        for inst in list(self.instances):
+            sid = str(inst.cfg.get("sid") or "")
+            if not sid:
+                continue
+            try:
+                port = int(inst.get_listen()[1])
+            except (TypeError, ValueError):
+                port = 0
+            out.append({"sid": sid, "proto": apps_model.proto_of_url(str(inst.cfg.get("url") or "")),
+                        "port": port, "running": bool(inst.running), "name": inst.get_display_name(),
+                        "tun_bypass": inst.cfg.get("tun_bypass") is True})
+        return out
+
+    def _system_tun_direct(self) -> tuple:
+        """(the option is on, frozenset of sids of the hops of the main node) - the view of the last tick, else
+        computed now (a node started before the first tick)."""
+        view = getattr(self, "_system_tun_view", None)
+        if view is not None:
+            return view
+        import chains_model
+        setting = settings_manager.get_system_tun()
+        if not setting["enabled"]:
+            return False, frozenset()
+        data, nodes = chains_model.load(), self._system_tun_nodes()
+        if chains_model.system_tun_problem(data, nodes):
+            return False, frozenset()         # an empty direct set: no main node, the nodes as with the option off
+        return True, frozenset(chains_model.tun_direct_plan(data, nodes))
+
+    def _system_tun_tick(self) -> None:
+        """Every 4 s on the GUI thread (cheap; the slow parts go to background threads):
+        1. on - the direct set "Главный узел - прямые" and the chain of the main node are made
+           (chains_model.ensure_system_tun_chain; the chain - once the set has a proxy; its port follows the
+           setting, it stays first, hop 1 = only the set); the mods are told (REFRESH); the direct probe is started
+           when due (_system_tun_probe_tick); an EMPTY set - no main node, no TUN, the nodes keep the bindings of
+           the option off (system_tun_problem: "нет узлов, работающих напрямую");
+        2. the binding of every running node is compared with what it was started with - a changed one (the option
+           switched, the node became / stopped being a hop of the main node) is restarted (restart_async, at most
+           once per SYSTEM_TUN_RESTART_GAP_S per node) - with no action of the user;
+        3. the TUN follows the setting: on - started (again after SYSTEM_TUN_RETRY_S when it went down; the first
+           start waits up to SYSTEM_TUN_IPS_WAIT_S for the address of the hop 1 server; SYSTEM_TUN_START_TRIES
+           failed starts in a row - no more starts until the setting changes / system_tun_retry()), a new port /
+           adapter name - restarted, off - stopped; new server names / addresses go to the running TUN with
+           reload (no restart, no UAC);
+        4. runtime/system_tun.json for LeakGuard: on every change of the current hop 1 / pool / setting, and every
+           SYSTEM_TUN_STATE_EVERY_S (the A records may change)."""
+        import chains_model
+        from vless2socks.xray import config_builder
+        setting = settings_manager.get_system_tun()
+        on = bool(setting["enabled"])
+        if on:
+            self._system_tun_ever_on = True
+        elif (not getattr(self, "_system_tun_ever_on", False)
+              and getattr(self, "_system_tun_sig", None) is not None
+              and getattr(self, "_system_tun_state_key", None) is not None):
+            self._system_tun_view = (False, frozenset())
+            return                            # off and never on in this run: nothing to do (cheap)
+        nodes = self._system_tun_nodes()
+        data = chains_model.load()
+        problem = ""
+        if on:
+            base = json.loads(json.dumps(data))
+            _chain, changed = chains_model.ensure_system_tun_chain(data, nodes, port=setting["port"], enabled=True)
+            if changed:
+                data = chains_model.save_merged(base, data)
+                if _chain is not None:
+                    self._log("🛡 [System TUN] главный узел: "
+                              f"{chains_model.system_tun_label(_chain, setting['port'])}")
+                self._system_tun_notify_mods()
+            # the direct set "Главный узел - прямые": probed in the background (first time, every 30 min, another
+            # physical IP / gateway, a request); an empty set - no main node, no TUN, the nodes as with the option off
+            probe_tick = getattr(type(self), "_system_tun_probe_tick", None)
+            if probe_tick:
+                probe_tick(self, nodes)
+            problem = chains_model.system_tun_problem(data, nodes)
+            if problem != getattr(self, "_system_tun_problem", ""):
+                if problem:
+                    self._log(f"⚠️ [System TUN] главный узел и TUN не подняты: {problem}")
+                else:
+                    self._log("🛡 [System TUN] набор прямых узлов готов - главный узел поднимается")
+            on = not problem
+            if not on:
+                setting = dict(setting, enabled=False, wanted=True)     # the option is on, the main node is not up
+        self._system_tun_problem = problem
+        # the hops of the main node + of the chains "Напрямую, мимо TUN"; a node's own flag: its cfg "tun_bypass"
+        direct = frozenset(chains_model.tun_direct_plan(data, nodes)) if on else frozenset()
+        self._system_tun_view = (on, direct)
+        # what the main node rides NOW (hop 1, its unit bridges, socket hops): a switch of hop 1 to a node bound to
+        # the TUN (one another chain held, 17.11.2026) is rebound at once - no restart gap (a loop into itself)
+        cur = getattr(chains_model, "system_tun_current_sids", None)
+        urgent = frozenset(cur(data)) if on and callable(cur) else frozenset()
+        self._system_tun_rebind(on, direct, config_builder, urgent)
+        self._system_tun_supervise(setting, data, direct)
+        self._system_tun_state(setting, data, nodes)
+
+    def _system_tun_notify_mods(self) -> None:
+        """REFRESH to the mods after the host changed settings "chains" (in a background thread)."""
+        import chains_model
+
+        def tell():
+            def send(target, line):
+                return None if target == "host" else chains_model._default_send(target, line)
+            chains_model.notify("host", send=send)
+        threading.Thread(target=tell, daemon=True, name="system-tun-notify").start()
+
+    @staticmethod
+    def _system_tun_prober():
+        """vless2socks.direct_probe.controller() (when / how the direct probe runs), None when missing."""
+        try:
+            from vless2socks import direct_probe
+            return direct_probe.controller()
+        except Exception:
+            return None
+
+    _SYSTEM_TUN_PROBE_WHY = {"manual": "по запросу", "first": "первая", "network": "сменилась сеть",
+                             "period": "плановая"}
+
+    def _system_tun_probe_tick(self, nodes: list) -> bool:
+        """Start the direct probe when it is due (direct_probe.Controller.due: never probed, 30 min passed, another
+        physical IP / gateway, a request of the user). Never blocks: the network is looked at and the proxies are
+        asked in background threads; the result comes to _system_tun_probe_done on the GUI thread. True - started."""
+        ctl = self._system_tun_prober()
+        if ctl is None:
+            return False
+        ctl.poll_network()
+        reason = ctl.due()
+        if not reason:
+            return False
+        import chains_model
+        want = set(chains_model.direct_probe_candidates(nodes))
+        items = [{"sid": str(inst.cfg.get("sid") or ""), "url": str(inst.cfg.get("url") or "")}
+                 for inst in list(self.instances) if str(inst.cfg.get("sid") or "") in want]
+
+        def done(state: dict) -> None:
+            try:
+                self.after(0, lambda: self._system_tun_probe_done(state))
+            except Exception:
+                pass
+        if not ctl.start(items, reason, done):
+            return False
+        self._log(f"🛡 [System TUN] проба узлов напрямую ({self._SYSTEM_TUN_PROBE_WHY.get(reason, reason)}): "
+                  f"{len(items)} VLESS")
+        return True
+
+    def system_tun_reprobe(self) -> bool:
+        """"Обновить прямые" (the web UI, a menu): the direct probe starts now (also while the option is off - the
+        set is filled, nothing is started). False - one is running already / no probe module."""
+        ctl = self._system_tun_prober()
+        if ctl is None or ctl.running:
+            return False
+        ctl.ask()
+        return self._system_tun_probe_tick(self._system_tun_nodes())
+
+    def _system_tun_probe_done(self, state: dict) -> None:
+        """The result of a direct probe (GUI thread): alive proxies join the direct set as "auto", failed "auto"
+        ones leave, manual ones stay (chains_model.apply_direct_probe); the chain of the main node follows the set."""
+        import chains_model
+        nodes = self._system_tun_nodes()
+        data = chains_model.load()
+        base = json.loads(json.dumps(data))
+        results = {sid: r.get("ok") is True for sid, r in (state.get("results") or {}).items()
+                   if isinstance(r, dict)}
+        info = chains_model.apply_direct_probe(data, results, nodes)
+        setting = settings_manager.get_system_tun()
+        _chain, changed = chains_model.ensure_system_tun_chain(data, nodes, port=setting["port"],
+                                                               enabled=bool(setting["enabled"]))
+        if info["changed"] or changed:
+            data = chains_model.save_merged(base, data)
+            self._system_tun_notify_mods()
+        total = len(chains_model.direct_set_sids(data, nodes))
+        text = f"🛡 [System TUN] проба напрямую: живых {info['alive']} из {len(results)}, в наборе {total}"
+        if info["added"]:
+            text += f", добавлено {len(info['added'])}"
+        if info["removed"]:
+            text += f", убрано {len(info['removed'])}"
+        if state.get("error"):
+            text += f" - {state['error']}"
+        elif info["outage"]:
+            text += " - ни один узел не ответил, набор не изменён"
+        self._log(text)
+        if not total:
+            self._log(f"⚠️ [System TUN] {chains_model.NO_DIRECT}")
+        elif total < 2:
+            self._log(f"⚠️ [System TUN] {chains_model.DIRECT_FEW}")
+        self._system_tun_probe_info = info
+
+    def _system_tun_rebind(self, on: bool, direct: frozenset, config_builder,
+                           urgent: frozenset = frozenset()) -> None:
+        """Restart every running node whose binding (direct / through the TUN / off) differs from the plan - at most
+        once per SYSTEM_TUN_RESTART_GAP_S per node; a node the main node rides now (`urgent`,
+        chains_model.system_tun_current_sids) that must go direct - at once (through the TUN it loops into the main
+        node itself: e.g. the main node switched hop 1 to a node another chain held a moment ago) - after
+        SYSTEM_TUN_URGENT_GAP_S only (a restart already on its way is not repeated). Such a node still bound as with
+        the option off (auto = the physical IP, past the TUN already) is NOT restarted: the switch-on is seamless."""
+        now = time.monotonic()
+        for inst in list(self.instances):
+            if not inst.running or inst.is_transitioning:
+                continue
+            proto = apps_model.proto_of_url(str(inst.cfg.get("url") or ""))
+            if proto in ("amneziawg", "openvpn") or getattr(inst, "_bridge_port", None):
+                continue                      # no own xray socket to bind (own process / through a bridge)
+            want = config_builder.system_tun_mode(inst.cfg, enabled=on,
+                                                  direct=str(inst.cfg.get("sid") or "") in direct)
+            have = getattr(inst, "_system_tun_mode", None)
+            if config_builder.effective_send_through(want) == config_builder.effective_send_through(have):
+                continue
+            if (str(inst.cfg.get("sid") or "") in urgent and config_builder.effective_send_through(want) == "direct"
+                    and config_builder.effective_send_through(have) == "auto"):
+                # the switch-on (17.11.2026): a bridge the main node rides NOW was started with the option off - auto
+                # sendThrough = the physical IP, i.e. it dials past the TUN already; a restart only for the copy
+                # bin/xray-direct.exe dropped every live unit of the main node at once (killswitch, blackhole of the
+                # whole TUN, the other chains through it). It stays; xray-direct.exe comes with its next restart.
+                continue
+            hurry =str(inst.cfg.get("sid") or "") in urgent                 and config_builder.effective_send_through(want) == "direct"
+            gap = self.SYSTEM_TUN_URGENT_GAP_S if hurry else self.SYSTEM_TUN_RESTART_GAP_S
+            if now - getattr(inst, "_system_tun_restart_at", -1e9) < gap:
+                continue
+            inst._system_tun_restart_at = now
+            inst._safe_log(f"🛡 [System TUN] привязка выхода: {have or 'off'} -> {want}, перезапуск")
+            inst.restart_async()
+
+    def _system_tun_spec(self, setting: dict, data: dict, direct: frozenset):
+        mod = self._system_tun_module()
+        hosts = []
+        from vless2socks import chain_runtime
+        for inst in list(self.instances):
+            if str(inst.cfg.get("sid") or "") in direct or inst.cfg.get("tun_bypass") is True:
+                try:
+                    host = chain_runtime.server_dest(str(inst.cfg.get("url") or ""))[0]
+                except Exception:
+                    continue
+                if host and host not in hosts:
+                    hosts.append(host)
+        # never bin\xray.exe / bin\mihomo.exe: every node runs them - the direct nodes are kept off the TUN by
+        # sendThrough = the physical IP (Windows sends such sockets past the TUN); they run bin\xray-direct.exe so
+        # that LeakGuard can tell them apart
+        # the names with addresses the host knows already (_system_tun_take_ips): the section "hosts" of mihomo - an
+        # answer with no network (under the strict firewall of LeakGuard mihomo.exe has no rule for DoH directly)
+        known = getattr(self, "_system_tun_ips", None) or {}
+        direct_hosts = {}
+        for host in hosts:
+            name = host.strip().strip(".").lower()
+            if known.get(name) and not self._system_tun_is_ip(name):
+                direct_hosts[name] = list(known[name])
+        kw = dict(socks_port=int(setting["port"]), tun_name=str(setting["tun_name"]),
+                  direct_programs=[], egress="", direct_domains=hosts)
+        try:
+            import dataclasses
+            has = any(f.name == "direct_hosts" for f in dataclasses.fields(mod.SystemTunSpec))
+        except TypeError:
+            has = True                        # not a dataclass: tried, an old module refuses the field below
+        if has:
+            try:
+                return mod.SystemTunSpec(direct_hosts=direct_hosts, **kw)
+            except TypeError:
+                pass                          # an old module: no "hosts", the names are resolved over DoH directly
+        return mod.SystemTunSpec(**kw)
+
+    @staticmethod
+    def _system_tun_is_ip(host: str) -> bool:
+        try:
+            ipaddress.ip_address(str(host or "").strip().strip("[]"))
+            return True
+        except ValueError:
+            return False
+
+    def _system_tun_take_ips(self, state: dict) -> None:
+        """The addresses of the servers from a fresh runtime/system_tun.json state (pool / direct / probe / current:
+        {"host", "ips"}) -> self._system_tun_ips {name: [IPv4]} for the "hosts" of the TUN config. A NEW dict every
+        time (read from the GUI thread while a background thread calls this); a name with no address in the new
+        answer (DNS failed, an empty answer) keeps the addresses known before; a name that is an IP is left out."""
+        rows = []
+        for key in ("pool", "direct", "probe"):
+            part = state.get(key)
+            rows.extend(part if isinstance(part, list) else [])
+        rows.append(state.get("current"))
+        fresh: dict = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("host") or "").strip().strip(".").lower()
+            if not name or self._system_tun_is_ip(name):
+                continue
+            for raw in row.get("ips") or []:
+                try:
+                    ip = str(ipaddress.IPv4Address(str(raw).strip()))
+                except ValueError:
+                    continue
+                if ip not in fresh.setdefault(name, []):
+                    fresh[name].append(ip)
+        fresh = {name: sorted(ips) for name, ips in fresh.items() if ips}
+        if not fresh:
+            return
+        merged = dict(getattr(self, "_system_tun_ips", None) or {})
+        merged.update(fresh)
+        self._system_tun_ips = merged
+
+    def _system_tun_ips_ready(self, data: dict, now: float) -> bool:
+        """True - the TUN may be started: the address of the hop 1 server of the main node is known (it goes to the
+        "hosts" of the config), there is nothing to wait for (no hop 1, its server is an IP), or
+        SYSTEM_TUN_IPS_WAIT_S passed since the start was first wanted. Waiting is not a start attempt."""
+        import chains_model
+        from vless2socks import chain_runtime
+        chain = chains_model.system_tun_chain(data)
+        ref = str(((chain or {}).get("hops") or [{}])[0].get("ref") or "") if chain else ""
+        host = ""
+        for inst in list(self.instances) if ref else []:
+            if str(inst.cfg.get("sid") or "") == ref:
+                try:
+                    host = str(chain_runtime.server_dest(str(inst.cfg.get("url") or ""))[0] or "")
+                except Exception:
+                    host = ""
+                break
+        host = host.strip().strip(".").lower()
+        if not host or self._system_tun_is_ip(host) or (getattr(self, "_system_tun_ips", None) or {}).get(host):
+            return True
+        since = getattr(self, "_system_tun_ips_wait_at", None)
+        if since is None:
+            self._system_tun_ips_wait_at = since = now
+        if now - since < self.SYSTEM_TUN_IPS_WAIT_S:
+            return False
+        if not getattr(self, "_system_tun_ips_late", False):
+            self._system_tun_ips_late = True
+            self._log(f"⚠️ [System TUN] адрес сервера {host} не получен за {int(self.SYSTEM_TUN_IPS_WAIT_S)} с - "
+                      "TUN запускается без него")
+        return True
+
+    @staticmethod
+    def _system_tun_conf_sig(spec) -> str:
+        """What reload can change in a running TUN: the server names and their addresses of a spec."""
+        def get(key):
+            return spec.get(key) if isinstance(spec, dict) else getattr(spec, key, None)
+        hosts = get("direct_hosts")
+        return json.dumps([sorted(str(d).strip().lower() for d in get("direct_domains") or []),
+                           sorted((str(k), sorted(str(ip) for ip in v))
+                                  for k, v in (hosts if isinstance(hosts, dict) else {}).items())])
+
+    def _system_tun_unblock(self) -> None:
+        """A new run of start attempts: the count and the block are dropped; the result of a start that is still
+        running (an older setting) is not counted (_system_tun_epoch)."""
+        self._system_tun_tries = 0
+        self._system_tun_start_blocked = ""
+        self._system_tun_epoch = getattr(self, "_system_tun_epoch", 0) + 1
+
+    def system_tun_retry(self) -> bool:
+        """"Запустить TUN ещё раз" (the web UI, a menu): after SYSTEM_TUN_START_TRIES failed starts the host stops
+        asking for UAC (self._system_tun_start_blocked - the error text); this drops the block, the next tick
+        starts the TUN again. True - the option is on (a start will be tried)."""
+        self._system_tun_unblock()
+        self._system_tun_check_at = -1e9
+        return bool(settings_manager.get_system_tun()["enabled"])
+
+    def _system_tun_reload_tick(self, mod, setting: dict, data: dict, direct: frozenset, now: float) -> None:
+        """The TUN runs and the server names / addresses changed: the new config goes to mihomo over its controller
+        (system_tun.reload - the adapter stays, no UAC), in a background thread, at most once per
+        SYSTEM_TUN_RELOAD_GAP_S. False (another port / adapter / egress, no controller, mihomo refused) is NEVER
+        a reason to restart the TUN (a restart = UAC): one log line, again not before SYSTEM_TUN_RELOAD_RETRY_S."""
+        if not getattr(self, "_system_tun_running", False) or not callable(getattr(mod, "reload", None)):
+            return
+        if now - getattr(self, "_system_tun_reload_at", -1e9) < self.SYSTEM_TUN_RELOAD_GAP_S \
+                or now < getattr(self, "_system_tun_reload_hold", -1e9):
+            return
+        spec = self._system_tun_spec(setting, data, direct)
+        conf = self._system_tun_conf_sig(spec)
+        if conf == getattr(self, "_system_tun_conf", None):
+            return
+        self._system_tun_reload_at = now
+        self._system_tun_reload_busy = True
+
+        def work():
+            why = ""
+            try:
+                ok = mod.reload(spec) is True
+                if not ok:
+                    try:
+                        why = mod.manager().error
+                    except Exception:
+                        why = ""
+            except Exception as e:
+                ok, why = False, f"{type(e).__name__}: {e}"
+            try:
+                if ok:
+                    self._system_tun_conf = conf
+                    self._safe_log_app("🛡 [System TUN] конфиг обновлён без перезапуска: имён серверов "
+                                       f"{len(json.loads(conf)[0])}, с адресами {len(json.loads(conf)[1])}")
+                else:
+                    self._system_tun_reload_hold = now + self.SYSTEM_TUN_RELOAD_RETRY_S
+                    why = why if isinstance(why, str) and why else "причина неизвестна"
+                    self._safe_log_app(f"⚠️ [System TUN] конфиг на лету не обновлён: {why}; TUN не перезапускается, "
+                                       f"повтор через {int(self.SYSTEM_TUN_RELOAD_RETRY_S)} с")
+            finally:
+                self._system_tun_reload_busy = False
+        threading.Thread(target=work, daemon=True, name="system-tun-reload").start()
+
+    def _system_tun_supervise(self, setting: dict, data: dict, direct: frozenset) -> None:
+        mod = self._system_tun_module()
+        if mod is None:
+            return
+        sig = (bool(setting["enabled"]), int(setting["port"]), str(setting["tun_name"]))
+        # what the USER set (the option, not "the main node is up"): a change = a new run of start attempts
+        user = (bool(setting["enabled"] or setting.get("wanted")), sig[1], sig[2])
+        if user != getattr(self, "_system_tun_user", None):
+            self._system_tun_user = user
+            self._system_tun_unblock()
+        if getattr(self, "_system_tun_busy", False) or getattr(self, "_system_tun_reload_busy", False):
+            return
+        last = getattr(self, "_system_tun_sig", None)
+        now = self._system_tun_now()
+        if not sig[0]:
+            self._system_tun_ips_wait_at, self._system_tun_ips_late = None, False
+        if last == sig and (not sig[0] or now - getattr(self, "_system_tun_check_at", -1e9) < self.SYSTEM_TUN_RETRY_S):
+            if sig[0]:
+                self._system_tun_reload_tick(mod, setting, data, direct, now)
+            return
+        if last is None and not sig[0]:
+            self._system_tun_sig = sig        # off at start: nothing to stop (never touch a TUN of another run)
+            return
+        if sig[0] and not self._system_tun_ips_ready(data, now):
+            return                            # the address of the hop 1 server is not known yet: not an attempt
+        self._system_tun_check_at = now
+        spec = self._system_tun_spec(setting, data, direct) if sig[0] else None
+        conf = self._system_tun_conf_sig(spec) if sig[0] else None
+        epoch = getattr(self, "_system_tun_epoch", 0)
+        self._system_tun_busy = True
+
+        def work():
+            try:
+                if not sig[0]:
+                    self._system_tun_running = False
+                    mod.stop()
+                    self._safe_log_app("🛡 [System TUN] выключен")
+                    return
+                st = mod.status()
+                changed = last is not None and last != sig and last[0]
+                if changed and st.get("state") in ("running", "starting"):
+                    self._system_tun_running = False
+                    mod.stop()                # a new port / adapter name: the TUN starts again
+                    st = mod.status()
+                if st.get("state") == "running":
+                    self._system_tun_running = True
+                    self._system_tun_tries, self._system_tun_start_blocked = 0, ""
+                    return
+                self._system_tun_running = False
+                if st.get("state") == "starting" or getattr(self, "_system_tun_start_blocked", ""):
+                    return                    # blocked: the status is still looked at, no start (= no UAC prompt)
+                head = f"🛡 [System TUN] {sig[2]} -> SOCKS5 127.0.0.1:{sig[1]}: "
+                ok = mod.start(spec)
+                if ok:
+                    self._system_tun_conf = conf
+                    st = mod.wait_started()   # the UAC answer and the adapter (up to ~30 s, this thread only)
+                else:
+                    st = mod.status()
+                st = st if isinstance(st, dict) else {}
+                state = str(st.get("state") or "") if ok else "stopped"
+                if state == "running":
+                    self._system_tun_running = True
+                    self._system_tun_tries, self._system_tun_start_blocked = 0, ""
+                    self._safe_log_app(head + "запущен")
+                    return
+                if state != "stopped":
+                    self._safe_log_app(head + "запускается")
+                    return
+                err = str(st.get("error") or "") or "TUN не запустился"
+                if epoch != getattr(self, "_system_tun_epoch", 0):
+                    self._safe_log_app(head + f"не запущен: {err}")      # a start of an older setting: not counted
+                    return
+                tries = getattr(self, "_system_tun_tries", 0) + 1
+                self._system_tun_tries = tries
+                if tries >= self.SYSTEM_TUN_START_TRIES:
+                    self._system_tun_start_blocked = err
+                    self._safe_log_app(head + f"не запущен: {err} - попыток: {tries}, больше не запускается "
+                                       "(измените настройку главного узла или запустите TUN ещё раз вручную)")
+                else:
+                    self._safe_log_app(head + f"не запущен: {err} (попытка {tries} из "
+                                       f"{self.SYSTEM_TUN_START_TRIES})")
+            except Exception as e:
+                self._safe_log_app(f"⚠️ [System TUN] {type(e).__name__}: {e}")
+            finally:
+                self._system_tun_sig = sig
+                self._system_tun_busy = False
+        threading.Thread(target=work, daemon=True, name="system-tun").start()
+
+    def _safe_log_app(self, text: str) -> None:
+        try:
+            self.after(0, lambda: self._log(text))
+        except Exception:
+            pass
+
+    def _system_tun_stop(self) -> None:
+        """Exit of vless2socks: the TUN goes down (it would send every program into a dead main node)."""
+        mod = self._system_tun_module()
+        if mod is None:
+            return
+        if getattr(self, "_system_tun_sig", None) is None and not settings_manager.system_tun_enabled():
+            return
+        mod.stop()
+
+    def _system_tun_state(self, setting: dict, data: dict, nodes: list) -> None:
+        """runtime/system_tun.json for LeakGuard (chains_model.leakguard_state; the A records resolved in a
+        background thread; system_tun.write_leakguard_state writes atomically and skips an unchanged state)."""
+        mod = self._system_tun_module()
+        if mod is None or getattr(self, "_system_tun_state_busy", False):
+            return
+        import chains_model
+        from vless2socks import chain_runtime
+        servers = {}
+        for inst in list(self.instances):
+            sid = str(inst.cfg.get("sid") or "")
+            if not sid:
+                continue
+            try:
+                servers[sid] = chain_runtime.server_dest(str(inst.cfg.get("url") or ""))
+            except Exception:
+                continue
+        chain = chains_model.system_tun_chain(data)
+        cur = str(((chain or {}).get("hops") or [{}])[0].get("ref") or "") if chain else ""
+        flags = [n["sid"] for n in nodes if n.get("tun_bypass")]
+        plan = chains_model.tun_direct_plan(data, nodes, flags)
+        # the option is on (also while the direct set is empty and the main node is down): "probe" - the candidates
+        # of the direct probe - and "direct_xray" are written, LeakGuard lets bin/xray-direct.exe probe them
+        wanted = bool(setting.get("enabled") or setting.get("wanted"))
+        setting = {k: v for k, v in setting.items() if k != "wanted"}
+        cands = chains_model.direct_probe_candidates(nodes) if wanted else []
+        key = json.dumps([setting, wanted, [(s, servers.get(s)) for s in cands],
+                          (chain or {}).get("id"), cur, plan, [servers.get(s) for s in plan],
+                          [(n["sid"], n["name"], n["port"]) for n in nodes if n["sid"] in plan],
+                          [(c.get("id"), c.get("name"), c.get("port")) for c in data.get("chains", [])
+                           if chains_model.tun_bypass(c)]], sort_keys=True, default=str)
+        now = time.monotonic()
+        if key == getattr(self, "_system_tun_state_key", None) and \
+                now - getattr(self, "_system_tun_state_at", -1e9) < self.SYSTEM_TUN_STATE_EVERY_S:
+            return
+        if not wanted and getattr(self, "_system_tun_state_key", None) is None \
+                and not (APP_DIR / "runtime" / "system_tun.json").exists():
+            self._system_tun_state_key, self._system_tun_state_at = key, now
+            return                            # never on, nothing to tell LeakGuard
+        self._system_tun_state_key, self._system_tun_state_at = key, now
+        self._system_tun_state_busy = True
+        xray = str(APP_DIR / "bin" / "xray.exe")
+
+        def work():
+            try:
+                from vless2socks.xray import config_builder
+                exe = config_builder.ensure_direct_xray() if wanted else None
+                state = chains_model.leakguard_state(data, setting, servers, xray=xray, nodes=nodes,
+                                                     node_flags=flags, direct_xray=str(exe or ""), probe=wanted)
+                self._system_tun_take_ips(state)      # the same A records: the "hosts" of the TUN config
+                mod.write_leakguard_state(state)
+            except Exception as e:
+                self._safe_log_app(f"⚠️ [System TUN] runtime/system_tun.json: {type(e).__name__}: {e}")
+            finally:
+                self._system_tun_state_busy = False
+        threading.Thread(target=work, daemon=True, name="system-tun-state").start()
 
     def _tagged_upkeep_nodes(self) -> list:
         """Running nodes a live mod tagged ``keep_fresh`` (e.g. the ones SystemProfile sets ride)."""
@@ -14503,6 +15413,9 @@ def main():
     if "--webui" in argv:                            # web UI of a tab in its own process (main.run_webui)
         import main as cli_module
         return cli_module.run_webui(argv)
+    if argv[:1] == ["--udp-dup"]:                    # udp_dup of a chain ("Дублирование через VPS", chains_units)
+        from vless2socks import udp_dup
+        return udp_dup.main(argv[1:])
     if "--mod-restart" in argv:                      # "Обновить" in a mod's window: restart it from outside
         return mod_host.restart_cli(argv)
     if "--mod" in argv:                              # a mod in its own process (frozen exe, MODS_CONTRACT.md)

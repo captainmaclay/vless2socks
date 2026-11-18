@@ -436,32 +436,43 @@ class FakeSocks5:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
-            with conn:
-                try:
-                    conn.recv(3)                                 # greeting
-                    conn.sendall(b"\x05\x00")
-                    head = conn.recv(4)
-                    n = conn.recv(1)[0]
-                    host = conn.recv(n).decode()
-                    port = struct.unpack("!H", conn.recv(2))[0]
-                    self.targets.append((head[1], host, port))
-                    conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
-                    conn.recv(4096)                              # the GET
-                    if self.answers is None:
-                        status, body = self.status, ""
-                    elif host in self.answers:
-                        status, body = self.answers[host]
-                    else:
-                        continue                                 # this host does not answer
-                    conn.sendall(f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n\r\n{body}".encode())
-                except OSError:
-                    pass
+            # each connection in its own thread: the probe asks every target at once and ends at the quorum - a
+            # serial server recorded the third target only sometimes (test_204_is_ok_with_ping flaked, 17.11.2026)
+            threading.Thread(target=self._one, args=(conn,), daemon=True).start()
+
+    def _one(self, conn):
+        with conn:
+            try:
+                conn.recv(3)                                     # greeting
+                conn.sendall(b"\x05\x00")
+                head = conn.recv(4)
+                n = conn.recv(1)[0]
+                host = conn.recv(n).decode()
+                port = struct.unpack("!H", conn.recv(2))[0]
+                self.targets.append((head[1], host, port))
+                conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+                conn.recv(4096)                                  # the GET
+                if self.answers is None:
+                    status, body = self.status, ""
+                elif host in self.answers:
+                    status, body = self.answers[host]
+                else:
+                    return                                       # this host does not answer
+                conn.sendall(f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n\r\n{body}".encode())
+            except (OSError, IndexError, struct.error):
+                pass
 
     def close(self):
         self.sock.close()
 
 
 class ProbeTest(unittest.TestCase):
+    def setUp(self):
+        # the fake SOCKS5 speaks no TLS: the real-site part (REAL_TARGETS / hosts) answers here, see RealSiteProbeTest
+        p = mock.patch.object(cr, "_tls_ok", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_204_is_ok_with_ping(self):
         srv = FakeSocks5()
         self.addCleanup(srv.close)
@@ -508,6 +519,47 @@ class ProbeTest(unittest.TestCase):
             self.assertEqual(cr.exit_ip(1903), {})
         with mock.patch.object(geo_ip, "fetch_geo_via_socks", side_effect=OSError):
             self.assertEqual(cr.exit_ip(1903), {})
+
+
+class RealSiteProbeTest(unittest.TestCase):
+    """13.11.2026, chain-20 :1906: half-dead AmneziaWG units answered every connectivity-check host (gstatic,
+    msftconnecttest, apple) and no real site - Discord did not load, the failover never switched. A real site
+    (one of REAL_TARGETS) and the sites of the chain's programs (hosts=) must answer a TLS handshake too."""
+
+    def setUp(self):
+        self.srv = FakeSocks5()                      # the whole connectivity-check quorum answers
+        self.addCleanup(self.srv.close)
+
+    def _tls(self, good):
+        asked = []
+
+        def fn(port, host, timeout):
+            asked.append(host)
+            return host in good
+        return asked, mock.patch.object(cr, "_tls_ok", side_effect=fn)
+
+    def test_quorum_alone_is_not_ok_when_no_real_site_answers(self):
+        asked, p = self._tls(set())
+        with p:
+            self.assertEqual(cr.probe(self.srv.port, timeout=2), (False, None))
+        self.assertTrue(set(asked) <= set(cr.REAL_TARGETS) and asked)
+
+    def test_one_real_site_is_enough(self):
+        _asked, p = self._tls({cr.REAL_TARGETS[-1]})
+        with p:
+            self.assertTrue(cr.probe(self.srv.port, timeout=2)[0])
+
+    def test_app_host_must_answer(self):
+        _asked, p = self._tls(set(cr.REAL_TARGETS))
+        with p:
+            self.assertEqual(cr.probe(self.srv.port, timeout=2, hosts=("discord.com",)), (False, None))
+        asked, p = self._tls(set(cr.REAL_TARGETS) | {"discord.com"})
+        with p:
+            self.assertTrue(cr.probe(self.srv.port, timeout=2, hosts=("discord.com", "discord.com", ""))[0])
+        self.assertEqual(asked.count("discord.com"), 1)          # no repeats, blanks dropped
+
+    def test_tls_ok_through_a_dead_socks_is_false(self):
+        self.assertFalse(cr._tls_ok(cr.free_port(), "github.com", 1.0))
 
 
 class WireGuardOnBridgeTest(unittest.TestCase):
@@ -693,6 +745,19 @@ class BridgeLockTest(unittest.TestCase):
         # the bridge rules come after every other rule: they only ever match bridge-in
         tags = [r["inboundTag"][0] for r in x["routing"]["rules"]]
         self.assertEqual(tags[-2:], ["bridge-in", "bridge-in"])
+
+    def test_split_tunnel_wireguard_node_bridge_carries_everything(self):
+        """WireGuard split tunnel node (decision of the user 17.11.2026, WorkProxy :1030): what is outside
+        AllowedIPs leaves through the bridge port too - ANY_DEST opens bridge-in to the hop, no blackhole rule."""
+        x = cr.build_chain_config(chain(2), 1262, [], [21001, 21002], exit_port=1030, bridge_port=2005,
+                                  node_hop=1, bridge_dests={1: [("45.130.126.21", 51820), cr.ANY_DEST]})
+        self.assertEqual(self.bridge_rules(x), [{"type": "field", "inboundTag": ["bridge-in"], "outboundTag": "hop1"}])
+        wg = ("wireguard://cHJpdg%3D%3D@wg.example.com:51820?publickey=cHVi&address=10.0.0.2%2F32"
+              "&allowedips=192.168.1.0%2F24")
+        self.assertTrue(cr.split_tunnel_url(wg))
+        self.assertFalse(cr.split_tunnel_url(wg.replace("192.168.1.0%2F24", "0.0.0.0%2F0")))
+        self.assertFalse(cr.split_tunnel_url("vless://id@example.com:443?security=none"))
+        self.assertFalse(cr.split_tunnel_url("not a link"))
 
     def test_host_name_server_by_name_and_by_its_addresses(self):
         with mock.patch.object(cr, "_resolve", return_value=["198.51.100.20", "2001:db8::20"]) as res:

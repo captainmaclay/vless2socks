@@ -17,8 +17,23 @@ def client(tmp_path_factory):
     import server
     server = importlib.reload(server)
     server.configure("sandbox")
+    # the sandbox copies the live settings: their "parallel_main_default" (the user's ⚙ switch) must not leak into
+    # the tests - off in the sandbox, and chains_model reads it from the sandbox, not from the live settings.json
+    server.B.set_(server.PARALLEL_DEFAULT_KEY, False)
+    # the same for "parallel_nodes" ("Резервный узел", ⚙): on in the sandbox whatever the user switched
+    server.B.set_(server.PARALLEL_NODES_KEY, True)
+    # the reserve node (18.11.2026): no reserve chain / pool from the live settings - the tests make their own
+    server.B.set_(server.RESERVE_POOL_KEY, {"nodes": [], "auto": False, "default_all": False})
+    _d = server.load_data()
+    _d["chains"] = [ch for ch in _d["chains"] if not ch.get("reserve_node")]
+    server.cm.save(_d, server.B.set_)
+    orig_default = server.cm.parallel_main_default
+    server.cm.parallel_main_default = lambda get=None: orig_default(get or server.B.get)
     from fastapi.testclient import TestClient
-    yield TestClient(server.app), server
+    try:
+        yield TestClient(server.app), server
+    finally:
+        server.cm.parallel_main_default = orig_default
     assert Path(os.environ["PROTO_DATA_DIR"]) in server.SANDBOX.parents
 
 
@@ -85,3 +100,1414 @@ def test_sse_route_registered(client):
     if ch:
         st = server.mock_status(ch[0])
         assert st["mock"] is True and {"cid", "state", "hops", "exit_ip"} <= set(st)
+
+
+def test_next_in_order_wraps_and_skips_current():
+    import chains_model as cm
+    order = ["a", "b", "c"]
+    assert cm.next_in_order(order, "a") == "b"
+    assert cm.next_in_order(order, "c") == "a"                      # wraps around
+    assert cm.next_in_order(order, "x") == "a"                      # current not in the sets - the first
+    assert cm.next_in_order(order, "a", usable=["c"]) == "c"        # unusable ones are skipped
+    assert cm.next_in_order(order, "b", usable=["a", "b"]) == "a"
+    assert cm.next_in_order(["a"], "a") == ""                       # only the current one
+    assert cm.next_in_order([], "a") == ""                          # empty set
+    assert cm.next_in_order(order, "a", usable=[]) == ""
+
+
+def test_next_set_node_of_hop():
+    import chains_model as cm
+    data = {"sets": [{"id": "set-1", "name": "S1", "types": ["vless"], "proxies": ["a", "b"]},
+                     {"id": "set-2", "name": "S2", "types": ["vless"], "proxies": ["b", "c"]},
+                     {"id": "set-0", "name": "E", "types": ["vless"], "proxies": []}]}
+    chain = {"id": "c1", "hops": [{"kind": "proxy", "ref": "b", "sets": ["set-1", "set-2"], "set": "set-1",
+                                   "auto": True, "pool": ["b", "a", "c"]}]}
+    data["chains"] = [chain]
+    assert cm.next_set_node(data, chain, 0) == "c"                  # union in the order of the sets: a, b, c
+    chain["hops"][0]["ref"] = "c"
+    assert cm.next_set_node(data, chain, 0) == "a"                  # wraps
+    chain["hops"][0]["sets"], chain["hops"][0]["set"] = ["set-0"], "set-0"
+    with pytest.raises(ValueError):
+        cm.next_set_node(data, chain, 0)                            # an empty set - nothing to switch to
+    chain["hops"][0].pop("sets"), chain["hops"][0].pop("set")
+    with pytest.raises(ValueError):
+        cm.next_set_node(data, chain, 0)                            # no sets bound
+    with pytest.raises(IndexError):
+        cm.next_set_node(data, chain, 5)
+
+
+def test_hop_next_endpoint(client):
+    c, _ = client
+    v = _vless(c)
+    if len(v) < 3:
+        pytest.skip("not enough vless nodes in the copied instances")
+    s = c.post("/api/sets", json={"name": "NX", "types": ["vless"], "proxies": v[:3]}).json()
+    ch = c.post("/api/chains", json={"hops": [{"kind": "proxy", "ref": v[0]}]}).json()
+    cid = ch["id"]
+    try:
+        r = c.post(f"/api/chains/{cid}/hops/0/next")
+        assert r.status_code == 409 and r.json()["detail"]          # no favorites bound
+        assert c.post(f"/api/chains/{cid}/hops/0/sets", json={"set_ids": [s["id"]]}).status_code == 200
+        seen = [v[0]]
+        for _ in range(3):
+            r = c.post(f"/api/chains/{cid}/hops/0/next")
+            if r.status_code == 409:                                # the sandbox nodes may not fit as hop 1
+                break
+            j = r.json()
+            assert r.status_code == 200 and j["picked"] in v[:3] and j["picked"] != seen[-1]
+            assert j["hops"][0]["ref"] == j["picked"] and j["hops"][0]["sets"] == [s["id"]]
+            seen.append(j["picked"])
+        assert c.patch(f"/api/chains/{cid}/hops/0", json={"lock": True}).status_code == 200
+        assert c.post(f"/api/chains/{cid}/hops/0/next").status_code == 409     # pinned
+    finally:
+        c.delete(f"/api/chains/{cid}")
+        c.delete(f"/api/sets/{s['id']}")
+
+
+def test_next_set_node_never_leaves_the_chosen_set():
+    """Regression 16.11.2026: "→" walked other sets / direct proxies. Only the proxies of the hop's own sets."""
+    import chains_model as cm
+    nodes = [{"sid": f"P{i}", "name": f"P{i}", "proto": "vless", "port": 1100 + i, "running": True} for i in range(1, 9)]
+    data = {"sets": [{"id": "set-1", "name": "top", "types": ["vless"], "proxies": ["P2", "P5", "P7"]},
+                     {"id": "set-2", "name": "all mine", "types": ["vless"], "proxies": ["P1", "P2", "P3", "P4", "P5"]},
+                     {"id": "set-5", "name": "Главный узел - прямые", "types": ["vless"], "service": "system_tun_direct",
+                      "proxies": ["P6", "P8", "P3"]}]}
+    # the hop's pool still holds an old wider range (other sets, direct proxies) - it must not matter
+    chain = {"id": "c1", "hops": [{"kind": "proxy", "ref": "P2", "type": "vless", "sets": ["set-1"], "set": "set-1",
+                                   "auto": True, "pool": ["P2", "P1", "P3", "P6", "P8"]}]}
+    data["chains"] = [chain]
+    seen = []
+    for _ in range(7):
+        sid = cm.next_set_node(data, chain, 0, nodes)
+        assert sid in ("P2", "P5", "P7"), sid
+        chain["hops"][0]["ref"] = sid
+        seen.append(sid)
+    assert seen[:4] == ["P5", "P7", "P2", "P5"]
+    # the current proxy is outside the set (e.g. a direct one put there by someone else): the first of the set
+    chain["hops"][0]["ref"] = "P6"
+    assert cm.next_set_node(data, chain, 0, nodes) == "P2"
+    # an unusable member is dropped, nothing from outside is added: only P2 left besides the current -> P2
+    chain["hops"][0]["ref"] = "P5"
+    nodes_dead = [dict(n, port=0) if n["sid"] == "P7" else n for n in nodes]
+    assert cm.next_set_node(data, chain, 0, nodes_dead) == "P2"
+    # a one-proxy set: nothing else to go to (no fall back to the pool / other sets)
+    data["sets"][0]["proxies"] = ["P5"]
+    with pytest.raises(ValueError):
+        cm.next_set_node(data, chain, 0, nodes)
+
+
+def test_next_set_node_bridge_hop_only_ticked_bridges():
+    import chains_model as cm
+    nodes = [{"sid": f"P{i}", "name": f"P{i}", "proto": "vless", "port": 1100 + i, "running": True,
+              "bridge": i in (6, 7)} for i in range(1, 9)]
+    data = {"sets": [{"id": "set-2", "name": "B", "types": ["vless"], "proxies": ["P1", "P2", "P3", "P4"]}]}
+    first = {"kind": "proxy", "ref": "P1", "sets": ["set-2"], "set": "set-2", "auto": True,
+             "pool": ["P1", "P2", "P3", "P4", "P6", "P7"], "pool_source": "bridge", "bridge_src": "sets",
+             "pool_exclude": ["P2"], "pref": ""}
+    chain = {"id": "c9", "service": cm.SERVICE_ONBRIDGE, "node": "P8",
+             "hops": [first, {"kind": "proxy", "ref": "P8"}], "node_hop": 1}
+    data["chains"] = [chain]
+    assert cm.next_sets(chain, 0) == ["set-2"]
+    seen = []
+    for _ in range(4):
+        sid = cm.next_set_node(data, chain, 0, nodes)
+        assert sid in ("P1", "P3", "P4"), sid          # P2 is unticked, P6 / P7 are the group 🌉 Bridge
+        first["ref"] = sid
+        seen.append(sid)
+    assert seen == ["P3", "P4", "P1", "P3"]
+    # the bridge source is the group 🌉 Bridge: a leftover "sets" key is not a choice - no button, refused
+    first.pop("bridge_src")
+    assert cm.next_sets(chain, 0) == []
+    with pytest.raises(ValueError):
+        cm.next_set_node(data, chain, 0, nodes)
+
+
+# ── "через главный узел": the main node as the first link of a chain (systun_via, 17.11.2026) ──
+def _via_world():
+    """The main node (hop 1 on the direct set D1/D2), an ordinary chain on T1 (dials through the TUN), a chain on D1
+    (a direct node), a chain "↗ мимо TUN", a chain whose hop 1 has its own instances "tun_bypass", an AmneziaWG hop 1,
+    a chain whose hop 1 rides another chain (chain_bridge)."""
+    nodes = [{"sid": s, "name": s, "proto": p, "port": 1100 + i, "running": True}
+             for i, (s, p) in enumerate([("D1", "vless"), ("D2", "vless"), ("T1", "vless"), ("T2", "vless"),
+                                         ("F1", "vless"), ("A1", "amneziawg"), ("R1", "vless"), ("X1", "vless")])]
+    nodes[4]["tun_bypass"] = True
+    nodes[6]["chain_bridge"] = {"chain": "c-ok", "port": 2001, "name": "ok"}
+    direct_set = {"id": "set-9", "name": "Главный узел - прямые", "types": ["vless"], "service": "system_tun_direct",
+                  "proxies": ["D1", "D2"], "auto": ["D1", "D2"]}
+    main = {"id": "c-main", "name": "Главный узел", "service": "system_tun", "port": 1888, "auto": True,
+            "hops": [{"kind": "proxy", "ref": "D1", "type": "vless", "sets": ["set-9"], "set": "set-9", "auto": True,
+                      "pool": ["D1", "D2"]}]}
+
+    def ch(cid, ref, **kw):
+        return {"id": cid, "name": cid, "port": 1950, "hops": [{"kind": "proxy", "ref": ref},
+                                                              {"kind": "proxy", "ref": "X1"}], **kw}
+    data = {"sets": [direct_set], "chains": [main, ch("c-ok", "T1"), ch("c-direct", "D2"),
+                                             ch("c-bypass", "T2", tun_bypass=True), ch("c-flag", "F1"),
+                                             ch("c-awg", "A1"), ch("c-rides", "R1")]}
+    return data, nodes
+
+
+def _via(server, monkeypatch, enabled=True, tun="running", awg=""):
+    monkeypatch.setattr(server, "systun_settings", lambda: {"enabled": enabled, "port": 1888, "tun_name": "v2s-system"})
+    monkeypatch.setattr(server, "systun_tun_state", lambda: tun)
+    monkeypatch.setattr(server, "_bypass_nodes", lambda: [])
+    get = server.B.get
+    monkeypatch.setattr(server.B, "get", lambda k, d=None: awg if k == "awg_bind_interface" else get(k, d))
+    data, nodes = _via_world()
+    ctx = server.systun_via_ctx(data, nodes, {})
+    return {c["id"]: server.systun_via(c, ctx) for c in data["chains"]}, ctx
+
+
+def test_via_main_follows_the_routing_rules(client, monkeypatch):
+    _, server = client
+    v, ctx = _via(server, monkeypatch)
+    assert ctx is not None and ctx["info"]["chain"] == "c-main"
+    assert v["c-main"] is None                                   # the main node never shows itself
+    ok = v["c-ok"]
+    assert ok and ok["chain"] == "c-main" and ok["port"] == 1888 and ok["entry"]["sid"] == "T1"
+    assert ok["current"] == {"sid": "D1", "name": "D1"} and ok["through"] is None and ok["tun"] == "running"
+    assert ok["state"] in ("up", "down", "starting", "error")
+    # hop 1 is only a CANDIDATE of the main node (a member of the direct set it does not ride) and this chain holds
+    # it: through the main node (17.11.2026), the main node does not pick it (bridge_taken)
+    d2 = v["c-direct"]
+    assert d2 and d2["entry"]["sid"] == "D2" and d2["through"] is None
+    assert "D2" not in ctx["direct"] and "D1" in ctx["direct"]
+    assert v["c-bypass"] is None                                 # "↗ мимо TUN"
+    assert v["c-flag"] is None                                   # the node's own instances "tun_bypass"
+    assert v["c-awg"] and v["c-awg"]["entry"]["sid"] == "A1"      # AmneziaWG by the routes -> into the TUN
+    rides = v["c-rides"]                                         # hop 1 rides c-ok -> c-ok's hop 1 decides
+    assert rides and rides["through"] == "c-ok" and rides["entry"]["sid"] == "T1"
+
+
+def test_via_main_onbridge_on_a_direct_set_bridge(client, monkeypatch):
+    """17.11.2026: the On-Bridge chains whose bridge is in "Главный узел - прямые" go through the main node; only the
+    main node's CURRENT hop 1 is direct (a chain on it goes past); "↗ мимо TUN" of a service chain - its bridge
+    direct."""
+    _, server = client
+    import chains_model as cm
+    monkeypatch.setattr(server, "systun_settings", lambda: {"enabled": True, "port": 1888, "tun_name": "v2s-system"})
+    monkeypatch.setattr(server, "systun_tun_state", lambda: "running")
+    monkeypatch.setattr(server, "_bypass_nodes", lambda: [])
+    data, nodes = _via_world()
+    nodes += [{"sid": s, "name": s, "proto": "vless", "port": 1200 + i, "running": True, "bridge": True}
+              for i, s in enumerate(("B1", "B2"))]
+    nodes += [{"sid": "N1", "name": "N1", "proto": "vless", "port": 1300, "running": True},
+              {"sid": "N2", "name": "N2", "proto": "vless", "port": 1301, "running": True}]
+    data["sets"][0]["proxies"] += ["B1", "B2"]
+    data["chains"][0]["hops"][0]["pool"] += ["B1", "B2"]
+
+    def ob(cid, node, bridge, **kw):
+        return {"id": cid, "name": cid, "port": 1960, "service": cm.SERVICE_ONBRIDGE, "node": node, "node_hop": 1,
+                "hops": [{"kind": "proxy", "ref": bridge, "auto": True, "pool_source": "bridge", "pool": [bridge]},
+                         {"kind": "proxy", "ref": node}], **kw}
+    data["chains"] += [ob("c-ob", "N1", "B1"), ob("c-ob-bypass", "N2", "B2", tun_bypass=True),
+                       ob("c-ob-main", "X1", "D1")]
+    ctx = server.systun_via_ctx(data, nodes, {})
+    v = {c["id"]: server.systun_via(c, ctx) for c in data["chains"]}
+    assert v["c-ob"] and v["c-ob"]["entry"]["sid"] == "B1"          # the bridge B1 dials through the TUN
+    assert v["c-ob-bypass"] is None and "B2" in ctx["direct"]       # "Прямой режим" of the service chain
+    assert v["c-ob-main"] is None                                   # D1 = hop 1 of the main node now: direct
+    assert "B1" not in ctx["direct"]
+
+
+def test_via_main_none_when_off_or_tun_down(client, monkeypatch):
+    _, server = client
+    assert _via(server, monkeypatch, enabled=False)[1] is None
+    assert _via(server, monkeypatch, tun="stopped")[1] is None
+    v, ctx = _via(server, monkeypatch, tun="starting")
+    assert ctx is not None and v["c-ok"]["tun"] == "starting"
+    v, _ = _via(server, monkeypatch, awg="auto-physical")         # AWG bound to the physical interface
+    assert v["c-awg"] is None and v["c-ok"] is not None
+
+
+def test_via_main_none_without_the_direct_set(client, monkeypatch):
+    _, server = client
+    monkeypatch.setattr(server, "systun_settings", lambda: {"enabled": True, "port": 1888, "tun_name": "v2s-system"})
+    monkeypatch.setattr(server, "systun_tun_state", lambda: "running")
+    data, nodes = _via_world()
+    data["sets"][0]["proxies"], data["sets"][0]["auto"] = [], []
+    assert server.systun_via_ctx(data, nodes, {}) is None      # system_tun_problem: the host keeps the option off
+
+
+def test_via_main_in_state_and_tun_status_file(client, monkeypatch, tmp_path):
+    c, server = client
+    s = c.get("/api/state").json()
+    assert all("via_main" in ch for ch in s["chains"])
+    assert all(ch["via_main"] is None for ch in s["chains"] if ch.get("system_tun"))
+    # live: runtime/system-tun/status.json of the helper; a stale heartbeat = stopped
+    import time as _t
+    f = tmp_path / "status.json"
+    monkeypatch.setattr(server, "SYSTUN_STATUS_FILE", f)
+    monkeypatch.setattr(server, "live", lambda: True)
+    f.write_text(json.dumps({"state": "running", "ts": int(_t.time() * 1000)}), encoding="utf-8")
+    assert server.systun_tun_state() == "running"
+    f.write_text(json.dumps({"state": "running", "ts": int((_t.time() - 60) * 1000)}), encoding="utf-8")
+    assert server.systun_tun_state() == "stopped"
+    f.write_text(json.dumps({"state": "stopped", "ts": int(_t.time() * 1000)}), encoding="utf-8")
+    assert server.systun_tun_state() == "stopped"
+    f.unlink()
+    assert server.systun_tun_state() == "stopped"
+
+
+def test_patch_tun_bypass_of_a_service_onbridge_chain(client):
+    """"Прямой режим" (17.11.2026): PATCH {tun_bypass} is accepted for a service On-Bridge chain (its hops stay
+    locked), kept over a reload, the chain then goes past the main node (via_main None); the main node -> 409."""
+    c, _ = client
+    s = c.get("/api/state").json()
+    svc = next((ch for ch in s["chains"] if ch.get("service") and not ch.get("system_tun")), None)
+    if svc is None:
+        pytest.skip("no service On-Bridge chain in the sandbox")
+    cid, hops = svc["id"], [h["ref"] for h in svc["hops"]]
+    try:
+        r = c.patch(f"/api/chains/{cid}", json={"tun_bypass": True})
+        assert r.status_code == 200, r.text
+        ch = r.json()
+        assert ch["tun_bypass"] is True and ch["service"] and ch["via_main"] is None
+        assert [h["ref"] for h in ch["hops"]] == hops
+        s2 = c.get("/api/state").json()
+        again = next(x for x in s2["chains"] if x["id"] == cid)
+        assert again["tun_bypass"] is True and again["service"] and again["via_main"] is None
+        if (s2.get("system_tun") or {}).get("enabled"):           # in the whitelist "Идут напрямую"
+            assert any(d.get("kind") == "chain" and d.get("id") == cid for d in s2["system_tun"].get("direct") or [])
+        r = c.patch(f"/api/chains/{cid}", json={"tun_bypass": False})
+        assert r.status_code == 200 and r.json()["tun_bypass"] is False and r.json()["service"]
+    finally:
+        c.patch(f"/api/chains/{cid}", json={"tun_bypass": False})
+    main = next((ch for ch in s["chains"] if ch.get("system_tun")), None)
+    if main is not None:
+        assert c.patch(f"/api/chains/{main['id']}", json={"tun_bypass": False}).status_code == 409
+
+
+def test_main_node_switch_is_the_setting_and_keeps_the_chain_up(client):
+    """17.11.2026 (bug: the switch of the main node turned it "on" while ⚙ still said "выключен в настройках", and
+    the switch-on put the running main node down): PATCH {enabled} of the main node writes settings "system_tun"
+    "enabled" (GET /api/settings/system_tun agrees, the card shows it), and switching on / off never stops the
+    already running chain (sandbox: B.rt.set_down only for a chain made just now)."""
+    c, server = client
+    if c.put("/api/settings/system_tun", json={"enabled": True}).status_code != 200:
+        pytest.skip("no main node in the sandbox")
+    main = next((ch for ch in c.get("/api/state").json()["chains"] if ch.get("system_tun")), None)
+    if main is None:
+        pytest.skip("no main node in the sandbox")
+    cid = main["id"]
+    c.post(f"/api/chains/{cid}/start")
+    before = next(ch for ch in c.get("/api/state").json()["chains"] if ch["id"] == cid)["state"]
+    assert before in ("up", "starting")
+    try:
+        r = c.patch(f"/api/chains/{cid}", json={"enabled": False})
+        assert r.status_code == 200, r.text
+        assert r.json()["enabled"] is False
+        assert c.get("/api/settings/system_tun").json()["enabled"] is False
+        r = c.patch(f"/api/chains/{cid}", json={"enabled": True})
+        assert r.status_code == 200 and r.json()["enabled"] is True
+        assert c.get("/api/settings/system_tun").json()["enabled"] is True
+        after = next(ch for ch in c.get("/api/state").json()["chains"] if ch["id"] == cid)
+        assert after["state"] in ("up", "starting") and after["enabled"] is True     # not put down by the switch
+        assert c.patch(f"/api/chains/{cid}", json={"enabled": "yes"}).status_code == 422
+    finally:
+        c.put("/api/settings/system_tun", json={"enabled": True})
+
+
+def _with_sub(server, cid, ref):
+    """A failover sub-chain "unit-2" on bridge `ref` written straight into the sandbox (no free failover bridge
+    needed): {"unit", "subs"} as chains_failover stores them."""
+    data = server.load_data()
+    ch = server.cm.find(data, cid)
+    ch["unit"] = {"id": "unit-1", "port": 0, "bridge_port": 0}
+    ch["subs"] = [{"id": "unit-2", "ref": ref, "port": 0, "bridge_port": 0, "hop": {"kind": "proxy", "ref": ref}}]
+    server.cm.save(data, server.B.set_)
+
+
+def test_unit_view_patch_and_promote(client):
+    """17.11.2026: GET /units/{uid} - the chain as the sub-chain sees it; ?unit= on the hop endpoints and PATCH
+    /units/{uid} edit ITS hop 1 only (hops 2..N - 409); POST /units/{uid}/promote swaps it with the main unit."""
+    c, server = client
+    v = _vless(c)
+    if len(v) < 4:
+        pytest.skip("not enough vless nodes in the copied instances")
+    cid = c.post("/api/chains", json={"hops": [{"kind": "proxy", "ref": v[0]}, {"kind": "proxy", "ref": v[1]}]}).json()["id"]
+    try:
+        _with_sub(server, cid, v[2])
+        u = c.get(f"/api/chains/{cid}/units/unit-2")
+        assert u.status_code == 200, u.text
+        u = u.json()
+        assert u["unit"] == "unit-2" and [h["ref"] for h in u["hops"]] == [v[2], v[1]] and len(u["units"]) == 2
+        assert c.get(f"/api/chains/{cid}/units/unit-1").json()["hops"][0]["ref"] == v[0]
+        assert c.get(f"/api/chains/{cid}/units/nope").status_code == 404
+        # the hop endpoints with ?unit=
+        r = c.put(f"/api/chains/{cid}/hops/0?unit=unit-2", json={"kind": "proxy", "ref": v[3]})
+        assert r.status_code == 200, r.text
+        assert r.json()["hops"][0]["ref"] == v[3]
+        assert c.get(f"/api/chains/{cid}/subs").json()[1]["ref"] == v[3]
+        # PATCH the unit: only its hop 1 changes
+        r = c.patch(f"/api/chains/{cid}/units/unit-2", json={"lock": True})
+        assert r.status_code == 200, r.text
+        assert r.json()["unit"] == "unit-2" and r.json()["hops"][0]["lock"] is True
+        assert next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)["hops"][0]["lock"] is False
+        assert c.patch(f"/api/chains/{cid}/hops/1?unit=unit-2", json={"lock": True}).status_code == 409
+        assert c.get(f"/api/chains/{cid}/hops/0/menu?unit=unit-2").status_code == 200
+        assert c.get(f"/api/chains/{cid}/candidates?index=0&mode=replace&unit=unit-2").status_code == 200
+        # promote: the sub's hop 1 -> hop 1 of the chain, the old main -> that sub
+        r = c.post(f"/api/chains/{cid}/units/unit-2/promote")
+        assert r.status_code == 200, r.text
+        ch = r.json()
+        assert [h["ref"] for h in ch["hops"]] == [v[3], v[1]] and ch["hops"][0]["lock"] is True
+        assert [(x["id"], x["main"], x["ref"]) for x in ch["units"]] == [("unit-2", True, v[3]), ("unit-1", False, v[0])]
+        old = c.get(f"/api/chains/{cid}/units/unit-1").json()
+        assert old["hops"][0]["ref"] == v[0] and old["hops"][0]["lock"] is False
+        assert c.post(f"/api/chains/{cid}/units/unit-2/promote").status_code == 409     # already the main one
+        assert c.post(f"/api/chains/{cid}/units/nope/promote").status_code == 409
+    finally:
+        c.delete(f"/api/chains/{cid}")
+
+
+def test_unit_globe_checks_sub_hop1(client):
+    """17.11.2026: 🌐 of hop 1 in the sub-chain view (POST .../hops/0/globe?unit=uid) checks THAT sub-chain's hop-1
+    node, not the main unit's; hops 2..N of a sub - 409, an unknown unit - 404; live: no running node - an error."""
+    c, server = client
+    v = _vless(c)
+    if len(v) < 3:
+        pytest.skip("not enough vless nodes in the copied instances")
+    cid = c.post("/api/chains", json={"hops": [{"kind": "proxy", "ref": v[0]}, {"kind": "proxy", "ref": v[1]}]}).json()["id"]
+    try:
+        _with_sub(server, cid, v[2])
+        main = c.post(f"/api/chains/{cid}/hops/0/globe", json={})
+        sub = c.post(f"/api/chains/{cid}/hops/0/globe?unit=unit-2", json={})
+        assert main.status_code == 200 and sub.status_code == 200, sub.text
+        assert main.json()["ip"] == server.rtm.fake_ip(v[0])
+        assert sub.json()["ip"] == server.rtm.fake_ip(v[2]) != main.json()["ip"]
+        # the main unit scoped by its own id - the chain itself
+        assert c.post(f"/api/chains/{cid}/hops/0/globe?unit=unit-1", json={}).json()["ip"] == server.rtm.fake_ip(v[0])
+        assert c.post(f"/api/chains/{cid}/hops/1/globe?unit=unit-2", json={}).status_code == 409
+        assert c.post(f"/api/chains/{cid}/hops/0/globe?unit=nope", json={}).status_code == 404
+        # nothing changed by the check (the sub's copy is never written back)
+        assert c.get(f"/api/chains/{cid}/subs").json()[1]["ref"] == v[2]
+        assert server._unit_hop1_probe([])["ok"] is False
+    finally:
+        c.delete(f"/api/chains/{cid}")
+
+
+# ── "Главный ∥ мост" (parallel_main, active-active main node + bridge of a service On-Bridge chain, 17.11.2026) ──
+def _make_service(server, cid, node):
+    """Chain `cid` made a service On-Bridge chain of node `node` (hop 2) straight in the sandbox."""
+    data = server.load_data()
+    ch = server.cm.find(data, cid)
+    ch["service"], ch["node"] = server.cm.SERVICE_ONBRIDGE, node
+    server.cm.save(data, server.B.set_)
+
+
+def test_parallel_main_patch_of_a_service_onbridge_chain(client):
+    """PATCH {parallel_main} of a service On-Bridge chain: on - kept over a reload, the chain goes past the main node
+    ("Прямой режим" forced: tun_bypass true, via_main None), parallel_paths {main, bridge} (sandbox: from the mock
+    state); "Прямой режим" off while the mode is on - 409; off - parallel_paths None, tun_bypass back as it was."""
+    c, server = client
+    v = _vless(c)
+    if len(v) < 2:
+        pytest.skip("not enough vless nodes in the copied instances")
+    cid = c.post("/api/chains", json={"hops": [{"kind": "proxy", "ref": v[0]}, {"kind": "proxy", "ref": v[1]}]}).json()["id"]
+    try:
+        _make_service(server, cid, v[1])
+        ch = next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)
+        assert ch["service"] and ch["parallel_main"] is False and ch["parallel_paths"] is None
+        assert ch["tun_bypass"] is False
+        r = c.patch(f"/api/chains/{cid}", json={"parallel_main": True})
+        assert r.status_code == 200, r.text
+        ch = r.json()
+        assert ch["parallel_main"] is True and ch["tun_bypass"] is True and ch["via_main"] is None
+        pp = ch["parallel_paths"]
+        assert set(pp) == {"main", "bridge"} and {"alive", "ms"} <= set(pp["main"])
+        assert {"alive", "ms", "unit_id"} <= set(pp["bridge"])
+        again = next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)
+        assert again["parallel_main"] is True
+        stored = server.cm.find(server.load_data(), cid)
+        assert stored["parallel_main"] is True and "tun_bypass" not in stored      # tun_bypass is derived
+        # "Прямой режим" cannot be switched off under the mode; on - accepted (no-op)
+        assert c.patch(f"/api/chains/{cid}", json={"tun_bypass": False}).status_code == 409
+        assert c.patch(f"/api/chains/{cid}", json={"tun_bypass": True}).status_code == 200
+        # parallel_main goes first in one PATCH: off + bypass off together pass
+        r = c.patch(f"/api/chains/{cid}", json={"parallel_main": False, "tun_bypass": False})
+        assert r.status_code == 200, r.text
+        ch = r.json()
+        assert ch["parallel_main"] is False and ch["parallel_paths"] is None and ch["tun_bypass"] is False
+        assert c.patch(f"/api/chains/{cid}", json={"parallel_main": "yes"}).status_code == 422
+    finally:
+        c.delete(f"/api/chains/{cid}")
+
+
+def test_parallel_main_global_default(client):
+    """settings "parallel_main_default": a service chain without its own "parallel_main" follows it (source
+    "default"); an explicit false wins (source "chain"); PATCH {parallel_main: null} - back to the default; a plain
+    chain is never touched; PUT 422 for a non-bool."""
+    c, server = client
+    v = _vless(c)
+    if len(v) < 2:
+        pytest.skip("not enough vless nodes in the copied instances")
+    hops = [{"kind": "proxy", "ref": v[0]}, {"kind": "proxy", "ref": v[1]}]
+    cid = c.post("/api/chains", json={"hops": hops}).json()["id"]
+    plain = c.post("/api/chains", json={"hops": hops}).json()["id"]
+    get = lambda x: next(ch for ch in c.get("/api/state").json()["chains"] if ch["id"] == x)  # noqa: E731
+    try:
+        _make_service(server, cid, v[1])
+        assert c.get("/api/settings/parallel_main_default").json() == {"enabled": False}
+        assert c.get("/api/state").json()["parallel_main_default"] is False
+        ch = get(cid)
+        assert ch["parallel_main"] is False and ch["parallel_main_source"] == "default"
+        assert c.put("/api/settings/parallel_main_default", json={"enabled": "yes"}).status_code == 422
+        r = c.put("/api/settings/parallel_main_default", json={"enabled": True})
+        assert r.status_code == 200 and r.json() == {"enabled": True}
+        assert c.get("/api/state").json()["parallel_main_default"] is True
+        ch = get(cid)
+        assert ch["parallel_main"] is True and ch["parallel_main_source"] == "default"
+        assert ch["tun_bypass"] is True and ch["parallel_paths"] is not None
+        assert "parallel_main" not in server.cm.find(server.load_data(), cid)
+        # "Прямой режим" off under the default mode - 409, as under an own one
+        assert c.patch(f"/api/chains/{cid}", json={"tun_bypass": False}).status_code == 409
+        p = get(plain)                                            # not a service chain: never in the mode
+        assert p["parallel_main"] is False and p["tun_bypass"] is False
+        # an explicit false wins over the default and is kept
+        r = c.patch(f"/api/chains/{cid}", json={"parallel_main": False})
+        assert r.status_code == 200, r.text
+        assert r.json()["parallel_main"] is False and r.json()["parallel_main_source"] == "chain"
+        assert server.cm.find(server.load_data(), cid)["parallel_main"] is False
+        assert get(cid)["parallel_main"] is False
+        # null - back to the default
+        r = c.patch(f"/api/chains/{cid}", json={"parallel_main": None})
+        assert r.status_code == 200, r.text
+        assert r.json()["parallel_main"] is True and r.json()["parallel_main_source"] == "default"
+        assert "parallel_main" not in server.cm.find(server.load_data(), cid)
+        # an ordinary chain: null is accepted (no own value - off: the default is of the service chains only)
+        r = c.patch(f"/api/chains/{plain}", json={"parallel_main": None})
+        assert r.status_code == 200 and r.json()["parallel_main"] is False
+    finally:
+        c.put("/api/settings/parallel_main_default", json={"enabled": False})
+        c.delete(f"/api/chains/{cid}")
+        c.delete(f"/api/chains/{plain}")
+
+
+def test_parallel_main_of_a_socket_exit_riding_its_onbridge_chain(client):
+    """18.11.2026 (live chain-29 "Discord · USA_SOCKS-1", the clone of On-Bridge chain-19): the exit hop is the node's
+    own socket and that node is the node hop of its service On-Bridge chain - exit_node true, par_route = that chain,
+    parallel_paths = ITS paths while both are on; on switches the On-Bridge chain on too (it was off), off leaves it
+    on; the On-Bridge chain off by hand - par_route.parallel false, no paths. A plain dialled exit: no route."""
+    c, server = client
+    v = _vless(c)
+    # the node: one no other chain has as its node hop (the sandbox copies the live chains; other tests leave some)
+    held = {str(h.get("ref")) for x in server.load_data()["chains"] for h in (x.get("hops") or [])}
+    free = [s for s in v if s not in held]
+    if len(v) < 2 or not free:
+        pytest.skip("not enough vless nodes in the copied instances")
+    node = free[0]
+    bridge = next(s for s in v if s != node)
+    hops = [{"kind": "proxy", "ref": bridge}, {"kind": "proxy", "ref": node}]
+    svc = c.post("/api/chains", json={"hops": hops}).json()["id"]
+    rider = c.post("/api/chains", json={"hops": hops}).json()["id"]
+    get = lambda x: next(ch for ch in c.get("/api/state").json()["chains"] if ch["id"] == x)  # noqa: E731
+    try:
+        data = server.load_data()
+        s = server.cm.find(data, svc)
+        s.update(service=server.cm.SERVICE_ONBRIDGE, node=node, node_hop=1, exit_node=True)
+        server.cm.find(data, rider)["hops"][1]["socket"] = True
+        server.cm.save(data, server.B.set_)
+        r0 = get(rider)
+        assert r0["exit_node"] is True
+        assert {k: r0["par_route"][k] for k in ("id", "name", "parallel")} == \
+            {"id": svc, "name": get(svc)["name"], "parallel": False}
+        # the real first link (18.11.2026): the bridge of the node's On-Bridge chain, not the rider's own hop 1
+        rb = r0["par_route"]["bridge"]
+        assert rb["sid"] == bridge and rb["label"] == get(svc)["hops"][0]["label"] and rb["units"] == 0
+        assert rb["unit_id"] is None and rb["parallel"] == [] and rb["status"] in ("ok", "slow", "dead", "unknown")
+        assert r0["parallel_main"] is False and r0["parallel_paths"] is None
+        assert not any(h["node_hop"] for h in r0["hops"])                  # not a node hop of its own
+        assert get(svc)["exit_node"] is True and get(svc)["par_route"] is None
+        r = c.patch(f"/api/chains/{rider}", json={"parallel_main": True})
+        assert r.status_code == 200, r.text
+        ch = r.json()
+        assert ch["parallel_main"] is True and ch["tun_bypass"] is True and ch["par_route"]["parallel"] is True
+        assert set(ch["parallel_paths"]) == {"main", "bridge"}
+        assert server.cm.find(server.load_data(), svc)["parallel_main"] is True   # the node's chain switched on
+        assert get(svc)["parallel_main"] is True
+        r = c.patch(f"/api/chains/{rider}", json={"parallel_main": False})
+        assert r.status_code == 200 and r.json()["parallel_paths"] is None
+        assert get(svc)["parallel_main"] is True                              # off never touches it
+        assert c.patch(f"/api/chains/{rider}", json={"parallel_main": True}).status_code == 200
+        assert c.patch(f"/api/chains/{svc}", json={"parallel_main": False}).status_code == 200
+        ch = get(rider)
+        assert ch["parallel_main"] is True and ch["exit_node"] is True
+        assert ch["par_route"]["parallel"] is False and ch["parallel_paths"] is None
+        # a dialled exit (no socket): no route, no exit node of its own
+        data = server.load_data()
+        server.cm.find(data, rider)["hops"][1].pop("socket", None)
+        server.cm.save(data, server.B.set_)
+        ch = get(rider)
+        assert ch["par_route"] is None and ch["exit_node"] is False
+    finally:
+        c.delete(f"/api/chains/{rider}")
+        c.delete(f"/api/chains/{svc}")
+
+
+def test_parallel_main_with_direct_mode_on_any_chain(client):
+    """"Прямой режим" + "Главный ∥ мост" on ANY chain (18.11.2026, decision of the user): an ordinary chain takes
+    PATCH {parallel_main: true} - kept over a reload and the sanitizer, "Прямой режим" (tun_bypass) on with it and
+    not switched off under the mode (409); both off in one PATCH. The main node - 409, the flag never sticks."""
+    c, server = client
+    v = _vless(c)
+    if len(v) < 2:
+        pytest.skip("not enough vless nodes in the copied instances")
+    for hops in ([{"kind": "proxy", "ref": v[0]}, {"kind": "proxy", "ref": v[1]}], [{"kind": "proxy", "ref": v[0]}]):
+        cid = c.post("/api/chains", json={"hops": hops}).json()["id"]
+        get = lambda: next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)  # noqa: E731
+        try:
+            ch = get()
+            assert not ch["service"] and ch["parallel_main"] is False and ch["tun_bypass"] is False
+            r = c.patch(f"/api/chains/{cid}", json={"tun_bypass": True})
+            assert r.status_code == 200 and r.json()["tun_bypass"] is True, r.text
+            r = c.patch(f"/api/chains/{cid}", json={"parallel_main": True})
+            assert r.status_code == 200, r.text
+            ch = r.json()
+            assert ch["parallel_main"] is True and ch["parallel_main_source"] == "chain" and ch["tun_bypass"] is True
+            ch = get()
+            assert ch["parallel_main"] is True and ch["tun_bypass"] is True and ch["via_main"] is None
+            stored = server.cm.find(server.load_data(), cid)
+            assert stored["parallel_main"] is True
+            # the sanitizer keeps it (a save + load round trip)
+            data = server.load_data()
+            server.cm.save(data, server.B.set_)
+            assert server.cm.find(server.load_data(), cid)["parallel_main"] is True
+            # "Прямой режим" cannot be switched off under the mode
+            assert c.patch(f"/api/chains/{cid}", json={"tun_bypass": False}).status_code == 409
+            r = c.patch(f"/api/chains/{cid}", json={"parallel_main": False, "tun_bypass": False})
+            assert r.status_code == 200, r.text
+            assert r.json()["parallel_main"] is False and r.json()["tun_bypass"] is False
+        finally:
+            c.delete(f"/api/chains/{cid}")
+    main = next((ch for ch in c.get("/api/state").json()["chains"] if ch.get("system_tun")), None)
+    if main is not None:
+        assert c.patch(f"/api/chains/{main['id']}", json={"parallel_main": True}).status_code == 409
+        assert "parallel_main" not in (server.cm.find(server.load_data(), main["id"]) or {})
+
+
+def test_parallel_paths_from_the_live_state(client):
+    """Live: STATE "parallel" of the chains mod (chains_units._par_state) -> rt "parallel_paths" (runtime.from_view)
+    -> Chain.parallel_paths; alive only for a verdict "works" (unknown - false, its ms dropped)."""
+    _, server = client
+    rtm = server.rtm
+    chain = {"id": "c-p", "service": "on_bridge", "node": "N1", "parallel_main": True,
+             "hops": [{"kind": "proxy", "ref": "B1"}, {"kind": "proxy", "ref": "N1"}]}
+    st = {"running": True, "parallel": {"main": {"alive": True, "ms": 41, "port": 1888, "in_front": True},
+                                        "bridge": {"alive": None, "ms": 77, "unit_id": "unit-2"}}}
+    rt = rtm.from_view(chain, {"ok": True, "running": True, "hops": []}, st)
+    assert rt["parallel_paths"] == {"main": {"alive": True, "ms": 41},
+                                    "bridge": {"alive": False, "ms": None, "unit_id": "unit-2"}}
+    assert server.parallel_paths_json(chain, rt) == rt["parallel_paths"]
+    assert rtm.from_view(chain, {"ok": True}, {"running": True})["parallel_paths"] is None
+    assert rtm.unknown(chain)["parallel_paths"] is None
+    # the mode off: never shown, whatever the mod still says
+    assert server.parallel_paths_json(dict(chain, parallel_main=False), rt) is None
+    # an ordinary chain in the mode (18.11.2026: any chain) - shown; the main node - never
+    assert server.parallel_paths_json(dict(chain, service=None), rt) == rt["parallel_paths"]
+    assert server.parallel_paths_json(dict(chain, service=server.cm.SERVICE_SYSTEM_TUN), rt) is None
+
+
+def test_parallel_main_chain_goes_past_the_main_node(client, monkeypatch):
+    """The bridge path of "Главный ∥ мост" is the SECOND path next to the main node: its bridge goes out directly
+    (tun_bypass derived, in the direct plan), the chain has no via_main."""
+    _, server = client
+    import chains_model as cm
+    monkeypatch.setattr(server, "systun_settings", lambda: {"enabled": True, "port": 1888, "tun_name": "v2s-system"})
+    monkeypatch.setattr(server, "systun_tun_state", lambda: "running")
+    monkeypatch.setattr(server, "_bypass_nodes", lambda: [])
+    data, nodes = _via_world()
+    nodes += [{"sid": "B1", "name": "B1", "proto": "vless", "port": 1200, "running": True, "bridge": True},
+              {"sid": "B2", "name": "B2", "proto": "vless", "port": 1201, "running": True, "bridge": True},
+              {"sid": "N1", "name": "N1", "proto": "vless", "port": 1300, "running": True},
+              {"sid": "N2", "name": "N2", "proto": "vless", "port": 1301, "running": True}]
+
+    def ob(cid, node, bridge, **kw):
+        return {"id": cid, "name": cid, "port": 1960, "service": cm.SERVICE_ONBRIDGE, "node": node, "node_hop": 1,
+                "hops": [{"kind": "proxy", "ref": bridge, "auto": True, "pool_source": "bridge", "pool": [bridge]},
+                         {"kind": "proxy", "ref": node}], **kw}
+    data["chains"] += [ob("c-par", "N1", "B1", parallel_main=True), ob("c-plain", "N2", "B2")]
+    assert cm.tun_bypass(cm.find(data, "c-par")) and not cm.tun_bypass(cm.find(data, "c-plain"))
+    ctx = server.systun_via_ctx(data, nodes, {})
+    v = {c["id"]: server.systun_via(c, ctx) for c in data["chains"]}
+    assert v["c-par"] is None and "B1" in ctx["direct"]
+    assert v["c-plain"] and "B2" not in ctx["direct"]
+
+
+# ── "Дублирование через VPS" (dup_vps.json "chains", udp_dup of the chain's runner, 17.11.2026) ──
+def _dup_chain(c, server, v, subs=True):
+    cid = c.post("/api/chains", json={"hops": [{"kind": "proxy", "ref": v[0]}, {"kind": "proxy", "ref": v[1]}]}).json()["id"]
+    _make_service(server, cid, v[1])
+    if subs:
+        _with_sub(server, cid, v[2])
+    return cid
+
+
+def test_dup_vps_patch_of_a_service_chain_with_subs(client):
+    """PATCH {dup_vps}: on - the chain id in the sandbox dup_vps.json "chains" (enabled), Chain.dup_vps.enabled; off -
+    removed; a non-bool - 422. The sandbox has a ready demo VPS (never the live dup_vps.json)."""
+    c, server = client
+    v = _vless(c)
+    if len(v) < 3:
+        pytest.skip("not enough vless nodes in the copied instances")
+    assert server.B.dup_file == server.SANDBOX_DUP and Path(os.environ["PROTO_DATA_DIR"]) in server.SANDBOX_DUP.parents
+    cid = _dup_chain(c, server, v)
+    try:
+        ch = next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)
+        assert ch["has_subchains"] is True
+        assert ch["dup_vps"]["enabled"] is False and ch["dup_vps"]["ready"] is True and ch["dup_vps"]["problems"] == []
+        r = c.patch(f"/api/chains/{cid}", json={"dup_vps": True})
+        assert r.status_code == 200, r.text
+        assert r.json()["dup_vps"]["enabled"] is True
+        stored = server.dvm.load(server.SANDBOX_DUP)
+        assert stored["enabled"] is True and cid in stored["chains"]
+        assert c.patch(f"/api/chains/{cid}", json={"dup_vps": True}).json()["dup_vps"]["enabled"] is True   # idempotent
+        assert server.dvm.load(server.SANDBOX_DUP)["chains"].count(cid) == 1
+        assert c.patch(f"/api/chains/{cid}", json={"dup_vps": "yes"}).status_code == 422
+        r = c.patch(f"/api/chains/{cid}", json={"dup_vps": False})
+        assert r.status_code == 200 and r.json()["dup_vps"]["enabled"] is False
+        assert cid not in server.dvm.load(server.SANDBOX_DUP)["chains"]
+    finally:
+        c.patch(f"/api/chains/{cid}", json={"dup_vps": False})
+        c.delete(f"/api/chains/{cid}")
+
+
+def test_dup_vps_refused(client):
+    """409: an ordinary chain, a service chain without sub-chains (has_subchains false), VPS settings not ready (the
+    text names the problems); off is always accepted."""
+    c, server = client
+    v = _vless(c)
+    if len(v) < 3:
+        pytest.skip("not enough vless nodes in the copied instances")
+    plain = c.post("/api/chains", json={"hops": [{"kind": "proxy", "ref": v[0]}, {"kind": "proxy", "ref": v[1]}]}).json()["id"]
+    bare = _dup_chain(c, server, v, subs=False)
+    full = _dup_chain(c, server, v)
+    saved = server.SANDBOX_DUP.read_bytes()
+    try:
+        r = c.patch(f"/api/chains/{plain}", json={"dup_vps": True})
+        assert r.status_code == 409 and "On-Bridge" in r.json()["detail"]
+        ch = next(x for x in c.get("/api/state").json()["chains"] if x["id"] == bare)
+        assert ch["has_subchains"] is False
+        r = c.patch(f"/api/chains/{bare}", json={"dup_vps": True})
+        assert r.status_code == 409 and "сабцепочк" in r.json()["detail"]
+        assert c.patch(f"/api/chains/{bare}", json={"dup_vps": False}).status_code == 200
+        server.dup_save({})                                       # no VPS, no keys
+        ch = next(x for x in c.get("/api/state").json()["chains"] if x["id"] == full)
+        assert ch["dup_vps"]["ready"] is False and "не задан адрес VPS" in ch["dup_vps"]["problems"]
+        r = c.patch(f"/api/chains/{full}", json={"dup_vps": True})
+        assert r.status_code == 409 and "не задан адрес VPS" in r.json()["detail"]
+        assert server.dvm.load(server.SANDBOX_DUP)["chains"] == []
+    finally:
+        server.SANDBOX_DUP.write_bytes(saved)
+        server._DUP_CACHE.clear()
+        for cid in (plain, bare, full):
+            c.delete(f"/api/chains/{cid}")
+
+
+def test_dup_vps_stats_from_the_live_state(client):
+    """Live: STATE "dup_vps" of the chains mod (chains_units._dup_state) -> rt "dup_vps" (runtime.from_view) ->
+    Chain.dup_vps {running, error, stats}; the mode off for the chain - no stats whatever the mod says."""
+    _, server = client
+    rtm = server.rtm
+    chain = {"id": "c-d", "service": "on_bridge", "node": "N1",
+             "hops": [{"kind": "proxy", "ref": "B1"}, {"kind": "proxy", "ref": "N1"}]}
+    stats = {"alive": 1, "paths": [{"name": "p1", "alive": True}, {"name": "p2", "alive": False}]}
+    st = {"running": True, "dup_vps": {"running": True, "error": "", "stats": stats}}
+    rt = rtm.from_view(chain, {"ok": True, "running": True, "hops": []}, st)
+    assert rt["dup_vps"] == {"running": True, "error": None, "stats": stats}
+    assert rtm.unknown(chain)["dup_vps"] is None
+    assert rtm.from_view(chain, {"ok": True}, {"running": True})["dup_vps"] is None
+    cfg = dict(server.dvm.gen_keys({"vps_host": "203.0.113.10", "chains": ["c-d"]}), enabled=True)
+    out = server.dup_vps_json(chain, rt, cfg)
+    assert out["enabled"] is True and out["ready"] is True and out["running"] is True and out["stats"] == stats
+    off = server.dup_vps_json(chain, rt, dict(cfg, chains=["other"]))
+    assert off["enabled"] is False and off["stats"] is None and off["ready"] is True
+
+
+# ── "Резервный узел" in parallel with a hop (decision of the user 18.11.2026) ──
+_PAR_NODES = [
+    {"sid": f"PV-{i}", "name": f"PV {i}", "proto": "vless", "port": 21000 + i, "flag": "", "running": False,
+     "bridge": False, "host": f"10.0.0.{i}"} for i in range(1, 8)
+] + [{"sid": "PA-1", "name": "PA 1", "proto": "amneziawg", "port": 21100, "flag": "", "running": False,
+      "bridge": False, "host": "10.0.1.1"}]
+
+
+@pytest.fixture()
+def par_client(client, monkeypatch):
+    """The sandbox client with its OWN node list (never the user's instances.json) and no geo rule."""
+    c, server = client
+    monkeypatch.setattr(server, "load_nodes", lambda: [dict(n) for n in _PAR_NODES])
+    monkeypatch.setattr(server.cm, "geo_block_on", lambda get=None: False)
+    made = []
+    try:
+        yield c, server, made
+    finally:
+        for cid in made:
+            c.delete(f"/api/chains/{cid}")
+
+
+def _par_chain(c, made, refs=("PV-1", "PV-2", "PV-3")):
+    ch = c.post("/api/chains", json={"hops": [{"kind": "proxy", "ref": r} for r in refs]}).json()
+    made.append(ch["id"])
+    return ch
+
+
+def test_parallel_add_remove_and_persist(par_client):
+    c, server, made = par_client
+    cid = _par_chain(c, made)["id"]
+    assert c.get("/api/state").json()["meta"]["max_parallel"] == 3
+    r = c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "PV-4"})
+    assert r.status_code == 200, r.text
+    h = r.json()["hops"][1]
+    assert [p["sid"] for p in h["parallel"]] == ["PV-4"] and h["parallel"][0]["label"] == "PV 4"
+    assert h["parallel_problem"] is None
+    # stored per hop in the settings (sandbox copy) and seen after a reload of the state
+    stored = server.cm.find(server.load_data(), cid)["hops"][1]
+    assert stored["parallel"] == ["PV-4"]
+    again = next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)
+    assert [p["sid"] for p in again["hops"][1]["parallel"]] == ["PV-4"]
+    assert again["hops"][0]["parallel"] == [] and again["hops"][2]["parallel"] == []
+    # remove
+    r = c.delete(f"/api/chains/{cid}/hops/1/parallel/PV-4")
+    assert r.status_code == 200 and r.json()["hops"][1]["parallel"] == []
+    assert "parallel" not in server.cm.find(server.load_data(), cid)["hops"][1]
+    assert c.delete(f"/api/chains/{cid}/hops/1/parallel/PV-4").status_code == 404
+
+
+def test_parallel_refusals_and_cap(par_client):
+    c, server, made = par_client
+    cid = _par_chain(c, made)["id"]
+    cands = {n["id"]: n["problem"] for n in c.get(f"/api/chains/{cid}/candidates?index=1&mode=parallel").json()}
+    assert cands["PV-4"] is None
+    assert cands["PV-2"] == "это сам узел звена"
+    assert cands["PV-3"].startswith("уже в цепочке")
+    assert "своём процессе" in cands["PA-1"]                    # AmneziaWG cannot be dialled as hop 2..N
+    assert c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "PA-1"}).status_code == 409
+    for sid in ("PV-4", "PV-5", "PV-6"):
+        assert c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": sid}).status_code == 200
+    r = c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "PV-7"})
+    assert r.status_code == 409 and "больше нельзя" in r.json()["detail"]
+    h = next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)["hops"][1]
+    assert h["parallel_problem"] == server.cm.PAR_FULL and len(h["parallel"]) == 3
+    # the same node cannot be a reserve of two hops
+    assert c.post(f"/api/chains/{cid}/hops/2/parallel", json={"sid": "PV-4"}).status_code == 409
+
+
+def test_parallel_patch_list_and_hop_kinds(par_client):
+    c, server, made = par_client
+    cid = _par_chain(c, made)["id"]
+    r = c.patch(f"/api/chains/{cid}/hops/2", json={"parallel": ["PV-5", "PV-6"]})
+    assert r.status_code == 200 and [p["sid"] for p in r.json()["hops"][2]["parallel"]] == ["PV-5", "PV-6"]
+    bad = c.patch(f"/api/chains/{cid}/hops/2", json={"parallel": ["PV-5", "PA-1"]})
+    assert bad.status_code == 409                               # nothing changed on a refusal
+    assert server.cm.find(server.load_data(), cid)["hops"][2]["parallel"] == ["PV-5", "PV-6"]
+    assert c.patch(f"/api/chains/{cid}/hops/2", json={"parallel": []}).json()["hops"][2]["parallel"] == []
+    # hop 1 of a plain chain: running nodes through their sockets - allowed
+    assert c.post(f"/api/chains/{cid}/hops/0/parallel", json={"sid": "PV-7"}).status_code == 200
+    # a socket hop (18.11.2026, second round): reserve nodes next to the node's socket - allowed and active
+    c.patch(f"/api/chains/{cid}/hops/1", json={"parallel": ["PV-4"]})
+    h = c.patch(f"/api/chains/{cid}/hops/1", json={"socket": True}).json()["hops"][1]
+    assert h["parallel_problem"] is None and h["parallel"][0]["active"] is True
+    assert c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "PV-5"}).status_code == 200
+    c.patch(f"/api/chains/{cid}/hops/1", json={"parallel": ["PV-4"]})
+    # replacing the hop's proxy keeps the place's reserve nodes (minus the new proxy itself)
+    c.patch(f"/api/chains/{cid}/hops/1", json={"socket": False})
+    c.patch(f"/api/chains/{cid}/hops/2", json={"parallel": ["PV-5", "PV-6"]})
+    h = c.put(f"/api/chains/{cid}/hops/2", json={"kind": "proxy", "ref": "PV-5"}).json()["hops"][2]
+    assert h["ref"] == "PV-5" and [p["sid"] for p in h["parallel"]] == ["PV-6"]
+    # the copy of a chain keeps them
+    cp = c.post(f"/api/chains/{cid}/clone").json()
+    made.append(cp["id"])
+    assert [p["sid"] for p in cp["hops"][2]["parallel"]] == ["PV-6"]
+
+
+def test_parallel_any_hop_and_own_process_members(par_client):
+    """Any hop of the row (18.11.2026, second round): a socket hop / the node hop take reserve nodes, also a node of
+    its own process (AmneziaWG) through its socket; an ordinary dialled hop 2..N - only VLESS / WireGuard / SOCKS5;
+    hop 1 of a chain with a sub-chain - allowed, never the sub-chain's bridge."""
+    c, server, made = par_client
+    cid = _par_chain(c, made)["id"]
+    c.patch(f"/api/chains/{cid}/hops/1", json={"socket": True})
+    cands = {n["id"]: n["problem"] for n in c.get(f"/api/chains/{cid}/candidates?index=1&mode=parallel").json()}
+    assert cands["PA-1"] is None and cands["PV-4"] is None
+    r = c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "PA-1"})
+    assert r.status_code == 200, r.text
+    assert [p["sid"] for p in r.json()["hops"][1]["parallel"]] == ["PA-1"]
+    bad = c.post(f"/api/chains/{cid}/hops/2/parallel", json={"sid": "PV-4"})
+    assert bad.status_code == 200                              # a VLESS next to the ordinary exit
+    c.delete(f"/api/chains/{cid}/hops/1/parallel/PA-1")
+    r = c.post(f"/api/chains/{cid}/hops/2/parallel", json={"sid": "PA-1"})
+    assert r.status_code == 409 and "своём процессе" in r.json()["detail"]
+    # the node hop of a chain (stored node_hop): allowed, an AmneziaWG through its socket too
+    cm = server.cm
+    chain = {"id": "c-n", "node_hop": 1, "hops": [{"kind": "proxy", "ref": "PV-1"}, {"kind": "proxy", "ref": "PV-2"},
+                                                  {"kind": "proxy", "ref": "PV-3"}]}
+    assert cm.parallel_problem(chain, 1, enabled=True) == ""
+    assert cm.own_process_member(chain, 1) and not cm.own_process_member(chain, 2)
+    assert cm.parallel_candidate_problem(chain, 1, "PA-1", _PAR_NODES, None, enabled=True) == ""
+    assert "своём процессе" in cm.parallel_candidate_problem(chain, 2, "PA-1", _PAR_NODES, None, enabled=True)
+    # hop 1 with a sub-chain: allowed (every unit gets the member next to its own bridge); not the sub's bridge
+    sub = dict(chain, subs=[{"id": "unit-2", "ref": "PV-5"}])
+    assert cm.parallel_problem(sub, 0, front=True, enabled=True) == ""
+    assert cm.parallel_candidate_problem(sub, 0, "PV-5", _PAR_NODES, None, front=True, enabled=True) \
+        == "уже мост сабцепочки этой цепочки"
+    # an app group hop 1 keeps its reserve nodes through the store
+    g = cm._clean_hops([{"kind": "group", "ref": "app:x", "parallel": ["PV-6", "PV-6", "PV-7"]},
+                        {"kind": "proxy", "ref": "PV-1"}])
+    assert g[0]["parallel"] == ["PV-6", "PV-7"] and cm.hop_parallel(g[0]) == ["PV-6", "PV-7"]
+    assert cm.parallel_problem({"hops": g}, 0, enabled=True) == ""
+
+
+def test_parallel_nodes_switch(par_client):
+    """⚙ / chain card "Резервный узел" (settings "parallel_nodes", no key - on): off - the members stay stored, but
+    every hop says PAR_OFF, the cards are inactive, adding answers 409, the candidates all carry the reason; on -
+    back. 422 - not a bool."""
+    c, server, made = par_client
+    cid = _par_chain(c, made)["id"]
+    assert c.get("/api/settings/parallel_nodes").json() == {"enabled": True}
+    assert c.get("/api/state").json()["parallel_nodes"] is True
+    assert c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "PV-4"}).status_code == 200
+    assert c.put("/api/settings/parallel_nodes", json={"enabled": "no"}).status_code == 422
+    try:
+        assert c.put("/api/settings/parallel_nodes", json={"enabled": False}).json() == {"enabled": False}
+        s = c.get("/api/state").json()
+        assert s["parallel_nodes"] is False
+        h = next(x for x in s["chains"] if x["id"] == cid)["hops"][1]
+        assert h["parallel_problem"] == server.cm.PAR_OFF and h["parallel"][0]["active"] is False
+        assert server.cm.find(server.load_data(), cid)["hops"][1]["parallel"] == ["PV-4"]   # kept
+        r = c.post(f"/api/chains/{cid}/hops/2/parallel", json={"sid": "PV-5"})
+        assert r.status_code == 409 and r.json()["detail"] == server.cm.PAR_OFF
+        cands = c.get(f"/api/chains/{cid}/candidates?index=2&mode=parallel").json()
+        assert cands and all(n["problem"] == server.cm.PAR_OFF for n in cands)
+        assert c.delete(f"/api/chains/{cid}/hops/1/parallel/PV-4").status_code == 200   # removing still works
+        c.put("/api/settings/parallel_nodes", json={"enabled": True})
+        h = next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)["hops"][1]
+        assert h["parallel_problem"] is None
+    finally:
+        c.put("/api/settings/parallel_nodes", json={"enabled": True})
+    # chains_model reads the settings: no key / not false - on
+    assert server.cm.parallel_nodes_enabled(lambda k, d=None: d) is True
+    assert server.cm.parallel_nodes_enabled(lambda k, d=None: False) is False
+
+
+def _par_subs(server, cid, subs):
+    """Failover sub-chains of chain `cid` stored directly (the sandbox has no free favorites bridges to add them)."""
+    data = server.load_data()
+    ch = server.cm.find(data, cid)
+    ch["unit"] = {"id": "unit-1", "port": 0, "bridge_port": 0}
+    ch["subs"] = subs
+    server.cm.save(data, server.B.set_)
+
+
+def test_parallel_own_list_of_every_unit(par_client):
+    """"Резервный узел" of hop 1 per failover unit (decision of the user 18.11.2026, third round): the main unit - hop 1
+    of the chain, a sub - its own hop 1 (?unit=<uid>); Unit.parallel / parallel_problem in the chain; a sub's list
+    never touches the main one; the bridge of another unit is refused; the same proxy may be a reserve of two units;
+    emptied - stays empty after a reload (par_own)."""
+    c, server, made = par_client
+    cid = _par_chain(c, made)["id"]
+    _par_subs(server, cid, [{"id": "unit-2", "ref": "PV-5", "par_own": True, "hop": {"kind": "proxy", "ref": "PV-5"}}])
+    get = lambda: next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)  # noqa: E731
+    units = {u["id"]: u for u in get()["units"]}
+    assert units["unit-1"]["parallel"] == [] and units["unit-2"]["parallel"] == []
+    assert units["unit-2"]["parallel_problem"] is None
+    # the main unit = hop 1 of the chain
+    r = c.post(f"/api/chains/{cid}/hops/0/parallel", json={"sid": "PV-6"})
+    assert r.status_code == 200, r.text
+    units = {u["id"]: u for u in r.json()["units"]}
+    assert [p["sid"] for p in units["unit-1"]["parallel"]] == ["PV-6"] and units["unit-2"]["parallel"] == []
+    # the sub's own list
+    cands = {n["id"]: n["problem"] for n in
+             c.get(f"/api/chains/{cid}/candidates?index=0&mode=parallel&unit=unit-2").json()}
+    assert cands["PV-1"] == "уже мост основной единицы этой цепочки"
+    assert cands["PV-5"] == "это сам узел звена"
+    assert cands["PV-6"] is None and cands["PV-7"] is None              # another unit's reserve - allowed
+    bad = c.post(f"/api/chains/{cid}/hops/0/parallel?unit=unit-2", json={"sid": "PV-1"})
+    assert bad.status_code == 409 and bad.json()["detail"] == "уже мост основной единицы этой цепочки"
+    r = c.post(f"/api/chains/{cid}/hops/0/parallel?unit=unit-2", json={"sid": "PV-7"})
+    assert r.status_code == 200, r.text
+    assert r.json()["unit"] == "unit-2" and [p["sid"] for p in r.json()["hops"][0]["parallel"]] == ["PV-7"]
+    st = server.cm.find(server.load_data(), cid)
+    assert st["hops"][0]["parallel"] == ["PV-6"] and st["subs"][0]["hop"]["parallel"] == ["PV-7"]
+    units = {u["id"]: u for u in get()["units"]}
+    assert [p["sid"] for p in units["unit-1"]["parallel"]] == ["PV-6"]
+    assert [p["sid"] for p in units["unit-2"]["parallel"]] == ["PV-7"]
+    assert [p["sid"] for p in get()["hops"][0]["parallel"]] == ["PV-6"]   # the chain's hop 1 = the main unit
+    # the main unit refuses the sub's bridge
+    assert c.post(f"/api/chains/{cid}/hops/0/parallel", json={"sid": "PV-5"}).status_code == 409
+    # PATCH the whole list of the sub (the same proxy as the main unit's reserve - fine)
+    r = c.patch(f"/api/chains/{cid}/hops/0?unit=unit-2", json={"parallel": ["PV-6", "PV-7"]})
+    assert r.status_code == 200, r.text
+    assert c.patch(f"/api/chains/{cid}/hops/0?unit=unit-2", json={"parallel": ["PV-1"]}).status_code == 409
+    assert server.cm.find(server.load_data(), cid)["subs"][0]["hop"]["parallel"] == ["PV-6", "PV-7"]
+    # emptied: stays empty (no copy of the main list after a reload)
+    for sid in ("PV-6", "PV-7"):
+        assert c.delete(f"/api/chains/{cid}/hops/0/parallel/{sid}?unit=unit-2").status_code == 200
+    assert c.delete(f"/api/chains/{cid}/hops/0/parallel/PV-6?unit=unit-2").status_code == 404
+    st = server.cm.find(server.load_data(), cid)
+    assert "parallel" not in st["subs"][0]["hop"] and st["subs"][0]["par_own"] is True
+    assert {u["id"]: u for u in get()["units"]}["unit-2"]["parallel"] == []
+    assert server.cm.find(server.load_data(), cid)["hops"][0]["parallel"] == ["PV-6"]
+
+
+def _chains_mods():
+    root = str(Path(__file__).resolve().parents[2])
+    for d in (root, str(Path(root) / "mods" / "chains")):
+        if d not in sys.path:
+            sys.path.insert(0, d)
+    import chains_failover
+    import chains_model
+    import chains_units
+    return chains_model, chains_failover, chains_units
+
+
+def test_parallel_shared_list_migrates_to_every_unit():
+    """An older record (before 18.11.2026 third round): hop 1's list ran in every unit - on read every sub without
+    "par_own" gets it (merged with its own stored one, minus its own bridge, at most 3), marked par_own; a marked sub
+    keeps its own (also an empty) list; a swapped one is marked; the runner gives every unit its own."""
+    cm, cf, cu = _chains_mods()
+    raw = {"chains": [{"id": "chain-m", "name": "m", "hops": [{"kind": "proxy", "ref": "A", "parallel": ["R1", "R2"]},
+                                                                {"kind": "proxy", "ref": "B"}],
+                       "unit": {"id": "unit-1"},
+                       "subs": [{"id": "unit-2", "ref": "C", "hop": {"kind": "proxy", "ref": "C", "parallel": ["R3"]}},
+                                {"id": "unit-3", "ref": "R1"},
+                                {"id": "unit-4", "ref": "D", "par_own": True, "hop": {"kind": "proxy", "ref": "D"}}]}]}
+    ch = cm.normalize(raw)["chains"][0]
+    subs = {s["id"]: s for s in ch["subs"]}
+    assert ch["hops"][0]["parallel"] == ["R1", "R2"]                      # the main unit keeps it
+    assert subs["unit-2"]["hop"]["parallel"] == ["R1", "R2", "R3"] and subs["unit-2"]["par_own"] is True
+    assert subs["unit-3"]["hop"]["parallel"] == ["R2"]                    # never its own bridge
+    assert "parallel" not in subs["unit-4"]["hop"]                         # already its own: not copied
+    assert cf.unit_parallel(ch, "unit-1") == ["R1", "R2"] and cf.unit_parallel(ch, "unit-3") == ["R2"]
+    # a second read changes nothing (the migration runs once)
+    again = cm.normalize({"chains": [ch]})["chains"][0]
+    assert {s["id"]: s["hop"].get("parallel") for s in again["subs"]} == \
+        {"unit-2": ["R1", "R2", "R3"], "unit-3": ["R2"], "unit-4": None}
+    # swap: the lists go with the units, the former main one is marked
+    cf.swap(again, "unit-4")
+    assert "parallel" not in again["hops"][0]
+    back = next(s for s in again["subs"] if s["id"] == "unit-1")
+    assert back["hop"]["parallel"] == ["R1", "R2"] and back["par_own"] is True
+    # bridge holders / entry refs of other chains see every unit's reserve
+    assert "R3" in cm._entry_refs(again)
+    assert "R3" in cm.bridge_holders({"chains": [again, {"id": "other", "hops": []}]}, {"id": "other"})
+
+    # the runner: every unit's xray gets hops 2..N shared + ITS OWN hop 1 list
+    class Run:
+        build = {"parallel": {1: [("X", "vless://x")]},
+                 "par1": {"unit-2": [("R1", "socket:1"), ("R3", "socket:3")]}}
+    u2, u4 = cu._Unit("unit-2"), cu._Unit("unit-4")
+    assert cu.Units._unit_par(Run, u2) == {1: [("X", "vless://x")], 0: [("R1", "socket:1"), ("R3", "socket:3")]}
+    assert cu.Units._unit_par(Run, u4) == {1: [("X", "vless://x")]}
+
+
+def test_watcher_stoplist_and_pauses_in_the_chains(par_client, tmp_path, monkeypatch):
+    """The Watcher's stop-list / pauses (node_backoff, runtime/watcher_backoff.json, 18.11.2026): the auto-pick of a
+    hop's pool never takes a held node (pool_candidates "why"), the lean start's spares skip it; a hop the user set
+    keeps its node (not refused) and the API marks it - Hop.watcher_hold, ParallelNode.watcher_hold, Unit.watcher_hold.
+    The state file is re-read when it changes."""
+    import time as _t
+    c, server, made = par_client
+    cm = server.cm
+    import node_backoff
+    state = tmp_path / "watcher_backoff.json"
+    monkeypatch.setattr(node_backoff, "state_path", lambda: state)
+    now = _t.time()
+    state.write_text(json.dumps({"version": 1, "stoplist": {"PV-2": {"name": "PV 2", "port": 21002}},
+                                 "nodes": {"PV-5": {"level": 1, "until": now + 600},
+                                           "PV-6": {"level": 1, "until": now - 5}}}), encoding="utf-8")
+    assert cm.watcher_hold("PV-2") == cm.HOLD_STOP
+    assert cm.watcher_hold("PV-5").startswith(cm.HOLD_PAUSE + " до ")
+    assert cm.watcher_hold("PV-6") == "" and cm.watcher_hold("PV-1") == "" and cm.watcher_hold("") == ""
+    # the auto-pick: an auto hop's pool - held nodes refused with the reason, even its current one
+    chain = {"id": "c-h", "hops": [{"kind": "proxy", "ref": "PV-1"},
+                                   {"kind": "proxy", "ref": "PV-2", "auto": True, "pool": ["PV-2", "PV-4", "PV-5"]},
+                                   {"kind": "proxy", "ref": "PV-3"}]}
+    why = {x["sid"]: x["why"] for x in cm.pool_candidates(chain, 1, nodes=_PAR_NODES)}
+    assert why == {"PV-2": cm.HOLD_STOP, "PV-4": "", "PV-5": why["PV-5"]} and why["PV-5"].startswith(cm.HOLD_PAUSE)
+    # a hop the user fixed keeps its node (never skipped silently)
+    chain["hops"][1] = {"kind": "proxy", "ref": "PV-2"}
+    assert {x["sid"]: x["why"] for x in cm.pool_candidates(chain, 1, sids=["PV-2"], nodes=_PAR_NODES)} == {"PV-2": ""}
+    chain["hops"][1] = {"kind": "proxy", "ref": "PV-2", "auto": True, "lock": True, "pool": ["PV-2", "PV-4"]}
+    assert {x["sid"]: x["why"] for x in cm.pool_candidates(chain, 1, nodes=_PAR_NODES)}["PV-2"] == ""
+    # the lean start: spares skip held nodes
+    tiers: dict = {}
+    cm._add_spares(tiers, {"c-h": [(1, ["PV-2", "PV-5", "PV-4", "PV-7"])]}, 1)
+    assert tiers == {"PV-4": 1}
+    # the API marks the user's hop / reserve node / unit bridge
+    cid = _par_chain(c, made)["id"]                                       # PV-1 -> PV-2 -> PV-3
+    assert c.post(f"/api/chains/{cid}/hops/2/parallel", json={"sid": "PV-5"}).status_code == 200
+    ch = next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)
+    assert ch["hops"][1]["watcher_hold"] == cm.HOLD_STOP
+    assert ch["hops"][0]["watcher_hold"] is None and ch["hops"][2]["watcher_hold"] is None
+    assert ch["hops"][2]["parallel"][0]["watcher_hold"].startswith(cm.HOLD_PAUSE)
+    _par_subs(server, cid, [{"id": "unit-2", "ref": "PV-2", "par_own": True, "hop": {"kind": "proxy", "ref": "PV-2"}}])
+    units = {u["id"]: u for u in next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)["units"]}
+    assert units["unit-2"]["watcher_hold"] == cm.HOLD_STOP and units["unit-1"]["watcher_hold"] is None
+    # the file changes (the GUI took PV-2 off the list): re-read
+    _t.sleep(0.05)
+    state.write_text(json.dumps({"version": 1, "stoplist": {}, "nodes": {}}), encoding="utf-8")
+    os.utime(state, (now + 5, now + 5))
+    assert cm.watcher_hold("PV-2") == "" and cm.watcher_hold("PV-5") == ""
+
+
+def test_parallel_runtime_level_config():
+    """chain_runtime: a hop with parallel members becomes a level - loopback hop<k> -> a PRIORITY ladder of one-member
+    balancers (18.11.2026: the hop's own proxy first, reserves in order, the last falls back to the hop's own proxy),
+    one observatory every 2 s; hop 1 members are sockets of running nodes."""
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from vless2socks import chain_runtime as rt
+    chain = {"port": 1950, "hops": [{"kind": "proxy", "ref": "a"}, {"kind": "proxy", "ref": "b"},
+                                     {"kind": "proxy", "ref": "c"}]}
+    u = "socks://127.0.0.1:47102"
+    plain = rt.build_chain_config(chain, 47101, [u, u], [1, 2, 3])
+    assert "observatory" not in plain and "balancers" not in plain["routing"]
+    cfg = rt.build_chain_config(chain, 47101, [u, u], [1, 2, 3],
+                                parallel={0: {"probe": 10, "members": [("socket:47199", 11)]},
+                                          1: {"probe": 20, "members": [(u, 21), (u, 22)]}})
+    tags = {o["tag"]: o for o in cfg["outbounds"]}
+    assert cfg["outbounds"][0]["tag"] == "hop1p0"                       # the default outbound: never the loopback
+    assert tags["hop1"]["protocol"] == "loopback" and tags["hop2"]["protocol"] == "loopback"
+    assert tags["hop1p1"]["settings"]["servers"][0]["port"] == 47199
+    assert tags["hop2p1"]["streamSettings"]["sockopt"]["dialerProxy"] == "hop1"   # through the level before
+    assert tags["hop3"]["streamSettings"]["sockopt"]["dialerProxy"] == "hop2"
+    bal = {b["tag"]: b for b in cfg["routing"]["balancers"]}
+    rnd = {"type": "random"}
+    assert bal["lvl-2"] == {"tag": "lvl-2", "selector": ["hop2p0"], "strategy": rnd, "fallbackTag": "lvl-2-1"}
+    assert bal["lvl-2-1"] == {"tag": "lvl-2-1", "selector": ["hop2p1"], "strategy": rnd, "fallbackTag": "lvl-2-2"}
+    assert bal["lvl-2-2"] == {"tag": "lvl-2-2", "selector": ["hop2p2"], "strategy": rnd, "fallbackTag": "hop2p0"}
+    assert bal["lvl-1"]["fallbackTag"] == "lvl-1-1" and bal["lvl-1-1"]["fallbackTag"] == "hop1p0"
+    assert not any(b["strategy"]["type"] == "leastPing" for b in bal.values())     # never by speed
+    assert tags["lvl-2-1"] == {"tag": "lvl-2-1", "protocol": "loopback", "settings": {"inboundTag": "lvl-2-1"}}
+    assert cfg["observatory"]["subjectSelector"] == ["hop1p", "hop2p"]
+    assert cfg["observatory"]["probeInterval"] == "2s" and cfg["observatory"]["enableConcurrency"] is True
+    rules = cfg["routing"]["rules"]
+    assert {"type": "field", "inboundTag": ["lvl-2"], "balancerTag": "lvl-2"} in rules
+    assert {"type": "field", "inboundTag": ["lvl-2-2"], "balancerTag": "lvl-2-2"} in rules
+    assert {"type": "field", "inboundTag": ["par-2-2"], "outboundTag": "hop2p2"} in rules
+    with pytest.raises(rt.ChainError):                                  # hop 1 members: sockets only
+        rt.build_chain_config(chain, 47101, [u, u], [1, 2, 3], parallel={0: {"members": [(u, 11)]}})
+    # the node hop (18.11.2026, second round): its socket is member 0, a URL member dialled through the hop before,
+    # an own-process node through its socket; bridge-in still goes to the hop before the node
+    node = rt.build_chain_config(chain, 47101, [u], [1, 2, 3], exit_port=47150, bridge_port=47151, node_hop=1,
+                                 bridge_dests={1: [("10.0.0.9", 443)]},
+                                 parallel={1: {"probe": 20, "members": [(u, 21), ("socket:47160", 22)]}})
+    nt = {o["tag"]: o for o in node["outbounds"]}
+    assert nt["hop2p0"]["settings"]["servers"][0]["port"] == 47150 and nt["hop2"]["protocol"] == "loopback"
+    assert nt["hop2p1"]["streamSettings"]["sockopt"]["dialerProxy"] == "hop1"
+    assert nt["hop2p2"]["settings"]["servers"][0]["port"] == 47160 and "streamSettings" not in nt["hop2p2"]
+    assert any(r.get("inboundTag") == ["bridge-in"] and r.get("outboundTag") == "hop1" for r in node["routing"]["rules"])
+    # a socket hop: the same
+    sock = rt.build_chain_config(chain, 47101, [u], [1, 2, 3], socket_ports={1: 47170},
+                                 parallel={1: {"probe": 20, "members": [(u, 21)]}})
+    st = {o["tag"]: o for o in sock["outbounds"]}
+    assert st["hop2p0"]["settings"]["servers"][0]["port"] == 47170 and st["hop2"]["protocol"] == "loopback"
+    # the members are in the signature: a member added restarts the chain once
+    assert rt.signature(chain, 47101, [u, u]) != rt.signature(chain, 47101, [u, u], parallel_urls=["1:x:" + u])
+    assert rt.signature(chain, 47101, [u, u]) == rt.signature(chain, 47101, [u, u], parallel_urls=[])
+
+
+def test_parallel_health_from_the_live_state(client):
+    """STATE "par" of the mod -> rt hop "par" -> Hop.parallel status / ping."""
+    _, server = client
+    chain = {"id": "c-p", "hops": [{"kind": "proxy", "ref": "A"}, {"kind": "proxy", "ref": "B", "parallel": ["C"]}]}
+    st = {"running": True, "par": {"1": [{"sid": "B", "ok": True, "ms": 50, "main": True},
+                                         {"sid": "C", "ok": False, "ms": None, "main": False}]}}
+    rt = server.rtm.from_view(chain, {"ok": True, "running": True,
+                                      "hops": [{"ref": "A", "ok": True}, {"ref": "B", "ok": True}]}, st)
+    assert rt["hops"][1]["par"][1] == {"sid": "C", "ok": False, "ms": None, "main": False, "active": None}
+    out = server.parallel_json(chain["hops"][1], [], {}, rt["hops"][1], None)
+    assert out[0]["sid"] == "C" and out[0]["status"] == "dead" and out[0]["active"] is True
+    assert out[0]["in_use"] is False                       # the main one answers: the reserve waits
+
+
+def test_parallel_priority_failover_carrier(client):
+    """Priority failover (18.11.2026): the first member alive carries the level - the main one while it answers, else
+    reserve 1, 2 ... in order; STATE "par" "active" -> Hop.par_carrier, ParallelNode.in_use, Chain.par_reserve and the
+    exit country of the last hop's reserve."""
+    _, server = client
+    cm = server.cm
+    assert cm.par_active([{"ok": True}, {"ok": True}]) == 0          # never by speed: the main one first
+    assert cm.par_active([{"ok": False}, {"ok": False}, {"ok": True}]) == 2
+    assert cm.par_active([{"ok": False}, {"ok": None}]) == 0         # none alive: the hop's own proxy (xray ladder)
+    assert cm.par_active([]) == 0
+    chain = {"id": "c-pf", "hops": [{"kind": "proxy", "ref": "A"}, {"kind": "proxy", "ref": "B", "parallel": ["C", "D"]}]}
+    st = {"running": True, "par": {"1": [{"sid": "B", "ok": False, "ms": None, "main": True, "active": False},
+                                         {"sid": "C", "ok": False, "ms": None, "main": False, "active": False},
+                                         {"sid": "D", "ok": True, "ms": 70, "main": False, "active": True}]}}
+    rt = server.rtm.from_view(chain, {"ok": True, "running": True, "ip": "5.6.7.8", "flag": "🇺🇸",
+                                      "hops": [{"ref": "A", "ok": True}, {"ref": "B", "ok": False}]}, st)
+    assert server.par_carrier(rt["hops"][1]) == 2
+    nodes = [{"sid": "D", "name": "KZ 4", "flag": "🇰🇿", "proto": "vless"}]
+    out = server.parallel_json(chain["hops"][1], nodes, {}, rt["hops"][1], None)
+    assert [r["in_use"] for r in out] == [False, True]
+    hops_out = [{"index": 1, "parallel": out}]
+    pr = server.par_reserve_json(chain, hops_out)
+    assert len(pr) == 1 and pr[0]["index"] == 1 and pr[0]["sid"] == "D" and pr[0]["country"] == "KZ"
+    # an older mod without "active": the same order computed here
+    old = {"par": [{"sid": "B", "ok": True, "main": True}, {"sid": "C", "ok": True, "main": False}]}
+    assert server.par_carrier(old) == 0
+    assert server.par_carrier({"par": []}) is None
+
+
+def _rsv_reset(server, pool=None):
+    """The reserve node of the sandbox from scratch: no reserve chain stored, settings "reserve_pool" = `pool` (empty
+    by default), "Резервный узел" on - the tests never depend on what the live settings.json copied in."""
+    data = server.load_data()
+    data["chains"] = [ch for ch in data["chains"] if not ch.get("reserve_node")]
+    server.cm.save(data, server.B.set_)
+    server.B.set_(server.RESERVE_POOL_KEY, pool or {"nodes": [], "auto": False, "default_all": False})
+    server.B.set_(server.PARALLEL_NODES_KEY, True)
+
+
+def _rsv_state(c):
+    return c.get("/api/state").json()
+
+
+def test_reserve_chain_created_migrated_and_hidden(par_client):
+    """The reserve node as a service chain (RESERVE_CHAIN_CONTRACT.md): made at the first sight while "Резервный
+    узел" is on, the old pool migrates (hop 1 - the first node, "auto" - an auto hop over all, a sub-chain per next
+    node, the pool's nodes cleared), its own port from CHAIN_PORTS, second in the list after the main node,
+    "reserve_node": true, Прямой режим on; off - hidden and stopped (never removed), PATCH {enabled} of it = settings
+    "parallel_nodes"; DELETE - 409."""
+    c, server, made = par_client
+    _rsv_reset(server, {"nodes": ["PV-5", "PV-6", "PV-9", "PV-7"], "auto": True, "default_all": True})
+    try:
+        s = _rsv_state(c)
+        rid = s["reserve_chain"]
+        assert rid and s["parallel_nodes"] is True
+        idx = {ch["id"]: k for k, ch in enumerate(s["chains"])}
+        first = [ch for ch in s["chains"] if not ch.get("system_tun")][0]
+        assert first["id"] == rid and first["reserve_node"] is True and first["name"] == "Резервный узел"
+        assert idx[rid] <= 1
+        assert first["local_socks"] in range(1900, 2000) and first["tun_bypass"] is True and first["enabled"] is True
+        stored = server.cm.find(server.load_data(), rid)
+        assert stored["hops"] == [{"kind": "proxy", "ref": "PV-5", "auto": True, "pool": ["PV-5", "PV-6", "PV-7"]}]
+        assert [x["ref"] for x in stored["subs"]] == ["PV-6", "PV-7"]           # PV-9 is no proxy: dropped
+        assert [u["id"] for u in first["units"]] == ["unit-1", "unit-2", "unit-3"]
+        assert server.B.get(server.RESERVE_POOL_KEY) == {"nodes": [], "auto": False, "default_all": True}
+        assert sum(1 for ch in server.load_data()["chains"] if ch.get("reserve_node")) == 1
+        _rsv_state(c)                                                           # made once
+        assert sum(1 for ch in server.load_data()["chains"] if ch.get("reserve_node")) == 1
+        # ordinary endpoints work on it: rename, sub-chain view, hops
+        assert c.post(f"/api/chains/{rid}/rename", json={"name": "Мой резерв"}).json()["name"] == "Мой резерв"
+        assert c.get(f"/api/chains/{rid}/units/unit-2").json()["hops"][0]["ref"] == "PV-6"
+        assert c.delete(f"/api/chains/{rid}").status_code == 409
+        # off: hidden, stopped, stored; PATCH {enabled} is the same switch
+        r = c.patch(f"/api/chains/{rid}", json={"enabled": False})
+        assert r.status_code == 200 and r.json()["enabled"] is False
+        assert server.B.get(server.PARALLEL_NODES_KEY) is False
+        s = _rsv_state(c)
+        assert s["reserve_chain"] is None and rid not in [ch["id"] for ch in s["chains"]]
+        assert server.cm.find(server.load_data(), rid) is not None
+        assert rid not in server.cm.needed(server.load_data(), None)
+        assert c.put("/api/settings/parallel_nodes", json={"enabled": True}).json() == {"enabled": True}
+        s = _rsv_state(c)
+        assert s["reserve_chain"] == rid
+        assert rid in server.cm.needed(server.load_data(), None)
+    finally:
+        _rsv_reset(server)
+
+
+def test_reserve_member_api_candidates_apply_and_default_all(par_client):
+    """"@reserve" in hop.parallel: the candidates put it first (with the reserve chain's state), POST .../parallel
+    takes it at any level (several levels of one chain too), the reserve chain refuses itself (409), GET /api/reserve
+    names where it is applied (via reserve / pool / own), POST / DELETE /api/reserve/apply add / remove it at a hop,
+    at every hop + unit, at a unit; PUT /api/reserve {default_all} gives the levels without their own list "@reserve"
+    (nothing stored); the old pool fields - 422."""
+    c, server, made = par_client
+    _rsv_reset(server)
+    try:
+        rid = _rsv_state(c)["reserve_chain"]
+        assert rid
+        cid = _par_chain(c, made)["id"]
+        cands = c.get(f"/api/chains/{cid}/candidates?index=1&mode=parallel").json()
+        assert cands[0]["id"] == "@reserve" and cands[0]["reserve"] is True and cands[0]["chain"] == rid
+        assert cands[0]["problem"] is None and cands[0]["proto"] == "chain"
+        # the reserve chain itself: never its own reserve (an ordinary hop added to it first)
+        r = c.post(f"/api/chains/{rid}/hops", json={"index": 0, "kind": "proxy", "ref": "PV-7"})
+        assert r.status_code == 200, r.text
+        own = c.get(f"/api/chains/{rid}/candidates?index=0&mode=parallel").json()
+        assert own[0]["problem"] == server.cm.RESERVE_SELF
+        bad = c.post(f"/api/chains/{rid}/hops/0/parallel", json={"sid": "@reserve"})
+        assert bad.status_code == 409 and bad.json()["detail"] == server.cm.RESERVE_SELF
+        assert c.post("/api/reserve/apply", json={"cid": rid}).status_code == 409
+        # at hop 2 and hop 3 of one chain
+        r = c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "@reserve"})
+        assert r.status_code == 200, r.text
+        row = r.json()["hops"][1]["parallel"][0]
+        assert row["sid"] == "@reserve" and row["type"] == "chain" and row["chain"] == rid and row["reserve"] is True
+        assert row["label"] == "Резервный узел"
+        assert c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "@reserve"}).status_code == 409
+        r = c.post(f"/api/chains/{cid}/hops/2/parallel", json={"sid": "PV-6"})
+        assert r.status_code == 200
+        assert server.cm.find(server.load_data(), cid)["hops"][1]["parallel"] == ["@reserve"]
+        g = c.get("/api/reserve").json()
+        assert g["chain"] == rid and g["enabled"] is True and g["default_all"] is False and g["mode"] == "failover"
+        mine = {a["hop"]: a for a in g["applied"] if a["cid"] == cid}
+        assert mine[1]["via"] == "reserve" and mine[2]["via"] == "own" and 0 not in mine
+        assert mine[1]["state"] in ("standby", "active", "dead") and mine[1]["unit"] is None
+        # apply to every hop: hop 1 and 3 get it, hop 2 has it already
+        r = c.post("/api/reserve/apply", json={"cid": cid})
+        assert r.status_code == 200, r.text
+        assert r.json()["applied"] == [{"hop": 0, "unit": None}, {"hop": 2, "unit": None}]
+        assert r.json()["skipped"] == [{"hop": 1, "unit": None, "reason": server.cm.RESERVE_TWICE}]
+        st = server.cm.find(server.load_data(), cid)
+        assert st["hops"][2]["parallel"] == ["PV-6", "@reserve"]
+        # remove at one hop, then at all
+        r = c.request("DELETE", "/api/reserve/apply", json={"cid": cid, "hop": 2})
+        assert r.status_code == 200 and r.json()["applied"] == [{"hop": 2, "unit": None}]
+        assert server.cm.find(server.load_data(), cid)["hops"][2]["parallel"] == ["PV-6"]
+        r = c.request("DELETE", "/api/reserve/apply", json={"cid": cid})
+        assert [a["hop"] for a in r.json()["applied"]] == [0, 1]
+        assert c.post("/api/reserve/apply", json={"cid": cid, "hop": 7}).status_code == 404
+        assert c.post("/api/reserve/apply", json={"cid": "chain-999999"}).status_code == 404
+        # default_all: every level without its own list takes "@reserve" (marked pool, nothing stored)
+        assert c.put("/api/reserve", json={"nodes": ["PV-1"]}).status_code == 422
+        assert c.put("/api/reserve", json={"default_all": "yes"}).status_code == 422
+        g = c.put("/api/reserve", json={"default_all": True}).json()
+        assert g["default_all"] is True
+        ch = next(x for x in _rsv_state(c)["chains"] if x["id"] == cid)
+        assert [[p["sid"] for p in h["parallel"]] for h in ch["hops"]] == [["@reserve"], ["@reserve"], ["PV-6"]]
+        assert ch["hops"][0]["parallel"][0]["pool"] is True
+        assert "parallel" not in server.cm.find(server.load_data(), cid)["hops"][0]
+        rc = next(x for x in _rsv_state(c)["chains"] if x["id"] == rid)
+        assert all(p["sid"] != "@reserve" for h in rc["hops"] for p in h["parallel"])   # never itself
+        vias = {a["hop"]: a["via"] for a in c.get("/api/reserve").json()["applied"] if a["cid"] == cid}
+        assert vias == {0: "pool", 1: "pool", 2: "own"}
+        # off: "@reserve" refused
+        c.put("/api/settings/parallel_nodes", json={"enabled": False})
+        assert c.post("/api/reserve/apply", json={"cid": cid}).status_code == 409
+    finally:
+        _rsv_reset(server)
+
+
+def test_reserve_member_per_unit(par_client):
+    """"@reserve" in a failover unit's own list: ?unit=<sub> / POST /api/reserve/apply {unit}; the whole-chain apply
+    reaches every unit's hop 1; GET /api/reserve has one row per unit of hop 1."""
+    c, server, made = par_client
+    _rsv_reset(server)
+    try:
+        assert _rsv_state(c)["reserve_chain"]
+        cid = _par_chain(c, made)["id"]
+        _par_subs(server, cid, [{"id": "unit-2", "ref": "PV-5", "par_own": True,
+                                 "hop": {"kind": "proxy", "ref": "PV-5"}}])
+        r = c.post(f"/api/chains/{cid}/hops/0/parallel?unit=unit-2", json={"sid": "@reserve"})
+        assert r.status_code == 200, r.text
+        st = server.cm.find(server.load_data(), cid)
+        assert st["subs"][0]["hop"]["parallel"] == ["@reserve"] and "parallel" not in st["hops"][0]
+        rows = [a for a in c.get("/api/reserve").json()["applied"] if a["cid"] == cid]
+        assert [(a["hop"], a["unit"], a["via"]) for a in rows] == [(0, "unit-2", "reserve")]
+        r = c.post("/api/reserve/apply", json={"cid": cid, "unit": "unit-1"})
+        assert r.json()["applied"] == [{"hop": 0, "unit": None}]
+        assert c.post("/api/reserve/apply", json={"cid": cid, "unit": "unit-9"}).status_code == 404
+        r = c.request("DELETE", "/api/reserve/apply", json={"cid": cid, "unit": "unit-2"})
+        assert r.json()["applied"] == [{"hop": 0, "unit": "unit-2"}]
+        r = c.post("/api/reserve/apply", json={"cid": cid}).json()
+        assert {"hop": 0, "unit": "unit-2"} in r["applied"]
+        units = {u["id"]: u for u in next(x for x in _rsv_state(c)["chains"] if x["id"] == cid)["units"]}
+        assert [p["sid"] for p in units["unit-2"]["parallel"]] == ["@reserve"]
+        assert [p["sid"] for p in units["unit-1"]["parallel"]] == ["@reserve"]
+    finally:
+        _rsv_reset(server)
+
+
+def test_reserve_no_cycle_through_the_main_node(par_client):
+    """The main node may take "@reserve" only while the reserve chain goes past it (Прямой режим on, no «Главный ∥
+    мост»); while it has it, the reserve chain cannot switch Прямой режим off / «Главный ∥ мост» on (409);
+    default_all skips the main node in a cycle."""
+    c, server, made = par_client
+    _rsv_reset(server)
+    data = server.load_data()
+    keep = [ch for ch in data["chains"] if ch.get("service") == "system_tun"]
+    try:
+        rid = _rsv_state(c)["reserve_chain"]
+        data = server.load_data()
+        main = next((ch for ch in data["chains"] if ch.get("service") == "system_tun"), None)
+        if main is None:
+            main = server.cm.new_chain(data, hops=[{"kind": "proxy", "ref": "PV-1"}], name="Главный узел")
+            main["service"] = "system_tun"
+            server.cm.save(data, server.B.set_)
+            data = server.load_data()
+            main = next(ch for ch in data["chains"] if ch.get("service") == "system_tun")
+        mid = main["id"]
+        r = c.post(f"/api/chains/{mid}/hops/0/parallel", json={"sid": "@reserve"})
+        assert r.status_code == 200, r.text
+        bad = c.patch(f"/api/chains/{rid}", json={"tun_bypass": False})
+        assert bad.status_code == 409 and bad.json()["detail"] == server.cm.RESERVE_CYCLE_OFF
+        assert c.patch(f"/api/chains/{rid}", json={"parallel_main": True}).status_code == 409
+        assert c.delete(f"/api/chains/{mid}/hops/0/parallel/@reserve").status_code == 200
+        assert c.patch(f"/api/chains/{rid}", json={"tun_bypass": False}).status_code == 200
+        bad = c.post(f"/api/chains/{mid}/hops/0/parallel", json={"sid": "@reserve"})
+        assert bad.status_code == 409 and bad.json()["detail"] == server.cm.RESERVE_CYCLE
+        c.put("/api/reserve", json={"default_all": True})
+        st = next(x for x in _rsv_state(c)["chains"] if x["id"] == mid)
+        assert all(p["sid"] != "@reserve" for p in st["hops"][0]["parallel"])
+        assert c.patch(f"/api/chains/{rid}", json={"tun_bypass": True}).status_code == 200
+        st = next(x for x in _rsv_state(c)["chains"] if x["id"] == mid)
+        assert [p["sid"] for p in st["hops"][0]["parallel"]] == ["@reserve"]
+    finally:
+        data = server.load_data()
+        data["chains"] = [ch for ch in data["chains"] if ch.get("service") != "system_tun"] + keep
+        server.cm.save(data, server.B.set_)
+        _rsv_reset(server)
+
+
+def test_reserve_model_and_runner():
+    """chains_model: ensure_reserve_chain (made once, migration, never removed), normalize keeps one flag and drops
+    "@reserve" from the reserve chain's own lists, pool_levels -> "@reserve", hop_parallel_nodes never names it,
+    needed follows "parallel_nodes"; the watcher's parallel_members dials the reserve chain's port ("socket:<port>"),
+    never for itself / in a cycle / without a port; chain_runtime makes it a socks outbound without dialerProxy."""
+    cm, _cf, _cu = _chains_mods()
+    import chains_watcher as cw
+    from vless2socks import chain_runtime as rt
+    d = cm.empty()
+    assert cm.ensure_reserve_chain(d, enabled=False, pool={"nodes": ["a"]}) == (None, False)
+    rc, made = cm.ensure_reserve_chain(d, enabled=True, pool={"nodes": ["a", "b"], "auto": False})
+    assert made and rc["hops"] == [{"kind": "proxy", "ref": "a"}] and rc["subs"][0]["ref"] == "b"
+    assert cm.ensure_reserve_chain(d, enabled=True, pool={"nodes": ["c"]}) == (rc, False)
+    rc["hops"][0]["parallel"] = ["@reserve", "z"]
+    dup = cm.new_chain(d, hops=[{"kind": "proxy", "ref": "x"}])
+    dup["reserve_node"] = True
+    n = cm.normalize(d)
+    assert [ch.get("reserve_node", False) for ch in n["chains"]] == [True, False]
+    assert n["chains"][0]["hops"][0]["parallel"] == ["z"]
+    assert cm.remove_chain(n, n["chains"][0]["id"]) is False
+    other = {"id": "chain-7", "hops": [{"kind": "proxy", "ref": "x", "parallel": ["@reserve", "y"]},
+                                       {"kind": "proxy", "ref": "w"}]}
+    assert cm.hop_parallel_nodes(other["hops"][0]) == ["y"]
+    assert cm.pool_levels(other, (), None, {"default_all": True}, enabled=True, rsv=n["chains"][0]) == {1: ["@reserve"]}
+    assert cm.pool_levels(other, (), None, {"default_all": True}, enabled=True, rsv=False) == {}
+    assert cm.pool_levels(n["chains"][0], (), None, {"default_all": True}, enabled=True, rsv=n["chains"][0]) == {}
+    # the runner
+    w = cw.Watcher.__new__(cw.Watcher)
+    w.log = lambda *_a: None
+    w.reserve_rc = {"id": "chain-9", "reserve_node": True, "tun_bypass": True, "port": 1955, "hops": []}
+    orig = cm.parallel_nodes_enabled
+    cm.parallel_nodes_enabled = lambda get=None: True
+    try:
+        ch = {"id": "chain-3", "hops": [{"kind": "group", "ref": "app1.vless", "parallel": ["@reserve"]},
+                                        {"kind": "proxy", "ref": "C", "parallel": ["@reserve"]}]}
+        assert w.parallel_members(ch, [], None, 0) == {0: [("@reserve", "socket:1955")],
+                                                      1: [("@reserve", "socket:1955")]}
+        main = {"id": "chain-1", "service": "system_tun", "hops": [{"kind": "proxy", "ref": "B",
+                                                                   "parallel": ["@reserve"]}]}
+        assert w.parallel_members(main, [], None, 0) == {0: [("@reserve", "socket:1955")]}
+        w.reserve_rc = dict(w.reserve_rc, tun_bypass=False)
+        assert w.parallel_members(main, [], None, 0) == {}                     # a cycle: left out
+        w.reserve_rc = dict(w.reserve_rc, tun_bypass=True, port=0)
+        assert w.parallel_members(ch, [], None, 0) == {}                       # no port yet
+        w.reserve_rc = {"id": "chain-9", "reserve_node": True, "tun_bypass": True, "port": 1955,
+                        "hops": [{"kind": "proxy", "ref": "A", "parallel": ["@reserve"]}]}
+        assert w.parallel_members(w.reserve_rc, [], None, 0) == {}             # never itself
+    finally:
+        cm.parallel_nodes_enabled = orig
+    u = "vless://11111111-2222-3333-4444-555555555555@203.0.113.7:443?encryption=none&type=tcp#t"
+    chain = {"id": "chain-3", "port": 1903, "hops": [{"kind": "proxy", "ref": "B"}, {"kind": "proxy", "ref": "C"}]}
+    cfg = rt.build_chain_config(chain, 21001, [u], [31000, 31001],
+                                parallel={1: {"probe": 31010, "members": [("socket:1955", 31011)]}})
+    tags = {o["tag"]: o for o in cfg["outbounds"]}
+    assert tags["hop2p1"]["protocol"] == "socks" and tags["hop2p1"]["settings"]["servers"][0]["port"] == 1955
+    assert "streamSettings" not in tags["hop2p1"]

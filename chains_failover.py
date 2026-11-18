@@ -1,7 +1,8 @@
 """Failover sub-chains of a chain (SYSTEM_PROFILE_SPEC.md 15.8 C, MODS_CONTRACT.md "Failover sub-chains"): the pure
 model - storage in settings.json "chains", ports of the units, roles, the health state machine. No tkinter, no IO.
 
-A chain may have up to MAX_SUBS sub-chains. A UNIT is the main one or a sub: the same hops as the chain except hop 1
+A chain may have any number of sub-chains (no limit, 17.11.2026 - only the free ports / bridges bound it), any
+chain: a service one, a chain of one hop (a sub is then an alternative hop 1 alone). A UNIT is the main one or a sub: the same hops as the chain except hop 1
 (every unit rides its own bridge, the bridges of the units differ where the pool allows it), its own xray process on
 its own STABLE internal ports. Storage (only while the chain has subs):
 
@@ -28,8 +29,13 @@ import copy
 import re
 from typing import Any, Callable, Optional
 
-MAX_SUBS = 3
 UNIT_PREFIX = "unit-"
+# "Резервный узел" of hop 1 per unit (decision of the user 18.11.2026, third round): every unit (the main one - hop 1
+# of the chain, a sub - its "hop") has ITS OWN list "parallel" of reserve nodes next to its own bridge (at most
+# chains_model.MAX_PARALLEL). A sub stored before that rule ran hop 1's list of the chain as a list SHARED by every
+# unit: clean() copies that list into the sub's "hop" once (merged with whatever the sub had, nothing lost) and
+# marks the sub "par_own": true - from then on the lists are separate (a sub's list emptied stays empty).
+PAR_OWN = "par_own"
 _UNIT_RE = re.compile(r"^unit-(\d+)$")
 FAILS_TO_SWITCH = 3                       # the active unit fails this many probes in a row -> switch at once
                                           # (2 switched chain-14 58 times / h on slow answers, 11.11.2026)
@@ -54,21 +60,70 @@ def has_subs(chain: Optional[dict]) -> bool:
     return bool((chain or {}).get("subs"))
 
 
+def _main_unit(c: dict) -> dict:
+    hops = c.get("hops") or [{}]
+    main = c.get("unit") or {}
+    return {"id": str(main.get("id") or "unit-1"), "ref": str(hops[0].get("ref") or ""),
+            "port": _int(main.get("port")), "bridge_port": _int(main.get("bridge_port")), "main": True}
+
+
 def units(chain: Optional[dict]) -> list[dict]:
     """[{"id", "ref", "port", "bridge_port", "main"}] - the main unit first, then the subs in order; [] without subs."""
     c = chain or {}
     if not has_subs(c):
         return []
-    hops = c.get("hops") or [{}]
-    main = c.get("unit") or {}
-    out = [{"id": str(main.get("id") or "unit-1"), "ref": str(hops[0].get("ref") or ""),
-            "port": _int(main.get("port")), "bridge_port": _int(main.get("bridge_port")), "main": True}]
+    out = [_main_unit(c)]
     for s in c.get("subs") or []:
         ref = str(s.get("ref") or "") or str((s.get("hop") if isinstance(s.get("hop"), dict) else {}).get("ref")
                                             or "")
         out.append({"id": str(s.get("id") or ""), "ref": ref, "port": _int(s.get("port")),
                     "bridge_port": _int(s.get("bridge_port")), "main": False})
     return out
+
+
+def _solo_candidate(chain: dict) -> bool:
+    """The stored "Главный ∥ мост" of a chain without subs may run it as a front (solo_front) - without reading the
+    settings (normalize): node mode, hop 1 a proxy, its own true or a service chain not switched off by itself."""
+    cm = _cm()
+    hops = chain.get("hops") or []
+    if has_subs(chain) or not hops or hops[0].get("kind") != "proxy" or cm.is_system_tun(chain):
+        return False
+    if not cm.node_index(chain):
+        # no node hop: no front of its own. A chain whose exit is the socket of a node riding another chain
+        # (chains_model.exit_route, chain-29 -> On-Bridge chain-19) has its two paths in THAT chain's front
+        return False
+    own = chain.get("parallel_main")
+    return own is True or (own is None and cm.is_service(chain))
+
+
+def solo_front(chain: Optional[dict], default: Optional[bool] = None) -> bool:
+    """"Главный ∥ мост" of a chain WITHOUT sub-chains (18.11.2026, decision of the user: any chain may have "Прямой
+    режим" + "Главный ∥ мост"): it runs as the front with ONE unit - the main one (its "unit" record keeps the
+    stable internal ports), the front's bal-bridge holds the main node next to the bridge as for a chain with subs.
+    Node mode only (it is the node's bridge traffic that goes both ways). `default` - as chains_model.parallel_main."""
+    c = chain or {}
+    return _solo_candidate(c) and _cm().parallel_main(c, default)
+
+
+def runs_front(chain: Optional[dict], default: Optional[bool] = None) -> bool:
+    """The chain runs as the front + units (mods/chains/chains_units): it has subs, or solo_front."""
+    return has_subs(chain) or solo_front(chain, default)
+
+
+def front_units(chain: Optional[dict], default: Optional[bool] = None) -> list[dict]:
+    """The units the front of the chain runs: units() with subs; solo_front - the main unit alone; else []."""
+    c = chain or {}
+    if has_subs(c):
+        return units(c)
+    return [_main_unit(c)] if solo_front(c, default) else []
+
+
+def _stored_units(chain: Optional[dict]) -> list[dict]:
+    """units() plus the main unit of a solo front (a stored "unit" without subs): its internal ports are taken."""
+    c = chain or {}
+    if has_subs(c):
+        return units(c)
+    return [_main_unit(c)] if isinstance(c.get("unit"), dict) else []
 
 
 def main_id(chain: Optional[dict]) -> str:
@@ -151,12 +206,40 @@ def unit_of(chain: Optional[dict], uid: str) -> Optional[dict]:
     return next((u for u in units(chain) if u["id"] == uid), None)
 
 
+def unit_parallel(chain: Optional[dict], uid: Optional[str]) -> list[str]:
+    """The reserve nodes of hop 1 of unit `uid` (its own list, PAR_OWN; the main unit - hop 1 of the chain)."""
+    try:
+        return _cm().hop_parallel(unit_hop(chain or {}, uid))
+    except KeyError:
+        return []
+
+
+def unit_parallel_problem(chain: dict, uid: Optional[str], sid: str, nodes=(), apps_data=None,
+                          front: Optional[bool] = None, enabled: Optional[bool] = None, rsv: Any = None) -> str:
+    """Why proxy `sid` cannot be a reserve node of hop 1 of unit `uid` ("" - it can): the checks of a plain hop 1 on
+    the unit's own chain (unit_chain) + not the bridge of another unit of the chain. The same proxy may stand in
+    the lists of several units (each unit's xray dials the node's socket on its own). `sid` "@reserve" - the chain
+    "Резервный узел" (chains_model.reserve_member_problem; `rsv` - that chain / False - none / None - not checked)."""
+    cm = _cm()
+    if uid and uid != main_id(chain) and _sub(chain, uid) is not None:
+        why = cm.parallel_candidate_problem(unit_chain(chain, uid), 0, sid, nodes, apps_data, front, enabled, rsv)
+    else:
+        why = cm.parallel_candidate_problem(chain, 0, sid, nodes, apps_data, front, enabled, rsv)
+    if why:
+        return why
+    other = next((u for u in units(chain) if u["ref"] == str(sid or "").strip() and u["id"] != (uid or main_id(chain))),
+                 None)
+    if other is not None:
+        return "уже мост основной единицы этой цепочки" if other["main"] else "уже мост сабцепочки этой цепочки"
+    return ""
+
+
 def unit_ports(data: Optional[dict], key: str = "port", skip: Optional[tuple] = None) -> set[int]:
     """Every internal port `key` ("port" / "bridge_port") of every unit of every chain; `skip` - (chain id, unit
     id) left out (the unit being allocated)."""
     out: set[int] = set()
     for c in (data or {}).get("chains", []):
-        for u in units(c):
+        for u in _stored_units(c):
             if skip and (c.get("id"), u["id"]) == skip:
                 continue
             if u.get(key):
@@ -166,16 +249,14 @@ def unit_ports(data: Optional[dict], key: str = "port", skip: Optional[tuple] = 
 
 def sub_problem(chain: Optional[dict], nodes=(), apps_data=None) -> str:
     """Why "＋ Сабцепочка" is not possible ("" - it is)."""
-    return _problem(chain, nodes, apps_data, count=True)
+    return _problem(chain, nodes, apps_data)
 
 
-def _problem(chain: Optional[dict], nodes=(), apps_data=None, count: bool = True) -> str:
+def _problem(chain: Optional[dict], nodes=(), apps_data=None) -> str:
     c = chain or {}
     hops = c.get("hops") or []
     if not hops:
         return "в цепочке нет звеньев"
-    if count and len(c.get("subs") or []) >= MAX_SUBS:
-        return f"не больше {MAX_SUBS} сабцепочек"
     if hops[0].get("kind") != "proxy":
         return "bridge1 - группа приложения: сабцепочки только у цепочки с прокси в bridge1"
     if hops[0].get("lock"):
@@ -208,12 +289,15 @@ def has_openvpn(chain: Optional[dict], nodes=()) -> bool:
     return False
 
 
-def bridge_pool(chain: dict, nodes=(), apps_data=None, data=None, uid: Optional[str] = None) -> list[dict]:
+def bridge_pool(chain: dict, nodes=(), apps_data=None, data=None, uid: Optional[str] = None,
+                keep_taken: str = "") -> list[dict]:
     """The bridges unit `uid` (None / the main id - the main unit) may take: chains_model.pool_candidates of ITS
     hop 1 (the dynamic bridge pool of a service chain, the favorites / own pool of an auto hop) without the refused
     ones; a hop 1 without a pool (or locked) - the proxy of that hop itself. Bridges of a sub-chain, and of an auto
     main unit of a chain with subs, are never from Russia / Belarus (chains_model.unit_bridge_unfit).
-    [{"sid", "port", "running", ...}]."""
+    [{"sid", "port", "running", ...}]. `keep_taken` - this bridge stays in although the stored refs of another
+    chain refuse it (chains_model.BRIDGE_TAKEN): the runner holds it at run time (chains_units.BridgeClaims, the
+    holder of a conflict never loses its bridge to a stored ref, 17.11.2026)."""
     cm = _cm()
     if not chain.get("hops"):
         return []
@@ -221,24 +305,28 @@ def bridge_pool(chain: dict, nodes=(), apps_data=None, data=None, uid: Optional[
     uc = unit_chain(chain, uid) if sub is not None else chain
     h = uc["hops"][0]
     auto = bool((cm.hop_auto(h) or h.get("pool_source")) and not h.get("lock"))
+    def fit(c: dict) -> bool:
+        return not c["why"] or bool(keep_taken and c["sid"] == keep_taken and c["why"].startswith(cm.BRIDGE_TAKEN))
     if auto:
-        out = [c for c in cm.pool_candidates(uc, 0, nodes=nodes, apps_data=apps_data, data=data) if not c["why"]]
+        out = [c for c in cm.pool_candidates(uc, 0, nodes=nodes, apps_data=apps_data, data=data) if fit(c)]
     else:
         out = [c for c in cm.pool_candidates(uc, 0, sids=[h.get("ref", "")], nodes=nodes, apps_data=apps_data,
-                                             data=data) if not c["why"]]
+                                             data=data) if fit(c)]
     if sub is not None or (auto and has_subs(chain)):
         out = [c for c in out if not cm.unit_bridge_unfit(cm._node(nodes, c["sid"]))]
     return out
 
 
-def free_bridge(chain: dict, nodes=(), apps_data=None, data=None, skip_unit: str = "") -> str:
-    """A bridge for a (new) unit `skip_unit` (from ITS pool): the first pool bridge not used by another unit,
-    running ones first; else the first running one; else the ref of its hop 1. A favorites hop 1 never shares:
-    ValueError when no free bridge is left."""
+def free_bridge(chain: dict, nodes=(), apps_data=None, data=None, skip_unit: str = "", busy=()) -> str:
+    """A bridge for a (new) unit `skip_unit` (from ITS pool): the first pool bridge not used by another unit of the
+    chain and not held by another running chain / unit (`busy` - chains_units.BridgeClaims.busy_set), running ones
+    first; else - a bridge is never shared (decision of the user 17.11.2026): ValueError for a favorites hop 1 / a
+    sub, the ref of its own hop 1 (when free) for the main unit."""
     sub = _sub(chain, skip_unit)
     uid = skip_unit if sub is not None else None
     used = {u["ref"] for u in units(chain) if u["id"] != skip_unit} or {str((chain.get("hops") or [{}])[0]
                                                                            .get("ref") or "")}
+    used |= {str(s) for s in busy or ()}
     pool = bridge_pool(chain, nodes, apps_data, data, uid=uid)
     for want_running in (True, False):
         for c in pool:
@@ -250,16 +338,45 @@ def free_bridge(chain: dict, nodes=(), apps_data=None, data=None, skip_unit: str
         # favorites bridges are never shared (decision of the user 10.11.2026)
         raise ValueError("нет свободного моста в наборах избранного: все заняты другими цепочками и единицами "
                          "(или из России / Беларуси)")
-    running = [c["sid"] for c in pool if c["running"]]
-    return running[0] if running else str(first.get("ref") or "")
+    ref = str(first.get("ref") or "")
+    if sub is not None or ref in used:          # never a bridge another unit / chain rides (17.11.2026)
+        raise ValueError("нет свободного моста: все мосты пула заняты другими цепочками и единицами")
+    return ref
+
+
+def unit_sets(chain: dict, data=None) -> list[str]:
+    """The favorites sets of a new sub-chain (decision of the user 17.11.2026): the sets of hop 1 of ITS chain
+    first (a favorites hop 1 - chains_model.favorites_bridge; known sets only), then the failover sets
+    (chains_model.failover_sets, "Bridge отказоустойчивости") as an addition, no repeats; an ordinary chain adds
+    only failover sets of the types its own sets already have (a plain hop 1 never mixes types). Hop 1 without
+    favorites sets - the failover sets only (as before 17.11.2026)."""
+    cm = _cm()
+    hops = chain.get("hops") or []
+    first = hops[0] if hops else {}
+    own = [x for x in cm.hop_sets(first) if cm.find_set(data, x) is not None] \
+        if first and cm.favorites_bridge({"hops": [first]}) else []
+    fo = cm.failover_sets(data)
+    if not own:
+        return fo
+    ids = list(own)
+    kinds = None if cm.is_service(chain) else set(cm._union_types([cm.find_set(data, x) for x in own]))
+    for x in fo:
+        st = cm.find_set(data, x)
+        if x in ids or st is None:
+            continue
+        if kinds is not None and not set(cm._union_types([st])) <= kinds:
+            continue
+        ids.append(x)
+    return ids
 
 
 def new_unit_hop(chain: dict, nodes=(), data=None) -> dict:
-    """Hop 1 of a new sub-chain (decision of the user 10.11.2026): auto from the failover sets
-    (chains_model.failover_sets, "Bridge отказоустойчивости"); a service chain - favorites bridges ("bridge_src":
-    "sets", any proxy type); an ordinary chain - an auto hop bound to the sets. The ref is picked by free_bridge."""
+    """Hop 1 of a new sub-chain (decisions of the user 10.11.2026, 17.11.2026): auto from unit_sets - the sets of
+    hop 1 of its chain, then the failover sets (chains_model.failover_sets, "Bridge отказоустойчивости"); a
+    service chain - favorites bridges ("bridge_src": "sets", any proxy type); an ordinary chain - an auto hop bound
+    to the sets. The ref is picked by free_bridge."""
     cm = _cm()
-    ids = cm.failover_sets(data)
+    ids = unit_sets(chain, data)
     hops = chain.get("hops") or []
     if cm.is_service(chain):
         h = {"kind": "proxy", "ref": "", "auto": True, "pool": [], "pool_source": cm.POOL_BRIDGE,
@@ -286,26 +403,26 @@ def _next_id(chain: dict) -> str:
     return f"{UNIT_PREFIX}{n + 1}"
 
 
-def add_sub(chain: dict, nodes=(), apps_data=None, data=None) -> dict:
+def add_sub(chain: dict, nodes=(), apps_data=None, data=None, busy=()) -> dict:
     """A new sub-chain (ValueError with the reason when it is not possible, nothing changed): its own hop 1
     (new_unit_hop: auto from the failover sets), its bridge - free_bridge (free in every chain and unit, not from
     Russia / Belarus); its ports are allocated by the Watcher at the first start."""
     why = sub_problem(chain, nodes, apps_data)
     if why:
         raise ValueError(why)
-    return _add(chain, nodes, apps_data, data)
+    return _add(chain, nodes, apps_data, data, busy)
 
 
-def _add(chain: dict, nodes, apps_data, data) -> dict:
+def _add(chain: dict, nodes, apps_data, data, busy=()) -> dict:
     before = {k: copy.deepcopy(chain[k]) for k in ("unit", "subs") if k in chain}
     if not chain.get("unit"):
         chain["unit"] = {"id": "unit-1", "port": 0, "bridge_port": 0}
     chain.setdefault("subs", [])
     sub = {"id": _next_id(chain), "ref": "", "port": 0, "bridge_port": 0,
-           "hop": new_unit_hop(chain, nodes, data)}
+           "hop": new_unit_hop(chain, nodes, data), PAR_OWN: True}     # its own (empty) reserve list
     chain["subs"].append(sub)
     try:
-        ref = free_bridge(chain, nodes, apps_data, data, skip_unit=sub["id"])
+        ref = free_bridge(chain, nodes, apps_data, data, skip_unit=sub["id"], busy=busy)
         if not ref:
             raise ValueError("нет свободного моста в наборах Bridge отказоустойчивости")
     except ValueError:                  # no free favorites bridge: nothing is changed
@@ -330,11 +447,11 @@ def is_standard(chain: Optional[dict]) -> bool:
 
 
 def standard_problem(chain: Optional[dict], nodes=(), apps_data=None) -> str:
-    """Why the chain cannot get the standard failover ("" - it can): as sub_problem, without the count."""
-    return _problem(chain, nodes, apps_data, count=False)
+    """Why the chain cannot get the standard failover ("" - it can): as sub_problem."""
+    return _problem(chain, nodes, apps_data)
 
 
-def apply_standard(data: Optional[dict], chain: dict, nodes=(), apps_data=None) -> list[dict]:
+def apply_standard(data: Optional[dict], chain: dict, nodes=(), apps_data=None, busy=()) -> list[dict]:
     """The standard failover on: chain["failover"] = STANDARD and the chain gets STANDARD_UNITS units (the main one
     + subs added as by "＋ Сабцепочка"; more subs stay). Returns the added subs. ValueError with the reason -
     nothing changed."""
@@ -345,7 +462,7 @@ def apply_standard(data: Optional[dict], chain: dict, nodes=(), apps_data=None) 
     added = []
     try:
         while 1 + len(chain.get("subs") or []) < STANDARD_UNITS:
-            added.append(_add(chain, nodes, apps_data, data))
+            added.append(_add(chain, nodes, apps_data, data, busy))
     except ValueError:
         for k in ("unit", "subs", "failover"):
             chain.pop(k, None)
@@ -399,8 +516,25 @@ def swap(chain: dict, uid: str) -> bool:
     first.update(sub_hop)
     chain["unit"] = {"id": sub["id"], "port": _int(sub.get("port")), "bridge_port": _int(sub.get("bridge_port"))}
     subs[k] = {"id": str(main.get("id") or "unit-1"), "ref": str(old_hop.get("ref") or ""),
-               "port": _int(main.get("port")), "bridge_port": _int(main.get("bridge_port")), "hop": old_hop}
+               "port": _int(main.get("port")), "bridge_port": _int(main.get("bridge_port")), "hop": old_hop,
+               PAR_OWN: True}                  # its reserve list ("parallel" of hop 1) went with it
     return True
+
+
+def promote(chain: dict, uid: str) -> None:
+    """"★ сделать основной" (decision of the user 17.11.2026): sub-chain `uid` becomes the main unit - its hop 1
+    settings become hop 1 of the chain, the former main hop 1 becomes that sub-chain at its place (swap: the ids,
+    ports and processes go with the units, hops 2..N unchanged, the standard failover flag stays). The runner
+    sees the new main unit at its next keep and routes the front to it (chains_units: "made the main one").
+    ValueError with the reason - nothing changed."""
+    if not has_subs(chain):
+        raise ValueError("у цепочки нет сабцепочек")
+    if uid == main_id(chain):
+        raise ValueError("эта единица уже основная")
+    if _sub(chain, uid) is None:
+        raise ValueError(f"нет сабцепочки {uid}")
+    if not swap(chain, uid):
+        raise ValueError("в цепочке нет звеньев")
 
 
 def set_ref(chain: dict, uid: str, sid: str) -> bool:
@@ -425,7 +559,7 @@ def allocate_unit_ports(data: dict, cid: str, node_ports=(), is_free: Optional[C
     Stored in the units. True - something changed. RuntimeError - no free port."""
     cm = _cm()
     chain = cm.find(data, cid)
-    if chain is None or not has_subs(chain):
+    if chain is None or not runs_front(chain):
         return False
     nports: set[int] = set()
     for p in node_ports or ():
@@ -433,11 +567,11 @@ def allocate_unit_ports(data: dict, cid: str, node_ports=(), is_free: Optional[C
         if p:
             nports.add(p)
     changed = False
-    records = [chain.setdefault("unit", {"id": "unit-1", "port": 0, "bridge_port": 0})] + list(chain["subs"])
+    records = [chain.setdefault("unit", {"id": "unit-1", "port": 0, "bridge_port": 0})] + list(chain.get("subs") or [])
     for rec in records:
         uid = str(rec.get("id") or "")
         chain_ports = {c.get("port") for c in data.get("chains", []) if c.get("port")}
-        taken = chain_ports | unit_ports(data, "port", skip=(cid, uid)) | nports
+        taken = chain_ports | unit_ports(data, "port", skip=(cid, uid)) | nports | cm.reserved_ports()
         cur = _int(rec.get("port"))
         if not (cur in cm.CHAIN_PORTS and cur not in taken):
             free = is_free or cm._port_free
@@ -465,13 +599,13 @@ def allocate_unit_ports(data: dict, cid: str, node_ports=(), is_free: Optional[C
 
 # ── normalize (called by chains_model.normalize) ──
 def clean(raw: dict, chain: dict, seen_ports: set, seen_bridges: set) -> None:
-    """The "unit" / "subs" of a stored chain into `chain`: valid ids (unit-<N>, no repeats), at most MAX_SUBS subs
+    """The "unit" / "subs" of a stored chain into `chain`: valid ids (unit-<N>, no repeats), any number of subs
     with a ref, ports in their ranges and not taken by another chain / unit (else 0 - allocated again); subs only
-    with a proxy as hop 1. No subs left - neither key."""
+    with a proxy as hop 1. No subs left - neither key (a solo front - "Главный ∥ мост" without subs - keeps "unit")."""
     cm = _cm()
     hops = chain.get("hops") or []
     subs_raw = raw.get("subs") if isinstance(raw.get("subs"), list) else []
-    if not subs_raw or not hops or hops[0].get("kind") != "proxy":
+    if not hops or hops[0].get("kind") != "proxy":
         return
     seen_ids: set[str] = set()
 
@@ -492,11 +626,15 @@ def clean(raw: dict, chain: dict, seen_ports: set, seen_bridges: set) -> None:
     if not _UNIT_RE.match(mid):
         mid = "unit-1"
     seen_ids.add(mid)
+    if not subs_raw:                         # a solo front (solo_front): its main unit keeps its stable ports
+        if main_raw and _solo_candidate(chain):
+            p, b = ports_of(main_raw)
+            chain["unit"] = {"id": mid, "port": p, "bridge_port": b}
+        return
     p, b = ports_of(main_raw)
+    shared = cm.hop_parallel(hops[0])        # an older record: hop 1's reserve list ran in every unit
     subs = []
     for s in subs_raw:
-        if len(subs) >= MAX_SUBS:
-            break
         if not isinstance(s, dict):
             continue
         hop_raw = s.get("hop") if isinstance(s.get("hop"), dict) else None
@@ -514,7 +652,14 @@ def clean(raw: dict, chain: dict, seen_ports: set, seen_bridges: set) -> None:
         got = cm._clean_hops([dict(hop_raw, ref=ref)]) if hop_raw is not None else []
         h = got[0] if got and got[0].get("kind") == "proxy" else _built_hop(chain, ref)
         h.pop("id", None)
-        subs.append({"id": sid, "ref": ref, "port": sp, "bridge_port": sb, "hop": h})
+        if s.get(PAR_OWN) is not True:       # migration on read (18.11.2026): the shared list becomes its own
+            mine = cm._clean_pool(list(shared) + cm.hop_parallel(h))
+            mine = [x for x in mine if x != ref][:cm.MAX_PARALLEL]
+            if mine:
+                h[cm.PARALLEL_KEY] = mine
+            else:
+                h.pop(cm.PARALLEL_KEY, None)
+        subs.append({"id": sid, "ref": ref, "port": sp, "bridge_port": sb, "hop": h, PAR_OWN: True})
     if subs:
         chain["unit"] = {"id": mid, "port": p, "bridge_port": b}
         chain["subs"] = subs
@@ -581,8 +726,8 @@ def deep(x: Any) -> Any:
     return copy.deepcopy(x)
 
 
-__all__ = ["MAX_SUBS", "FAILS_TO_SWITCH", "has_subs", "units", "unit_of", "unit_ports", "sub_problem",
+__all__ = ["FAILS_TO_SWITCH", "has_subs", "units", "solo_front", "runs_front", "front_units", "unit_of", "unit_ports", "sub_problem",
            "has_openvpn", "OPENVPN_NO_SUBS", "bridge_pool", "free_bridge", "add_sub", "remove_sub", "swap", "set_ref",
-           "allocate_unit_ports", "clean", "main_id", "unit_hop", "unit_chain", "set_unit_hop", "new_unit_hop",
+           "allocate_unit_ports", "clean", "main_id", "unit_hop", "unit_chain", "set_unit_hop", "new_unit_hop", "unit_sets",
            "STANDARD", "STANDARD_UNITS", "is_standard", "standard_problem", "apply_standard", "clear_standard",
            "UnitHealth", "record", "lift", "choose_active"]

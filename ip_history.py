@@ -51,6 +51,17 @@ def empty() -> dict:
     return {"version": VERSION, "proxies": {}}
 
 
+def _clone(o: Any) -> Any:
+    """Deep copy of JSON data (dicts, lists, scalars). 18.11.2026: replaces json.loads(json.dumps(...)) -
+    py-spy on the live GUI showed ~27% CPU in that round trip (ip_view / bridge_view copy entries of up to
+    ~160 KB on every IPC poll); this copy is 2-5x faster and gives the same result."""
+    if isinstance(o, dict):
+        return {k: (_clone(v) if isinstance(v, (dict, list)) else v) for k, v in o.items()}
+    if isinstance(o, list):
+        return [(_clone(v) if isinstance(v, (dict, list)) else v) for v in o]
+    return o
+
+
 def load() -> dict:
     """The store (a copy). Missing or unreadable file -> empty store (history is not critical data)."""
     global _cache, _cache_path
@@ -66,7 +77,7 @@ def load() -> dict:
             except (OSError, ValueError):
                 pass
             _cache, _cache_path = data, path
-        return json.loads(json.dumps(_cache))
+        return _clone(_cache)
 
 
 def reload() -> None:
@@ -79,7 +90,10 @@ def reload() -> None:
 def _save_locked(data: dict) -> None:
     tmp = Path(str(STORE_FILE) + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
+        # 18.11.2026 (CPU of the GUI): compact JSON through json.dumps - json.dump(indent=1) always runs the pure
+        # Python encoder (~280 ms for the 2 MB file, on every IP check); dumps without indent uses the C encoder
+        # (~45 ms, ~1.5 MB). Same data, any json loader (load() here, the .hbak backups) reads it as before.
+        f.write(json.dumps(data, ensure_ascii=False))
     os.replace(tmp, STORE_FILE)
 
 
@@ -144,7 +158,7 @@ def record(port: int, ok: bool, ip: str = "", country: str = "", flag: str = "",
             _save_locked(_cache)
         except OSError:
             pass
-        return json.loads(json.dumps(entry))
+        return _clone(entry)
 
 
 def entry(port: int) -> dict:
@@ -153,7 +167,19 @@ def entry(port: int) -> dict:
         load()
     with _lock:
         e = (_cache or empty())["proxies"].get(str(port))
-        return json.loads(json.dumps(e)) if e else {}
+        return _clone(e) if e else {}
+
+
+def last(port: int) -> dict:
+    """The scalar fields of the proxy's entry (last_ip, last_country, last_flag, last_ok_at, ip_since, name), {}
+    if never checked. 18.11.2026 (CPU of the GUI): ip_view asked entry() per card per poll and so copied all the
+    records of the entry (up to ~160 KB) to read 5 values (~16% of the GUI process in py-spy); the values are the
+    same as entry(port).get(...), the records are just not copied."""
+    if _cache is None or _cache_path != str(STORE_FILE):
+        load()
+    with _lock:
+        e = (_cache or empty())["proxies"].get(str(port)) or {}
+        return {k: v for k, v in e.items() if not isinstance(v, (dict, list))}
 
 
 def stable_days(e: dict) -> int:
@@ -210,7 +236,7 @@ def record_bridge(port: int, ok: bool, bridge_port: int, ip: str = "", country: 
             _save_locked(_cache)
         except OSError:
             pass
-        return json.loads(json.dumps(entry))
+        return _clone(entry)
 
 
 def record_bridge_event(port: int, event: str, bridge_port: Optional[int] = None, strict: bool = False,
@@ -234,7 +260,12 @@ def record_bridge_event(port: int, event: str, bridge_port: Optional[int] = None
 
 def bridge_last(port: int) -> dict:
     """The last confirmed bridge IP of the proxy: {last_ip, last_ok_at, port, name, ...}, {} if never."""
-    return entry(port).get("bridge") or {}
+    # 18.11.2026: copy only the "bridge" dict, not the whole entry with its records (hot path of bridge_view)
+    if _cache is None or _cache_path != str(STORE_FILE):
+        load()
+    with _lock:
+        e = (_cache or empty())["proxies"].get(str(port)) or {}
+        return _clone(e.get("bridge") or {})
 
 
 def bridge_history(port: int, now: Optional[float] = None) -> list[dict]:

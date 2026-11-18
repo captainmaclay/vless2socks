@@ -51,6 +51,26 @@ _STUB.get_setting = lambda key, default=None: sb_get(key, default)
 _STUB.set_setting = lambda key, value: sb_set(key, value)
 
 
+def _stub_norm_systun(raw: Any) -> dict:
+    """settings_manager.normalize_system_tun for the sandbox (the model reads "system_tun" through it)."""
+    raw = raw if isinstance(raw, dict) else {}
+    p = raw.get("port")
+    try:
+        p = 1888 if isinstance(p, bool) else int(p)
+    except (TypeError, ValueError):
+        p = 1888
+    name = str(raw.get("tun_name") or "").strip()
+    return {"enabled": raw.get("enabled") is True, "port": p if 1024 <= p <= 55535 else 1888,
+            "tun_name": name if name and len(name) <= 32 and all(ch.isalnum() or ch in "-_." for ch in name)
+            else "v2s-system"}
+
+
+_STUB.SYSTEM_TUN_KEY = "system_tun"
+_STUB.normalize_system_tun = _stub_norm_systun
+_STUB.get_system_tun = lambda: _stub_norm_systun(sb_get("system_tun"))
+_STUB.system_tun_enabled = lambda: _STUB.get_system_tun()["enabled"]
+
+
 def _install_stub() -> None:
     sys.modules["settings_manager"] = _STUB
 
@@ -71,10 +91,12 @@ from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from mod_client import ModClient, ModError  # noqa: E402
 from sse_starlette.sse import EventSourceResponse  # noqa: E402
+from vless2socks import dup_vps_model as dvm  # noqa: E402  (pure; "Дублирование через VPS", dup_vps.json)
 
 DATA_DIR = Path(os.environ.get("PROTO_DATA_DIR") or (PROTO / "data" if getattr(sys, "frozen", False) else HERE / "data"))
 SANDBOX = DATA_DIR / "sandbox_settings.json"
 NODES_FILE = DATA_DIR / "sandbox_nodes.json"
+SANDBOX_DUP = DATA_DIR / "sandbox_dup_vps.json"   # sandbox: "Дублирование через VPS" (a demo VPS, never the live one)
 LIVE_SETTINGS = PROJECT / "settings.json"
 LIVE_INSTANCES = PROJECT / "instances.json"
 SSE_EVERY_S = 1.0
@@ -85,6 +107,8 @@ NOTIFY_SOURCE = "webui"                          # chains_model.notify: REFRESH 
 def find_dist() -> Path:
     """frontend build: frozen - <exe dir>\\webui\\dist or sys._MEIPASS\\webui\\dist; dev - webui_proto\\frontend\\dist."""
     cands = []
+    if os.environ.get("WEBUI_DIST"):              # tests / parallel builds: an explicit build folder
+        return Path(os.environ["WEBUI_DIST"])
     if getattr(sys, "frozen", False):
         cands.append(Path(sys.executable).resolve().parent / "webui" / "dist")
         if getattr(sys, "_MEIPASS", None):
@@ -106,6 +130,7 @@ class _B:
     set_: Callable[[str, Any], None]
     rt: Any = None
     host: Any = None                             # chains_host.HostAPI-like (live)
+    dup_file: Optional[Path] = SANDBOX_DUP       # dup_vps.json: None - dup_vps_model.path() (live), sandbox - its copy
     mod: Optional[ModClient] = None
     notify: Optional[Callable[[], None]] = None  # after a write (live)
     opener: Optional[Callable[[str], bool]] = None
@@ -158,7 +183,8 @@ def _node_of(cfg: dict) -> Optional[dict]:
             "listen": listen, "host": host, "flag": flag, "country": rtm.flag_code(flag),
             "bridge": bool(cfg.get("bridge")), "bridge_node": bool(cfg.get("bridge")), "running": False,
             "healthy": False, "system_proxy": bool(cfg.get("system_proxy")), "work_proxy": bool(cfg.get("work_proxy")),
-            "order": cfg.get("order", 0), "reserved": None, "chain_bridge": None, "onbridge_chain": None}
+            "order": cfg.get("order", 0), "reserved": None, "chain_bridge": None, "onbridge_chain": None,
+            "tun_bypass": cfg.get("tun_bypass") is True}
 
 
 def nodes_of_instances(path: Path) -> list[dict]:
@@ -180,8 +206,14 @@ def init_sandbox(fresh: bool = True, settings_src: Path = LIVE_SETTINGS, instanc
                 _write_json(SANDBOX, {"chains": cm.empty()})
         if fresh or not NODES_FILE.exists():
             _write_json(NODES_FILE, nodes_of_instances(instances_src))
+        if fresh or not SANDBOX_DUP.exists():
+            # a ready demo VPS (documentation address, throw-away keys), no chain yet: the checkbox works in the sandbox
+            dvm.save(dvm.gen_keys({"vps_host": "203.0.113.10"}), SANDBOX_DUP)
+            _DUP_CACHE.clear()
         if isinstance(B.rt, rtm.MockRuntime):
             B.rt.clear()
+        if fresh and "_SB_PROBE" in globals():
+            _SB_PROBE.update(until=0.0, at=None, results={})
 
 
 def sb_get(key: str, default: Any = None) -> Any:
@@ -212,6 +244,9 @@ def configure(mode: str = "live", *, keep: bool = False, get=None, set_=None, mo
     B.mode = mode
     B.opener, B.chrome, B.path_resolve = opener, chrome, path_resolve
     B.instances = instances or LIVE_INSTANCES
+    B.dup_file = Path(os.environ["PROTO_DUP_VPS_FILE"]) if os.environ.get("PROTO_DUP_VPS_FILE") else (
+        SANDBOX_DUP if mode == "sandbox" else None)
+    _DUP_CACHE.clear()
     if mode == "sandbox":
         _install_stub()
         B.get, B.set_ = get or sb_get, set_ or sb_set
@@ -295,7 +330,13 @@ def load_apps() -> dict:
 
 
 def load_data() -> dict:
-    return cm.load(B.get)
+    data = cm.load(B.get)
+    if not live() and isinstance(B.rt, rtm.MockRuntime):        # the mock: "@reserve" members follow that chain
+        rc = reserve_chain_of(data)
+        B.rt.reserve_cid = rc["id"] if rc else None
+        B.rt.reserve_on = parallel_nodes()
+        B.rt.levels_fn = lambda ch: pool_levels_of(ch, None, {}, data=data)
+    return data
 
 
 def host_up() -> bool:
@@ -307,11 +348,28 @@ def rt_of(chain: dict) -> dict:
     return B.rt.rt(chain)
 
 
-def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[dict] = None) -> dict:
+_UNSET: Any = object()
+
+
+def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[dict] = None,
+               systun_ids: Optional[set] = None, via_ctx: Any = _UNSET, rsv: Any = _UNSET) -> dict:
+    """`via_ctx` - systun_via_ctx of the request (GET /api/state computes it once for every chain), else computed;
+    `rsv` - reserve_info of the request (the same)."""
     rt = rt or rt_of(chain)
+    if rsv is _UNSET:
+        rsv = reserve_info(data)
+    if systun_ids is None:
+        systun_ids = _systun_raw_ids()
+    if via_ctx is _UNSET:
+        try:
+            via_ctx = systun_via_ctx(data, nodes, apps, systun_ids)
+        except Exception:                        # noqa: BLE001 - never breaks the chain itself
+            via_ctx = None
     port = int(chain.get("port") or 0) or None
     hops_out = []
     hops = chain.get("hops") or []
+    front = chain_front_runs(chain)
+    plevels = pool_levels_of(chain, nodes, apps, data=data)
     for i, h in enumerate(hops):
         node = cm._node(nodes, h.get("ref", "")) if h.get("kind") == "proxy" else None
         p = rt["hops"][i] if i < len(rt["hops"]) else rtm.unknown({"hops": [h]})["hops"][0]
@@ -324,40 +382,292 @@ def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[di
             "port": (node or {}).get("port") or None, "status": p["status"], "ping_ms": p["ping_ms"],
             # extras (not in the minimal contract)
             "role": cm.role(i, len(hops)), "pool": list(h.get("pool") or []), "sets": cm.hop_sets(h),
+            "next_sets": cm.next_sets(chain, i),     # the range of the "→ next from the favorites" button
             "lock_reason": cm.lock_reason(chain, i) or None,
             "node_hop": bool(i >= 1 and i == cm.node_index(chain)),
             "running": bool((node or {}).get("running")) if node else None,
             "note": p.get("note"), "error": p.get("error"), "nested": p.get("nested"), "cands": p.get("cands") or [],
             "fav": p.get("fav"), "fav_n": p.get("fav_n"), "reserve_n": p.get("reserve_n"),
             "reserve_ok": p.get("reserve_ok"), "checking": bool(p.get("checking")),
+            # "Резервный узел" in parallel with the hop (18.11.2026): the stacked nodes of its level + why "＋" is off
+            "parallel": parallel_json(h, nodes, apps, p, chain_parallel_problem(chain, i, front), plevels.get(i),
+                                      rsv),
+            "parallel_problem": chain_parallel_problem(chain, i, front),
+            # priority failover (18.11.2026): who carries this level now - 0 the hop itself, j reserve j, None unknown
+            "par_carrier": par_carrier(p) if cm.hop_parallel(h) or plevels.get(i) else None,
+            # the Watcher's stop-list / pause (node_backoff, 18.11.2026): the node of this hop is held - the auto-pick
+            # never takes such a node, a hop the user set keeps it and is marked here (the scheme shows it)
+            "watcher_hold": hold_of(h.get("ref")) if h.get("kind") == "proxy" else None,
         })
     last = hops[-1] if hops else None
     exit_node = cm._node(nodes, last.get("ref", "")) if last and last.get("kind") == "proxy" else None
     exit_country = rt.get("exit_country")
     if not exit_country and rt.get("exit_ip"):
         exit_country = rtm.flag_code((exit_node or {}).get("flag") or "") or None
+    par_reserve = par_reserve_json(chain, hops_out)
+    exit_rsv = next((r for r in par_reserve if r["index"] == len(hops) - 1), None)
+    if exit_rsv is not None and exit_rsv.get("country") and rt.get("exit_ip"):
+        exit_country = exit_rsv["country"]           # the last hop goes through its reserve: that is the real exit
     units = chains_failover.units(chain) if chains_failover.has_subs(chain) else []
+    route = exit_route_of(chain, data, nodes)
     return {
         "bridge": bridge_json(chain, data, nodes, apps),
         "id": chain["id"], "name": chain.get("name") or chain["id"], "owner": chain.get("owner") or "",
-        "enabled": bool(chain.get("auto")), "state": rt["state"], "local_socks": port,
+        # the main node: its on / off switch IS settings "system_tun" "enabled" (it is kept up warm either way); the
+        # reserve node: settings "parallel_nodes" (18.11.2026)
+        "enabled": (bool(systun_settings()["enabled"]) if is_systun(chain, systun_ids)
+                    else parallel_nodes() if is_reserve(chain) else bool(chain.get("auto"))),
+        # the service chain "Резервный узел" (RESERVE_CHAIN_CONTRACT.md): other chains' levels take it as "@reserve"
+        "reserve_node": is_reserve(chain),
+        "state": rt["state"], "local_socks": port,
         "local_http": cm.http_port(port) if port else None, "exit_ip": rt.get("exit_ip"),
         "exit_country": exit_country, "hops": hops_out,
+        # priority failover of "Резервный узел" (18.11.2026): the levels a reserve carries now (the real path)
+        "par_reserve": par_reserve,
         # extras
         "running": rt.get("running"), "ping_ms": rt.get("ping_ms"), "exit_flag": rt.get("exit_flag"),
         "exit_country_name": rt.get("exit_country_name"), "checked_at": rt.get("checked_at"),
         "error": rt.get("error"), "retry_in": rt.get("retry_in"), "via": rt.get("via"),
         "checking": bool(rt.get("checking")),
         "service": cm.is_service(chain), "service_node": chain.get("node") or None,
+        "system_tun": is_systun(chain, systun_ids),
+        "tun_bypass": chain_bypass(chain),
+        # the main node as the first link before hop 1 (systun_via): None - the chain goes past it / it is off
+        "via_main": _safe_via(chain, via_ctx, systun_ids),
+        # "Главный ∥ мост" (any chain but the main node): the main node and the current bridge at once (active-active)
+        "parallel_main": chain_parallel(chain),
+        # "chain" - the chain's own true / false; "default" - it follows settings "parallel_main_default"
+        "parallel_main_source": chain_parallel_source(chain),
+        "parallel_paths": route_paths_json(chain, route) if route is not None else parallel_paths_json(chain, rt),
+        # the chain has an exit node for the two paths: its own node hop, or its exit is the socket of a node that
+        # rides another chain (par_route: that chain runs them - chains_model.exit_route, 18.11.2026 chain-29)
+        "exit_node": bool(cm.node_index(chain)) or route is not None,
+        "par_route": route_json(route, nodes, apps) if route is not None else None,
+        # "Дублирование через VPS" (dup_vps.json; the runner of the chain starts udp_dup): {enabled, ready, problems,
+        # running, error, stats}; has_subchains - the chain runs as a front + units (both switches act only then)
+        "dup_vps": dup_vps_json(chain, rt),
+        "has_subchains": bool(units),
         "clone_of": chain.get("clone_of") or None, "named": bool(chain.get("named")),
         "apps": [{"sys": s, "label": lb} for s, lb in cm.app_users(apps, chain["id"])],
         "users": cm.users(apps, chain["id"]),
         "standard": chains_failover.is_standard(chain),
-        "units": [units_json(u, nodes, rt) for u in units],
+        "units": [units_json(u, nodes, rt, chain, apps, data, rsv) for u in units],
         "can_add_left": cm.can_add(chain, "left", nodes, apps)[1] or None,
         "can_add_right": cm.can_add(chain, "right", nodes, apps)[1] or None,
         "mock": bool(rt.get("mock")),
     }
+
+
+#: settings.json: "Главный ∥ мост" of the service On-Bridge chains without their own "parallel_main" (17.11.2026)
+PARALLEL_DEFAULT_KEY = str(getattr(cm, "PARALLEL_MAIN_DEFAULT_KEY", "parallel_main_default"))
+
+
+def parallel_default() -> bool:
+    """Settings "parallel_main_default" through B.get (live - settings.json, sandbox - its copy): the same value the
+    chains mod reads (chains_model.parallel_main_default)."""
+    try:
+        return B.get(PARALLEL_DEFAULT_KEY, False) is True
+    except Exception:                            # noqa: BLE001
+        return False
+
+
+def chain_parallel(chain: Optional[dict]) -> bool:
+    """"Главный ∥ мост" of a chain (chains_model.parallel_main): any chain but the main node (18.11.2026); its own
+    true / false wins, no key - settings "parallel_main_default" (service On-Bridge chains; others - off)."""
+    fn = getattr(cm, "parallel_main", None)
+    if callable(fn):
+        return bool(fn(chain, parallel_default()))
+    if not chain or is_systun(chain):
+        return False
+    own = chain.get("parallel_main")
+    if isinstance(own, bool):
+        return own
+    return parallel_default() if cm.is_service(chain) else False
+
+
+def chain_parallel_source(chain: Optional[dict]) -> str:
+    """"chain" - the chain has its own "parallel_main"; "default" - it follows settings "parallel_main_default"."""
+    return "chain" if isinstance((chain or {}).get("parallel_main"), bool) else "default"
+
+
+_DUP_CACHE: dict = {}
+
+
+def dup_settings() -> dict:
+    """dup_vps.json (sanitized), cached by its mtime / size (chain_json reads it for every chain of every state)."""
+    path = Path(B.dup_file) if B.dup_file is not None else dvm.path()
+    try:
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (str(path), None, None)
+    if _DUP_CACHE.get("key") != key:
+        _DUP_CACHE.update(key=key, cfg=dvm.load(path))
+    return copy.deepcopy(_DUP_CACHE["cfg"])
+
+
+def dup_save(cfg: dict) -> dict:
+    out = dvm.save(cfg, B.dup_file)
+    _DUP_CACHE.clear()
+    return out
+
+
+def dup_problems(cfg: dict, cid: str) -> list:
+    """Why the VPS settings cannot run for chain `cid` (the chain itself counts as chosen)."""
+    return list(dvm.problems(dict(cfg, chains=[cid])))
+
+
+def dup_vps_json(chain: dict, rt: Optional[dict], cfg: Optional[dict] = None) -> dict:
+    """Chain.dup_vps {enabled, ready, problems, running, error, stats}: enabled - the mode is on for this chain;
+    ready / problems - the VPS settings (dup_vps.json, edited through the CLI / the file, deploy/vps_engarde);
+    live - STATE "dup_vps" of the chains mod (udp_dup running, its --stats-file); sandbox - an imitation."""
+    try:
+        cfg = dup_settings() if cfg is None else cfg
+        probs = dup_problems(cfg, chain["id"])
+        on = bool(dvm.enabled_for(chain, cfg))
+    except Exception as e:                       # noqa: BLE001 - never breaks the chain itself
+        return {"enabled": False, "ready": False, "problems": [f"dup_vps.json: {e}"], "running": None,
+                "error": None, "stats": None}
+    out = {"enabled": on, "ready": not probs, "problems": probs, "running": None, "error": None, "stats": None}
+    if not on:
+        return out
+    st = (rt or {}).get("dup_vps")
+    if isinstance(st, dict):
+        out.update(running=st.get("running") is True, error=str(st.get("error") or "") or None,
+                   stats=st.get("stats") if isinstance(st.get("stats"), dict) else None)
+    elif (rt or {}).get("mock"):
+        up = (rt or {}).get("state") == "up"
+        out["running"] = up
+        if up:
+            out["stats"] = _mock_dup_stats(chain, cfg, rt)
+    return out
+
+
+def _mock_dup_stats(chain: dict, cfg: dict, rt: dict) -> dict:
+    """Sandbox: udp_dup stats of the shape `udp_dup --stats-file` writes (two paths alive)."""
+    ms = rt.get("ping_ms") or 60
+    paths = [{"name": "p1:127.0.0.1:1888", "alive": True, "rtt_ms": float(ms), "first": 120, "dups": 118,
+              "failures": 0, "last_error": ""},
+             {"name": f"p2:127.0.0.1:{chain.get('bridge_port') or 0}", "alive": True, "rtt_ms": float(ms + 23),
+              "first": 98, "dups": 120, "failures": 0, "last_error": ""}]
+    return {"listen": cfg.get("listen"), "remote": f"{cfg.get('vps_host')}:{cfg.get('engarde_port')}",
+            "uptime_s": 60.0, "from_wg": 240, "to_wg": 218, "unique_replies": 218, "dropped_no_path": 0,
+            "alive": 2, "paths": paths}
+
+
+def set_dup_vps(chain: dict, on: bool) -> None:
+    """PATCH {dup_vps}: the chain id added to / removed from dup_vps.json "chains" (on also sets "enabled").
+    ValueError - not a service On-Bridge chain / no sub-chains / the VPS settings not ready (on only)."""
+    cid = chain["id"]
+    cfg = dup_settings()
+    if on:
+        if not cm.is_service(chain):
+            raise ValueError("«Дублирование через VPS» - только для служебной цепочки On-Bridge")
+        if not chains_failover.has_subs(chain):
+            raise ValueError("«Дублирование через VPS» работает только у цепочки с сабцепочками")
+        probs = dup_problems(cfg, cid)
+        if probs:
+            raise ValueError("настройки VPS не готовы: " + "; ".join(probs))
+        cfg["chains"] = [x for x in cfg["chains"] if x != cid] + [cid]
+        cfg["enabled"] = True
+    else:
+        if cid not in cfg["chains"]:
+            return
+        cfg["chains"] = [x for x in cfg["chains"] if x != cid]
+    dup_save(cfg)
+
+
+def parallel_paths_json(chain: dict, rt: dict) -> Optional[dict]:
+    """Chain.parallel_paths {main: {alive, ms}, bridge: {alive, ms, unit_id}} of a chain in "Главный ∥ мост": live -
+    STATE "parallel" of the chains mod (runtime.parallel_paths; None until its front runs - only a chain with
+    sub-chains runs as a front); sandbox - from the mock state (up: both paths alive). None - the mode is off."""
+    if not chain_parallel(chain):
+        return None
+    pp = (rt or {}).get("parallel_paths")
+    if isinstance(pp, dict):
+        return pp
+    if not (rt or {}).get("mock"):
+        return None
+    up = rt.get("state") == "up"
+    hops = rt.get("hops") or []
+    h0 = hops[0] if hops else {}
+    b_alive = bool(up and h0.get("status") != "dead")
+    units = chains_failover.units(chain) if chains_failover.has_subs(chain) else []
+    return {"main": {"alive": up, "ms": rt.get("ping_ms") if up else None},
+            "bridge": {"alive": b_alive, "ms": h0.get("ping_ms") if b_alive else None,
+                       "unit_id": units[0]["id"] if units else None}}
+
+
+def exit_route_of(chain: dict, data: dict, nodes: list) -> Optional[dict]:
+    """chains_model.exit_route (the chain that carries the exit node of a socket-exit chain), None on an older model /
+    any error (never breaks the chain itself)."""
+    fn = getattr(cm, "exit_route", None)
+    if not callable(fn):
+        return None
+    try:
+        return fn(data, chain, nodes)
+    except Exception:                            # noqa: BLE001
+        return None
+
+
+def route_json(route: dict, nodes: list, apps: dict) -> dict:
+    """Chain.par_route {id, name, parallel, bridge}: the chain that carries the exit node of a socket-exit chain
+    (exit_route). `bridge` - its CURRENT bridge (the active failover unit's, else hop 1), the real first link of the
+    socket-exit chain's traffic (decision of the user 18.11.2026: the scheme of the copy shows it instead of its own
+    hop 1, which carries none of the traffic): {sid, label, type, country, flag, status, ping_ms, unit_id, units,
+    parallel: [labels of that unit's reserve nodes]}; None - the route has no proxy hop 1."""
+    out = {"id": route["id"], "name": route.get("name") or route["id"], "parallel": chain_parallel(route),
+           "bridge": None}
+    try:
+        hops = route.get("hops") or []
+        if not hops or hops[0].get("kind") != "proxy":
+            return out
+        rt = rt_of(route)
+        units = chains_failover.units(route) if chains_failover.has_subs(route) else []
+        runits = rt.get("units") or {}
+        active = next((u for u in units if (runits.get(u["id"]) or {}).get("active")), None)
+        unit = active or next((u for u in units if u["main"]), None)
+        sid = str((unit or {}).get("ref") or hops[0].get("ref") or "")
+        if not sid:
+            return out
+        node = cm._node(nodes, sid)
+        h0 = (rt.get("hops") or [{}])[0] if rt.get("hops") else {}
+        if unit is not None and runits.get(unit["id"]):
+            r = runits[unit["id"]]
+            ok = r.get("ok")
+            status = "ok" if ok is True else "dead" if ok is False or r.get("kill") else "unknown"
+            ms = r.get("ms") if ok is True else None
+        else:
+            status, ms = h0.get("status") or "unknown", h0.get("ping_ms")
+        par = chains_failover.unit_parallel(route, unit["id"]) if unit is not None else cm.hop_parallel(hops[0])
+        out["bridge"] = {
+            "sid": sid, "label": cm.hop_title(cm.hop("proxy", sid), nodes, apps),
+            "type": (node or {}).get("proto") or None,
+            "country": rtm.flag_code((node or {}).get("flag") or "") or None, "flag": (node or {}).get("flag") or None,
+            "status": status, "ping_ms": ms, "unit_id": (unit or {}).get("id"), "units": len(units),
+            "parallel": [cm.hop_title(cm.hop("proxy", x), nodes, apps) for x in par],
+        }
+    except Exception:                            # noqa: BLE001 - never breaks the chain itself
+        pass
+    return out
+
+
+def route_paths_json(chain: dict, route: dict) -> Optional[dict]:
+    """Chain.parallel_paths of a chain whose exit node rides `route` (exit_route): the live paths of THAT chain's
+    front (the node's server is reached there), while both have "Главный ∥ мост" on; None otherwise."""
+    if not chain_parallel(chain) or not chain_parallel(route):
+        return None
+    try:
+        return parallel_paths_json(route, rt_of(route))
+    except Exception:                            # noqa: BLE001
+        return None
+
+
+def _safe_via(chain: dict, via_ctx: Optional[dict], systun_ids: Optional[set]) -> Optional[dict]:
+    try:
+        return systun_via(chain, via_ctx, systun_ids)
+    except Exception:                            # noqa: BLE001
+        return None
 
 
 def bridge_json(chain: dict, data: dict, nodes: list, apps: dict) -> Optional[dict]:
@@ -395,26 +705,323 @@ def bridge_json(chain: dict, data: dict, nodes: list, apps: dict) -> Optional[di
     }
 
 
-def units_json(u: dict, nodes: list, rt: dict) -> dict:
+# ── "Резервный узел" in parallel with a hop (decision of the user 18.11.2026) ──
+MAX_PARALLEL = int(getattr(cm, "MAX_PARALLEL", 3))
+#: settings.json "parallel_nodes": ⚙ / the chain card switch "Резервный узел" (no key - on)
+PARALLEL_NODES_KEY = str(getattr(cm, "PARALLEL_NODES_KEY", "parallel_nodes"))
+
+
+def parallel_nodes() -> bool:
+    """Settings "parallel_nodes" through B.get (live - settings.json, sandbox - its copy): the same value the chains mod
+    reads (chains_model.parallel_nodes_enabled) - True unless an explicit false."""
+    try:
+        return B.get(PARALLEL_NODES_KEY, True) is not False
+    except Exception:                            # noqa: BLE001
+        return True
+
+
+def _par_kw() -> dict:
+    """enabled= for chains_model.parallel_* (an older model without the switch: nothing)."""
+    import inspect
+    try:
+        ok = "enabled" in inspect.signature(cm.parallel_problem).parameters
+    except (AttributeError, TypeError, ValueError):
+        ok = False
+    return {"enabled": parallel_nodes()} if ok else {}
+
+
+def chain_front_runs(chain: dict) -> bool:
+    """The chain runs as the front + units (sub-chains / "Главный ∥ мост" solo front) - its hop 1 has no parallel."""
+    try:
+        return bool(chains_failover.runs_front(chain, parallel_default()))
+    except Exception:                            # noqa: BLE001
+        return chains_failover.has_subs(chain)
+
+
+def chain_parallel_problem(chain: dict, index: int, front: Optional[bool] = None) -> Optional[str]:
+    """Why "＋ параллельно" of hop `index` is off (None - on); the full level says so too."""
+    fn = getattr(cm, "parallel_problem", None)
+    if not callable(fn):
+        return "старая модель цепочек: резервный узел параллельно не поддерживается"
+    why = fn(chain, index, chain_front_runs(chain) if front is None else front, **_par_kw())
+    if why:
+        return why
+    hops = chain.get("hops") or []
+    if len(cm.hop_parallel(hops[index])) >= MAX_PARALLEL:
+        return cm.PAR_FULL
+    return None
+
+
+def parallel_json(h: dict, nodes: list, apps: dict, p: dict, problem: Optional[str],
+                  pool_sids: Optional[list] = None, rsv: Optional[dict] = None) -> list[dict]:
+    """Hop.parallel: [{sid, label, type, country, flag, port, running, status, ping_ms, active}] - the parallel
+    reserve nodes of the hop with their own health (STATE "par" of the mod: the member's own probe; sandbox - mock).
+    `active` False - stored but not used now (the hop cannot run them: `problem` other than the full level)."""
+    fn = getattr(cm, "hop_parallel", None)
+    sids = fn(h) if callable(fn) else []
+    from_pool = not sids and bool(pool_sids)      # the card "Резервный узел": the global pool's default reserves
+    if from_pool:
+        sids = list(pool_sids or [])
+    rows = {str(r.get("sid") or ""): r for r in (p.get("par") or []) if isinstance(r, dict) and not r.get("main")}
+    inactive = bool(problem) and problem != getattr(cm, "PAR_FULL", "")
+    carrier = par_carrier(p) if not inactive else None
+    out = []
+    for j, sid in enumerate(sids, 1):
+        r = rows.get(sid) or {}
+        ok = r.get("ok")
+        if sid == RESERVE_ID:
+            out.append(reserve_member_json(r, rsv, not inactive, carrier, j, from_pool))
+            continue
+        node = cm._node(nodes, sid)
+        out.append({"sid": sid, "label": cm.hop_title(cm.hop("proxy", sid), nodes, apps),
+                    "type": (node or {}).get("proto") or None,
+                    "country": rtm.flag_code((node or {}).get("flag") or "") or None,
+                    "flag": (node or {}).get("flag") or None, "port": (node or {}).get("port") or None,
+                    "running": bool((node or {}).get("running")) if node else None,
+                    "status": "ok" if ok is True else "dead" if ok is False else "unknown",
+                    "ping_ms": r.get("ms") if ok is True else None, "active": not inactive,
+                    # priority failover (18.11.2026): True - this reserve carries the level now (the hop's own proxy
+                    # and the reserves before it are dead), False - it waits, None - unknown (not probed / inactive)
+                    "in_use": (carrier == j) if carrier is not None else None,
+                    # True - not stored at the hop: the global pool's default (card "Резервный узел", default_all)
+                    "pool": from_pool,
+                    "watcher_hold": hold_of(sid)})
+    return out
+
+
+def reserve_member_json(r: dict, rsv: Optional[dict], active: bool, carrier: Optional[int], j: int,
+                        from_pool: bool) -> dict:
+    """ParallelNode of the member "@reserve" (the chain "Резервный узел"): label - its name, type "chain", port - its
+    local SOCKS port, chain / state - the reserve chain and its state. Not up (or none) - "dead" (the level skips it);
+    up - the member's own probe (STATE "par")."""
+    ok = r.get("ok")
+    up = bool(rsv) and rsv.get("state") == "up"
+    status = "dead" if not up else "ok" if ok is True else "dead" if ok is False else "unknown"
+    return {"sid": RESERVE_ID, "label": (rsv or {}).get("name") or RESERVE_NAME, "type": "chain",
+            "country": (rsv or {}).get("exit_country"), "flag": (rsv or {}).get("exit_flag"),
+            "port": (rsv or {}).get("port"), "running": bool((rsv or {}).get("running")) if rsv else None,
+            "status": status, "ping_ms": r.get("ms") if status == "ok" else None, "active": active,
+            "in_use": (carrier == j) if carrier is not None else None, "pool": from_pool, "watcher_hold": None,
+            "reserve": True, "chain": (rsv or {}).get("cid"), "state": (rsv or {}).get("state") if rsv else None}
+
+
+#: settings.json "reserve_pool": the card "Резервный узел" (the global pool of reserve nodes, 18.11.2026)
+RESERVE_POOL_KEY = str(getattr(cm, "RESERVE_POOL_KEY", "reserve_pool"))
+_NO_POOL = {"nodes": [], "auto": False, "default_all": False}
+
+
+def reserve_pool() -> dict:
+    """settings "reserve_pool" through B.get (live - settings.json, sandbox - its copy): the same value the chains mod
+    reads (chains_model.reserve_pool_settings) - {nodes, auto, default_all}."""
+    fn = getattr(cm, "reserve_pool_settings", None)
+    if not callable(fn):
+        return dict(_NO_POOL)
+    try:
+        return fn(raw=B.get(RESERVE_POOL_KEY, None) or {})
+    except Exception:                            # noqa: BLE001
+        return dict(_NO_POOL)
+
+
+def pool_levels_of(chain: Optional[dict], nodes: Optional[list], apps: dict, pool: Optional[dict] = None,
+                   data: Optional[dict] = None) -> dict:
+    """chains_model.pool_levels with the settings of this backend ({} - off / an older model): "reserve_pool"
+    "default_all" -> the levels without their own list take "@reserve" (the reserve chain of `data`, None - loaded)."""
+    fn = getattr(cm, "pool_levels", None)
+    if not callable(fn):
+        return {}
+    try:
+        pool = reserve_pool() if pool is None else pool
+        if not pool.get("default_all"):
+            return {}
+        if data is None:
+            data = cm.load(B.get)
+        return fn(chain, nodes or (), apps, pool, enabled=parallel_nodes(), rsv=cm.rsv_of(data))
+    except Exception:                            # noqa: BLE001 - never breaks the chain itself
+        return {}
+
+
+# ── "Резервный узел" as a service chain (decision of the user 18.11.2026, docs/RESERVE_CHAIN_CONTRACT.md) ──
+RESERVE_ID = str(getattr(cm, "RESERVE_ID", "@reserve"))
+RESERVE_NAME = str(getattr(cm, "RESERVE_CHAIN_NAME", "Резервный узел"))
+
+
+def is_reserve(chain: Optional[dict]) -> bool:
+    fn = getattr(cm, "is_reserve_chain", None)
+    return bool(callable(fn) and fn(chain))
+
+
+def reserve_chain_of(data: Optional[dict]) -> Optional[dict]:
+    fn = getattr(cm, "reserve_chain", None)
+    return fn(data) if callable(fn) else None
+
+
+def rsv_kw(data: Optional[dict]) -> dict:
+    """rsv= for chains_model.add_parallel / set_parallel / parallel_candidate_problem: the reserve chain (False -
+    none) - "@reserve" is checked against it (no chain / itself / a cycle through the main node)."""
+    fn = getattr(cm, "rsv_of", None)
+    return {"rsv": fn(data)} if callable(fn) else {}
+
+
+def reserve_info(data: Optional[dict]) -> Optional[dict]:
+    """The reserve chain as a member "@reserve" of other levels: {cid, name, port, state, running, exit_country,
+    exit_flag, enabled}; None - there is none."""
+    rc = reserve_chain_of(data)
+    if rc is None:
+        return None
+    try:
+        rt = rt_of(rc)
+    except Exception:                            # noqa: BLE001
+        rt = {}
+    on = parallel_nodes()
+    return {"cid": rc["id"], "name": rc.get("name") or RESERVE_NAME, "port": int(rc.get("port") or 0) or None,
+            "state": (rt.get("state") or "unknown") if on else "down", "running": bool(rt.get("running")) and on,
+            "exit_country": rt.get("exit_country"), "exit_flag": rt.get("exit_flag"), "enabled": on}
+
+
+def _sb_free(_p: int) -> bool:
+    return True
+
+
+def ensure_reserve(ctx: "Ctx", create: bool = True) -> Optional[dict]:
+    """The reserve chain of `ctx` made now (settings "parallel_nodes" on, none yet): the old "reserve_pool" "nodes"
+    migrate into it (chains_model.ensure_reserve_chain; the pool's nodes are cleared after), its port allocated
+    (sandbox: no real bind check), saved; the mock starts it. Returns the chain (None - off / an older model)."""
+    fn = getattr(cm, "ensure_reserve_chain", None)
+    if not callable(fn):
+        return None
+    pool = reserve_pool()
+    rc, made = fn(ctx.data, ctx.nodes, enabled=parallel_nodes(), pool=pool, create=create)
+    if rc is None or not made:
+        return rc
+    try:
+        node_ports = [n.get("port") for n in ctx.nodes if n.get("port")]
+        cm.allocate_port(ctx.data, rc["id"], node_ports, None if live() else _sb_free)
+    except Exception:                            # noqa: BLE001 - the mod allocates it at the start
+        pass
+    ctx.save()
+    if pool.get("nodes"):
+        B.set_(RESERVE_POOL_KEY, cm.reserve_migrated(pool))
+    rc = reserve_chain_of(ctx.data)
+    if not live() and rc is not None:
+        B.rt.reserve_cid = rc["id"]
+        if rc.get("hops"):
+            B.rt.start_chain(rc["id"], rc)
+    return rc
+
+
+def par_carrier(p: Optional[dict]) -> Optional[int]:
+    """Which member carries a "Резервный узел" level now (rt hop "par", the mod's par_active: priority failover,
+    18.11.2026): 0 - the hop's own proxy, j - reserve j (1-based, in the stored order); None - not probed yet."""
+    rows = [r for r in ((p or {}).get("par") or []) if isinstance(r, dict)]
+    if not rows:
+        return None
+    for j, r in enumerate(rows):
+        if r.get("active") is True:
+            return j
+    if any(isinstance(r.get("active"), bool) for r in rows):
+        return 0
+    act = getattr(cm, "par_active", None)                    # an older mod without "active": the same order here
+    return int(act(rows)) if callable(act) else None
+
+
+def par_reserve_json(chain: dict, hops_out: list) -> list[dict]:
+    """Chain.par_reserve: the levels whose traffic a RESERVE carries now (its own proxy is dead) -
+    [{index, sid, label, country, flag}] in hop order; [] - every level goes through its own proxy."""
+    out = []
+    for h in hops_out:
+        for r in h.get("parallel") or []:
+            if r.get("in_use") is True:
+                out.append({"index": h["index"], "sid": r["sid"], "label": r["label"], "country": r.get("country"),
+                            "flag": r.get("flag")})
+    return out
+
+
+def hold_of(sid: Any) -> Optional[str]:
+    """chains_model.watcher_hold (the Watcher's stop-list / pause of node `sid`), None - not held / older model."""
+    fn = getattr(cm, "watcher_hold", None)
+    if not callable(fn) or not sid:
+        return None
+    try:
+        return fn(str(sid)) or None
+    except Exception:                            # noqa: BLE001
+        return None
+
+
+def units_json(u: dict, nodes: list, rt: dict, chain: Optional[dict] = None, apps: Optional[dict] = None,
+               data: Optional[dict] = None, rsv: Any = _UNSET) -> dict:
     r = (rt.get("units") or {}).get(u["id"]) or {}
-    return {"id": u["id"], "main": bool(u.get("main")), "ref": u.get("ref"),
-            "bridge": cm.hop_title(cm.hop("proxy", u["ref"]), nodes) if u.get("ref") else None,
-            "active": r.get("active"), "ok": r.get("ok"), "ms": r.get("ms"), "error": r.get("error") or None,
-            "running": r.get("running"), "kill": r.get("kill"), "via": r.get("via")}
+    out = {"id": u["id"], "main": bool(u.get("main")), "ref": u.get("ref"),
+           "bridge": cm.hop_title(cm.hop("proxy", u["ref"]), nodes) if u.get("ref") else None,
+           "active": r.get("active"), "ok": r.get("ok"), "ms": r.get("ms"), "error": r.get("error") or None,
+           "running": r.get("running"), "kill": r.get("kill"), "via": r.get("via"),
+           "watcher_hold": hold_of(u.get("ref"))}
+    if chain is not None:
+        out.update(unit_parallel_json(chain, u, nodes, apps or {}, rt, data, rsv))
+    return out
 
 
-def status_json(chain: dict, nodes: list, rt: Optional[dict] = None) -> dict:
+def unit_parallel_json(chain: dict, u: dict, nodes: list, apps: dict, rt: dict, data: Optional[dict] = None,
+                       rsv: Any = _UNSET) -> dict:
+    """Unit.parallel / Unit.parallel_problem: the unit's OWN reserve nodes of hop 1 (18.11.2026 third round,
+    chains_failover.unit_parallel - the main unit: hop 1 of the chain, a sub: its "hop"). The members' health -
+    STATE "par" of hop 1 (the probe of the ACTIVE unit: another unit's members - unknown)."""
+    try:
+        if u.get("main"):
+            uc = chain
+        else:
+            uc = chains_failover.unit_chain(chain, u["id"])
+        h = (uc.get("hops") or [{}])[0]
+        problem = chain_parallel_problem(uc, 0)
+        if data is None:
+            data = load_data()
+        if rsv is _UNSET:
+            rsv = reserve_info(data)
+        pool0 = pool_levels_of(uc, nodes, apps, data=data).get(0)
+        hops = (rt or {}).get("hops") or []
+        r = ((rt or {}).get("units") or {}).get(u["id"]) or {}
+        mock = bool((rt or {}).get("mock"))
+        p0 = hops[0] if hops and (mock or r.get("active")) else {}
+        return {"parallel": parallel_json(h, nodes, apps, p0 or {}, problem, pool0, rsv), "parallel_problem": problem}
+    except Exception:                            # noqa: BLE001 - never breaks the chain itself
+        return {"parallel": [], "parallel_problem": None}
+
+
+def status_json(chain: dict, nodes: list, rt: Optional[dict] = None, data: Optional[dict] = None,
+                rsv: Any = _UNSET) -> dict:
     """The SSE "status" payload: runtime fields only."""
     rt = rt or rt_of(chain)
+    if data is None:
+        data = load_data()
+    if rsv is _UNSET:
+        rsv = reserve_info(data)
     units = chains_failover.units(chain) if chains_failover.has_subs(chain) else []
+    plevels = pool_levels_of(chain, nodes, {}, data=data)
+    hops = [{"index": h["index"], "status": h["status"], "ping_ms": h["ping_ms"], "note": h.get("note"),
+             "error": h.get("error"), "nested": h.get("nested"), "reserve_ok": h.get("reserve_ok"),
+             "checking": bool(h.get("checking")),
+             **({"parallel": _par_status(chain, h, nodes, plevels, rsv), "par_carrier": par_carrier(h)}
+                if _has_par(chain, h, plevels) else {})}
+            for h in rt["hops"]]
     return {"cid": chain["id"], "state": rt["state"], "running": rt.get("running"), "ping_ms": rt.get("ping_ms"),
             "exit_ip": rt.get("exit_ip"), "exit_country": rt.get("exit_country"), "exit_flag": rt.get("exit_flag"),
             "checked_at": rt.get("checked_at"), "error": rt.get("error"), "retry_in": rt.get("retry_in"),
             "via": rt.get("via"), "checking": bool(rt.get("checking")),
-            "hops": [{"index": h["index"], "status": h["status"], "ping_ms": h["ping_ms"], "note": h.get("note"),
-                      "error": h.get("error"), "nested": h.get("nested"), "reserve_ok": h.get("reserve_ok"),
-                      "checking": bool(h.get("checking"))} for h in rt["hops"]],
-            "units": [units_json(u, nodes, rt) for u in units], "mock": bool(rt.get("mock"))}
+            "hops": hops, "par_reserve": par_reserve_json(chain, hops),
+            "units": [units_json(u, nodes, rt, chain, None, data, rsv) for u in units], "mock": bool(rt.get("mock"))}
+
+
+def _has_par(chain: dict, h: dict, plevels: Optional[dict] = None) -> bool:
+    hops = chain.get("hops") or []
+    i = h.get("index")
+    return (isinstance(i, int) and 0 <= i < len(hops)
+            and bool(cm.hop_parallel(hops[i]) or (plevels or {}).get(i)))
+
+
+def _par_status(chain: dict, h: dict, nodes: list, plevels: Optional[dict] = None,
+                rsv: Optional[dict] = None) -> list[dict]:
+    i = h["index"]
+    return parallel_json(chain["hops"][i], nodes, {}, h, chain_parallel_problem(chain, i), (plevels or {}).get(i),
+                         rsv)
 
 
 def mock_status(chain: dict) -> dict:
@@ -447,33 +1054,577 @@ def meta_json() -> dict:
     m = B.rt.meta()
     return {"mode": B.mode, "mod_up": bool(m["up"]) if live() else True, "mod_version": m.get("version"),
             "host_up": host_up() if live() else None, "sandbox": not live(), "mock_runtime": not live(),
-            "max_hops": cm.MAX_HOPS, "hop_types": list(cm.HOP_TYPES), "max_subs": chains_failover.MAX_SUBS,
+            "max_hops": cm.MAX_HOPS, "hop_types": list(cm.HOP_TYPES), "max_subs": chains_failover.STANDARD_UNITS - 1,
+            "max_parallel": MAX_PARALLEL,
             "sandbox_file": None if live() else str(SANDBOX)}
+
+
+# ── System TUN: the main node (build/system_tun_brief.md, decision of the user 16.11.2026) ──
+#: settings.json "system_tun" {"enabled", "port", "tun_name"}; the main node = the service chain "service": "system_tun"
+SYSTUN_KEY = "system_tun"
+SYSTUN_SERVICE = str(getattr(cm, "SERVICE_SYSTEM_TUN", "system_tun"))
+SYSTUN_DEFAULTS = {"enabled": False, "port": 1888, "tun_name": "v2s-system"}
+SYSTUN_PORT_MIN, SYSTUN_PORT_MAX = 1024, 65535 - 10000      # the front also listens on port + 10000 (HTTP)
+SYSTUN_LOCKED = "Главный узел удалить нельзя - выключите его в настройках (⚙ «Главный узел — TUN на всю систему»)"
+SYSTUN_PORT_BAD = f"Служебный сокет главного узла: целое число {SYSTUN_PORT_MIN}–{SYSTUN_PORT_MAX}"
+DEFAULT_TG_PORT = 9910
+
+
+def systun_settings() -> dict:
+    """settings "system_tun" over the defaults (a broken value -> the default of that key)."""
+    raw = B.get(SYSTUN_KEY, None)
+    raw = raw if isinstance(raw, dict) else {}
+    out = dict(SYSTUN_DEFAULTS)
+    out["enabled"] = raw.get("enabled") is True
+    try:
+        p = int(raw.get("port", SYSTUN_DEFAULTS["port"]))
+        out["port"] = p if SYSTUN_PORT_MIN <= p <= SYSTUN_PORT_MAX else SYSTUN_DEFAULTS["port"]
+    except (TypeError, ValueError):
+        pass
+    if isinstance(raw.get("tun_name"), str) and raw["tun_name"].strip():
+        out["tun_name"] = raw["tun_name"].strip()
+    return out
+
+
+def _systun_raw_ids() -> set[str]:
+    """Ids of the chains stored with "service": "system_tun" (raw settings: a model that does not know the key yet
+    would drop it in normalize)."""
+    raw = B.get(cm.SETTINGS_KEY, None)
+    items = raw.get("chains") if isinstance(raw, dict) else None
+    return {str(c.get("id")) for c in items or [] if isinstance(c, dict) and c.get("service") == SYSTUN_SERVICE}
+
+
+def is_systun(chain: Optional[dict], raw_ids: Optional[set] = None) -> bool:
+    fn = getattr(cm, "is_system_tun", None)
+    if callable(fn) and fn(chain):
+        return True
+    if (chain or {}).get("service") == SYSTUN_SERVICE:
+        return True
+    return bool(raw_ids and (chain or {}).get("id") in raw_ids)
+
+
+def systun_chain(data: dict, raw_ids: Optional[set] = None) -> Optional[dict]:
+    if raw_ids is None:
+        raw_ids = _systun_raw_ids()
+    return next((c for c in data.get("chains") or [] if is_systun(c, raw_ids)), None)
+
+
+def systun_json(data: dict, nodes: list, apps: dict, raw_ids: Optional[set] = None) -> dict:
+    """GET /api/state "system_tun": the settings + the main node chain (None until the core creates it at the first
+    enabling) + its current hop 1 node."""
+    s = systun_settings()
+    c = systun_chain(data, raw_ids)
+    cur = None
+    if c and c.get("hops"):
+        h = c["hops"][0]
+        cur = {"sid": str(h.get("ref") or ""), "name": cm.hop_title(h, nodes, apps)}
+    return {**s, "chain": c["id"] if c else None, "current": cur, "admin": True,
+            "direct": systun_direct(data, raw_ids),
+            "direct_set": direct_set_json(data, nodes), "direct_candidates": direct_candidates_json(data, nodes),
+            "port_min": SYSTUN_PORT_MIN, "port_max": SYSTUN_PORT_MAX,
+            "state": rt_of(c)["state"] if c else None}
+
+
+def _hostport(value: Any) -> int:
+    try:
+        return int(str(value or "").rsplit(":", 1)[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def systun_port_problem(port: int, data: dict, nodes: list, own: str = "", current: Optional[int] = None) -> Optional[str]:
+    """Why `port` cannot be the service socket of the main node (it and its HTTP port + 10000): the Telegram proxy,
+    System / Work Proxy, a node (SOCKS / HTTP), a chain front / bridge / unit port (not the main node itself). Live:
+    settings_manager.system_tun_port_problem of the core (+ the port is free now); sandbox - the same rules here.
+    None - free."""
+    sm = sys.modules.get("settings_manager")
+    fn = getattr(sm, "system_tun_port_problem", None) if live() else None
+    if callable(fn):
+        def is_free(q: int) -> bool:
+            import socket
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as so:
+                    so.bind(("127.0.0.1", q))
+                return True
+            except OSError:
+                return False
+        try:
+            return fn(port, node_ports=[int(n.get("port") or 0) for n in nodes if n.get("port")],
+                      is_free=is_free, current=current) or None
+        except TypeError:
+            pass                                   # an older signature: the rules below
+    pair = {port, cm.http_port(port)}
+    try:
+        tg = int(B.get("telegram_proxy_port", DEFAULT_TG_PORT) or DEFAULT_TG_PORT)
+    except (TypeError, ValueError):
+        tg = DEFAULT_TG_PORT
+    if tg in pair:
+        return f"Порт {tg} занят Telegram-прокси"
+    for key, title in (("system_proxy", "System Proxy"), ("work_proxy", "Work Proxy")):
+        sp = _hostport(B.get(key, ""))
+        if sp and sp in pair:
+            return f"Порт {sp} занят {title}"
+    for n in nodes:
+        np = int(n.get("port") or 0)
+        if np and pair & {np, cm.http_port(np)}:
+            return f"Порт {port} занят узлом «{n.get('name') or n.get('sid')}» (:{np})"
+    for c in data.get("chains") or []:
+        if c.get("id") == own:
+            continue
+        name = c.get("name") or c.get("id")
+        cp = int(c.get("port") or 0)
+        if cp and pair & {cp, cm.http_port(cp)}:
+            return f"Порт {port} занят цепочкой «{name}»"
+        if int(c.get("bridge_port") or 0) in pair:
+            return f"Порт {port} занят мостом цепочки «{name}»"
+        for u in chains_failover.units(c) if chains_failover.has_subs(c) else []:
+            up = int(u.get("port") or 0)
+            if (up and pair & {up, cm.http_port(up)}) or int(u.get("bridge_port") or 0) in pair:
+                return f"Порт {port} занят сабцепочкой цепочки «{name}»"
+    return None
+
+
+def chain_bypass(chain: Optional[dict]) -> bool:
+    """"Напрямую, мимо TUN" of a chain (addendum 16.11.2026): chains_model.tun_bypass; the main node - always."""
+    fn = getattr(cm, "tun_bypass", None)
+    if callable(fn):
+        return bool(fn(chain, parallel_default()))
+    return bool(is_systun(chain) or (chain or {}).get("tun_bypass") is True or chain_parallel(chain))
+
+
+def _bypass_nodes() -> list[dict]:
+    """Nodes with instances.json "tun_bypass": live - instances.json (read only); sandbox - the demo nodes of the
+    main window sandbox (main_ui: the Overview / Proxies menus switch the flag there)."""
+    if live():
+        return [n for n in nodes_of_instances(B.instances) if n.get("tun_bypass")]
+    try:
+        from main_ui import ctx as mctx
+        h = mctx.host()
+        st = getattr(h, "state", None)
+        if isinstance(st, dict):
+            with h.lock:
+                return [{"sid": n.get("sid"), "name": n.get("name") or n.get("sid"), "port": n.get("port"),
+                         "host": n.get("host") or ""} for n in st.get("nodes") or [] if n.get("tun_bypass")]
+    except Exception:
+        pass
+    return []
+
+
+def _runtime_direct() -> dict:
+    """runtime/system_tun.json of the core (live only): {(kind, id): entry} of "direct" - for the IPs."""
+    if not live():
+        return {}
+    raw = _read_json(PROJECT / "runtime" / "system_tun.json", {})
+    out = {}
+    for d in (raw.get("direct") if isinstance(raw, dict) else None) or []:
+        if isinstance(d, dict):
+            out[(str(d.get("kind") or ""), str(d.get("id") or ""))] = d
+    return out
+
+
+def systun_direct(data: dict, raw_ids: Optional[set] = None) -> list[dict]:
+    """"Идут напрямую (белый список)": the main node, chains and nodes with "tun_bypass", their local sockets (+ IPs
+    from runtime/system_tun.json when the core wrote it)."""
+    rt = _runtime_direct()
+    out: list[dict] = []
+
+    def add(kind: str, id_: str, name: str, socket_: Any) -> None:
+        r = rt.get((kind, id_)) or {}
+        out.append({"kind": kind, "id": id_, "name": name, "socket": int(socket_ or 0) or None,
+                    "host": r.get("host") or None, "ips": [str(x) for x in r.get("ips") or []]})
+    main = systun_chain(data, raw_ids)
+    if main:
+        add("main", main["id"], main.get("name") or main["id"], systun_settings()["port"])
+    for c in data.get("chains") or []:
+        if c is not main and chain_bypass(c):
+            add("chain", c["id"], c.get("name") or c["id"], c.get("port"))
+    for n in _bypass_nodes():
+        add("node", str(n.get("sid") or ""), str(n.get("name") or n.get("sid") or ""), n.get("port"))
+    return out
+
+
+# ── "через главный узел": the main node as the first link of a chain's topology (17.11.2026) ──
+# Routing (vless2socks/system_tun.py build_config + gui.VlessApp._system_tun_tick / _system_tun_rebind,
+# vless2socks/xray/config_builder.system_tun_mode): while the System TUN is up, ALL IPv4 of the PC goes into the
+# adapter v2s-system -> MATCH -> SOCKS of the main node, except the LAN ranges and sockets bound to the physical IP.
+# A chain's own xray (runtime/mods/chains/*) talks to 127.0.0.1 only (hop1 = socks to the node's local port, hops
+# 2..N dialled through it, vless2socks/chain_runtime.build_chain_config) - the traffic leaves the PC from the
+# process of the hop 1 NODE. That node goes past the TUN (bin/xray-direct.exe + sendThrough = the physical IP) when
+# it is in chains_model.tun_direct_plan or has its own instances.json "tun_bypass" or an explicit sendThrough; an
+# AmneziaWG node - when settings "awg_bind_interface" binds it to the physical interface. The plan (rule of
+# 17.11.2026, decision of the user: every chain - also an On-Bridge chain whose bridge is in "Главный узел - прямые" -
+# goes THROUGH the main node by default): the main node's CURRENT hop 1, the bridges of its failover units and its
+# socket hops 2..N (system_tun_current_sids - always); its auto-pick candidates only while no other chain holds them
+# as its entry (tun_held_sids; the main node never picks a held one - bridge_taken); the current hops / bridges of a
+# chain "↗ мимо TUN" (its candidates - not). Every other node (sendThrough "none") dials its server through the TUN =
+# through the main node. A hop 1 node riding another chain (NODE chain_bridge) - that chain's hop 1 decides
+# (recursively). The main node off / not up / the adapter stopped - via_main None for every chain.
+SYSTUN_STATUS_FILE = PROJECT / "runtime" / "system-tun" / "status.json"
+#: the thresholds of vless2socks.app_tun HEARTBEAT_STALE / STARTING_STALE (not imported: no logging side effects here)
+SYSTUN_HEARTBEAT_STALE, SYSTUN_STARTING_STALE = 6.0, 15.0
+_AWG_BIND_OFF = ("", "off", "none", "0", "false")
+
+
+def systun_tun_state() -> str:
+    """The adapter v2s-system now: "running" | "starting" | "stopped". Live - runtime/system-tun/status.json of the TUN
+    helper (heartbeat ~1 s; a stale one = stopped, as SystemTunManager.status); sandbox - "running" (no TUN there)."""
+    if not live():
+        return "running"
+    st = _read_json(SYSTUN_STATUS_FILE, {})
+    st = st if isinstance(st, dict) else {}
+    state = str(st.get("state") or "stopped")
+    try:
+        age = time.time() - float(st.get("ts") or 0) / 1000
+    except (TypeError, ValueError):
+        age = 1e9
+    if state == "running" and age > SYSTUN_HEARTBEAT_STALE:
+        return "stopped"
+    if state == "starting" and age > SYSTUN_STARTING_STALE:
+        return "stopped"
+    return state if state in ("running", "starting") else "stopped"
+
+
+def _explicit_send(cfg: dict) -> bool:
+    """config_builder.explicit_send_through: the node has its own sendThrough ("" / "auto" - none)."""
+    val = str(cfg.get("sendThrough") or cfg.get("send_through") or "").strip()
+    return bool(val) and val.lower() != "auto"
+
+
+def _instances_flags() -> tuple[set, set]:
+    """({sid with instances.json "tun_bypass"}, {sid with an explicit sendThrough}) - live: instances.json (read only)."""
+    raw = _read_json(B.instances, [])
+    items = raw if isinstance(raw, list) else next((v for v in raw.values() if isinstance(v, list)), []) \
+        if isinstance(raw, dict) else []
+    flags, explicit = set(), set()
+    for cfg in items:
+        if not isinstance(cfg, dict) or not cfg.get("sid"):
+            continue
+        if cfg.get("tun_bypass") is True:
+            flags.add(str(cfg["sid"]))
+        if _explicit_send(cfg):
+            explicit.add(str(cfg["sid"]))
+    return flags, explicit
+
+
+def systun_via_ctx(data: dict, nodes: list, apps: dict, raw_ids: Optional[set] = None) -> Optional[dict]:
+    """What every chain of one request needs to tell whether it goes through the main node; None - nothing goes through
+    it now: the option is off, the main node is not made / cannot come up (chains_model.system_tun_problem - the host
+    then keeps every node bound as with the option off), or the adapter v2s-system is down (stopped)."""
+    s = systun_settings()
+    if not s["enabled"]:
+        return None
+    main = systun_chain(data, raw_ids)
+    if main is None:
+        return None
+    problem = getattr(cm, "system_tun_problem", None)
+    if callable(problem) and problem(data, nodes):
+        return None
+    tun = systun_tun_state()
+    if tun == "stopped":
+        return None
+    flags = {str(n.get("sid") or "") for n in nodes if n.get("tun_bypass")}
+    flags |= {str(n.get("sid") or "") for n in _bypass_nodes()}
+    explicit: set = set()
+    if live():
+        f2, explicit = _instances_flags()
+        flags |= f2
+    flags.discard("")
+    plan_fn = getattr(cm, "tun_direct_plan", None)
+    direct = set(plan_fn(data, nodes, sorted(flags))) if callable(plan_fn) else set()
+    awg = str(B.get("awg_bind_interface", "") or "").strip().lower() not in _AWG_BIND_OFF
+    rt = rt_of(main)
+    h = (main.get("hops") or [{}])[0]
+    cur_sid = str(h.get("ref") or "")
+    return {"main": main, "direct": direct | flags | explicit, "awg_bound": awg, "nodes": nodes, "apps": apps,
+            "data": data, "tun": tun,
+            "info": {"chain": main["id"], "name": main.get("name") or main["id"], "port": s["port"],
+                     "state": rt["state"], "exit_ip": rt.get("exit_ip"), "exit_country": rt.get("exit_country"),
+                     "ping_ms": rt.get("ping_ms"), "error": rt.get("error"), "tun": tun,
+                     "current": {"sid": cur_sid, "name": cm.hop_title(h, nodes, apps)} if cur_sid else None}}
+
+
+def _entry_sids(chain: dict, apps: dict) -> list[str]:
+    """The proxies whose node is the entry of `chain` (dials out of the PC): hop 1 (a group hop - its proxies); with
+    failover sub-chains - the bridge of the active unit when the runtime knows it."""
+    hops = chain.get("hops") or []
+    if not hops or not isinstance(hops[0], dict):
+        return []
+    if chains_failover.has_subs(chain):
+        units = rt_of(chain).get("units") or {}
+        for u in chains_failover.units(chain):
+            if (units.get(u["id"]) or {}).get("active") and u.get("ref"):
+                return [str(u["ref"])]
+    h = hops[0]
+    if h.get("kind") == "group":
+        sub = cm._group_sub(apps, str(h.get("ref") or ""))[2] if hasattr(cm, "_group_sub") else None
+        return [str(x) for x in (sub or {}).get("proxies") or [] if x]
+    return [str(h.get("ref") or "")] if h.get("ref") else []
+
+
+def systun_via(chain: dict, vctx: Optional[dict], raw_ids: Optional[set] = None, _seen: Optional[set] = None
+               ) -> Optional[dict]:
+    """Chain "via_main": the main node is the first link of this chain's traffic (the entry node dials its server
+    through the system TUN) -> {chain, name, port, state, exit_ip, exit_country, ping_ms, error, tun, current, entry:
+    {sid, name}, through: chain id | None (the entry node rides that chain)}; None - the chain goes past it (see the
+    block comment above) or the main node is not up as a TUN. The main node itself - always None."""
+    if vctx is None or not chain or is_systun(chain, raw_ids) or chain.get("id") == vctx["main"].get("id"):
+        return None
+    seen = set(_seen or ())
+    if chain.get("id") in seen:
+        return None                               # a loop of chains riding each other: unknown - not shown
+    seen.add(chain.get("id"))
+    nodes, apps, data = vctx["nodes"], vctx["apps"], vctx["data"]
+    sids = _entry_sids(chain, apps)
+    for sid in sids[:1]:                          # a group hop: its first proxy (as chains_model.nested_of)
+        node = cm._node(nodes, sid) or {}
+        cb = cm.chain_bridge_of(node) if hasattr(cm, "chain_bridge_of") else None
+        if cb and cb.get("chain") != chain.get("id"):
+            other = cm.find(data, str(cb["chain"]))
+            if other is not None and other.get("id") == vctx["main"].get("id"):
+                return {**vctx["info"], "entry": {"sid": sid, "name": str(node.get("name") or sid)},
+                        "through": None}
+            sub = systun_via(other, vctx, raw_ids, seen) if other is not None else None
+            return {**sub, "through": other["id"]} if sub else None
+        if sid in vctx["direct"]:
+            return None                           # xray-direct.exe + the physical IP: past the TUN
+        if str(node.get("proto") or "") == "amneziawg" and vctx["awg_bound"]:
+            return None                           # mihomo bound to the physical interface (awg_bind_interface)
+        return {**vctx["info"], "entry": {"sid": sid, "name": str(node.get("name") or sid)}, "through": None}
+    return None
+
+
+# ── the direct set of the main node "Главный узел - прямые" (build/system_tun_direct_api.md) ──
+#: hop 1 of the main node is auto-picked BY DEFAULT (no sets chosen; a set the user chose for hop 1 is kept,
+#: 17.11.2026) from the service favorites set "service": "system_tun_direct": the
+#: proxies a probe found working directly ("auto") + the ones added by hand ("manual", a probe never removes them).
+NO_DIRECT = str(getattr(cm, "NO_DIRECT", "нет узлов, работающих напрямую"))
+DIRECT_OLD_CORE = "ядро vless2socks не знает набор прямых главного узла"
+DIRECT_HOST_DOWN = "vless2socks не запущен - набор прямых меняется и проверяется только при работающей программе"
+DIRECT_HOST_OLD = "запущенный vless2socks не знает набор прямых главного узла - нужен перезапуск vless2socks"
+DIRECT_NOT_MEMBER = "узла нет в наборе прямых"
+SB_PROBE_S = float(os.environ.get("PROTO_PROBE_S") or 2.5)      # sandbox: how long the imitated probe "runs"
+_SB_PROBE: dict[str, Any] = {"until": 0.0, "at": None, "results": {}}
+_LIVE_PROBE: dict[str, Any] = {"since": 0.0, "at": None}        # a refresh we asked the host for, until its result
+LIVE_PROBE_MAX_S = 180.0
+
+
+def _iso(at: Any) -> Optional[str]:
+    """Epoch seconds -> ISO 8601 with the local offset; None - no time."""
+    if not isinstance(at, (int, float)) or isinstance(at, bool) or at <= 0:
+        return None
+    try:
+        from datetime import datetime
+        return datetime.fromtimestamp(at).astimezone().isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _servers(nodes: list) -> dict:
+    """{sid: (host, port)} of the proxy servers (no secrets). Live - from the links of instances.json (read only);
+    sandbox - the host of the node list, port 443."""
+    out: dict[str, tuple] = {}
+    if live():
+        raw = _read_json(B.instances, [])
+        items = raw if isinstance(raw, list) else next((v for v in raw.values() if isinstance(v, list)), []) \
+            if isinstance(raw, dict) else []
+        for c in items:
+            if not isinstance(c, dict) or not c.get("sid"):
+                continue
+            try:
+                u = urlsplit(str(c.get("url") or ""))
+                out[str(c["sid"])] = (u.hostname or "", u.port or 0)
+            except ValueError:
+                continue
+        return out
+    for n in nodes:
+        out[str(n.get("sid") or "")] = (str(n.get("host") or ""), 443 if n.get("host") else 0)
+    return out
+
+
+def _probe_state() -> tuple[bool, dict]:
+    """(a probe runs now, the last probe {"at", "results": {sid: {"ok", "ms", "error", "at"}}, "error"}). Live -
+    runtime/system_tun_direct.json of the core (read only) + the request flag / the refresh we asked for."""
+    if not live():
+        return bool(_SB_PROBE["until"]), {"at": _SB_PROBE["at"], "results": _SB_PROBE["results"]}
+    st = _read_json(PROJECT / "runtime" / "system_tun_direct.json", {})
+    st = st if isinstance(st, dict) else {}
+    probing = (PROJECT / "runtime" / "system_tun_direct.request").exists()
+    if _LIVE_PROBE["since"]:
+        if st.get("at") != _LIVE_PROBE["at"] or time.time() - _LIVE_PROBE["since"] > LIVE_PROBE_MAX_S:
+            _LIVE_PROBE.update(since=0.0, at=None)
+        else:
+            probing = True
+    return probing, st
+
+
+def direct_set_json(data: dict, nodes: list) -> dict:
+    """SYSTUN "direct_set": {nodes: [{sid, name, host, port, mode auto | manual, ok, ms, checked}], probing, checked,
+    alive, warning, error} (the view of system_tun_direct.view of the core)."""
+    probing, st = _probe_state()
+    fn = getattr(cm, "direct_set_view", None)
+    if not callable(fn):
+        return {"nodes": [], "probing": probing, "checked": None, "alive": 0, "warning": "", "error": DIRECT_OLD_CORE}
+    low = fn(data, nodes, _servers(nodes), st)
+    rows = [{"sid": i["sid"], "name": i["name"], "host": i["host"], "port": i["port"], "mode": i["mode"],
+             "ok": i["ok"], "ms": i["ms"], "checked": _iso(i["at"])} for i in low["items"]]
+    return {"nodes": rows, "probing": probing, "checked": _iso(st.get("at")),
+            "alive": sum(1 for r in rows if r["ok"] is True), "warning": low["warning"],
+            "error": low["problem"] or str(st.get("error") or "")}
+
+
+def direct_candidates_json(data: dict, nodes: list) -> list[dict]:
+    """SYSTUN "direct_candidates": the VLESS proxies outside the set (to add by hand) [{sid, name, host, port}]."""
+    cand, sids = getattr(cm, "direct_probe_candidates", None), getattr(cm, "direct_set_sids", None)
+    if not callable(cand) or not callable(sids):
+        return []
+    members, servers = set(sids(data)), _servers(nodes)
+    out = []
+    for sid in cand(nodes):
+        if sid in members:
+            continue
+        node = next((n for n in nodes if n.get("sid") == sid), {})
+        hp = servers.get(sid) or ("", 0)
+        out.append({"sid": sid, "name": str(node.get("name") or sid), "host": str(hp[0] or ""), "port": int(hp[1] or 0)})
+    return out
+
+
+def _sb_probe_results(nodes: list) -> dict:
+    """Sandbox: an imitated direct probe of every VLESS proxy - stable per sid, about a quarter "does not answer",
+    never all of them."""
+    import zlib
+    now = time.time()
+    out = {}
+    for sid in cm.direct_probe_candidates(nodes):
+        h = zlib.crc32(sid.encode("utf-8"))
+        ok = h % 4 != 0
+        out[sid] = {"ok": ok, "ms": 60 + h % 240 if ok else None, "error": "" if ok else "не отвечает", "at": now}
+    if out and not any(r["ok"] for r in out.values()):
+        for sid, r in out.items():
+            r.update(ok=True, ms=60 + zlib.crc32(sid.encode("utf-8")) % 240, error="")
+    return out
+
+
+def _sb_probe_apply(data: dict, nodes: list) -> None:
+    """Sandbox: finish the imitated probe - the results go into the direct set (chains_model.apply_direct_probe)."""
+    res = _sb_probe_results(nodes)
+    _SB_PROBE.update(until=0.0, at=time.time(), results=res)
+    cm.apply_direct_probe(data, {sid: r["ok"] for sid, r in res.items()}, nodes)
+
+
+def _systun_ensure(data: dict, nodes: list, s: dict) -> tuple[Optional[dict], bool]:
+    """chains_model.ensure_system_tun_chain: the chain of the main node (made when switched on and the direct set
+    is not empty), hop 1 follows the set, the port - the setting. Sandbox: a chain made here starts stopped."""
+    ensure = getattr(cm, "ensure_system_tun_chain", None)
+    if not callable(ensure):
+        return None, False
+    had = systun_chain(data) is not None
+    try:
+        c, changed = ensure(data, nodes, port=s["port"], enabled=s["enabled"])
+    except Exception:
+        return None, False
+    if c is not None and not had and not live():
+        B.rt.set_down(c["id"])
+    return c, changed
+
+
+def _sb_probe_tick() -> None:
+    """Sandbox: the imitated probe ended -> its result is applied (as the host does in its Tk thread)."""
+    if live() or not _SB_PROBE["until"] or time.time() < _SB_PROBE["until"]:
+        return
+    ctx = Ctx()
+    _sb_probe_apply(ctx.data, ctx.nodes)
+    _systun_ensure(ctx.data, ctx.nodes, systun_settings())
+    ctx.save()
+
+
+def _direct_host(op: str, **args) -> dict:
+    """Live: an op of host_web/settings.py (settings.system_tun_*) through the host IPC -> its reply."""
+    from main_ui import ctx as mctx
+    try:
+        d = mctx.host().call(op, args)
+    except mctx.HostError as e:
+        if e.code == "host_down":
+            raise HTTPException(503, DIRECT_HOST_DOWN)
+        if e.code == "unknown_op":
+            raise HTTPException(501, DIRECT_HOST_OLD)
+        raise HTTPException(404 if e.code == "not_found" else 400, e.text or "ошибка")
+    return d if isinstance(d, dict) else {}
+
+
+def _direct_reply(d: Optional[dict] = None, probing: bool = False) -> dict:
+    """{"direct_set", "direct_candidates"}: the reply of the host op as it is (when it has the contract view), else
+    the view computed here from the settings."""
+    ctx = Ctx()
+    ds = (d or {}).get("direct_set")
+    if not (isinstance(ds, dict) and isinstance(ds.get("nodes"), list)):
+        ds = direct_set_json(ctx.data, ctx.nodes)
+    cands = (d or {}).get("candidates")
+    if isinstance(cands, list):
+        cands = [{"sid": str(c.get("sid") or ""), "name": str(c.get("name") or c.get("sid") or ""),
+                  "host": str(c.get("host") or ""), "port": int(c.get("port") or 0)}
+                 for c in cands if isinstance(c, dict)]
+    else:
+        cands = direct_candidates_json(ctx.data, ctx.nodes)
+    if probing:
+        ds = dict(ds, probing=True)
+    return {"direct_set": ds, "direct_candidates": cands}
 
 
 # ── helpers ──
 class Ctx:
     """One request: data / nodes / apps loaded fresh; `base` - the snapshot for the 3-way merge of save()."""
 
-    def __init__(self) -> None:
+    def __init__(self, unit: str = "") -> None:
         self.data, self.nodes, self.apps = load_data(), load_nodes(), load_apps()
         self.base = copy.deepcopy(self.data)
+        # `?unit=<uid>` of the hop endpoints (17.11.2026): hop 1 of failover sub-chain `uid` is edited - its copy of
+        # the chain (chains_failover.unit_chain) stands in the data while the request runs, save() writes hop 1 of
+        # the copy back (set_unit_hop). "" / the main unit - the chain itself.
+        self.unit = str(unit or "")
+        self._unit_at: Optional[tuple] = None         # (index in data["chains"], the real chain) while swapped in
+        self._unit_done = False                       # written back: the chain itself from now on
 
     def chain(self, cid: str) -> dict:
         c = cm.find(self.data, cid)
         if c is None:
             raise HTTPException(404, f"нет цепочки {cid}")
+        if self.unit and self._unit_at is None and not self._unit_done:
+            u = chains_failover.unit_of(c, self.unit)
+            if u is None:
+                raise HTTPException(404, f"нет единицы {self.unit}")
+            if not u["main"]:
+                k = next(i for i, x in enumerate(self.data["chains"]) if x is c)
+                probe = chains_failover.unit_chain(c, self.unit)
+                self.data["chains"][k] = probe
+                self._unit_at = (k, c)
+                return probe
         return c
 
     def hop_at(self, cid: str, index: int) -> tuple[dict, dict]:
         c = self.chain(cid)
         if not 0 <= index < len(c.get("hops") or []):
             raise HTTPException(404, f"нет звена {index}")
+        if self._unit_at is not None and index != 0:
+            raise conflict(UNIT_SHARED_HOPS)
         return c, c["hops"][index]
+
+    def _unit_back(self) -> None:
+        """The sub-chain copy out of the data: its hop 1 -> hop 1 of the unit (chains_failover.set_unit_hop)."""
+        if self._unit_at is None:
+            return
+        k, real = self._unit_at
+        probe = self.data["chains"][k]
+        self.data["chains"][k] = real
+        self._unit_at, self._unit_done = None, True
+        try:
+            chains_failover.set_unit_hop(real, self.unit, copy.deepcopy(probe["hops"][0]))
+        except (ValueError, KeyError, IndexError) as e:
+            raise conflict(f"звено 1 сабцепочки: {str(e).strip(chr(39))}")
 
     def save(self) -> None:
         """What ChainsConsole.commit does: refresh (auto names, node mode) + store (live: merged over what is stored
         now, prefer="theirs") + REFRESH to the mod / host / mod apps."""
+        self._unit_back()
         if self.nodes:
             cm.refresh(self.data, self.nodes, self.apps)
         if live():
@@ -488,11 +1639,33 @@ class Ctx:
         after_write()
 
     def out(self, cid: str) -> dict:
+        if self.unit:                                  # a unit-scoped request answers with the unit's view
+            real = self._unit_at[1] if self._unit_at is not None else cm.find(self.data, cid)
+            if real is None:
+                raise HTTPException(404, f"нет цепочки {cid}")
+            return unit_view_json(real, self.unit, self.data, self.nodes, self.apps)
         return chain_json(self.chain(cid), self.data, self.nodes, self.apps)
 
 
 def conflict(why: Any) -> HTTPException:
     return HTTPException(409, str(why) or "нельзя")
+
+
+UNIT_SHARED_HOPS = "звенья 2..N общие для всех единиц: они меняются у основной"
+
+
+def unit_view_json(chain: dict, uid: str, data: dict, nodes: list, apps: dict) -> dict:
+    """The chain as failover unit `uid` sees it (GET /api/chains/{cid}/units/{uid}, 17.11.2026): chain_json of
+    chains_failover.unit_chain (hop 1 - the unit's own hop 1, hops 2..N shared) + "unit" (its id) + "units" of the
+    chain (the units panel stays). 404 - no such unit."""
+    u = chains_failover.unit_of(chain, uid)
+    if u is None:
+        raise HTTPException(404, f"нет единицы {uid}")
+    full = chain_json(chain, data, nodes, apps)
+    if u["main"]:
+        return dict(full, unit=uid)
+    view = chain_json(chains_failover.unit_chain(chain, uid), data, nodes, apps)
+    return dict(view, unit=uid, units=full["units"], standard=full["standard"])
 
 
 def _hop_body(body: dict) -> dict:
@@ -532,10 +1705,35 @@ async def _mod_error(_req: Request, e: ModError):
 def get_state():
     B.rt.ensure_fresh()
     with _lock:
+        _sb_probe_tick()
         ctx = Ctx()
-        return {"chains": [chain_json(c, ctx.data, ctx.nodes, ctx.apps) for c in ctx.data["chains"]],
+        ids = _systun_raw_ids()
+        on = parallel_nodes()
+        # the reserve node (18.11.2026): made at the first sight while "Резервный узел" is on (the old pool migrates)
+        rc = reserve_chain_of(ctx.data)
+        if rc is None and on:
+            rc = ensure_reserve(ctx)
+        # the main node (System TUN) always first (build/system_tun_brief.md 5), the reserve node right after it;
+        # the reserve node is hidden while "Резервный узел" is off (never removed)
+        chains = sorted((c for c in ctx.data["chains"] if on or not is_reserve(c)),
+                        key=lambda c: 0 if is_systun(c, ids) else 1 if is_reserve(c) else 2)
+        try:
+            via = systun_via_ctx(ctx.data, ctx.nodes, ctx.apps, ids)
+        except Exception:                        # noqa: BLE001
+            via = None
+        rsv = reserve_info(ctx.data)
+        return {"chains": [chain_json(c, ctx.data, ctx.nodes, ctx.apps, systun_ids=ids, via_ctx=via, rsv=rsv)
+                           for c in chains],
+                # the service chain "Резервный узел" (RESERVE_CHAIN_CONTRACT.md): its id while it is on, else null
+                "reserve_chain": rc["id"] if rc is not None and on else None,
                 "nodes": [node_json(n) for n in ctx.nodes], "sets": sets_json(ctx.data, ctx.nodes),
-                "failover_sets": cm.failover_sets(ctx.data), "meta": meta_json()}
+                "failover_sets": cm.failover_sets(ctx.data), "meta": meta_json(),
+                "parallel_main_default": parallel_default(),
+                # ⚙ "Резервный узел" (settings "parallel_nodes"): off - no "＋" of a reserve node, nothing runs
+                "parallel_nodes": parallel_nodes(),
+                # the card "Резервный узел" (18.11.2026): the global pool (settings "reserve_pool")
+                "reserve_pool": reserve_pool(),
+                "system_tun": systun_json(ctx.data, ctx.nodes, ctx.apps, ids)}
 
 
 @app.get("/api/mod")
@@ -570,6 +1768,10 @@ def delete_chain(cid: str):
         c = ctx.chain(cid)
         if cm.is_service(c):
             raise conflict(cm.SERVICE_LOCKED)
+        if is_systun(c, _systun_raw_ids()):
+            raise conflict(getattr(cm, "SYSTEM_TUN_LOCKED", None) or SYSTUN_LOCKED)
+        if is_reserve(c):
+            raise conflict(cm.RESERVE_LOCKED)
         if live():                                   # as the Tk window: the chain process goes down too
             try:                                     # (STOP before the save: the mod refuses an unknown chain)
                 if B.rt.mod_up:
@@ -585,12 +1787,78 @@ def delete_chain(cid: str):
 
 @app.patch("/api/chains/{cid}")
 def patch_chain(cid: str, body: dict = Body(...)):
-    """{enabled} - the "авто" checkbox of the card (chain["auto"])."""
+    """{enabled?} - the "авто" checkbox of the card (chain["auto"]); the main node - settings "system_tun" "enabled"
+    (as PUT /api/settings/system_tun: one switch, no "on here, off in ⚙" contradiction, 17.11.2026); {parallel_main?}
+    - "Главный ∥ мост" (chains_model.set_parallel_main, before tun_bypass: the mode keeps the chain direct - "Прямой
+    режим" + "Главный ∥ мост" on any chain, 18.11.2026; 409 for the main node; null - back to settings
+    "parallel_main_default"); {tun_bypass?} - "Напрямую, мимо TUN" (chains_model.set_tun_bypass;
+    409 for the main node - it always goes directly - and for "off" while "Главный ∥ мост" is on); {dup_vps?} -
+    "Дублирование через VPS": the chain id in dup_vps.json "chains" (409 on: not a service On-Bridge chain / no
+    sub-chains / the VPS settings not ready - the text names the problems; off - always)."""
+    if isinstance(body, dict) and "enabled" in body and set(body) == {"enabled"}:
+        with _lock:
+            c0 = Ctx().chain(cid)
+            main = is_systun(c0, _systun_raw_ids())
+        if is_reserve(c0):                       # the reserve node: its switch IS settings "parallel_nodes"
+            if not isinstance(body["enabled"], bool):
+                raise HTTPException(422, "enabled: true или false")
+            put_parallel_nodes({"enabled": body["enabled"]})
+            with _lock:
+                return Ctx().out(cid)
+        if main:
+            if not isinstance(body["enabled"], bool):
+                raise HTTPException(422, "enabled: true или false")
+            put_system_tun({"enabled": body["enabled"]})
+            with _lock:
+                return Ctx().out(cid)
     with _lock:
         ctx = Ctx()
         c = ctx.chain(cid)
         if "enabled" in body:
             c["auto"] = bool(body["enabled"])
+        if "parallel_main" in body:
+            if body["parallel_main"] is not None and not isinstance(body["parallel_main"], bool):
+                raise HTTPException(422, "parallel_main: true, false или null")
+            fn = getattr(cm, "set_parallel_main", None)
+            try:
+                if callable(fn):
+                    try:                         # the default of the service chains as this server reads it
+                        fn(ctx.data, cid, body["parallel_main"], parallel_default())
+                    except TypeError:            # an older model without `default`
+                        fn(ctx.data, cid, body["parallel_main"])
+                elif is_systun(c, _systun_raw_ids()):
+                    raise ValueError("«Главный ∥ мост» - не для главного узла")
+                elif body["parallel_main"] is None:
+                    c.pop("parallel_main", None)
+                else:
+                    c["parallel_main"] = body["parallel_main"]
+            except ValueError as e:
+                raise conflict(e)
+        if "dup_vps" in body:
+            if not isinstance(body["dup_vps"], bool):
+                raise HTTPException(422, "dup_vps: true или false")
+            try:
+                set_dup_vps(c, body["dup_vps"])
+            except ValueError as e:
+                raise conflict(e)
+            if set(body) == {"dup_vps"}:         # dup_vps.json only (settings.json untouched): the mod is told
+                after_write()
+                return ctx.out(cid)
+        if "tun_bypass" in body:
+            if not isinstance(body["tun_bypass"], bool):
+                raise HTTPException(422, "tun_bypass: true или false")
+            fn = getattr(cm, "set_tun_bypass", None)
+            try:
+                if callable(fn):
+                    fn(ctx.data, cid, body["tun_bypass"], parallel_default())
+                elif is_systun(c, _systun_raw_ids()):
+                    raise ValueError("главный узел и так идёт напрямую")
+                elif body["tun_bypass"]:
+                    c["tun_bypass"] = True
+                else:
+                    c.pop("tun_bypass", None)
+            except ValueError as e:
+                raise conflict(e)
         ctx.save()
         return ctx.out(cid)
 
@@ -677,9 +1945,10 @@ def _replace(ctx: Ctx, c: dict, index: int, h: dict) -> None:
 
 
 @app.put("/api/chains/{cid}/hops/{index}")
-def put_hop(cid: str, index: int, body: dict = Body(...)):
+def put_hop(cid: str, index: int, body: dict = Body(...), unit: str = ""):
+    """`unit` - hop 1 of that failover sub-chain (Ctx(unit))."""
     with _lock:
-        ctx = Ctx()
+        ctx = Ctx(unit)
         c, _old = ctx.hop_at(cid, index)
         _replace(ctx, c, index, _hop_body(body))
         ctx.save()
@@ -757,33 +2026,46 @@ def reserve_preview(cid: str, index: int):
 
 
 @app.patch("/api/chains/{cid}/hops/{index}")
-def patch_hop(cid: str, index: int, body: dict = Body(...)):
+def patch_hop(cid: str, index: int, body: dict = Body(...), unit: str = ""):
+    """`unit` - hop 1 of that failover sub-chain (Ctx(unit))."""
     with _lock:
-        ctx = Ctx()
+        ctx = Ctx(unit)
         c, h = ctx.hop_at(cid, index)
-        try:
-            if "type" in body and body["type"] and body["type"] != cm.hop_type(h, ctx.nodes, ctx.apps):
-                t_ = str(body["type"])
-                why = cm.type_problem(c, index, t_)
-                if why:
-                    raise conflict(why)
-                cm.set_hop_type(c, index, t_, str(body.get("ref") or ""), ctx.nodes)
-            if "lock" in body:
-                on = bool(body["lock"])
-                why = cm.lock_reason(c, index)
-                if on and why:
-                    raise conflict(why)
-                cm.set_hop_lock(c, index, on)
-            if "socket" in body:
-                cm.set_hop_socket(c, index, bool(body["socket"]))
-            if "fast" in body:
-                cm.set_hop_fast(c, index, bool(body["fast"]))
-            if "reserve" in body:
-                cm.set_hop_reserve(c, index, bool(body["reserve"]), ctx.nodes)
-        except (ValueError, IndexError) as e:
-            raise conflict(e)
+        _patch_hop(ctx, c, h, index, body)
         ctx.save()
         return ctx.out(cid)
+
+
+def _patch_hop(ctx: Ctx, c: dict, h: dict, index: int, body: dict) -> None:
+    try:
+        if "type" in body and body["type"] and body["type"] != cm.hop_type(h, ctx.nodes, ctx.apps):
+            t_ = str(body["type"])
+            why = cm.type_problem(c, index, t_)
+            if why:
+                raise conflict(why)
+            cm.set_hop_type(c, index, t_, str(body.get("ref") or ""), ctx.nodes)
+        if "lock" in body:
+            on = bool(body["lock"])
+            why = cm.lock_reason(c, index)
+            if on and why:
+                raise conflict(why)
+            cm.set_hop_lock(c, index, on)
+        if "socket" in body:
+            cm.set_hop_socket(c, index, bool(body["socket"]))
+        if "fast" in body:
+            cm.set_hop_fast(c, index, bool(body["fast"]))
+        if "reserve" in body:
+            cm.set_hop_reserve(c, index, bool(body["reserve"]), ctx.nodes)
+        if "parallel" in body:                   # the whole list of the hop's parallel reserve nodes
+            if not isinstance(body["parallel"], list) or not all(isinstance(x, str) for x in body["parallel"]):
+                raise HTTPException(422, "parallel: список id прокси")
+            clash = next((w for w in (_unit_par_clash(ctx, index, str(x)) for x in body["parallel"]) if w), "")
+            if clash:
+                raise ValueError(clash)
+            cm.set_parallel(c, index, body["parallel"], ctx.nodes, ctx.apps, chain_front_runs(c), **_par_kw(),
+                            **rsv_kw(ctx.data))
+    except (ValueError, IndexError) as e:
+        raise conflict(e)
 
 
 @app.post("/api/chains/{cid}/hops/{index}/move")
@@ -806,46 +2088,78 @@ def move_hop(cid: str, index: int, body: dict = Body(...)):
 
 
 @app.post("/api/chains/{cid}/hops/{index}/auto")
-def hop_auto(cid: str, index: int, body: dict = Body(...)):
-    """{on, pool?:[sid]} - "🔄 Автоподбор…" (set_hop_auto)."""
+def hop_auto(cid: str, index: int, body: dict = Body(...), unit: str = ""):
+    """{on, pool?:[sid]} - "🔄 Автоподбор…" (set_hop_auto). `unit` - hop 1 of that failover sub-chain."""
     with _lock:
-        ctx = Ctx()
+        ctx = Ctx(unit)
         c, h = ctx.hop_at(cid, index)
-        pool = body.get("pool")
-        try:
-            cm.set_hop_auto(c, index, bool(body.get("on")), pool if pool is not None else h.get("pool") or [])
-        except (ValueError, IndexError) as e:
-            raise conflict(e)
+        _hop_auto(c, h, index, body)
         ctx.save()
         return ctx.out(cid)
+
+
+def _hop_auto(c: dict, h: dict, index: int, body: dict) -> None:
+    pool = body.get("pool")
+    try:
+        cm.set_hop_auto(c, index, bool(body.get("on")), pool if pool is not None else h.get("pool") or [])
+    except (ValueError, IndexError) as e:
+        raise conflict(e)
 
 
 @app.post("/api/chains/{cid}/hops/{index}/sets")
-def hop_sets(cid: str, index: int, body: dict = Body(...)):
-    """{set_ids:[...]} - "⭐ Наборы избранного…" (bind_sets); [] - "● Один прокси" (unbind, own pool kept)."""
+def hop_sets(cid: str, index: int, body: dict = Body(...), unit: str = ""):
+    """{set_ids:[...]} - "⭐ Наборы избранного…" (bind_sets); [] - "● Один прокси" (unbind, own pool kept).
+    `unit` - hop 1 of that failover sub-chain."""
     with _lock:
-        ctx = Ctx()
+        ctx = Ctx(unit)
         c, _h = ctx.hop_at(cid, index)
-        ids = list(body.get("set_ids") or [])
-        try:
-            if ids:
-                why = cm.sets_problem(c, index, ids, ctx.data, ctx.nodes)
-                if why:
-                    raise conflict(why)
-                cm.bind_sets(ctx.data, c, index, ids, ctx.nodes)
-            else:
-                cm.bind_set(ctx.data, c, index, "", ctx.nodes)
-        except (ValueError, IndexError) as e:
-            raise conflict(e)
+        _hop_sets(ctx, c, index, list(body.get("set_ids") or []))
         ctx.save()
         return ctx.out(cid)
 
 
-@app.get("/api/chains/{cid}/hops/{index}/menu")
-def hop_menu(cid: str, index: int):
-    """What the right-click menu of a hop shows: disabled items with the reason."""
+def _hop_sets(ctx: Ctx, c: dict, index: int, ids: list) -> None:
+    try:
+        if ids:
+            why = cm.sets_problem(c, index, ids, ctx.data, ctx.nodes)
+            if why:
+                raise conflict(why)
+            cm.bind_sets(ctx.data, c, index, ids, ctx.nodes)
+        else:
+            cm.bind_set(ctx.data, c, index, "", ctx.nodes)
+    except (ValueError, IndexError) as e:
+        raise conflict(e)
+
+
+@app.post("/api/chains/{cid}/hops/{index}/next")
+def hop_next(cid: str, index: int, unit: str = ""):
+    """"→" on a hop bound to favorites: the next proxy of its sets (chains_model.next_set_node, wraps around)
+    takes the place - the same manual replace as PUT .../hops/{index} (_replace + save: the mod restarts the
+    chain with it). The chain + "picked" (the new sid). `unit` - hop 1 of that failover sub-chain."""
     with _lock:
-        ctx = Ctx()
+        ctx = Ctx(unit)
+        c, h = ctx.hop_at(cid, index)
+        if h.get("lock"):
+            raise conflict("звено закреплено 🔒")
+        try:
+            sid = cm.next_set_node(ctx.data, c, index, ctx.nodes, ctx.apps)
+        except (ValueError, IndexError) as e:
+            raise conflict(e)
+        new = cm.hop("proxy", sid)
+        if h.get("type") in cm.HOP_TYPES:
+            new["type"] = h["type"]
+        _replace(ctx, c, index, new)
+        ctx.save()
+        out = ctx.out(cid)
+        out["picked"] = sid
+        return out
+
+
+@app.get("/api/chains/{cid}/hops/{index}/menu")
+def hop_menu(cid: str, index: int, unit: str = ""):
+    """What the right-click menu of a hop shows: disabled items with the reason. `unit` - hop 1 of that sub-chain."""
+    with _lock:
+        ctx = Ctx(unit)
         c, h = ctx.hop_at(cid, index)
 
         def probe(fn, *a):
@@ -876,12 +2190,30 @@ def hop_menu(cid: str, index: int):
 
 
 @app.get("/api/chains/{cid}/candidates")
-def candidates(cid: str, index: int, mode: str = "insert", type: str = ""):
-    """Picker list for place `index` (mode insert|replace): every node with `problem` (null = allowed)."""
+def candidates(cid: str, index: int, mode: str = "insert", type: str = "", unit: str = ""):
+    """Picker list for place `index` (mode insert|replace): every node with `problem` (null = allowed). `unit` -
+    hop 1 of that failover sub-chain (its copy of the chain)."""
     with _lock:
-        ctx = Ctx()
+        ctx = Ctx(unit if cid != "new" else "")
         c = ctx.chain(cid) if cid != "new" else {"hops": []}
         hops = list(c.get("hops") or [])
+        if mode == "parallel":                   # "＋ параллельно": a parallel reserve node of hop `index`
+            if not 0 <= index < len(hops):
+                raise HTTPException(404, f"нет звена {index}")
+            front = chain_front_runs(c)
+            kw = _par_kw()
+            # the card "Резервный узел": the global pool's nodes first, in their priority ("pool": 1..N)
+            prio = {sid: k for k, sid in enumerate(reserve_pool()["nodes"], 1)}
+            rows = [dict(node_json(n), problem=(cm.parallel_candidate_problem(c, index, n["sid"], ctx.nodes, ctx.apps,
+                                                                               front, **kw)
+                                                or _unit_par_clash(ctx, index, n["sid"])) or None,
+                         pool=prio.get(n["sid"]))
+                    for n in ctx.nodes if not type or n.get("proto") == type]
+            rows = sorted(rows, key=lambda r: (r["pool"] is None, r["pool"] or 0))
+            # the chain "Резервный узел" first (18.11.2026): "@reserve" with its state (any type filter keeps it)
+            if callable(getattr(cm, "reserve_chain", None)):
+                rows.insert(0, reserve_candidate_json(ctx, c, index, front, kw))
+            return rows
         base = hops if mode == "replace" else hops[:index] + [{"kind": "proxy", "ref": "<new hop>"}] + hops[index:]
         out = []
         for n in ctx.nodes:
@@ -893,6 +2225,65 @@ def candidates(cid: str, index: int, mode: str = "insert", type: str = ""):
         return out
 
 
+def reserve_candidate_json(ctx: "Ctx", c: dict, index: int, front: Optional[bool], kw: dict) -> dict:
+    """The picker row of the member "@reserve" (the chain "Резервный узел"): a Node-like row + reserve: true, chain,
+    state, problem (chains_model.parallel_candidate_problem with the reserve chain of the request)."""
+    info = reserve_info(ctx.data)
+    why = cm.parallel_candidate_problem(c, index, RESERVE_ID, ctx.nodes, ctx.apps, front, **kw, **rsv_kw(ctx.data))
+    return {"id": RESERVE_ID, "sid": RESERVE_ID, "name": (info or {}).get("name") or RESERVE_NAME, "proto": "chain",
+            "country": (info or {}).get("exit_country"), "host": "", "flag": (info or {}).get("exit_flag"),
+            "port": (info or {}).get("port"), "bridge": False, "running": bool((info or {}).get("running")),
+            "problem": why or None, "pool": None, "reserve": True, "chain": (info or {}).get("cid"),
+            "state": (info or {}).get("state")}
+
+
+def _unit_par_clash(ctx: "Ctx", index: int, sid: str) -> str:
+    """A `?unit=<sub>` request on hop 1: `sid` is the bridge of ANOTHER unit of the real chain ("" - not). The unit's
+    copy of the chain (Ctx.chain) holds no "subs", so parallel_candidate_problem cannot see them."""
+    if index != 0 or ctx._unit_at is None or sid == RESERVE_ID:
+        return ""
+    real = ctx._unit_at[1]
+    for u in chains_failover.units(real):
+        if u["id"] != ctx.unit and u["ref"] == sid:
+            return "уже мост основной единицы этой цепочки" if u["main"] else "уже мост сабцепочки этой цепочки"
+    return ""
+
+
+@app.post("/api/chains/{cid}/hops/{index}/parallel")
+def add_parallel(cid: str, index: int, body: dict = Body(...), unit: str = ""):
+    """{sid} - "＋ параллельно": a parallel reserve node of hop `index` (chains_model.add_parallel: at most
+    MAX_PARALLEL; 409 with the reason - the hop cannot run one / the proxy does not fit). The mod restarts the chain
+    once with the new level; then a dead member is left without a restart. `?unit=<uid>` (index 0): the OWN reserve
+    list of that failover unit's hop 1 (18.11.2026: every sub-chain / unit has its own; answers with its view)."""
+    sid = str((body or {}).get("sid") or "").strip()
+    if not sid:
+        raise HTTPException(422, "sid: id прокси")
+    with _lock:
+        ctx = Ctx(unit)
+        c, _h = ctx.hop_at(cid, index)
+        clash = _unit_par_clash(ctx, index, sid)
+        if clash:
+            raise conflict(clash)
+        try:
+            cm.add_parallel(c, index, sid, ctx.nodes, ctx.apps, chain_front_runs(c), **_par_kw(), **rsv_kw(ctx.data))
+        except (ValueError, IndexError) as e:
+            raise conflict(e)
+        ctx.save()
+        return ctx.out(cid)
+
+
+@app.delete("/api/chains/{cid}/hops/{index}/parallel/{sid}")
+def remove_parallel(cid: str, index: int, sid: str, unit: str = ""):
+    """"×" of a parallel reserve node (404 - the hop has no such node); `?unit=<uid>` - of that unit's hop 1."""
+    with _lock:
+        ctx = Ctx(unit)
+        c, _h = ctx.hop_at(cid, index)
+        if not cm.remove_parallel(c, index, sid):
+            raise HTTPException(404, f"у звена {index + 1} нет резервного узла {sid}")
+        ctx.save()
+        return ctx.out(cid)
+
+
 # runtime
 def _chain_now(cid: str) -> dict:
     with _lock:
@@ -901,24 +2292,56 @@ def _chain_now(cid: str) -> dict:
 
 
 @app.post("/api/chains/{cid}/hops/{index}/globe")
-def globe(cid: str, index: int, body: dict = Body(default={})):
-    """🌐 of a hop (index -1 - the whole chain): Watcher.check_hop through the mod (CHECK cid index)."""
+def globe(cid: str, index: int, body: dict = Body(default={}), unit: str = ""):
+    """🌐 of a hop (index -1 - the whole chain): Watcher.check_hop through the mod (CHECK cid index). `unit` - hop 1
+    of that failover sub-chain (17.11.2026): its own node is checked (live: generate_204 through the node's SOCKS5
+    right here - the mod's CHECK knows only the main unit), not hop 1 of the main unit."""
     with _lock:
-        ctx = Ctx()
+        ctx = Ctx(unit)
         c = ctx.chain(cid)
         if index != -1 and not 0 <= index < len(c.get("hops") or []):
             raise HTTPException(404, f"нет звена {index}")
+        sub = ctx._unit_at is not None                 # a non-main unit: its copy of the chain stands in `c`
+        if sub and index != 0:
+            raise conflict(UNIT_SHARED_HOPS)
+        ports = [p for _s, p, up in cm.hop1_candidates(c, ctx.nodes, ctx.apps) if up and p] if sub and live() else []
         if not live():
             h = c["hops"][index]
             node = cm._node(ctx.nodes, h.get("ref", "")) or {}
             return {"ok": True, "ip": rtm.fake_ip(h.get("ref", "")), "country": rtm.flag_code(node.get("flag") or ""),
                     "flag": node.get("flag"), "ms": 120, "mock": True}
+    if sub:
+        return _unit_hop1_probe(ports)
     _need_mod()
     if (body or {}).get("wait"):
         res = B.rt.check(cid, index)
         B.rt.poll_once()
         return {"ok": bool(res.get("ok")), "error": res.get("error"), "chain": _chain_now(cid)}
     return {"ok": True, "started": B.rt.check_bg(cid, index)}
+
+
+def _unit_hop1_probe(ports: list, timeout: float = 8.0) -> dict:
+    """Live 🌐 of a sub-chain's hop 1: GET http://www.gstatic.com/generate_204 through the SOCKS5 of its running
+    node(s) (gui.globe_probe) -> {ok, ms} / {ok: False, error}."""
+    if not ports:
+        return {"ok": False, "error": "узел звена 1 сабцепочки не запущен"}
+    from vless2socks.socks_client import http_get_via_socks5
+
+    for port in ports:
+        t0 = time.time()
+        loop = asyncio.new_event_loop()
+        try:
+            status, _body = loop.run_until_complete(asyncio.wait_for(http_get_via_socks5(
+                "127.0.0.1", int(port), host="www.gstatic.com", port=80, path="/generate_204", timeout=timeout),
+                timeout + 1.0))
+        except Exception:
+            status = ""
+        finally:
+            loop.close()
+        parts = str(status).split()
+        if len(parts) >= 2 and parts[1] == "204":
+            return {"ok": True, "ms": int((time.time() - t0) * 1000)}
+    return {"ok": False, "error": "узел звена 1 сабцепочки не отвечает"}
 
 
 @app.post("/api/chains/{cid}/start")
@@ -980,7 +2403,10 @@ def check_all():
             for c in ctx.data["chains"]:
                 if B.rt._mock(c["id"], c)["state"] == "up":
                     B.rt.roll(c["id"], c)
-            return {"ok": True, "chains": [chain_json(c, ctx.data, ctx.nodes, ctx.apps) for c in ctx.data["chains"]]}
+            ids = _systun_raw_ids()
+            via = systun_via_ctx(ctx.data, ctx.nodes, ctx.apps, ids)
+            return {"ok": True, "chains": [chain_json(c, ctx.data, ctx.nodes, ctx.apps, systun_ids=ids, via_ctx=via)
+                                           for c in ctx.data["chains"]]}
         chains = list(ctx.data["chains"])
     _need_mod()
     started = []
@@ -1034,12 +2460,87 @@ def chrome(cid: str):
     return {"ok": True, "started": True}
 
 
+# 17.11.2026: the chains mod is down -> the web starts it (mod_host.ensure_running: --background, PING up to 8 s),
+# as the Tk tab click (app.open_mod) and the host's ServiceWatch.kick do. Tests replace MOD_STARTER.
+MOD_STARTER: Optional[Callable[[], bool]] = None
+_mod_start_lock = threading.Lock()
+_mod_start_busy = False
+
+
+def _mod_start_block(auto: bool) -> Optional[str]:
+    """Why the mod is not started now: "disabled" (settings mods_disabled), "watchdog_off" (auto starts only:
+    settings mods_watchdog false - the user switched the restarts of stopped mods off). None - go."""
+    try:
+        disabled = B.get("mods_disabled", None) or []
+    except Exception:
+        disabled = []
+    if isinstance(disabled, list) and cm.MOD_ID in disabled:
+        return "disabled"
+    if auto:
+        try:
+            on = B.get("mods_watchdog", True)
+        except Exception:
+            on = True
+        if on is False:
+            return "watchdog_off"
+    return None
+
+
+def _default_mod_starter() -> bool:
+    import mod_host                              # live only (the real settings_manager is in place)
+    m = mod_host.find(cm.MOD_ID)
+    return bool(m is not None and mod_host.ensure_running(m))
+
+
+def _run_mod_start() -> bool:
+    """Blocks (a worker thread / the threadpool): start the mod, poll it at once. One start at a time."""
+    global _mod_start_busy
+    with _mod_start_lock:
+        if B.mod is not None and B.mod.ping():
+            ok = True
+        else:
+            try:
+                ok = bool((MOD_STARTER or _default_mod_starter)())
+            except Exception:
+                ok = False
+        _mod_start_busy = False
+    if B.rt is not None:
+        B.rt.wake()
+    return ok
+
+
+@app.post("/api/mod/start")
+def mod_start(body: dict = Body(default={})):
+    """{auto?}: start the chains mod in the background when it is down - non-blocking, {ok, started, reason?}.
+    auto=true (the web saw mod_up=false by itself) also honours settings mods_watchdog; a click (auto false) only
+    mods_disabled. Already up / a start running -> started false."""
+    global _mod_start_busy
+    if not live():
+        return {"ok": True, "mock": True, "started": False}
+    why = _mod_start_block(bool((body or {}).get("auto")))
+    if why:
+        return {"ok": False, "started": False, "reason": why}
+    if B.rt.mod_up:
+        return {"ok": True, "started": False, "up": True}
+    with _mod_start_lock:
+        if _mod_start_busy:
+            return {"ok": True, "started": False, "busy": True}
+        _mod_start_busy = True
+    threading.Thread(target=_run_mod_start, daemon=True, name="webui-mod-start").start()
+    return {"ok": True, "started": True}
+
+
 @app.post("/api/mod/show_tk")
 def show_tk():
-    """"Старый вид": the mod's Tk window (live)."""
+    """"Старый вид": the mod's Tk window (live). The mod is down -> started first (blocks up to ~10 s), 503 only
+    when it is switched off (mods_disabled) or does not come up."""
     if not live():
         return {"ok": True, "mock": True}
-    _need_mod()
+    if not B.rt.mod_up and not (B.mod and B.mod.ping()):
+        if _mod_start_block(False):
+            raise HTTPException(503, "служба Цепочек выключена (Моды)")
+        if not _run_mod_start():
+            raise HTTPException(503, "служба Цепочек не запущена и не запускается")
     return {"ok": B.mod.show_tk()}
 
 
@@ -1053,6 +2554,23 @@ def show_main():
         return {"ok": bool(request_show_running_instance())}
     except Exception as e:
         raise HTTPException(503, f"vless2socks не отвечает: {type(e).__name__}")
+
+
+@app.post("/api/window/chains")
+def popout_chains():
+    """"⧉ Открыть в отдельном окне" (16.11.2026): the Цепочки view alone in its own native window - app_window
+    --app chains (host_web.launch.open_chains_webui; single instance: an open / hidden one is brought up). Live only:
+    the sandbox (tests, demo) never starts a window."""
+    if not live():
+        return {"ok": True, "mock": True}
+    try:
+        from host_web import launch as web_launch
+        ok, msg = web_launch.open_chains_webui(None)
+    except Exception as e:
+        raise HTTPException(503, f"окно цепочек не открылось: {type(e).__name__}: {e}")
+    if not ok:
+        raise HTTPException(503, msg)
+    return {"ok": True}
 
 
 @app.post("/api/chains/{cid}/focus")
@@ -1171,6 +2689,51 @@ def remove_sub(cid: str, uid: str):
         c = ctx.chain(cid)
         if not chains_failover.remove_sub(c, uid):
             raise conflict("нельзя удалить эту единицу")
+        ctx.save()
+        return ctx.out(cid)
+
+
+@app.get("/api/chains/{cid}/units/{uid}")
+def unit_view(cid: str, uid: str):
+    """The chain as failover unit `uid` sees it (the chain page "сабцепочка N · настройка", 17.11.2026): hop 1 - the
+    unit's own, hops 2..N shared; + "unit". The hop endpoints with `?unit=uid` edit hop 1 of that unit."""
+    with _lock:
+        ctx = Ctx()
+        return unit_view_json(ctx.chain(cid), uid, ctx.data, ctx.nodes, ctx.apps)
+
+
+@app.patch("/api/chains/{cid}/units/{uid}")
+def patch_unit(cid: str, uid: str, body: dict = Body(...)):
+    """Hop 1 of failover unit `uid` (the main one - hop 1 of the chain) in one call: {ref?, type?, lock?, socket?,
+    fast?, auto?, set_ids?} - the same rules as PUT / PATCH / .../auto / .../sets of hop 0 (they run on the unit's
+    copy of the chain). The unit's view (unit_view_json); the mod restarts the unit as after any hop edit."""
+    with _lock:
+        ctx = Ctx(uid)
+        c, h = ctx.hop_at(cid, 0)
+        if body.get("ref"):
+            _replace(ctx, c, 0, _hop_body({"kind": "proxy", "ref": body["ref"]}))
+            h = c["hops"][0]
+        _patch_hop(ctx, c, h, 0, {k: body[k] for k in ("type", "lock", "socket", "fast") if k in body})
+        if "set_ids" in body:
+            _hop_sets(ctx, c, 0, list(body.get("set_ids") or []))
+        if "auto" in body:
+            _hop_auto(c, c["hops"][0], 0, {"on": body["auto"]})
+        ctx.save()
+        return ctx.out(cid)
+
+
+@app.post("/api/chains/{cid}/units/{uid}/promote")
+def promote_unit(cid: str, uid: str):
+    """"★ сделать основной": sub-chain `uid` becomes the main unit (its hop 1 - hop 1 of the chain), the main one
+    becomes that sub-chain at its place (chains_failover.promote); hops 2..N unchanged. Saved as any hop edit -
+    the mod re-applies the chain and its front goes to the new main unit (ChainsUnits._keep). The chain."""
+    with _lock:
+        ctx = Ctx()
+        c = ctx.chain(cid)
+        try:
+            chains_failover.promote(c, uid)
+        except ValueError as e:
+            raise conflict(e)
         ctx.save()
         return ctx.out(cid)
 
@@ -1294,10 +2857,334 @@ def put_failover(body: dict = Body(...)):
         return {"sets": ids}
 
 
-# service On-Bridge chain: bridge hop menu
-def _bridge(cid: str, fn, recheck: bool = False) -> dict:
+@app.get("/api/settings/parallel_main_default")
+def get_parallel_main_default():
+    """⚙ "Главный ∥ мост по умолчанию": settings "parallel_main_default" -> {enabled}."""
+    with _lock:
+        return {"enabled": parallel_default()}
+
+
+@app.put("/api/settings/parallel_main_default")
+def put_parallel_main_default(body: dict = Body(...)):
+    """{enabled: bool} - settings "parallel_main_default": "Главный ∥ мост" of the service On-Bridge chains without
+    their own "parallel_main" (an explicit true / false of a chain wins). 422 - not a bool."""
+    if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+        raise HTTPException(422, "enabled: true или false")
+    with _lock:
+        if parallel_default() != body["enabled"]:
+            B.set_(PARALLEL_DEFAULT_KEY, body["enabled"])
+            after_write()
+        return {"enabled": parallel_default()}
+
+
+@app.get("/api/settings/parallel_nodes")
+def get_parallel_nodes():
+    """⚙ "Резервный узел": settings "parallel_nodes" -> {enabled} (no key - true)."""
+    with _lock:
+        return {"enabled": parallel_nodes()}
+
+
+@app.put("/api/settings/parallel_nodes")
+def put_parallel_nodes(body: dict = Body(...)):
+    """{enabled: bool} - settings "parallel_nodes" ("Резервный узел", as the main node switch): off - the parallel
+    reserve nodes stay stored but the chains mod runs none (each such chain restarts once without its levels), "＋"
+    is hidden and POST .../parallel answers 409; on - they run again. 422 - not a bool."""
+    if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+        raise HTTPException(422, "enabled: true или false")
+    with _lock:
+        if parallel_nodes() != body["enabled"]:
+            B.set_(PARALLEL_NODES_KEY, body["enabled"])
+            after_write()
+        # the reserve node (18.11.2026): on - made now when there is none (the old pool migrates) and started; off -
+        # the mod stops it (chains_model.needed), the list hides it, it stays stored
+        ctx = Ctx()
+        rc = ensure_reserve(ctx) if body["enabled"] else reserve_chain_of(ctx.data)
+        if rc is not None and not live():
+            if body["enabled"] and rc.get("hops"):
+                if B.rt.rt(rc)["state"] == "down":
+                    B.rt.start_chain(rc["id"], rc)
+            elif not body["enabled"]:
+                B.rt.stop_chain(rc["id"], rc)
+        return {"enabled": parallel_nodes()}
+
+
+# ── the card "Резервный узел" (decision of the user 18.11.2026): the global pool of reserve nodes ──
+def _applied_state(rows: list[dict], via: str) -> str:
+    """The state of a level's reserve for GET /api/reserve applied[]: "active" - a reserve carries the level now (the
+    member "@reserve" for via reserve / pool), "dead" - that reserve (every reserve for via own) is dead, else
+    "standby"."""
+    mine = [r for r in rows if r.get("sid") == RESERVE_ID] if via != "own" else list(rows)
+    if any(r.get("in_use") is True for r in mine):
+        return "active"
+    if mine and all(r.get("status") == "dead" for r in mine):
+        return "dead"
+    return "standby"
+
+
+def reserve_json(ctx: "Ctx") -> dict:
+    """GET /api/reserve (RESERVE_CHAIN_CONTRACT.md): {chain: cid|null, enabled (settings "parallel_nodes"),
+    default_all, mode "failover", name, port, state, applied: [{cid, name, hop, unit, via own|pool|reserve, state
+    standby|active|dead, label, role, sids, labels}]} - every level (and every failover unit's hop 1) that has a
+    reserve: via "reserve" - "@reserve" in its own list, "pool" - "@reserve" by "default_all", "own" - only its own
+    reserve proxies."""
+    pool = reserve_pool()
+    data = ctx.data
+    rsv = reserve_info(data)
+    applied = []
+    for c in data.get("chains", []):
+        if is_reserve(c):
+            continue
+        rt = rt_of(c)
+        cj_hops = c.get("hops") or []
+        plevels = pool_levels_of(c, ctx.nodes, ctx.apps, pool, data=data)
+        front = chain_front_runs(c)
+        units = chains_failover.units(c) if chains_failover.has_subs(c) else []
+        for i, h in enumerate(cj_hops):
+            p = rt["hops"][i] if i < len(rt.get("hops") or []) else {}
+            places = [(None, h, p, plevels.get(i))]
+            if i == 0 and units:                 # hop 1 of a chain with failover units: one row per unit
+                places = []
+                for u in units:
+                    uc = c if u["main"] else chains_failover.unit_chain(c, u["id"])
+                    r = (rt.get("units") or {}).get(u["id"]) or {}
+                    pu = p if (rt.get("mock") or r.get("active")) else {}
+                    places.append((u["id"], (uc.get("hops") or [{}])[0], pu,
+                                   pool_levels_of(uc, ctx.nodes, ctx.apps, pool, data=data).get(0)))
+            for uid, hh, pp, lv in places:
+                own = cm.hop_parallel(hh)
+                sids = own or list(lv or [])
+                if not sids:
+                    continue
+                via = "reserve" if RESERVE_ID in own else "own" if own else "pool"
+                rows = parallel_json(hh, ctx.nodes, ctx.apps, pp or {}, chain_parallel_problem(c, i, front), lv, rsv)
+                applied.append({"cid": c["id"], "name": c.get("name") or c["id"], "hop": i, "index": i,
+                                "unit": uid, "via": via, "state": _applied_state(rows, via),
+                                "role": cm.role(i, len(cj_hops)), "label": cm.hop_title(hh, ctx.nodes, ctx.apps),
+                                "sids": sids, "labels": [r["label"] for r in rows],
+                                "source": "pool" if via == "pool" else "own", "carrier": par_carrier(pp or {})})
+    return {"chain": (rsv or {}).get("cid"), "enabled": parallel_nodes(), "default_all": bool(pool["default_all"]),
+            "mode": "failover", "name": (rsv or {}).get("name") or RESERVE_NAME, "port": (rsv or {}).get("port"),
+            "state": (rsv or {}).get("state"), "max_level": MAX_PARALLEL, "applied": applied}
+
+
+@app.get("/api/reserve")
+def get_reserve():
+    """The block "Резервный узел" of the reserve chain's detail: its chain, mode, "default_all" and where it is
+    applied (reserve_json)."""
+    B.rt.ensure_fresh()
+    with _lock:
+        return reserve_json(Ctx())
+
+
+@app.put("/api/reserve")
+def put_reserve(body: dict = Body(...)):
+    """{default_all: bool} -> settings "reserve_pool" "default_all" ("Резерв по умолчанию для всех узлов": every level
+    without its own reserves takes "@reserve" - the chain "Резервный узел"; each such chain restarts once) ->
+    reserve_json. 422 - not a bool / the old pool fields (nodes / auto: the pool became the reserve chain)."""
+    if not isinstance(body, dict):
+        raise HTTPException(422, "ожидается объект")
+    if "nodes" in body or "auto" in body:
+        raise HTTPException(422, "пул резервных узлов заменён цепочкой «Резервный узел»: меняйте её звенья и сабцепочки")
+    if "default_all" in body and not isinstance(body["default_all"], bool):
+        raise HTTPException(422, "default_all: true или false")
+    with _lock:
+        cur = reserve_pool()
+        if "default_all" in body and cur["default_all"] != body["default_all"]:
+            B.set_(RESERVE_POOL_KEY, {"nodes": list(cur["nodes"]), "auto": bool(cur["auto"]),
+                                      "default_all": body["default_all"]})
+            after_write()
+        return reserve_json(Ctx())
+
+
+def _apply_body(body: Any) -> tuple[str, Optional[int], Optional[str]]:
+    if not isinstance(body, dict):
+        raise HTTPException(422, "ожидается объект {cid, hop?, unit?}")
+    cid = str(body.get("cid") or "")
+    hop = body.get("hop", body.get("index"))
+    if hop is not None and (not isinstance(hop, int) or isinstance(hop, bool)):
+        raise HTTPException(422, "hop: номер звена (с 0) или null")
+    unit = body.get("unit")
+    if unit is not None and not isinstance(unit, str):
+        raise HTTPException(422, "unit: id единицы или null")
+    return cid, hop, (unit or None)
+
+
+def _reserve_apply(body: Any, add: bool) -> dict:
+    cid, hop, unit = _apply_body(body)
     with _lock:
         ctx = Ctx()
+        c = ctx.chain(cid)
+        if add:
+            if not parallel_nodes():
+                raise conflict(cm.PAR_OFF)
+            if is_reserve(c):
+                raise conflict(cm.RESERVE_SELF)
+            if reserve_chain_of(ctx.data) is None:
+                raise conflict(cm.RESERVE_NONE)
+        try:
+            done, skipped = cm.apply_reserve(c, hop, unit, add=add, front=chain_front_runs(c), **_par_kw(),
+                                             **rsv_kw(ctx.data))
+        except IndexError:
+            raise HTTPException(404, f"нет звена {hop}")
+        except KeyError:
+            raise HTTPException(404, f"нет единицы {unit}")
+        if done:
+            ctx.save()
+        return {"applied": done, "skipped": skipped, "chain": ctx.out(cid), "reserve": reserve_json(Ctx())}
+
+
+@app.post("/api/reserve/apply")
+def post_reserve_apply(body: dict = Body(...)):
+    """{cid, hop?: int | null, unit?: str | null} - "Применить": "@reserve" (the chain "Резервный узел") becomes an OWN
+    reserve of hop `hop` of chain `cid` (`unit` - hop 1 of that failover unit; neither - every hop AND every unit's
+    hop 1), next to the reserves it has (at most 3 per level). -> {applied: [{hop, unit}], skipped: [{hop, unit,
+    reason}], chain, reserve}. 404 - no chain / hop / unit; 409 - "Резервный узел" off / the reserve chain itself / no
+    reserve chain."""
+    return _reserve_apply(body, True)
+
+
+@app.delete("/api/reserve/apply")
+def delete_reserve_apply(body: dict = Body(...)):
+    """{cid, hop?, unit?} - "Снять": "@reserve" leaves those lists (the same targets as POST). -> {applied: [{hop,
+    unit}] (removed), skipped: [{hop, unit, reason}], chain, reserve}. 404 - no chain / hop / unit."""
+    return _reserve_apply(body, False)
+
+
+@app.get("/api/settings/system_tun")
+def get_system_tun():
+    """⚙ "Главный узел — TUN на всю систему": settings "system_tun" + the main node chain (see GET /api/state)."""
+    with _lock:
+        _sb_probe_tick()
+        ctx = Ctx()
+        return systun_json(ctx.data, ctx.nodes, ctx.apps)
+
+
+@app.post("/api/settings/system_tun/direct/refresh")
+def post_system_tun_direct_refresh():
+    """"Обновить прямые": the direct probe of every VLESS proxy starts in the background -> {direct_set (probing:
+    true), direct_candidates}; poll GET /api/settings/system_tun (~2 s) until probing is false. Live - the host op
+    settings.system_tun_direct_refresh (503 - vless2socks is down, 501 - it is older); sandbox - an imitation."""
+    with _lock:
+        if live():
+            at = _probe_state()[1].get("at")
+            d = _direct_host("settings.system_tun_direct_refresh")
+            _LIVE_PROBE.update(since=time.time(), at=at)
+            return _direct_reply(d, probing=True)
+        if not callable(getattr(cm, "apply_direct_probe", None)):
+            raise HTTPException(501, DIRECT_OLD_CORE)
+        _sb_probe_tick()
+        if not _SB_PROBE["until"]:
+            _SB_PROBE["until"] = time.time() + SB_PROBE_S
+        return _direct_reply()
+
+
+@app.post("/api/settings/system_tun/direct")
+def post_system_tun_direct(body: dict = Body(...)):
+    """{sid} - the VLESS proxy joins the direct set by hand ("manual": a probe never removes it; an auto member
+    becomes manual) -> {direct_set, direct_candidates}. 400 - no such proxy / not VLESS."""
+    sid = str(body.get("sid") or "").strip() if isinstance(body, dict) else ""
+    if not sid:
+        raise HTTPException(400, "нужен sid узла")
+    with _lock:
+        if live():
+            return _direct_reply(_direct_host("settings.system_tun_direct_add", sid=sid))
+        add = getattr(cm, "direct_set_add", None)
+        if not callable(add):
+            raise HTTPException(501, DIRECT_OLD_CORE)
+        ctx = Ctx()
+        try:
+            add(ctx.data, sid, ctx.nodes or [{"sid": ""}])
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        _systun_ensure(ctx.data, ctx.nodes, systun_settings())
+        ctx.save()
+        return _direct_reply()
+
+
+@app.delete("/api/settings/system_tun/direct/{sid}")
+def delete_system_tun_direct(sid: str):
+    """The proxy leaves the direct set (an auto one comes back when a later probe finds it alive) -> {direct_set,
+    direct_candidates}. 404 - it is not in the set. The set got empty: direct_set.error = "нет узлов, работающих
+    напрямую" (the main node and the TUN do not come up)."""
+    with _lock:
+        if live():
+            return _direct_reply(_direct_host("settings.system_tun_direct_remove", sid=sid))
+        rm = getattr(cm, "direct_set_remove", None)
+        if not callable(rm):
+            raise HTTPException(501, DIRECT_OLD_CORE)
+        ctx = Ctx()
+        if not rm(ctx.data, sid):
+            raise HTTPException(404, DIRECT_NOT_MEMBER)
+        _systun_ensure(ctx.data, ctx.nodes, systun_settings())
+        ctx.save()
+        return _direct_reply()
+
+
+@app.put("/api/settings/system_tun")
+def put_system_tun(body: dict = Body(...)):
+    """{enabled?: bool, port?: int} - stored in settings "system_tun" (tun_name is shown only, never changed here).
+    422 - a bad value, 409 - the port is taken by a node / chain / bridge / System / Work Proxy / the Telegram proxy.
+    The main node chain: chains_model.ensure_system_tun_chain (made at the first switch-on, its port follows the
+    setting, first in the list); live - the core restarts its front + TUN on a port change."""
+    if not isinstance(body, dict) or not ({"enabled", "port"} & set(body)):
+        raise HTTPException(422, "нужно enabled и/или port")
+    with _lock:
+        ctx = Ctx()
+        cur = systun_settings()
+        new = dict(cur)
+        if "enabled" in body:
+            if not isinstance(body["enabled"], bool):
+                raise HTTPException(422, "enabled: true или false")
+            new["enabled"] = body["enabled"]
+        if "port" in body:
+            v = body["port"]
+            if isinstance(v, bool) or not isinstance(v, (int, str)) or not str(v).strip().isdigit():
+                raise HTTPException(422, SYSTUN_PORT_BAD)
+            port = int(str(v).strip())
+            if not SYSTUN_PORT_MIN <= port <= SYSTUN_PORT_MAX:
+                raise HTTPException(422, SYSTUN_PORT_BAD)
+            if port != cur["port"]:
+                c = systun_chain(ctx.data)
+                why = systun_port_problem(port, ctx.data, ctx.nodes, own=c["id"] if c else "", current=cur["port"])
+                if why:
+                    raise conflict(why)
+            new["port"] = port
+        raw = B.get(SYSTUN_KEY, None)
+        stored = dict(raw) if isinstance(raw, dict) else {}
+        stored.update(enabled=new["enabled"], port=new["port"], tun_name=cur["tun_name"])
+        if stored != raw:
+            B.set_(SYSTUN_KEY, stored)
+            after_write()
+        # the core model (chains_model.ensure_system_tun_chain): made at the first switch-on, port follows the setting
+        ensure = getattr(cm, "ensure_system_tun_chain", None)
+        if callable(ensure):
+            # sandbox (no host, no probe): the first switch-on fills the direct set with an imitated probe - the core
+            # makes the chain only when the set is not empty (a set emptied by the user stays empty)
+            filled = False
+            if (not live() and new["enabled"] and callable(getattr(cm, "apply_direct_probe", None))
+                    and cm.direct_set(ctx.data) is None):
+                _sb_probe_apply(ctx.data, ctx.nodes)
+                filled = True
+            had = systun_chain(ctx.data) is not None
+            try:
+                c, changed = ensure(ctx.data, ctx.nodes, port=new["port"], enabled=new["enabled"])
+            except Exception:
+                c, changed = None, False
+            if changed or filled:
+                # sandbox: only a chain made just now starts stopped - an existing (warm) main node is never put
+                # down by the switch (17.11.2026: the switch-on reuses its running units)
+                if changed and c is not None and not had and not live():
+                    B.rt.set_down(c["id"])
+                ctx.save()
+        return systun_json(ctx.data, ctx.nodes, ctx.apps)
+
+
+# service On-Bridge chain: bridge hop menu
+def _bridge(cid: str, fn, recheck: bool = False, unit: str = "") -> dict:
+    """`unit` - the bridge hop 1 of that failover sub-chain (its copy stands in the data: the onbridge_* functions
+    find it by the node)."""
+    with _lock:
+        ctx = Ctx(unit)
         c = ctx.chain(cid)
         if not cm.is_service(c):
             raise conflict("не служебная цепочка On-Bridge")
@@ -1315,33 +3202,36 @@ def _bridge(cid: str, fn, recheck: bool = False) -> dict:
 
 
 @app.post("/api/chains/{cid}/bridge/source")
-def bridge_source(cid: str, body: dict = Body(...)):
+def bridge_source(cid: str, body: dict = Body(...), unit: str = ""):
     """{source:"group"|"sets", set_ids?}."""
     return _bridge(cid, lambda ctx, node: cm.set_onbridge_source(
-        ctx.data, node, str(body.get("source") or cm.BRIDGE_SRC_GROUP), body.get("set_ids"), nodes=ctx.nodes))
+        ctx.data, node, str(body.get("source") or cm.BRIDGE_SRC_GROUP), body.get("set_ids"), nodes=ctx.nodes),
+        unit=unit)
 
 
 @app.post("/api/chains/{cid}/bridge/sets")
-def bridge_add_sets(cid: str, body: dict = Body(...)):
-    return _bridge(cid, lambda ctx, node: cm.add_onbridge_sets(ctx.data, node, body.get("set_ids") or [], ctx.nodes))
+def bridge_add_sets(cid: str, body: dict = Body(...), unit: str = ""):
+    return _bridge(cid, lambda ctx, node: cm.add_onbridge_sets(ctx.data, node, body.get("set_ids") or [], ctx.nodes),
+                   unit=unit)
 
 
 @app.delete("/api/chains/{cid}/bridge/sets/{set_id}")
-def bridge_remove_set(cid: str, set_id: str):
-    return _bridge(cid, lambda ctx, node: cm.remove_onbridge_set(ctx.data, node, set_id, ctx.nodes))
+def bridge_remove_set(cid: str, set_id: str, unit: str = ""):
+    return _bridge(cid, lambda ctx, node: cm.remove_onbridge_set(ctx.data, node, set_id, ctx.nodes), unit=unit)
 
 
 @app.post("/api/chains/{cid}/bridge/exclude")
-def bridge_exclude(cid: str, body: dict = Body(...)):
+def bridge_exclude(cid: str, body: dict = Body(...), unit: str = ""):
     """{sid, on} - "🚫 Исключить мост" / "↩ Вернуть мост"."""
     on = bool(body.get("on", True))
     return _bridge(cid, lambda ctx, node: cm.exclude_onbridge_bridge(
-        ctx.data, node, str(body.get("sid") or ""), on, ctx.nodes), recheck=on)
+        ctx.data, node, str(body.get("sid") or ""), on, ctx.nodes), recheck=on, unit=unit)
 
 
 @app.post("/api/chains/{cid}/bridge/drop")
-def bridge_drop(cid: str):
-    return _bridge(cid, lambda ctx, node: cm.drop_current_bridge(ctx.data, node, ctx.nodes), recheck=True)
+def bridge_drop(cid: str, unit: str = ""):
+    return _bridge(cid, lambda ctx, node: cm.drop_current_bridge(ctx.data, node, ctx.nodes), recheck=True,
+                   unit=unit)
 
 
 # apps of a chain ("+ App.exe" page)
@@ -1449,6 +3339,11 @@ def sandbox_reset():
     return {"ok": True}
 
 
+# the main window web UI (/api/main/..., docs/main/API_MAIN.md) - before the SPA catch-all below
+import main_ui  # noqa: E402
+app.include_router(main_ui.router)
+
+
 # SSE
 _SSE_QUEUES: list = []                           # [(loop, asyncio.Queue)] of the open /api/events
 
@@ -1471,8 +3366,10 @@ def _snapshot() -> tuple[dict, dict, str]:
         if not live():
             for c in data["chains"]:
                 B.rt.jitter(c)
-        items = {c["id"]: status_json(c, nodes) for c in data["chains"]}
-    fp = hashlib.md5(json.dumps([data, apps], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        rsv = reserve_info(data)
+        items = {c["id"]: status_json(c, nodes, None, data, rsv) for c in data["chains"]}
+    fp = hashlib.md5(json.dumps([data, apps, systun_settings(), [n.get("sid") for n in _bypass_nodes()],
+                                 parallel_nodes(), reserve_pool()], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     m = B.rt.meta()
     return {"up": bool(m["up"]), "version": m.get("version")}, items, fp
 
@@ -1523,6 +3420,7 @@ async def events(request: Request):
 
 
 # frontend
+INDEX_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate"}
 if DIST.is_dir():
     app.mount("/assets", StaticFiles(directory=DIST / "assets", check_dir=False), name="assets")
 
@@ -1531,9 +3429,11 @@ if DIST.is_dir():
         if path.startswith("api/"):
             raise HTTPException(404, "нет такого API")
         f = (DIST / path).resolve()
-        if path and f.is_file() and DIST.resolve() in f.parents:
+        if path and f.is_file() and DIST.resolve() in f.parents and f.name != "index.html":
             return FileResponse(f)
-        return FileResponse(DIST / "index.html")
+        # index.html names the hashed bundles of THIS build: never reused from the cache after a rebuild (a stale one
+        # points at deleted assets -> the page never mounts, a dark window; 16.11.2026)
+        return FileResponse(DIST / "index.html", headers=INDEX_HEADERS)
 
 
 def run(host: str = "127.0.0.1", port: int = 8765, keep: bool = False, mode: str = "sandbox") -> None:

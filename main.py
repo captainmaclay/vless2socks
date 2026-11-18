@@ -411,7 +411,7 @@ async def run_doctor(config: AppConfig, probe: str | None) -> int:
     return 2 if any(r.failed for r in results) else 0
 
 
-WEBUI_TABS = ("chains",)                      # tabs that have a web UI (webui_proto/, MODS_CONTRACT.md "web UI")
+WEBUI_TABS = ("chains", "main", "profiles")   # tabs that have a web UI (webui_proto/, MODS_CONTRACT.md "web UI")
 
 
 def webui_backend_dir() -> Path:
@@ -463,7 +463,15 @@ def run_webui(argv: list[str]) -> int:
             sys.path.insert(0, backend)
     _webui_streams()
     import app_window
-    rc = app_window.run(mode=mode, port=port, server_only="--server-only" in rest)
+    kw = {}
+    if "--route" in rest and rest.index("--route") + 1 < len(rest):   # host_web/launch.py (SPEC main 15)
+        import inspect
+        try:
+            if "route" in inspect.signature(app_window.run).parameters:
+                kw["route"] = rest[rest.index("--route") + 1]
+        except (TypeError, ValueError):
+            pass
+    rc = app_window.run(mode=mode, port=port, server_only="--server-only" in rest, app=tab, **kw)
     return int(rc or 0)
 
 

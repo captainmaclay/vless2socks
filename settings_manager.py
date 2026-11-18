@@ -21,6 +21,7 @@ Stores persistent user preferences in settings.json:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
@@ -45,6 +46,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "autostart_proxies": True,
     "force_restart": True,
     "start_minimized_tray": False,
+    # the web view of the main window opens by default (host_web/launch.py wants_web, 15.11.2026)
+    "webui_default": True,
+    # Моды -> ⚙: the host keeps the enabled service mods up - starts the ones not answering (mod_host.ServiceWatch,
+    # WATCHDOG_KEY, 16.11.2026); off - no restarts
+    "mods_watchdog": True,
     "launch_at_startup": False,
     "auto_reconnect": True,
     # server-status sweep (gui.VlessApp._start_status_sweep): one parallel sweep every N seconds, steady cadence
@@ -79,6 +85,18 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # home router, past Happ / v2s-apps TUN and any VPN. "" = off (routing table, as before), "auto-physical" = the
     # real adapter of the default route (Wi-Fi / Ethernet), else an interface alias. Only direct dialing (no bridge).
     "awg_bind_interface": "",
+    # Lean startup (chains_model.lean_reserve, SYSTEM_PROFILE_SPEC.md 27.7, 16.11.2026): with Auto-Rotation the
+    # Watcher starts / keeps up of the chain pools only the bridges and hops the chains use now plus
+    # "chains_bridge_reserve" spare candidates per chain; the chains mod starts more on demand. False - every pool
+    # and favorites set member, as before
+    "lean_startup": True,
+    "chains_bridge_reserve": 1,
+    # extra startup reserve (auto_rotation.EXTRA_KEY, 16.11.2026): proxies started at program start beyond the
+    # Auto-Rotation model (N VLESS + M AmneziaWG), the next best by the rotation ranking; 0 - none
+    "startup_extra_reserve": 0,
+    # "Главный ∥ мост" (chains_model.parallel_main_default, 17.11.2026): the mode of the service On-Bridge chains
+    # without their own "parallel_main" (an explicit true / false of a chain wins)
+    "parallel_main_default": False,
 }
 
 
@@ -106,6 +124,50 @@ def parse_reconnect_intervals(raw_val: Any) -> list[int]:
 #: the file each time cost GUI-thread time under load.
 _cache: tuple[str, tuple[int, int], dict[str, Any]] | None = None
 
+#: 18.11.2026 (CPU of the GUI): one stat of settings.json per read-only request instead of one per get_setting.
+#: py-spy on the live GUI: NODE_LIST stat-ed settings.json ~6 times per node (workspaces, groups, On-Bridge chains,
+#: chain names) - ~10% of the process. Inside read_scope() the first stamp of the thread is reused; any
+#: save_settings of this process (any thread) bumps _save_gen and so drops it at once. Outside a scope (the mods,
+#: everything else) nothing changes: every call stats the file as before.
+_scope = threading.local()
+_save_gen = 0
+
+
+@contextlib.contextmanager
+def read_scope():
+    """Reuse one stamp of settings.json for the reads of this thread inside the block (nested blocks share the
+    outer one). Only for short read-only work (one IPC reply): a write of ANOTHER process that lands during the
+    block is seen by the next block, i.e. by the next request; writes of this process are seen at once."""
+    depth = getattr(_scope, "depth", 0)
+    _scope.depth = depth + 1
+    try:
+        yield
+    finally:
+        _scope.depth = depth
+        if depth == 0:
+            _scope.memo = None
+
+
+def file_stamp() -> tuple[str, int, int] | None:
+    """(path, mtime_ns, size) of settings.json now, None when it cannot be stat-ed (inside read_scope: the stamp
+    taken at the first call of the block, while this process saved nothing since)."""
+    path = SETTINGS_FILE
+    key = str(path)
+    in_scope = getattr(_scope, "depth", 0) > 0
+    if in_scope:
+        memo = getattr(_scope, "memo", None)
+        if memo is not None and memo[0] == _save_gen and memo[1] == key:
+            return memo[2]
+    gen = _save_gen
+    try:
+        st = Path(path).stat()
+        stamp: tuple[str, int, int] | None = (key, st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = None
+    if in_scope:
+        _scope.memo = (gen, key, stamp)
+    return stamp
+
 
 def _snapshot() -> dict[str, Any]:
     """The settings as stored now, WITHOUT a copy: callers only read it (load_settings / get_setting copy).
@@ -113,11 +175,9 @@ def _snapshot() -> dict[str, Any]:
     all of settings.json (chains, apps, ...) - ~5 ms each, hundreds of times per redraw of the Цепочки window."""
     global _cache
     path = SETTINGS_FILE
-    try:
-        st = path.stat()
-        stamp = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        stamp = None
+    # 18.11.2026: the stamp through file_stamp() (one stat per read_scope block, see above); same (mtime, size)
+    fs = file_stamp()
+    stamp = (fs[1], fs[2]) if fs is not None else None
     if _cache is not None and stamp is not None and _cache[0] == str(path) and _cache[1] == stamp:
         return _cache[2]
 
@@ -151,7 +211,7 @@ def save_settings(settings: dict[str, Any]) -> None:
 
     Atomic: written to a temporary file next to it, then os.replace - a reader in another process (the host
     and a mod both write settings.json) sees either the old or the new file, never half of one."""
-    global _cache
+    global _cache, _save_gen
     path = Path(SETTINGS_FILE)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
@@ -172,14 +232,31 @@ def save_settings(settings: dict[str, Any]) -> None:
         except OSError:
             pass
     _cache = None
+    _save_gen += 1          # 18.11.2026: drops the stamp memo of every read_scope (file_stamp)
 
 
 def get_setting(key: str, default: Any = None) -> Any:
     """Get single setting value (a copy of that value only, not of the whole settings)."""
     cfg = _snapshot()
+    if key == "app_tun_vpn_clients":
+        return _app_tun_clients(cfg, default)
     if default is not None:
         return copy.deepcopy(cfg.get(key, default))
     return copy.deepcopy(cfg.get(key, DEFAULT_SETTINGS.get(key)))
+
+
+def _app_tun_clients(cfg: dict[str, Any], default: Any = None) -> Any:
+    """"app_tun_vpn_clients" + (System TUN on) its adapter as the VPN client of the highest priority: the app-TUN
+    (v2s-apps) then leaves through v2s-system, i.e. through the main node, not past it (app_tun.choose_egress)."""
+    raw = cfg.get("app_tun_vpn_clients", default)
+    st = normalize_system_tun(cfg.get(SYSTEM_TUN_KEY))
+    if not st["enabled"]:
+        return copy.deepcopy(raw)
+    items = [x for x in (raw if isinstance(raw, list) else []) if not (
+        isinstance(x, dict) and str(x.get("name") or "") == SYSTEM_TUN_CLIENT)]
+    items.append({"name": SYSTEM_TUN_CLIENT, "processes": [], "interfaces": [st["tun_name"]],
+                  "descriptions": [], "priority": 1})
+    return copy.deepcopy(items)
 
 
 def set_setting(key: str, value: Any) -> None:
@@ -275,3 +352,175 @@ def set_telegram_proxy_port(port: int) -> None:
     set_setting("telegram_proxy_port", p)
 
 
+
+
+# ── System TUN / the main node (build/system_tun_brief.md, decision of the user 16.11.2026) ──
+#: settings.json "system_tun": {"enabled", "port", "tun_name"}. `port` - the service socket of the main node (the
+#: front of the chain service="system_tun": SOCKS5 + UDP on 127.0.0.1:<port>, HTTP on port + 10000 as every chain);
+#: reserved for the main node: no proxy / chain / bridge / TelegramProxy may take it (reserved_service_ports).
+SYSTEM_TUN_KEY = "system_tun"
+DEFAULT_SYSTEM_TUN_PORT = 1888
+DEFAULT_SYSTEM_TUN_NAME = "v2s-system"
+SYSTEM_TUN_PORT_MIN = 1024
+#: the chain front also listens on port + 10000 (HTTP), so the SOCKS port is at most 65535 - 10000
+SYSTEM_TUN_PORT_MAX = 65535 - 10000
+SERVICE_HTTP_OFFSET = 10000
+#: the VPN client name of the System TUN adapter for app_tun.vpn_clients (get_setting "app_tun_vpn_clients")
+SYSTEM_TUN_CLIENT = "vless2socks System TUN"
+DEFAULT_SETTINGS[SYSTEM_TUN_KEY] = {"enabled": False, "port": DEFAULT_SYSTEM_TUN_PORT,
+                                    "tun_name": DEFAULT_SYSTEM_TUN_NAME}
+
+
+def _port_or(value: Any, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        p = int(value)
+    except (TypeError, ValueError):
+        return default
+    return p if SYSTEM_TUN_PORT_MIN <= p <= SYSTEM_TUN_PORT_MAX else default
+
+
+def _tun_name_or(value: Any) -> str:
+    name = str(value or "").strip()
+    ok = name and len(name) <= 32 and all(ch.isalnum() or ch in "-_." for ch in name)
+    return name if ok else DEFAULT_SYSTEM_TUN_NAME
+
+
+def normalize_system_tun(raw: Any) -> dict[str, Any]:
+    """Any stored value -> {"enabled": bool, "port": int, "tun_name": str} (defaults for anything broken)."""
+    raw = raw if isinstance(raw, dict) else {}
+    return {"enabled": raw.get("enabled") is True,
+            "port": _port_or(raw.get("port"), DEFAULT_SYSTEM_TUN_PORT),
+            "tun_name": _tun_name_or(raw.get("tun_name"))}
+
+
+def get_system_tun() -> dict[str, Any]:
+    """The System TUN setting, normalized (off by default)."""
+    return normalize_system_tun(_snapshot().get(SYSTEM_TUN_KEY))
+
+
+def system_tun_enabled() -> bool:
+    return bool(get_system_tun()["enabled"])
+
+
+def _hostport_port(value: Any) -> int:
+    try:
+        return int(str(value or "").rsplit(":", 1)[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def _instances_ports() -> set[int]:
+    """SOCKS ports of every proxy of instances.json (their HTTP port is SOCKS + 10000)."""
+    out: set[int] = set()
+    try:
+        with open(ROOT_DIR / "instances.json", "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return out
+    items = data if isinstance(data, list) else (data.get("instances") if isinstance(data, dict) else None)
+    for cfg in items or []:
+        if isinstance(cfg, dict):
+            p = _hostport_port(cfg.get("listen"))
+            if p:
+                out.add(p)
+    return out
+
+
+def reserved_service_ports(settings: dict[str, Any] | None = None) -> set[int]:
+    """Ports no proxy / chain / bridge may take: the socket of the main node (SOCKS and its HTTP port), whether the
+    option is on or off (the port stays the main node's). The allocators of proxies (subscriptions.allocate_ports),
+    chains and bridge ports (chains_model.allocate_port / allocate_bridge_port) skip them."""
+    cfg = settings if settings is not None else _snapshot()
+    st = normalize_system_tun(cfg.get(SYSTEM_TUN_KEY))
+    return {st["port"], st["port"] + SERVICE_HTTP_OFFSET}
+
+
+def system_tun_port_problem(port: Any, *, node_ports: Any = None, chains: Any = None,
+                            settings: dict[str, Any] | None = None, is_free: Any = None,
+                            current: int | None = None) -> str:
+    """Why `port` cannot be the socket of the main node ("" - it can). Checked like the other service ports:
+    the range, TelegramProxy, System / Work Proxy, every proxy (SOCKS and HTTP = +10000), every chain front and
+    bridge port (except the main node chain itself), and - unless it is the port in use now (`current`) - that the
+    port and its HTTP port are free right now (`is_free(port) -> bool`; None - not checked).
+    `node_ports` - the SOCKS ports of the proxies (None: instances.json); `chains` - settings "chains" (None: the
+    settings)."""
+    txt = f"Введите порт {SYSTEM_TUN_PORT_MIN}–{SYSTEM_TUN_PORT_MAX}"
+    if isinstance(port, bool):
+        return txt
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return txt
+    if not SYSTEM_TUN_PORT_MIN <= p <= SYSTEM_TUN_PORT_MAX:
+        return txt
+    cfg = settings if settings is not None else _snapshot()
+    pair = {p, p + SERVICE_HTTP_OFFSET}
+    tg = cfg.get("telegram_proxy_port", DEFAULT_TELEGRAM_PROXY_PORT)
+    try:
+        if int(tg) in pair:
+            return f"Порт {int(tg)} занят TelegramProxy"
+    except (TypeError, ValueError):
+        pass
+    for key, title in (("system_proxy", "System Proxy"), ("work_proxy", "Work Proxy")):
+        sp = _hostport_port(cfg.get(key))
+        if sp and sp in pair:
+            return f"Порт {sp} занят {title}"
+    for np in (_instances_ports() if node_ports is None else node_ports) or ():
+        try:
+            np = int(np)
+        except (TypeError, ValueError):
+            continue
+        if np and pair & {np, np + SERVICE_HTTP_OFFSET}:
+            return f"Порт {p} занят прокси :{np}"
+    raw = cfg.get("chains") if chains is None else chains
+    for c in (raw.get("chains") if isinstance(raw, dict) else None) or []:
+        if not isinstance(c, dict) or c.get("service") == SYSTEM_TUN_KEY:
+            continue
+        name = str(c.get("name") or c.get("id") or "")
+        try:
+            cp = int(c.get("port") or 0)
+            bp = int(c.get("bridge_port") or 0)
+        except (TypeError, ValueError):
+            continue
+        if cp and pair & {cp, cp + SERVICE_HTTP_OFFSET}:
+            return f"Порт {p} занят цепочкой {name}"
+        if bp and bp in pair:
+            return f"Порт {p} занят мостом цепочки {name}"
+    if is_free is not None and p != current:
+        for q in sorted(pair):
+            try:
+                free = bool(is_free(q))
+            except Exception:
+                free = False
+            if not free:
+                return f"Порт {q} занят"
+    return ""
+
+
+def set_system_tun(enabled: Any = None, port: Any = None, tun_name: Any = None, *,
+                   is_free: Any = None, node_ports: Any = None) -> dict[str, Any]:
+    """Change the System TUN setting (only the given fields); a new port is checked (system_tun_port_problem,
+    ValueError with the reason in Russian). Returns the stored setting."""
+    cfg = load_settings()
+    cur = normalize_system_tun(cfg.get(SYSTEM_TUN_KEY))
+    new = dict(cur)
+    if enabled is not None:
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled: нужно true/false")
+        new["enabled"] = enabled
+    if port is not None:
+        why = system_tun_port_problem(port, node_ports=node_ports, settings=cfg, is_free=is_free,
+                                      current=cur["port"])
+        if why:
+            raise ValueError(why)
+        new["port"] = int(port)
+    if tun_name is not None:
+        name = str(tun_name or "").strip()
+        if _tun_name_or(name) != name:
+            raise ValueError("Имя адаптера: латиница, цифры, - _ . (до 32 символов)")
+        new["tun_name"] = name
+    cfg[SYSTEM_TUN_KEY] = new
+    save_settings(cfg)
+    return new

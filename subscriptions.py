@@ -184,6 +184,11 @@ def allocate_ports(
     port), and free on the system together with their HTTP port (port + 10000)."""
     used = set(used_ports)
     taken = used | {p + HTTP_PORT_OFFSET for p in used} | {p - HTTP_PORT_OFFSET for p in used}
+    try:                                    # the socket of the main node (System TUN): never a proxy port
+        import settings_manager
+        taken |= settings_manager.reserved_service_ports()
+    except Exception:
+        pass
     ports: list[int] = []
     port = start
     while len(ports) < count and port <= MAX_START_PORT:

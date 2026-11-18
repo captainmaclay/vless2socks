@@ -47,6 +47,7 @@ class Base(unittest.TestCase):
                    mock.patch.object(sp, "CLI_WORKDIR_ROOT", self.home / "VCP"),
                    mock.patch.object(sp, "GUI_VBS_DIR", self.home / "herdrCenter"),
                    mock.patch.object(al, "STATE_DIR", self.home / ".agy-profiles"),
+                   mock.patch.object(al, "SKILLS_REPO", self.home / "no_skills_repo"),
                    mock.patch.object(al, "protect", lambda b: b"P" + b[::-1]),
                    mock.patch.object(al, "unprotect", lambda b: b[1:][::-1])]
         for p in patches:
@@ -114,13 +115,49 @@ class SignInSwap(Base):
 
 class Launcher(Base):
     def test_env_only_through_the_profiles_node_and_own_home(self):
-        env = al.agy_env(4, 1018, base={"HTTPS_PROXY": "http://x:1", "CLAUDE_CONFIG_DIR": "c", "PATH": "p"})
+        base = {"HTTPS_PROXY": "http://x:1", "CLAUDE_CONFIG_DIR": "c", "PATH": "p"}
+        env = al.agy_env(4, 1018, base=base)
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             self.assertEqual(env[k], "http://127.0.0.1:1018")
         self.assertEqual(env["USERPROFILE"], str(self.home / ".agy-4"))
+        self.assertEqual(env["KEYBRIDGE_HOME"], str(self.home / "AppData" / "Roaming" / "keyBridge"))
         self.assertEqual(env["ANTIGRAVITY_REMOTE_OOB_AUTH"], "1")
         self.assertNotIn("CLAUDE_CONFIG_DIR", env)
         self.assertEqual(env["PATH"], "p")
+
+    def test_ensure_skills_bootstraps_new_profile_and_missing_skills(self):
+        repo = self.home / "skills_repo"
+        (repo / "tools").mkdir(parents=True)
+        deploy = repo / "tools" / "deploy.py"
+        deploy.write_text("", encoding="utf-8")
+        (repo / "manifest.json").write_text(json.dumps({"skills": [
+            {"name": "subagent-models", "scope": "gemini"},
+            {"name": "new-gem", "scope": "gemini"},
+            {"name": "skills-sync", "scope": "user"},
+        ]}), encoding="utf-8")
+        run = mock.Mock(return_value=mock.Mock(returncode=0))
+        with mock.patch.object(al, "SKILLS_REPO", repo):
+            # 1. Brand-new .agy-4 without hooks.json -> full gemini deploy
+            self.assertTrue(al.ensure_skills(4, run=run))
+            cmd = run.call_args[0][0]
+            self.assertEqual(cmd[1:], [str(deploy), "--scope", "gemini", "--homes", str(self.home / ".agy-4")])
+            self.assertEqual(run.call_args[1]["env"]["USERPROFILE"], str(self.home))
+
+            # 2. hooks.json exists, one gemini skill missing -> deploy --only new-gem
+            run.reset_mock()
+            cfg = self.home / ".agy-4" / ".gemini" / "config"
+            (cfg / "skills" / "subagent-models").mkdir(parents=True)
+            (cfg / "hooks.json").write_text("{}", encoding="utf-8")
+            self.assertTrue(al.ensure_skills(4, run=run))
+            cmd2 = run.call_args[0][0]
+            self.assertEqual(cmd2[1:], [str(deploy), "--scope", "gemini", "--homes", str(self.home / ".agy-4"),
+                                        "--only", "new-gem"])
+
+            # 3. All gemini skills present -> zero subprocesses
+            run.reset_mock()
+            (cfg / "skills" / "new-gem").mkdir(parents=True)
+            self.assertTrue(al.ensure_skills(4, run=run))
+            run.assert_not_called()
 
     def test_running_others_finds_agy_and_the_desktop_app(self):
         out = '"chrome.exe","10","Console","1","1 K"\n"Antigravity.exe","20","Console","1","1 K"\n' \
@@ -146,6 +183,21 @@ class Launcher(Base):
              mock.patch.object(al.subprocess, "call", return_value=0) as call:
             rc = al.main(["--profile", "4"])
         return rc, call, cred
+
+    def test_agy_always_starts_with_bypass_permissions(self):
+        rc, call, _cred = self._main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(call.call_args[0][0][1:], ["--dangerously-skip-permissions", "--effort", "high"])
+
+    def test_agy_args_bypass_once_and_not_for_subcommands(self):
+        b = "--dangerously-skip-permissions"
+        e = ["--effort", "high"]
+        self.assertEqual(al.agy_args([]), [b, *e])
+        self.assertEqual(al.agy_args(["-c"]), [b, *e, "-c"])
+        self.assertEqual(al.agy_args([b, "-c"]), [*e, b, "-c"])
+        self.assertEqual(al.agy_args(["--effort", "max"]), [b, "--effort", "max"])
+        self.assertEqual(al.agy_args(["--effort=low"]), [b, "--effort=low"])
+        self.assertEqual(al.agy_args(["update"]), ["update"])
 
     def test_failed_ip_check_blocks_before_anything_is_touched(self):
         rc, call, cred = self._main(verify=1)
@@ -205,7 +257,7 @@ class Launcher(Base):
         rc, call, cred = self._main()
         self.assertEqual(rc, 0)
         args, kw = call.call_args
-        self.assertEqual(args[0], [str(self.home / "agy.exe")])
+        self.assertEqual(args[0], [str(self.home / "agy.exe"), "--dangerously-skip-permissions", "--effort", "high"])
         self.assertEqual(kw["cwd"], str(self.home / "VCP" / "Agy-Profile-4"))
         self.assertEqual(kw["env"]["HTTPS_PROXY"], "http://127.0.0.1:1018")
         self.assertEqual(cred.rec["blob"], "DESKTOP")

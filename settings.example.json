@@ -5,6 +5,8 @@
   "force_restart": true,
   "start_minimized_tray": false,
   "auto_reconnect": true,
+  "mods_watchdog": true,
+  "parallel_main_default": false,
   "reconnect_intervals": "10, 15, 30, 60, 120, 180, 30",
   "auto_backup_enabled": false,
   "backup_interval_hours": 24,

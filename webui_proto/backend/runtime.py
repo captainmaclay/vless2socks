@@ -3,7 +3,13 @@
 Both give the same normalized record per chain id (`rt`), merged into the Chain JSON by server.chain_json:
     {state, running, ping_ms, exit_ip, exit_country, exit_country_name, exit_flag, checked_at, error, retry_in, via,
      users, active, hops: [{index, ref, status, ping_ms, note, error, nested, cands, fav, fav_n, reserve_n,
-     reserve_ok}], units: {uid: {active, ok, ms, error, running, kill, via}}, mock}
+     reserve_ok, par}], units: {uid: {active, ok, ms, error, running, kill, via}}, parallel_paths, mock}
+"parallel_paths" ("Главный ∥ мост", STATE "parallel" of chains_units): {main: {alive, ms}, bridge: {alive, ms,
+unit_id}} | None (the mode is off / not running as units).
+"dup_vps" ("Дублирование через VPS", STATE "dup_vps" of chains_units): {running, error, stats} | None.
+hop "par" ("Резервный узел" in parallel, STATE "par" of the mod): [{sid, ok, ms, main, active}] - the own probe of every
+member of the hop's level (main - the hop's own proxy; active - this member carries the level now: priority failover,
+the first one alive in order, 18.11.2026); [] - none / not probed yet.
 Unknown (mod down, chain not in VIEWS yet): state "unknown", everything else None / empty.
 No secrets here: VIEWS / STATE carry names, refs, ports, check results only.
 """
@@ -20,6 +26,7 @@ from mod_client import ModClient, ModError
 
 POLL_S = 1.0
 NODES_EVERY_S = 3.0
+DOWN_AFTER_SOFT_MISSES = 3      # LiveRuntime: timeouts in a row before mod_up=False (a refused port - at once)
 START_DELAY_S = 2.0
 
 
@@ -38,10 +45,10 @@ def unknown(chain: dict) -> dict:
     hops = chain.get("hops") or []
     return {"state": "unknown", "running": None, "ping_ms": None, "exit_ip": None, "exit_country": None,
             "exit_country_name": None, "exit_flag": None, "checked_at": None, "error": None, "retry_in": None,
-            "via": None, "users": None, "active": None, "units": {},
+            "via": None, "users": None, "active": None, "units": {}, "parallel_paths": None, "dup_vps": None,
             "hops": [{"index": i, "ref": h.get("ref"), "status": "unknown", "ping_ms": None, "note": None,
                       "error": None, "nested": None, "cands": [], "fav": None, "fav_n": None, "reserve_n": None,
-                      "reserve_ok": None} for i, h in enumerate(hops)],
+                      "reserve_ok": None, "par": []} for i, h in enumerate(hops)],
             "mock": False}
 
 
@@ -57,6 +64,31 @@ def chain_state(running: Optional[bool], ok: Optional[bool], error: str, auto: b
     return "down"
 
 
+def _ms(v: Any) -> Optional[int]:
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def parallel_paths(par: Any) -> Optional[dict]:
+    """STATE "parallel" (chains_units._par_state) -> Chain.parallel_paths: {main: {alive, ms}, bridge: {alive, ms,
+    unit_id}}; None when absent. "alive" is true only for a verdict "works" (unknown yet - false)."""
+    if not isinstance(par, dict):
+        return None
+    m = par.get("main") if isinstance(par.get("main"), dict) else {}
+    b = par.get("bridge") if isinstance(par.get("bridge"), dict) else {}
+    m_alive, b_alive = m.get("alive") is True, b.get("alive") is True
+    return {"main": {"alive": m_alive, "ms": _ms(m.get("ms")) if m_alive else None},
+            "bridge": {"alive": b_alive, "ms": _ms(b.get("ms")) if b_alive else None,
+                       "unit_id": str(b.get("unit_id") or "") or None}}
+
+
+def dup_vps_state(dup: Any) -> Optional[dict]:
+    """STATE "dup_vps" (chains_units._dup_state: udp_dup of the chain) -> {running, error, stats}; None - absent."""
+    if not isinstance(dup, dict):
+        return None
+    return {"running": dup.get("running") is True, "error": str(dup.get("error") or "") or None,
+            "stats": dup.get("stats") if isinstance(dup.get("stats"), dict) else None}
+
+
 def from_view(chain: dict, view: Optional[dict], st: Optional[dict]) -> dict:
     """VIEW dict (chain_strip.view_to_dict + service/owner/users/auto) + STATE[cid] -> rt."""
     if not isinstance(view, dict):
@@ -66,6 +98,7 @@ def from_view(chain: dict, view: Optional[dict], st: Optional[dict]) -> dict:
     ok = view.get("ok") if isinstance(view.get("ok"), bool) else None
     error = str(view.get("error") or st.get("error") or "")
     cands = st.get("cands") if isinstance(st.get("cands"), dict) else {}
+    par = st.get("par") if isinstance(st.get("par"), dict) else {}
     vhops = [h for h in view.get("hops") or [] if isinstance(h, dict)]
     hops_out = []
     for i, h in enumerate(chain.get("hops") or []):
@@ -88,7 +121,12 @@ def from_view(chain: dict, view: Optional[dict], st: Optional[dict]) -> dict:
             "cands": [{"sid": str(c.get("sid") or ""), "name": str(c.get("name") or ""), "ok": c.get("ok"),
                        "ms": c.get("ms")} for c in vh.get("cands") or [] if isinstance(c, dict)],
             "fav": str(vh.get("fav") or "") or None, "fav_n": vh.get("fav_n"),
-            "reserve_n": vh.get("reserve_n"), "reserve_ok": vh.get("reserve_ok")})
+            "reserve_n": vh.get("reserve_n"), "reserve_ok": vh.get("reserve_ok"),
+            "par": [{"sid": str(r.get("sid") or ""), "ok": r.get("ok") if isinstance(r.get("ok"), bool) else None,
+                     "ms": _ms(r.get("ms")), "main": r.get("main") is True,
+                     # priority failover (18.11.2026): this member carries the level now (the mod's par_active)
+                     "active": r.get("active") if isinstance(r.get("active"), bool) else None}
+                    for r in par.get(str(i)) or [] if isinstance(r, dict)]})
     flag = str(view.get("flag") or "") or None
     units = {}
     for u in st.get("units") or []:
@@ -103,7 +141,8 @@ def from_view(chain: dict, view: Optional[dict], st: Optional[dict]) -> dict:
         "retry_in": int(st["retry_in"]) if isinstance(st.get("retry_in"), (int, float)) else None,
         "via": st.get("via") if isinstance(st.get("via"), int) and st.get("via") else None,
         "users": [str(x) for x in view.get("users") or []], "active": st.get("active") or None,
-        "units": units, "hops": hops_out, "mock": False}
+        "units": units, "parallel_paths": parallel_paths(st.get("parallel")),
+        "dup_vps": dup_vps_state(st.get("dup_vps")), "hops": hops_out, "mock": False}
 
 
 class LiveRuntime:
@@ -123,6 +162,7 @@ class LiveRuntime:
         self.mod_up = False
         self.version: Optional[str] = None
         self.polled_at = 0.0
+        self.soft_misses = 0                     # timeouts of the mod in a row (poll_once)
         self.nodes: Optional[list] = None
         self.nodes_at = 0.0
         self.checks: dict[tuple, dict] = {}     # (cid, index) -> {"state": running|ok|fail, "error", "at"}
@@ -133,12 +173,24 @@ class LiveRuntime:
 
     # ── polling ──
     def poll_once(self) -> None:
+        """VIEWS + STATE. 17.11.2026 hysteresis: the connection is not made (ModError.refused: nothing listens - the
+        mod is gone) -> down at once; the mod took it but timed out / broke the reply (alive but busy: 40 probe
+        threads, the GIL) -> down only after DOWN_AFTER_SOFT_MISSES such polls in a row, the last answer is kept
+        meanwhile (no false "Служба Цепочки не запущена" banner)."""
         try:
             views = self.client.views()
             state = self.client.state()
             up = True
-        except ModError:
+        except ModError as e:
             views, state, up = [], {}, False
+            if not getattr(e, "refused", False):
+                with self._lock:
+                    self.soft_misses = getattr(self, "soft_misses", 0) + 1
+                    if self.mod_up and self.soft_misses < DOWN_AFTER_SOFT_MISSES:
+                        self.polled_at = time.time()          # a busy mod: keep what it said last
+                        return
+        with self._lock:
+            self.soft_misses = 0
         version = self.version
         if up and (not self.mod_up or version is None):
             version = self.client.version()
@@ -280,6 +332,11 @@ class MockRuntime:
         self.listeners: list = []
         self.mod_up = True
         self.version = "mock"
+        # the reserve node (18.11.2026, server.load_data sets these): its chain id, settings "parallel_nodes", the
+        # levels "reserve_pool" "default_all" gives a chain ({hop index: ["@reserve"]})
+        self.reserve_cid: Optional[str] = None
+        self.reserve_on = True
+        self.levels_fn: Optional[Callable[[dict], dict]] = None
 
     def clear(self) -> None:
         self.m.clear()
@@ -304,6 +361,8 @@ class MockRuntime:
         m = self.m.get(cid)
         if m is None:
             up = bool(chain and chain.get("auto") and chain.get("hops"))
+            if cid == self.reserve_cid and not self.reserve_on:
+                up = False                       # the reserve node off: the mod keeps it stopped
             m = self.m[cid] = {"state": "up" if up else "down", "since": 0.0, "pings": {}, "checked": 0.0}
         if m["state"] == "starting" and time.time() - m["since"] >= START_DELAY_S:
             m["state"] = "up"
@@ -337,9 +396,37 @@ class MockRuntime:
         if m["state"] == "up" and (not m["pings"] or len(m["pings"]) != len(hops)):
             self.roll(cid, chain)
         out = unknown(chain)
+        try:
+            levels = (self.levels_fn(chain) or {}) if self.levels_fn is not None else {}
+        except Exception:                        # noqa: BLE001 - the mock never breaks a chain
+            levels = {}
+        rm = self.m.get(self.reserve_cid or "")
+        if rm is not None and rm["state"] == "starting" and time.time() - rm["since"] >= START_DELAY_S:
+            rm["state"] = "up"
+        reserve_up = bool(self.reserve_on and rm is not None and rm["state"] == "up")
         for i, h in enumerate(out["hops"]):
             st, ms = m["pings"].get(i, ("unknown", None)) if m["state"] == "up" else ("unknown", None)
             h.update(status=st, ping_ms=ms, checking=False)
+            # "Резервный узел" in parallel: every member alive with its own (stable) ping while the chain is up
+            sids = [x for x in (hops[i].get("parallel") or []) if isinstance(x, str)] if i < len(hops) else []
+            if not sids:                         # "reserve_pool" "default_all": "@reserve" at a level without its own
+                sids = [x for x in levels.get(i) or [] if isinstance(x, str)]
+            if i == 0:                           # + the own reserve lists of the failover sub-chains (18.11.2026)
+                for s_ in chain.get("subs") or []:
+                    for x in ((s_ or {}).get("hop") or {}).get("parallel") or [] if isinstance(s_, dict) else []:
+                        if isinstance(x, str) and x not in sids:
+                            sids.append(x)
+            if sids and m["state"] == "up":
+                # priority failover (18.11.2026): the hop's own proxy carries the level while it answers, else the
+                # first reserve (the mock has every reserve alive)
+                # "@reserve" (the chain "Резервный узел") answers only while that chain is up
+                own_ok = st != "dead"
+                oks = [reserve_up if sid == "@reserve" else True for sid in sids]
+                first = next((j for j, ok in enumerate(oks) if ok), None)
+                h["par"] = ([{"sid": str(hops[i].get("ref") or ""), "ok": own_ok, "ms": ms if own_ok else None,
+                              "main": True, "active": own_ok}]
+                            + [{"sid": sid, "ok": oks[j], "ms": _seed("ping", sid).randint(35, 260) if oks[j] else None,
+                                "main": False, "active": not own_ok and j == first} for j, sid in enumerate(sids)])
         up = m["state"] == "up" and hops
         out.update(state=m["state"], running=m["state"] in ("up", "starting"), mock=True, checking=False,
                    exit_ip=fake_ip(hops[-1].get("ref", "")) if up else None,

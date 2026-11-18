@@ -1,23 +1,24 @@
 import { useEffect, useState } from "react";
-import { Check, Compass, Copy, CopyPlus, Globe, Layers, Link2, Loader2, MoreHorizontal, Pencil, Play, RotateCw, ShieldCheck, Square, Trash2, AppWindow } from "lucide-react";
+import { Check, Compass, Copy, CopyPlus, Globe, Layers, Link2, Loader2, MoreHorizontal, Pencil, Play, Plus, RotateCcw, RotateCw, ShieldCheck, Square, Trash2, AppWindow } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 import { api, useAct, useAppState } from "@/hooks";
 import { useUi } from "@/store";
 import { protoTitle, roleOf, T } from "@/texts";
 import type { Chain, Hop } from "@/types";
-import { CountryChip, HopFlags, nestedOf, PingBadge, STATE_TEXT, StateDot, statusText } from "./bits";
+import { CountryChip, hasExitNode, HopFlags, nestedOf, PingBadge, STATE_TEXT, StateDot, statusText } from "./bits";
 import { ChainGraph } from "./ChainGraph";
-import { HopPanel } from "./HopMenu";
-import { useChainActions } from "./ChainList";
+import { HopPanel, NextSetNodeButton } from "./HopMenu";
+import { lockedOf, SysTunPlaque, useChainActions } from "./ChainList";
+import { ReserveBlock, ReserveStrip, RsvChainPlaque } from "./ReserveChain";
 import { useGlobe } from "./globe";
-import { UnitsPanel } from "./Units";
+import { UnitBanner, UnitsPanel, useUnitScreen } from "./Units";
 
 function useCheckedAt(chain: Chain) {
   const [at, setAt] = useState<string>("");
@@ -34,16 +35,32 @@ export function ChainDetail({ chain }: { chain: Chain }) {
   const act = useAct();
   const ui = useUi();
   const data = useAppState().data;
-  const maxSubs = data?.meta?.max_subs ?? 2;
+  /** subs added by "Стандартная отказоустойчивость" (meta.max_subs = STANDARD_UNITS - 1); "＋ Сабцепочка" has no limit */
+  const stdSubs = data?.meta?.max_subs ?? 2;
   const nodes = data?.nodes ?? [];
   const running = chain.state === "up" || chain.state === "starting";
   const at = useCheckedAt(chain);
+  const scr = useUnitScreen(chain);              // a sub-chain picked in the units panel: its scheme + hop 1
   const total = chain.ping_ms ?? chain.hops.reduce((s, h) => s + (h.ping_ms ?? 0), 0);
-  const anyDead = chain.hops.some((h) => h.status === "dead");
+  // a dead hop whose level a reserve carries now (priority failover) does not break the chain
+  const anyDead = chain.hops.some((h) => h.status === "dead" && !((h.par_carrier ?? 0) > 0));
   const totalOk = chain.state === "up" && !anyDead;
   const nApps = chain.apps?.length ?? 0;
   const units = chain.units ?? [];
-  const subsN = Math.max(0, units.length - 1);
+  /** the chain runs as a front + units (chains_watcher: a chain with sub-chains) - the duplication through the VPS acts
+   * only then; a mode left on is still shown (to switch it off) */
+  const hasSubs = chain.has_subchains ?? units.length > 0;
+  /** "Главный ∥ мост" + "Прямой режим" on any chain but the main node (18.11.2026): without sub-chains it runs as a
+   * front with one unit (chains_failover.solo_front); its two paths need an exit node (a node hop) */
+  const parAllowed = !!data?.system_tun?.enabled && !chain.system_tun;
+  const nodeMode = hasExitNode(chain);
+  const route = chain.par_route ?? null;
+  const parDefault = !!chain.service && chain.parallel_main_source === "default";
+  const dup = chain.dup_vps;
+  const showDup = !!chain.service && !chain.system_tun && !!dup && (hasSubs || dup.enabled);
+  const dupBlocked = !!dup && !dup.ready && !dup.enabled;
+  const sysTun = chain.system_tun ? data?.system_tun : undefined;
+  const sysOff = !!chain.system_tun && !sysTun?.enabled;
   const serviceNode = chain.service_node ? nodes.find((n) => n.id === chain.service_node)?.name ?? chain.service_node : "";
   const addSub = () =>
     act(() => api.addSub(chain.id), (r) => {
@@ -80,9 +97,12 @@ export function ChainDetail({ chain }: { chain: Chain }) {
             <span>·</span>
             <span>{STATE_TEXT[chain.state ?? "unknown"]}</span>
             {chain.owner && (<><span>·</span><span>{T.owner(chain.owner)}</span></>)}
-            {chain.service && (<><span>·</span><Tip text={T.service_tip}><span className="text-peach">{T.service(serviceNode)}</span></Tip></>)}
-            {chain.standard && (<><span>·</span><span className="text-ok">{T.std_toggle_n(units.length || maxSubs + 1)}</span></>)}
+            {chain.service && !chain.system_tun && !chain.reserve_node && (<><span>·</span><Tip text={T.service_tip}><span className="text-peach">{T.service(serviceNode)}</span></Tip></>)}
+            {chain.standard && (<><span>·</span><span className="text-ok">{T.std_toggle_n(units.length || stdSubs + 1)}</span></>)}
+            {chain.tun_bypass && !chain.system_tun && (<><span>·</span><Tip text={T.bypass_tip}><span data-testid="chain-detail-direct" className="text-peach">↗ {T.bypass}{data?.system_tun?.enabled ? "" : ` (${T.bypass_off_note})`}</span></Tip></>)}
           </div>
+          {chain.system_tun && <SysTunPlaque st={sysTun} chain={chain} className="mt-1" />}
+          {chain.reserve_node && !chain.system_tun && <RsvChainPlaque chain={chain} className="mt-1" />}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {running ? (
@@ -100,6 +120,52 @@ export function ChainDetail({ chain }: { chain: Chain }) {
               {T.auto}
             </label>
           </Tip>
+          {data?.system_tun?.enabled && (
+            <Tip text={chain.system_tun ? T.direct_mode_main : chain.parallel_main ? T.direct_mode_par : chain.service ? T.direct_mode_tip_bridge : T.direct_mode_tip}>
+              <label data-testid="direct-mode" data-on={chain.tun_bypass ? "1" : "0"}
+                className={cn("flex h-8 items-center gap-2 rounded-md border bg-card px-2.5 text-[13px]", chain.system_tun || chain.parallel_main ? "cursor-not-allowed opacity-60" : "cursor-pointer")}>
+                <Switch data-testid="switch-direct-mode" checked={!!chain.tun_bypass} disabled={!!chain.system_tun || !!chain.parallel_main}
+                  onCheckedChange={(v) => void act(() => api.setTunBypass(chain.id, v), v ? T.bypass_on(chain.name) : T.bypass_off(chain.name))} />
+                {T.direct_mode}
+              </label>
+            </Tip>
+          )}
+          {parAllowed && (
+            <Tip text={T.par_tip}>
+              <label data-testid="parallel-main" data-on={chain.parallel_main ? "1" : "0"}
+                className="flex h-8 cursor-pointer items-center gap-2 rounded-md border bg-card px-2.5 text-[13px]">
+                <Switch data-testid="switch-parallel-main" checked={!!chain.parallel_main}
+                  onCheckedChange={(v) => void act(() => api.setParallelMain(chain.id, v), v ? T.par_on(chain.name) : T.par_off(chain.name))} />
+                {T.par_mode}
+                {parDefault && (
+                  <Tip text={T.par_src_default_tip}>
+                    <span data-testid="parallel-main-default" className="text-[11px] text-muted-foreground">{T.par_src_default}</span>
+                  </Tip>
+                )}
+                {!!chain.parallel_main && !nodeMode && (
+                  <Tip text={T.par_no_node_tip}>
+                    <span data-testid="parallel-main-no-node" className="text-[11px] text-muted-foreground">{T.par_no_node}</span>
+                  </Tip>
+                )}
+                {!!chain.parallel_main && nodeMode && route && (
+                  <Tip text={route.parallel ? T.par_route_tip(route.name) : T.par_route_off_tip(route.name)}>
+                    <span data-testid="parallel-main-route" data-route={route.id} data-on={route.parallel ? "1" : "0"}
+                      className="text-[11px] text-muted-foreground">{route.parallel ? T.par_route : T.par_route_off}</span>
+                  </Tip>
+                )}
+              </label>
+            </Tip>
+          )}
+          {parAllowed && chain.service && chain.parallel_main_source === "chain" && (
+            <Tip text={T.par_reset_tip}>
+              <Button size="icon-sm" variant="outline" data-testid="btn-parallel-reset" aria-label={T.par_reset}
+                onClick={() => void act(() => api.setParallelMain(chain.id, null), T.par_reset_done(chain.name))}><RotateCcw /></Button>
+            </Tip>
+          )}
+          {/* "Резервный узел" right after "Главный ∥ мост" (settings "parallel_nodes", as the main node switch) */}
+          <RsvModeBox chain={chain} />
+          {showDup && dup && <DupVpsBox chain={chain} dup={dup} blocked={dupBlocked}
+            onToggle={(v) => void act(() => api.setDupVps(chain.id, v), v ? T.dup_on(chain.name) : T.dup_off(chain.name))} />}
           <Tip text={T.check_tip}><Button size="icon-sm" variant="outline" data-testid="btn-check" onClick={() => a.check(chain)}><RotateCw /></Button></Tip>
           <Tip text={T.chrome_tip}><Button size="sm" variant="outline" data-testid="btn-chrome" onClick={() => act(() => api.chrome(chain.id), `Chrome цепочки ${chain.name}: проверка IP…`)}><Compass />{T.chrome}</Button></Tip>
           <Tip text={T.copy_tip}><Button size="sm" variant="outline" data-testid="btn-clone" onClick={() => a.clone(chain)}><CopyPlus />{T.copy}</Button></Tip>
@@ -110,23 +176,46 @@ export function ChainDetail({ chain }: { chain: Chain }) {
             <DropdownMenuTrigger asChild><Button size="icon-sm" variant="outline" data-testid="btn-chain-menu"><MoreHorizontal /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-80">
               <DropdownMenuItem onSelect={() => a.rename(chain)}><Pencil />{T.rename}…</DropdownMenuItem>
-              <DropdownMenuItem data-testid="menu-sub-add" disabled={!!chain.service || subsN >= maxSubs || chain.hops.length < 2} onSelect={() => void addSub()}>
-                <Layers />{chain.service ? T.sub_add_no(T.service_locked) : subsN >= maxSubs ? T.sub_add_no(`не больше ${maxSubs}`) : T.sub_add}
+              <DropdownMenuItem data-testid="menu-sub-add" onSelect={() => void addSub()}>
+                <Layers />{T.sub_add}
               </DropdownMenuItem>
-              <DropdownMenuItem data-testid="menu-standard" disabled={!!chain.service} onSelect={() => void standard(!chain.standard)}>
+              <DropdownMenuItem data-testid="menu-standard" onSelect={() => void standard(!chain.standard)}>
                 <ShieldCheck className={chain.standard ? "text-ok" : undefined} />
-                <span className="flex-1">{T.std_toggle_n(maxSubs + 1)}</span>
+                <span className="flex-1">{T.std_toggle_n(stdSubs + 1)}</span>
                 {chain.standard && <Check className="text-ok" />}
               </DropdownMenuItem>
+              <DropdownMenuCheckboxItem data-testid="menu-tun-bypass" checked={!!chain.tun_bypass} disabled={!!chain.system_tun || !!chain.parallel_main}
+                onSelect={() => void act(() => api.setTunBypass(chain.id, !chain.tun_bypass), !chain.tun_bypass ? T.bypass_on(chain.name) : T.bypass_off(chain.name))}>
+                <span className="flex flex-col">
+                  <span>↗ {T.bypass}</span>
+                  {chain.system_tun ? <span className="text-[11px] text-muted-foreground">{T.bypass_main}</span>
+                    : !data?.system_tun?.enabled && <span data-testid="menu-tun-bypass-note" className="text-[11px] text-muted-foreground">{T.bypass_off_note}</span>}
+                </span>
+              </DropdownMenuCheckboxItem>
               <DropdownMenuSeparator />
-              <DropdownMenuItem variant="destructive" data-testid="menu-delete" onSelect={() => a.remove(chain)}><Trash2 />{T.delete_tip}</DropdownMenuItem>
+              <DropdownMenuItem variant="destructive" data-testid="menu-delete" disabled={!!lockedOf(chain)} onSelect={() => a.remove(chain)}><Trash2 />{lockedOf(chain) || T.delete_tip}</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
       </div>
 
+      {ui.rsvPick === chain.id && data?.parallel_nodes !== false && (
+        <div data-testid="rsv-pick-banner" role="status" className="flex flex-wrap items-center gap-2 border-b bg-primary/5 px-5 py-2 text-[13px]">
+          <Plus className="size-4 text-primary" />
+          <span className="flex-1">{T.rsv_pick_hint}</span>
+          <Button size="xs" variant="outline" data-testid="rsv-pick-done" onClick={() => ui.setRsvPick(null)}>{T.rsv_pick_done}</Button>
+        </div>
+      )}
+      {sysOff && (
+        <div data-testid="systun-off-banner" role="status" className="flex flex-wrap items-center gap-2 border-b bg-muted/40 px-5 py-2 text-[13px] text-muted-foreground">
+          <span className="flex-1">{T.systun_disabled}</span>
+          <Button size="xs" variant="outline" data-testid="systun-banner-settings" onClick={() => ui.openSettings(true)}>{T.systun_enable}</Button>
+        </div>
+      )}
       <div className="flex flex-col gap-4 px-5 py-4">
-        <ChainGraph chain={chain} />
+        {chain.reserve_node && <ReserveStrip />}
+        <UnitBanner chain={chain} scr={scr} />
+        <ChainGraph chain={scr.shown ?? chain} />
 
         {/* total line, as chain_strip "Итог:" */}
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[13px]">
@@ -135,33 +224,98 @@ export function ChainDetail({ chain }: { chain: Chain }) {
           <span data-testid="chain-total" className={cn("font-medium", totalOk ? "text-ok" : chain.state === "up" || chain.state === "error" ? "text-dead" : "text-muted-foreground")}>{stateLabel}</span>
           {chain.state === "up" && total > 0 && (<><span className="text-muted-foreground">·</span><span className="font-mono tabular">{total} мс</span></>)}
           {chain.exit_ip && (<><span className="text-muted-foreground">·</span><CountryChip cc={chain.exit_country} /><span className="font-mono tabular">{chain.exit_ip}</span></>)}
+          {/* priority failover of "Резервный узел": the levels a reserve carries now - the real path */}
+          {(chain.par_reserve ?? []).map((r) => (
+            <Tip key={`${r.index}:${r.sid}`} text={T.rsv_total_tip}>
+              <span data-testid="chain-total-rsv" data-hop={r.index} data-sid={r.sid} className="flex items-center gap-1 text-slow">
+                <span className="text-muted-foreground">·</span><CountryChip cc={r.country} />{T.rsv_total(r.label, roleOf(r.index, chain.hops.length))}
+              </span>
+            </Tip>
+          ))}
           {at && <span className="text-muted-foreground">· проверено {at}</span>}
-          {chain.error && <span className="text-dead">· {chain.error}{chain.retry_in ? ` (повтор через ${chain.retry_in} с)` : ""}</span>}
-          {!chain.service && (
-            <div className="ml-auto flex flex-wrap items-center gap-2">
-              <Tip text={T.std_tip(maxSubs + 1)}>
-                <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-muted-foreground">
-                  <Switch data-testid="switch-standard" checked={!!chain.standard} onCheckedChange={(v) => void standard(v)} />
-                  {T.std_toggle_n(maxSubs + 1)}
-                </label>
-              </Tip>
-              <Tip text={T.sub_add_tip}>
-                <span>
-                  <Button size="xs" variant="outline" data-testid="btn-sub-add" disabled={subsN >= maxSubs || chain.hops.length < 2} onClick={() => void addSub()}><Layers />{T.sub_add}</Button>
-                </span>
-              </Tip>
-            </div>
-          )}
+          {chain.error && <span className={chain.state === "up" ? "text-slow" : "text-dead"}>· {chain.error}{chain.retry_in ? ` (повтор через ${chain.retry_in} с)` : ""}</span>}
+          {/* sub-chains: any chain, the service ones too (On-Bridge, the main node; 17.11.2026) */}
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <Tip text={T.std_tip(stdSubs + 1)}>
+              <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-muted-foreground">
+                <Switch data-testid="switch-standard" checked={!!chain.standard} onCheckedChange={(v) => void standard(v)} />
+                {T.std_toggle_n(stdSubs + 1)}
+              </label>
+            </Tip>
+            <Tip text={T.sub_add_tip}>
+              <span>
+                <Button size="xs" variant="outline" data-testid="btn-sub-add" onClick={() => void addSub()}><Layers />{T.sub_add}</Button>
+              </span>
+            </Tip>
+          </div>
         </div>
 
         <UnitsPanel chain={chain} />
 
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1fr_330px]">
-          <HopTable chain={chain} />
+          <HopTable chain={scr.shown ?? chain} />
           <Endpoints chain={chain} />
         </div>
+        {chain.reserve_node && <ReserveBlock chain={chain} />}
       </div>
     </section>
+  );
+}
+
+/** "Резервный узел" of the chain header: the switch of settings "parallel_nodes" (one for every chain, as ⚙) with the
+ * number of this chain's reserve nodes; turning it on (and the "＋ резерв" button) starts the add mode - every "＋" of
+ * the scheme is highlighted, a click on any adds a reserve node next to that node. */
+function RsvModeBox({ chain }: { chain: Chain }) {
+  const act = useAct();
+  const ui = useUi();
+  const on = useAppState().data?.parallel_nodes !== false;
+  const picking = ui.rsvPick === chain.id;
+  const n = chain.hops.reduce((s, h) => s + (h.parallel?.length ?? 0), 0);
+  const toggle = (v: boolean) => {
+    ui.setRsvPick(v ? chain.id : null);
+    void act(() => api.putParallelNodes(v), v ? T.rsv_mode_on : T.rsv_mode_off);
+  };
+  return (
+    <>
+      <Tip text={T.rsv_mode_tip}>
+        <label data-testid="rsv-mode" data-on={on ? "1" : "0"} className="flex h-8 cursor-pointer items-center gap-2 rounded-md border bg-card px-2.5 text-[13px]">
+          <Switch data-testid="switch-rsv-mode" checked={on} onCheckedChange={toggle} />
+          ∥ {T.rsv_mode}
+          {n > 0 && <span data-testid="rsv-mode-count" className="text-[11px] text-muted-foreground tabular">{T.rsv_mode_n(n)}</span>}
+        </label>
+      </Tip>
+      {on && (
+        <Tip text={T.rsv_pick_btn_tip}>
+          <Button size="sm" variant={picking ? "default" : "outline"} data-testid="btn-rsv-pick" aria-pressed={picking}
+            onClick={() => ui.setRsvPick(picking ? null : chain.id)}><Plus />{T.rsv_pick_btn}</Button>
+        </Tip>
+      )}
+    </>
+  );
+}
+
+/** "Дублирование через VPS": a checkbox (disabled with the problems of dup_vps.json while it is not ready) + the live
+ * paths of udp_dup when it runs */
+function DupVpsBox({ chain, dup, blocked, onToggle }: { chain: Chain; dup: NonNullable<Chain["dup_vps"]>; blocked: boolean; onToggle: (v: boolean) => void }) {
+  const paths = dup.stats?.paths ?? [];
+  const alive = dup.stats?.alive ?? paths.filter((p) => p.alive).length;
+  const tip = blocked ? T.dup_not_ready(dup.problems) : dup.error ? `${T.dup_tip}. ${dup.error}` : T.dup_tip;
+  return (
+    <Tip text={tip}>
+      <label data-testid="dup-vps" data-on={dup.enabled ? "1" : "0"} data-ready={dup.ready ? "1" : "0"}
+        className={cn("flex h-8 items-center gap-2 rounded-md border bg-card px-2.5 text-[13px]", blocked ? "cursor-not-allowed opacity-60" : "cursor-pointer")}>
+        <input type="checkbox" data-testid="check-dup-vps" className="size-4 accent-primary" checked={dup.enabled} disabled={blocked}
+          aria-label={T.dup_mode} onChange={(e) => onToggle(e.target.checked)} />
+        {T.dup_mode}
+        {dup.enabled && chain.state === "up" && (
+          dup.running && paths.length ? (
+            <span data-testid="dup-vps-paths" className={cn("font-mono text-[11px] tabular", alive >= paths.length ? "text-ok" : alive > 0 ? "text-slow" : "text-dead")}>
+              {T.dup_paths(alive, paths.length)}
+            </span>
+          ) : dup.running === false ? <span data-testid="dup-vps-paths" className="text-[11px] text-dead">{T.dup_stopped}</span> : null
+        )}
+      </label>
+    </Tip>
   );
 }
 
@@ -194,7 +348,7 @@ function HopRow({ chain, h }: { chain: Chain; h: Hop }) {
         {chain.service && h.index === 0 ? "🌉 мост" : protoTitle(h.type ?? "")}
         {h.socket && h.port ? <span className="ml-1 font-mono text-[11px] text-muted-foreground">:{h.port}</span> : null}
       </td>
-      <td className="px-2 py-2"><HopFlags hop={h} /></td>
+      <td className="px-2 py-2"><span className="inline-flex items-center gap-1"><HopFlags hop={h} /><NextSetNodeButton chain={chain} hop={h} testid="hop-row-next" /></span></td>
       <td className="px-2 py-2 whitespace-nowrap text-muted-foreground">{statusText(h.status)}</td>
       <td className="px-2 py-2 text-right"><PingBadge status={h.status} ms={h.ping_ms} /></td>
       <td className="px-1 py-1">

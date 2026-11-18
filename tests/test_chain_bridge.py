@@ -210,11 +210,12 @@ class ChainBridgeGuiTest(_Base):
     def test_open_chains_mod_sends_focus(self):
         fake = mock.MagicMock(id="chains", icon="⛓")
         with mock.patch.object(self.app, "_installed_mod", return_value=fake), \
+                mock.patch("host_web.launch.wants_web", return_value=False), \
                 mock.patch.object(gui.mod_host, "open_mod", return_value="started") as open_mod, \
                 mock.patch.object(gui.mod_host, "send_control", return_value="OK") as send, \
                 mock.patch.object(self.app, "_run_bg", create=True, side_effect=lambda name, work: work(lambda m: None)):
             self.assertTrue(self.app.open_chains_mod("chain-3"))
-        open_mod.assert_called_once_with(fake)
+        open_mod.assert_called_once_with(fake, show="SHOW")
         send.assert_called_once_with(fake, "FOCUS chain-3")
         with mock.patch.object(self.app, "_installed_mod", return_value=None):
             self.assertFalse(self.app.open_chains_mod("chain-3"))

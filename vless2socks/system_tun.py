@@ -1,0 +1,626 @@
+"""Системный TUN (главный узел): весь IPv4 трафик ПК - в главный узел vless2socks.
+
+Решение пользователя 16.11.2026 (build/system_tun_brief.md): свой «Happ» внутри vless2socks. mihomo (тот же
+бинарник, что у AmneziaWG и TUN для приложений) поднимает адаптер ``v2s-system``:
+
+* auto-route на весь IPv4 (0.0.0.0/1 + 128.0.0.0/1, как Happ); TUN для приложений (``v2s-apps``, четыре /2) уже
+  его маршрутов и при совместной работе по-прежнему забирает свои программы первым;
+* ``MATCH`` -> единственный прокси ``v2s-main`` = SOCKS5 127.0.0.1:<порт главного узла> (с UDP);
+* DIRECT (``v2s-direct``) - только через физический интерфейс (``interface-name``), иначе петля через свой же TUN:
+  частные сети / LAN и программы из ``direct_programs`` (PROCESS-PATH - полные пути, не имена: имя xray.exe
+  совпало бы и с чужими xray);
+* главный узел не отвечает - трафик НЕ уходит мимо него (killswitch, как у цепочек): соединения ждут/рвутся,
+  в status() видно, что SOCKS главного узла не слушает;
+* DNS: dns-hijack в TUN, без fake-ip (redir-host), запросы - DoH через главный узел; имена серверов прямых узлов
+  с уже известными адресами (``direct_hosts``) - раздел ``hosts`` (ответ без сети: под StrictFirewall LeakGuard у
+  mihomo нет правила на DoH напрямую, и через ~60 с главный узел терял выход); домены без адресов
+  (``direct_domains``) - DoH напрямую через физический интерфейс (запасной путь: иначе на холодном старте узел не
+  смог бы найти свой сервер - DNS шёл бы через ещё не поднятый узел);
+* смена адресов серверов - reload(): новый конфиг уходит работающему mihomo через external-controller
+  (127.0.0.1, со случайным секретом), без перезапуска помощника и без нового запроса UAC.
+
+Запуск с правами администратора - тем же помощником PowerShell, что у TUN для приложений (app_tun.HELPER_PS1,
+через UAC ``runas``), но в своей папке runtime/system-tun: свой status.json, stop-файл, лог и рабочая папка
+mihomo, поэтому два TUN друг другу не мешают. Помощник гасит mihomo по файлу ``stop``, при закрытии vless2socks
+(PID родителя) и когда пропал физический интерфейс выхода.
+
+Для LeakGuard - runtime/system_tun.json (write_leakguard_state, атомарно).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ipaddress
+import json
+import os
+import secrets
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from .app_tun import HEARTBEAT_STALE, HELPER_PS1, STARTING_STALE
+from .logging_setup import get_logger
+from .paths import APP_DIR
+
+log = get_logger("system_tun")
+
+__all__ = ["SystemTunSpec", "SystemTunError", "SystemTunManager", "TUN_NAME", "MAIN_PROXY", "DIRECT_PROXY",
+           "build_config", "start", "stop", "status", "reload", "wait_started", "write_leakguard_state", "leakguard_state_path",
+           "manager", "runtime_dir"]
+
+TUN_NAME = "v2s-system"
+TUN_FAKE_RANGE = "198.19.0.1/16"  # адрес TUN = первые /30 этого диапазона (mihomo берёт его из dns.fake-ip-range)
+#: Имена прокси в конфиге mihomo (не "out"/"socks-<port>" app_tun - чтобы логи двух TUN не путались)
+MAIN_PROXY = "v2s-main"
+DIRECT_PROXY = "v2s-direct"
+#: Весь IPv4 двумя /1 - как Happ. TUN для приложений (четыре /2) уже и при совместной работе выигрывает.
+ROUTES = ("0.0.0.0/1", "128.0.0.0/1")
+#: Частные сети / LAN / служебные диапазоны: не в TUN (route-exclude) и, если всё же попали, - DIRECT.
+LAN_NETS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10",
+            "127.0.0.0/8", "224.0.0.0/4", "255.255.255.255/32")
+#: DoH по IP (без начального резолва); через главный узел - для всех, напрямую - для доменов главного узла.
+DOH_MAIN = ("https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query")
+DOH_DIRECT = ("https://1.1.1.1/dns-query", "https://77.88.8.8/dns-query")
+#: Если помощник не ответил статусом за столько секунд после runas - UAC не подтверждён / не запустился.
+START_WAIT = 30.0
+#: reload(): таймаут запроса к external-controller mihomo (вся функция - не дольше ~6 с)
+RELOAD_TIMEOUT = 5.0
+LEAKGUARD_FILE = "system_tun.json"
+_REPLACE_TRIES = 10
+_REPLACE_PAUSE = 0.05
+
+
+class SystemTunError(RuntimeError):
+    """Системный TUN не включился; текст - для пользователя."""
+
+
+@dataclass
+class SystemTunSpec:
+    socks_port: int                                             # служебный сокет главного узла
+    tun_name: str = TUN_NAME
+    #: полные пути exe, идущие DIRECT через физ. интерфейс (xray/mihomo главного узла, AWG)
+    direct_programs: list[str] = field(default_factory=list)
+    egress: str = ""                                            # физический интерфейс ('' = автоопределение)
+    #: домены серверов главного узла (pool): их DNS - напрямую, а не через сам главный узел
+    direct_domains: list[str] = field(default_factory=list)
+    #: имя сервера прямого узла -> его IPv4, уже известные хосту: раздел hosts mihomo (ответ без запроса в сеть)
+    direct_hosts: dict[str, list[str]] = field(default_factory=dict)
+    #: external-controller mihomo на 127.0.0.1 - для reload() без перезапуска (0 = не включать; start() выбирает сам)
+    controller_port: int = 0
+    controller_secret: str = ""
+
+
+# ── конфиг ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+def _program_paths(programs: list[str]) -> list[str]:
+    """Полные пути для PROCESS-PATH: без кавычек, нормализованы, без дублей (без учёта регистра). Путь с запятой
+    сломал бы строку правила mihomo - пропускается; относительный путь (просто имя) - тоже: совпал бы с чужими."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in programs or []:
+        p = str(raw or "").strip().strip('"').strip()
+        if not p:
+            continue
+        if any(c in p for c in ",\r\n") or not os.path.isabs(p):
+            log.warning("системный TUN: программа %r пропущена (нужен полный путь без запятых)", p)
+            continue
+        p = os.path.normpath(p)
+        if p.lower() not in seen:
+            seen.add(p.lower())
+            out.append(p)
+    return out
+
+
+def _domains(domains: list[str]) -> list[str]:
+    out: list[str] = []
+    for raw in domains or []:
+        d = str(raw or "").strip().strip(".").lower()
+        if not d or any(c in d for c in ",: /\\'\"") or _is_ip(d):
+            continue
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def _hosts(hosts: Any) -> dict[str, list[str]]:
+    """direct_hosts -> раздел hosts mihomo: имя в нижнем регистре без точки в конце, только IPv4 (строгая запись
+    a.b.c.d), без повторов, по возрастанию. Имя-IP-адрес, имя без единого годного адреса, мусор - пропускаются."""
+    if not isinstance(hosts, dict):
+        return {}
+    acc: dict[str, set[ipaddress.IPv4Address]] = {}
+    for raw_name, raw_ips in hosts.items():
+        name = (_domains([raw_name]) or [""])[0]
+        if not name:
+            continue
+        if not isinstance(raw_ips, (list, tuple, set, frozenset)):
+            raw_ips = [raw_ips]
+        for raw in raw_ips:
+            if not isinstance(raw, str):
+                continue
+            try:
+                ip = ipaddress.IPv4Address(raw.strip())
+            except ValueError:
+                continue
+            if not ip.is_unspecified:
+                acc.setdefault(name, set()).add(ip)
+    return {name: [str(ip) for ip in sorted(acc[name])] for name in sorted(acc)}
+
+
+def _is_ip(text: str) -> bool:
+    try:
+        socket.inet_aton(text)
+        return text.count(".") == 3
+    except OSError:
+        return False
+
+
+def build_config(spec: SystemTunSpec) -> dict[str, Any]:
+    """Конфиг mihomo системного TUN (чистая функция; пишется в config.yaml как JSON - подмножество YAML)."""
+    port = int(spec.socks_port)
+    if not 0 < port < 65536:
+        raise ValueError(f"неверный порт главного узла: {spec.socks_port}")
+    tun_name = str(spec.tun_name or TUN_NAME).strip() or TUN_NAME
+    egress = str(spec.egress or "").strip()
+
+    direct: dict[str, Any] = {"name": DIRECT_PROXY, "type": "direct", "udp": True}
+    if egress:
+        # Иначе "прямой" трафик ушёл бы в наш же TUN (петля)
+        direct["interface-name"] = egress
+    proxies = [
+        {"name": MAIN_PROXY, "type": "socks5", "server": "127.0.0.1", "port": port, "udp": True},
+        direct,
+    ]
+    rules = [f"IP-CIDR,{net},{DIRECT_PROXY},no-resolve" for net in LAN_NETS]
+    rules += [f"PROCESS-PATH,{p},{DIRECT_PROXY}" for p in _program_paths(spec.direct_programs)]
+    rules.append(f"MATCH,{MAIN_PROXY}")
+
+    dns: dict[str, Any] = {
+        "enable": True,
+        "ipv6": False,
+        "enhanced-mode": "redir-host",           # без fake-ip: программы видят настоящие адреса
+        # не для fake-ip: из этого диапазона mihomo берёт адрес адаптера TUN (ключ tun.inet4-address в 1.19 не
+        # читается). По умолчанию 198.18.0.1/30 - он занят app-TUN (v2s-apps), второй адаптер с тем же адресом не
+        # поднимается: "set ipv4 address: The object already exists" (16.11.2026)
+        "fake-ip-range": TUN_FAKE_RANGE,
+        "use-hosts": True,
+        "use-system-hosts": True,
+        "nameserver": [f"{u}#{MAIN_PROXY}" for u in DOH_MAIN],
+        # адрес прокси - 127.0.0.1, но mihomo требует резолвер для серверов прокси - напрямую
+        "proxy-server-nameserver": [f"{u}#{DIRECT_PROXY}" for u in DOH_DIRECT],
+    }
+    # Имена с известными адресами - в hosts (dns.use-hosts: ответ сразу, без сети; mihomo 1.19: config.parseHosts
+    # принимает список IP, dns.withHosts стоит первым в цепочке и в redir-host). DoH напрямую под StrictFirewall
+    # LeakGuard не проходит (у mihomo.exe нет правила на 1.1.1.1 / 77.88.8.8) - имена серверов прямых узлов
+    # переставали находиться, и главный узел терял выход.
+    hosts = _hosts(spec.direct_hosts)
+    # Имена без адресов - прежний запасной путь: DoH напрямую (работает без StrictFirewall). hosts - точное имя,
+    # политика - с поддоменами ("+."); для имени из hosts политика не пишется: до резолвера запрос не доходит.
+    domains = [d for d in _domains(spec.direct_domains) if d not in hosts]
+    if domains:
+        direct_ns = [f"{u}#{DIRECT_PROXY}" for u in DOH_DIRECT]
+        dns["nameserver-policy"] = {f"+.{d}": list(direct_ns) for d in domains}
+
+    extra: dict[str, Any] = {}
+    if hosts:
+        extra["hosts"] = hosts
+    cport, secret = _controller(spec)
+    if cport:
+        # только 127.0.0.1 и только с секретом: иначе конфиг повышенного mihomo поменяла бы любая программа
+        extra["external-controller"] = f"127.0.0.1:{cport}"
+        extra["secret"] = secret
+
+    return {
+        **extra,
+        "allow-lan": False,
+        "mode": "rule",
+        "log-level": "info",
+        "ipv6": False,
+        "find-process-mode": "strict",
+        "geo-auto-update": False,
+        "profile": {"store-selected": False, "store-fake-ip": False},
+        "tun": {
+            "enable": True,
+            "stack": "mixed",
+            "device": tun_name,
+            "auto-route": True,
+            # Выход задан явно (физический интерфейс): автоопределение могло бы выбрать v2s-apps / happ-xray
+            "auto-detect-interface": not egress,
+            # strict-route выключен: на Windows он ставит свои WFP-фильтры (блок DNS мимо TUN), которые
+            # пересекаются с LeakGuard и при падении главного узла оставили бы ПК без DNS даже в LAN
+            "strict-route": False,
+            "dns-hijack": ["any:53", "tcp://any:53"],
+            "route-address": list(ROUTES),
+            "route-exclude-address": [n for n in LAN_NETS if not n.startswith("127.")],
+            "mtu": 9000,
+        },
+        "dns": dns,
+        "proxies": proxies,
+        "rules": rules,
+    }
+
+
+def _controller(spec: SystemTunSpec) -> tuple[int, str]:
+    """(порт, секрет) external-controller либо (0, ""): без секрета или с неверным портом контроллер не включается."""
+    try:
+        port = int(spec.controller_port or 0)
+    except (TypeError, ValueError):
+        port = 0
+    secret = str(spec.controller_secret or "").strip()
+    if not 0 < port < 65536 or not secret:
+        return 0, ""
+    return port, secret
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _http_put(url: str, body: bytes, headers: dict[str, str], timeout: float) -> tuple[int, str]:
+    """PUT без прокси (в окружении могут быть *_PROXY) -> (код ответа, начало тела). Нет соединения - OSError."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, data=body, headers=headers, method="PUT")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return int(resp.status), resp.read(2000).decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        with exc:
+            return int(exc.code), exc.read(2000).decode("utf-8", "replace")
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+# ── LeakGuard: runtime/system_tun.json ─────────────────────────────────────────────────────────────────────
+
+_write_lock = threading.Lock()
+
+
+def leakguard_state_path(root: Path | None = None) -> Path:
+    return Path(root or APP_DIR) / "runtime" / LEAKGUARD_FILE
+
+
+def _same_state(path: Path, state: dict) -> bool:
+    """Файл уже содержит это же состояние (без учёта "updated") - не трогаем, вотчер LeakGuard не дёргается зря."""
+    try:
+        old = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(old, dict):
+        return False
+    strip = lambda d: {k: v for k, v in d.items() if k != "updated"}  # noqa: E731
+    return strip(old) == strip(state)
+
+
+def write_leakguard_state(state: dict, path: Path | None = None, *, force: bool = False) -> None:
+    """Атомарно записать runtime/system_tun.json для LeakGuard (формат - build/system_tun_brief.md п.6).
+
+    Дописывает "version": 1 и "updated" (ISO с часовым поясом), если их нет. Временный файл рядом + os.replace;
+    PermissionError (WinError 5: LeakGuard как раз читает файл) - повтор. Без изменений (кроме "updated") и без
+    force - файл не переписывается."""
+    if not isinstance(state, dict):
+        raise TypeError("state должен быть dict")
+    data = dict(state)
+    data.setdefault("version", 1)
+    data["updated"] = state.get("updated") or datetime.now().astimezone().isoformat(timespec="seconds")
+    path = Path(path) if path else leakguard_state_path()
+    text = json.dumps(data, ensure_ascii=False, indent=1) + "\n"
+    with _write_lock:
+        if not force and _same_state(path, data):
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            for attempt in range(_REPLACE_TRIES):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError:
+                    if attempt == _REPLACE_TRIES - 1:
+                        raise
+                    time.sleep(_REPLACE_PAUSE * (attempt + 1))
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+# ── запуск / статус ─────────────────────────────────────────────────────────────────────────────────────────
+
+def runtime_dir() -> Path:
+    return APP_DIR / "runtime" / "system-tun"
+
+
+def _socks_alive(port: int, timeout: float = 0.3) -> bool:
+    if not port:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+class SystemTunManager:
+    """Один системный TUN на процесс. Всё (config.yaml, helper.ps1, status.json, stop, spec.json, лог, work/) -
+    в своей папке runtime/system-tun, не в runtime/app-tun."""
+
+    def __init__(self, base_dir: Path | None = None, exe: str = ""):
+        self.dir = Path(base_dir or runtime_dir())
+        self.exe = exe
+        self.error = ""
+        self._starting_since = 0.0
+        #: подменяется в тестах: (url, body, headers, timeout) -> (код ответа, текст)
+        self.http_put: Callable[[str, bytes, dict[str, str], float], tuple[int, str]] = _http_put
+        self._reload_lock = threading.Lock()
+
+    # ── состояние ──
+    def _read(self, name: str) -> dict:
+        try:
+            data = json.loads((self.dir / name).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def status(self, *, probe: bool = True) -> dict[str, Any]:
+        """{"running", "state" (running|starting|stopped), "tun", "socks_port", "egress", "error", "since", "pid",
+        "socks_alive"} по status.json помощника (раз в секунду) и spec.json последнего запуска."""
+        data = self._read("status.json")
+        spec = self._read("spec.json")
+        ts = float(data.get("ts") or 0) / 1000
+        state, msg, pid = str(data.get("state") or "stopped"), str(data.get("msg") or ""), int(data.get("pid") or 0)
+        now = time.time()
+        if state == "running" and now - ts > HEARTBEAT_STALE:
+            state, msg, pid = "stopped", "помощник TUN не отвечает", 0
+        elif state == "starting" and now - ts > STARTING_STALE:
+            state, msg, pid = "stopped", "помощник TUN не отвечает (запуск прервался)", 0
+        if state != "running" and self._starting_since and ts < self._starting_since:
+            # свежего статуса ещё нет: пользователь отвечает на UAC или mihomo поднимает адаптер
+            if now - self._starting_since < START_WAIT:
+                state, msg = "starting", "ждём подтверждения UAC и запуска TUN"
+            else:
+                state, msg = "stopped", f"TUN не запустился за {int(START_WAIT)} с (UAC не подтверждён?)"
+        if state == "running":
+            self._starting_since = 0.0
+            self.error = ""
+        error = msg if state == "stopped" else ""
+        if state == "stopped" and not error:
+            error = self.error
+        port = int(spec.get("socks_port") or 0)
+        running = state == "running"
+        return {
+            "running": running,
+            "state": state,
+            "tun": str(spec.get("tun_name") or TUN_NAME),
+            "socks_port": port,
+            "egress": str(spec.get("egress") or ""),
+            "error": error,
+            "since": float(spec.get("started") or 0) if running else 0.0,
+            "pid": pid,
+            # главный узел не слушает - трафик ПК ждёт (killswitch); UI показывает это как проблему
+            "socks_alive": _socks_alive(port) if (running and probe) else False,
+        }
+
+    # ── запуск ──
+    def _fail(self, text: str) -> bool:
+        self.error = text
+        self._starting_since = 0.0
+        log.warning("системный TUN: %s", text)
+        return False
+
+    def start(self, spec: SystemTunSpec) -> bool:
+        """Поднять TUN (один запрос UAC). Уже работает - перезапуск. False - не запущен, причина в status()["error"].
+        True - помощник запущен; дождаться адаптера - wait_started()."""
+        if sys.platform != "win32":
+            return self._fail("системный TUN сделан только для Windows")
+        from .amneziawg import AmneziaWGError, ensure_mihomo, physical_interface
+        try:
+            exe = Path(self.exe) if self.exe else ensure_mihomo()
+        except AmneziaWGError as exc:
+            return self._fail(str(exc))
+        egress = str(spec.egress or "").strip() or physical_interface(force=True)
+        if not egress:
+            # без физического выхода DIRECT ушёл бы в наш же TUN (петля) - не поднимаем
+            return self._fail("не найден физический интерфейс (Wi-Fi / Ethernet) с выходом в интернет")
+        if self.status(probe=False)["state"] in ("running", "starting"):
+            self.stop(wait=8.0)
+        spec = SystemTunSpec(socks_port=int(spec.socks_port), tun_name=spec.tun_name or TUN_NAME,
+                             direct_programs=list(spec.direct_programs or []), egress=egress,
+                             direct_domains=list(spec.direct_domains or []),
+                             direct_hosts=dict(spec.direct_hosts or {}),
+                             controller_port=spec.controller_port, controller_secret=spec.controller_secret)
+        if not _controller(spec)[0]:
+            # контроллер для reload(): свободный локальный порт и случайный секрет (в журнал не пишется)
+            try:
+                spec.controller_port, spec.controller_secret = _free_port(), secrets.token_hex(16)
+            except OSError as exc:
+                spec.controller_port, spec.controller_secret = 0, ""
+                log.warning("системный TUN: нет порта для контроллера mihomo (%s) - reload() работать не будет", exc)
+        try:
+            cfg = build_config(spec)
+        except ValueError as exc:
+            return self._fail(str(exc))
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            (self.dir / "config.yaml").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+            helper = self.dir / "helper.ps1"
+            # BOM: Windows PowerShell 5.1 без него читает скрипт в ANSI и портит кириллицу
+            helper.write_text(HELPER_PS1, encoding="utf-8-sig")
+            for name in ("stop", "status.json"):
+                try:
+                    (self.dir / name).unlink()
+                except OSError:
+                    pass
+            (self.dir / "spec.json").write_text(json.dumps({
+                "socks_port": spec.socks_port, "tun_name": spec.tun_name, "egress": egress, "started": time.time(),
+                "controller_port": spec.controller_port, "controller_secret": spec.controller_secret,
+            }, ensure_ascii=False), encoding="utf-8")
+        except OSError as exc:
+            return self._fail(f"не удалось подготовить {self.dir}: {exc}")
+
+        args = (f'-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{helper}" '
+                f'-Exe "{exe}" -Dir "{self.dir}" -ParentPid {os.getpid()} -Egress "{egress}" -TunName {spec.tun_name}')
+        log.info("системный TUN %s: весь IPv4 -> SOCKS5 127.0.0.1:%s; DIRECT через %s; прямые программы: %s",
+                 spec.tun_name, spec.socks_port, egress, ", ".join(_program_paths(spec.direct_programs)) or "-")
+        self.error = ""
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", args, str(self.dir), 0)
+        if rc <= 32:
+            if rc == 5:
+                return self._fail("запрос прав администратора (UAC) отклонён — без них TUN не создать")
+            return self._fail(f"не удалось запустить помощник TUN (код {rc})")
+        self._starting_since = time.time()
+        return True
+
+    def wait_started(self, timeout: float = START_WAIT) -> dict[str, Any]:
+        """Дождаться, пока TUN заработает или помощник сообщит об ошибке."""
+        deadline = time.time() + timeout
+        st = self.status(probe=False)
+        while time.time() < deadline and st["state"] == "starting":
+            time.sleep(0.5)
+            st = self.status(probe=False)
+        return self.status()
+
+    def stop(self, wait: float = 8.0) -> None:
+        """Попросить помощника погасить TUN (он с правами администратора - сами процесс не убьём)."""
+        self._starting_since = 0.0
+        if self.status(probe=False)["state"] not in ("running", "starting"):
+            return
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "stop").write_text("stop", encoding="utf-8")
+        deadline = time.time() + wait
+        while time.time() < deadline and self.status(probe=False)["state"] == "running":
+            time.sleep(0.3)
+
+    # ── новый конфиг без перезапуска ──
+    def _reload_fail(self, text: str) -> bool:
+        self.error = text
+        log.warning("системный TUN: конфиг на лету не обновлён: %s", text)
+        return False
+
+    def reload(self, spec: SystemTunSpec) -> bool:
+        """Отдать работающему TUN новый конфиг (direct_hosts / direct_domains / direct_programs) без перезапуска
+        помощника, то есть без нового запроса UAC. socks_port / tun_name / egress / контроллер - из spec.json
+        текущего запуска. True - mihomo принял конфиг (или конфиг не изменился - тогда запроса нет). False - TUN не
+        работает / запущен без контроллера / mihomo отказал / сменились socks_port, tun_name, egress (нужен обычный
+        перезапуск - решает вызывающий); причина - в self.error и в журнале. Исключений не бросает, дольше ~6 с
+        не держит.
+
+        mihomo 1.19 (hub/route/configs.go updateConfigs -> hub/executor ApplyConfig): конфиг уходит телом запроса
+        ("payload") - проверка пути SAFE_PATHS к нему не применяется (config.yaml лежит вне рабочей папки -d).
+        Адаптер и маршруты не трогаются: listener.ReCreateTun при том же разделе tun (Tun.Equal) только зовёт
+        OnReload; hosts, DNS, правила и прокси заменяются в памяти, контроллер не перезапускается."""
+        try:
+            with self._reload_lock:
+                return self._reload(spec)
+        except Exception as exc:  # noqa: BLE001 - обещано не бросать
+            return self._reload_fail(f"{type(exc).__name__}: {exc}")
+
+    def _reload(self, spec: SystemTunSpec) -> bool:
+        if self.status(probe=False)["state"] != "running":
+            return self._reload_fail("TUN не работает")
+        cur = self._read("spec.json")
+        run = SystemTunSpec(socks_port=int(cur.get("socks_port") or 0),
+                            tun_name=str(cur.get("tun_name") or TUN_NAME), egress=str(cur.get("egress") or ""),
+                            controller_port=int(cur.get("controller_port") or 0),
+                            controller_secret=str(cur.get("controller_secret") or ""))
+        cport, secret = _controller(run)
+        if not cport:
+            return self._reload_fail("TUN запущен без контроллера mihomo (нужен перезапуск)")
+        if int(spec.socks_port) != run.socks_port:
+            return self._reload_fail(f"сменился порт главного узла ({run.socks_port} -> {spec.socks_port})")
+        tun_name = str(spec.tun_name or TUN_NAME).strip() or TUN_NAME
+        if tun_name != run.tun_name:
+            return self._reload_fail(f"сменилось имя адаптера ({run.tun_name} -> {tun_name})")
+        egress = str(spec.egress or "").strip()
+        if egress and egress != run.egress:
+            return self._reload_fail(f"сменился физический интерфейс ({run.egress} -> {egress})")
+        run.direct_programs = list(spec.direct_programs or [])
+        run.direct_domains = list(spec.direct_domains or [])
+        run.direct_hosts = dict(spec.direct_hosts or {})
+        text = json.dumps(build_config(run), ensure_ascii=False, indent=1)
+        path = self.dir / "config.yaml"
+        try:
+            # config.yaml = конфиг, принятый mihomo (пишется при запуске и после удачного PUT)
+            if path.read_text(encoding="utf-8") == text:
+                return True
+        except (OSError, ValueError):
+            # файла нет или он не читается как UTF-8 (UnicodeDecodeError) - конфиг просто уходит заново
+            pass
+        body = json.dumps({"payload": text}, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {secret}"}
+        url = f"http://127.0.0.1:{cport}/configs?force=true"
+        try:
+            code, answer = self.http_put(url, body, headers, RELOAD_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 - нет соединения, таймаут
+            return self._reload_fail(f"контроллер mihomo 127.0.0.1:{cport} не отвечает: {exc}")
+        if not 200 <= int(code) < 300:
+            return self._reload_fail(f"mihomo отклонил конфиг (HTTP {code}): {str(answer or '').strip()[:300]}")
+        try:
+            _write_atomic(path, text)
+        except OSError as exc:
+            # mihomo уже работает с новым конфигом; файл - только образец и сравнение при следующем reload
+            log.warning("системный TUN: конфиг принят, но %s не записан: %s", path, exc)
+        log.info("системный TUN: конфиг обновлён на лету (hosts: %s, прямых программ: %s)",
+                 len(_hosts(run.direct_hosts)), len(_program_paths(run.direct_programs)))
+        return True
+
+    def log_tail(self, n: int = 15) -> list[str]:
+        try:
+            lines = (self.dir / "mihomo.log").read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        return lines[-n:]
+
+
+_manager: Optional[SystemTunManager] = None
+
+
+def manager() -> SystemTunManager:
+    """Общий на процесс менеджер."""
+    global _manager
+    if _manager is None:
+        _manager = SystemTunManager()
+    return _manager
+
+
+def start(spec: SystemTunSpec) -> bool:
+    return manager().start(spec)
+
+
+def stop() -> None:
+    manager().stop()
+
+
+def status() -> dict[str, Any]:
+    return manager().status()
+
+
+def reload(spec: SystemTunSpec) -> bool:
+    """Новый конфиг работающему TUN без перезапуска и UAC (SystemTunManager.reload); False - нужен перезапуск."""
+    return manager().reload(spec)
+
+
+def wait_started(timeout: float = START_WAIT) -> dict[str, Any]:
+    return manager().wait_started(timeout)

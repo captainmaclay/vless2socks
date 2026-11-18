@@ -94,6 +94,34 @@ class ExclusiveBridgesTest(unittest.TestCase):
         self.assertFalse(cm.favorites_bridge(plain))                           # an own pool: not bound
         self.assertEqual(cm.bridge_taken(self.d, plain, taken), "")
 
+    def test_work_proxy_wireguard_onbridge_shares_bridges(self):
+        """17.11.2026: the On-Bridge of the Work_Proxy WG node (:1030) takes any live bridge, also a held one."""
+        nodes = [dict(x, work_proxy=True) if x["sid"] == "M" else x for x in NODES]
+        for sid in ("N", "M"):
+            cm.set_onbridge_source(self.d, sid, cm.BRIDGE_SRC_SETS, [self.a], nodes)
+        held = self.ref("N")
+        self.assertTrue(cm.shares_bridges(self.ch("M"), nodes))
+        self.assertFalse(cm.shares_bridges(self.ch("N"), nodes))                # an ordinary WG node: bound
+        self.assertEqual(cm.bridge_taken(self.d, self.ch("M"), held, nodes), "")
+        self.assertTrue(cm.bridge_taken(self.d, self.ch("M"), held).startswith(cm.BRIDGE_TAKEN))   # nodes unknown
+        why = {c["sid"]: c["why"] for c in cm.pool_candidates(self.ch("M"), 0, nodes=nodes, data=self.d)}
+        self.assertEqual(why[held], "")
+        self.assertFalse(cm.shares_bridges(self.ch("M"), [dict(x, proto="vless") if x["sid"] == "M" else x
+                                                          for x in nodes]))  # not WireGuard
+
+    def test_chain_ending_at_a_node_socket_holds_no_bridge(self):
+        """17.11.2026: chain-25 (hop 2 = the :1030 socket) does not hold its hop 1 against favorites chains."""
+        cm.set_onbridge_source(self.d, "N", cm.BRIDGE_SRC_SETS, [self.a], NODES)
+        free = [s for s in ("F1", "F2", "F3") if s != self.ref("N")][0]
+        sock = cm.new_chain(self.d, hops=[{"kind": "proxy", "ref": free, "auto": True, "pool": ["F1", "F2", "F3"]},
+                                          {"kind": "proxy", "ref": "K", "socket": True}], nodes=NODES, auto=True)
+        self.assertTrue(cm.rides_node_socket(sock))
+        self.assertNotIn(free, cm.bridge_holders(self.d, self.ch("N")))
+        self.assertEqual(cm.bridge_taken(self.d, self.ch("N"), free, NODES), "")
+        sock["hops"][1].pop("socket")
+        self.assertFalse(cm.rides_node_socket(sock))
+        self.assertIn(free, cm.bridge_holders(self.d, self.ch("N")))
+
     def test_openvpn_has_no_sub_chains(self):
         c = cm.new_chain(self.d, hops=[{"kind": "proxy", "ref": "F1", "auto": True, "pool": ["F1", "F3"]},
                                        cm.hop("proxy", "OV")], nodes=NODES, auto=True)

@@ -289,7 +289,8 @@ class StartTiersTest(unittest.TestCase):
         self.assertEqual(cm.start_tiers(None, None, ()), {})
 
     def test_needed_nodes_reads_the_settings(self):
-        got = {"chains": self.data(), "apps": None}
+        # the lean startup off (on by default since 16.11.2026): every pool / set member is needed
+        got = {"chains": self.data(), "apps": None, cm.LEAN_KEY: False}
         with mock.patch("settings_manager.get_setting", side_effect=lambda k, d=None: got.get(k, d)):
             self.assertEqual(cm.needed_nodes([_Node("s-exit", cb={"chain": "chain-3", "port": 2003})]),
                              {"s-hop1", "s-pool", "s-fav", "s-hop2", "s-exit"})

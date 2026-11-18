@@ -14,7 +14,7 @@ from typing import Any
 from ..config import AppConfig
 from ..url import AmneziaWGServer, OpenVPNServer, SocksServer, VlessServer, WireGuardServer
 
-__all__ = ["build_xray_config", "describe_config", "redact_config"]
+__all__ = ["build_xray_config", "describe_config", "redact_config", "apply_system_tun", "system_tun_mode"]
 
 #: Имя поля streamSettings для каждого транспорта.
 _TRANSPORT_SETTINGS_KEY = {
@@ -59,6 +59,109 @@ def get_physical_gateway_ip() -> str | None:
         except Exception:
             pass
     return None
+
+
+#: System TUN (build/system_tun_brief.md, 16.11.2026): the modes of a node's outbound binding
+SYSTEM_TUN_OFF = "off"            # the option is off: as before (auto = the physical IP)
+SYSTEM_TUN_DIRECT = "direct"      # a hop of the main node: the physical IP (auto) - never through its own TUN
+SYSTEM_TUN_TUNNEL = "tunnel"      # any other node: no binding - its traffic goes into the system TUN
+SYSTEM_TUN_EXPLICIT = "explicit"  # the node has its own sendThrough: never touched
+
+
+def explicit_send_through(cfg: dict[str, Any]) -> str:
+    """The sendThrough the user set for the node ("" / "auto" - none)."""
+    val = str(cfg.get("sendThrough") or cfg.get("send_through") or "").strip()
+    return "" if val.lower() == "auto" else val
+
+
+def system_tun_mode(cfg: dict[str, Any], *, enabled: bool, direct: bool) -> str:
+    """The binding mode of a node while the System TUN is `enabled`: `direct` - the node is a hop of the main node
+    or of a chain "Напрямую, мимо TUN" (chains_model.tun_direct_plan); the node's own flag cfg "tun_bypass" counts
+    as well (it wins over a chain without the flag)."""
+    if explicit_send_through(cfg):
+        return SYSTEM_TUN_EXPLICIT
+    if not enabled:
+        return SYSTEM_TUN_OFF
+    return SYSTEM_TUN_DIRECT if direct or cfg.get("tun_bypass") is True else SYSTEM_TUN_TUNNEL
+
+
+def apply_system_tun(cfg: dict[str, Any], *, enabled: bool, direct: bool, direct_xray: str = "") -> str:
+    """The runtime cfg of a node (instances/.instance_<id>.json, never instances.json): while the System TUN is on,
+    auto sendThrough is off for every node except the direct ones (system_tun_mode) - they keep auto = the physical
+    IP and run `direct_xray` (bin/xray-direct.exe, ensure_direct_xray; a node with its own xrayPath keeps it) - and
+    the nodes with an explicit sendThrough. Off - nothing changes. Returns the mode."""
+    mode = system_tun_mode(cfg, enabled=enabled, direct=direct)
+    if mode == SYSTEM_TUN_TUNNEL:
+        cfg["sendThrough"] = "none"
+    elif mode == SYSTEM_TUN_DIRECT:
+        cfg["sendThrough"] = "auto"
+        if direct_xray and not str(cfg.get("xrayPath") or "").strip():
+            cfg["xrayPath"] = str(direct_xray)
+    return mode
+
+
+def effective_send_through(mode: str | None) -> str:
+    """What a mode puts into the node's process: "none" (bin/xray.exe, no binding), "direct" (bin/xray-direct.exe +
+    the physical IP), "auto" (bin/xray.exe + the physical IP, the option off); an explicit value is the node's own.
+    A node started before the option (mode None) counts as "auto". Two modes with different values - restart."""
+    return {SYSTEM_TUN_TUNNEL: "none", SYSTEM_TUN_EXPLICIT: "explicit",
+            SYSTEM_TUN_DIRECT: "direct"}.get(mode or "", "auto")
+
+
+#: the copy of xray the direct nodes run (a program LeakGuard can tell from bin/xray.exe, addendum 16.11.2026)
+DIRECT_XRAY_EXE = "xray-direct.exe" if __import__("sys").platform == "win32" else "xray-direct"
+_direct_checked: dict[str, tuple] = {}
+
+
+def _sha256(path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def ensure_direct_xray(src=None):
+    """bin/xray-direct.exe = a byte copy of the xray found (bin/xray.exe): checked by size + SHA256 (again whenever
+    either file changed - e.g. after tools/get_xray / the updater replaced xray), copied atomically when it differs.
+    Returns its Path; the old copy when it cannot be replaced now (it runs); None - no xray / no copy."""
+    import os
+    import shutil
+    from pathlib import Path
+    try:
+        if src is None:
+            from .binary import find_xray
+            src = find_xray()
+        src = Path(src)
+        dst = src.with_name(DIRECT_XRAY_EXE)
+        st = src.stat()
+        try:
+            dt = dst.stat()
+            dkey = (dt.st_mtime_ns, dt.st_size)
+        except OSError:
+            dkey = None
+        key = (st.st_mtime_ns, st.st_size, dkey)
+        if _direct_checked.get(str(dst)) == key:
+            return dst
+        if dkey is not None and dkey[1] == st.st_size and _sha256(dst) == _sha256(src):
+            _direct_checked[str(dst)] = key
+            return dst
+        tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+        shutil.copy2(src, tmp)
+        try:
+            os.replace(tmp, dst)
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            return dst if dkey is not None else None
+        dt = dst.stat()
+        _direct_checked[str(dst)] = (st.st_mtime_ns, st.st_size, (dt.st_mtime_ns, dt.st_size))
+        return dst
+    except Exception:
+        return None
 
 
 def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[str, Any]:
@@ -140,9 +243,17 @@ def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[
         # Имена разрешает сам xray (иначе рабочий домен не сопоставить с AllowedIPs), причём запросы
         # идут по тем же правилам: к внутреннему DNS — в туннель, к публичному — через fallback,
         # то есть мимо DNS провайдера.
+        servers: list[Any] = [f"tcp://{ip}" for ip in (getattr(config.server, "dns", None) or _DEFAULT_SPLIT_DNS)]
+        endpoint_host = _endpoint_domain(config.server)
+        if endpoint_host:
+            # Домен сервера WireGuard xray тоже разрешает этим DNS. Его запросы идут через fallback, и
+            # если fallback лежит, туннель не поднимается вовсе: рукопожатие даже не отправляется
+            # ("failed to set endpoint ... record not found", 17.11.2026). Адрес самого сервера берём у
+            # системного резолвера ("localhost" - мимо маршрутизации), туннель от fallback не зависит.
+            servers.insert(0, {"address": "localhost", "domains": [f"full:{endpoint_host}"]})
         dns = {
             "tag": _DNS_TAG,
-            "servers": [f"tcp://{ip}" for ip in (getattr(config.server, "dns", None) or _DEFAULT_SPLIT_DNS)],
+            "servers": servers,
             "queryStrategy": "UseIPv4",
         }
         routing = {
@@ -212,6 +323,20 @@ _DEFAULT_SPLIT_DNS = ("8.8.8.8", "1.1.1.1")
 _DEFAULT_ROUTES = {"0.0.0.0/0", "::/0"}
 
 
+def _endpoint_domain(server: Any) -> str:
+    """The WireGuard server address when it is a domain name ("" - an IP address / none)."""
+    import ipaddress
+
+    host = str(getattr(server, "address", "") or "").strip().strip("[]")
+    if not host:
+        return ""
+    try:
+        ipaddress.ip_address(host)
+        return ""
+    except ValueError:
+        return host
+
+
 def _split_tunnel_fallback(config: AppConfig) -> tuple[str, int] | None:
     """Адрес fallback-прокси, если профиль — WireGuard с неполным AllowedIPs и fallback задан."""
     server = config.server
@@ -222,6 +347,12 @@ def _split_tunnel_fallback(config: AppConfig) -> tuple[str, int] | None:
         return None
 
     raw = str(getattr(config, "fallback_proxy", "") or "").strip()
+    bridge_via = str(getattr(config, "bridge_via", "") or "").strip()
+    if bridge_via and not isinstance(server, AmneziaWGServer):
+        # Узел с On-Bridge (решение пользователя 17.11.2026): всё вне AllowedIPs выходит через тот же мост, что
+        # несёт туннель, - с IP моста, а не через System Proxy. Порт моста служебной цепочки пропускает это
+        # только для WireGuard со split tunnel (chain_runtime.split_tunnel_url, SYSTEM_PROFILE_SPEC.md 15.7).
+        raw = bridge_via
     host, _, port_str = raw.rpartition(":")
     if not host or not port_str.isdigit():
         return None

@@ -369,6 +369,14 @@ class Dialogs:
             if self.show:
                 messagebox.showwarning("vless2socks", t("sp_shortcut_missing", name=name), parent=self.master())
             return None
+        if str(kind).lower() == "cli":
+            try:
+                import profiles_console
+                if profiles_console.open_cli_in_herdr(int(pid), lnk):
+                    self.log(f"🧩 Profile-{pid}: {name} started in herdr")
+                    return name
+            except Exception as e:                   # never no CLI at all: the shortcut below
+                self.log(f"🧩 Profile-{pid}: herdr: {e}")
         try:
             os.startfile(str(lnk))
             self.log(f"🧩 Profile-{pid}: {name} started")

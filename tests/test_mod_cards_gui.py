@@ -404,6 +404,7 @@ class ModCardsGui(unittest.TestCase):
         settings_manager.set_setting("auto_off", False)
         later = []
         with mock.patch.dict(self.app.__dict__, {"_mods": [shown, off, service]}), \
+                mock.patch("host_web.launch.wants_web", return_value=False), \
                 mock.patch.object(self.app, "after", lambda ms, fn: later.append((ms, fn))), \
                 mock.patch.object(self.app, "open_mod") as opened, \
                 mock.patch.object(self.app, "_start_service_mod") as started:

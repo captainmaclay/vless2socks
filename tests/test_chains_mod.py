@@ -282,6 +282,18 @@ class HostApiTest(unittest.TestCase):
         self.assertIsNone(down.node_list())
         self.assertIsNone(down.node_conf("Proxy-1"))
 
+    def test_node_conf_busy_host_gives_the_last_good_answer(self):
+        """17.11.2026: a busy host (timeout / "gui busy") - the last good NODE_CONF; "no such node" is not covered."""
+        replies = iter([json.dumps({"ok": True, "sid": "Proxy-7", "url": "wireguard://w"}), None,
+                        json.dumps({"ok": False, "error": "gui busy"}),
+                        json.dumps({"ok": False, "error": "no such node"})])
+        h = chains_host.HostAPI(lambda line, timeout: next(replies))
+        self.assertEqual(h.node_conf("Proxy-7")["url"], "wireguard://w")
+        self.assertEqual(h.node_conf("Proxy-7")["url"], "wireguard://w")           # timeout
+        self.assertEqual(h.node_conf("Proxy-7")["url"], "wireguard://w")           # gui busy
+        self.assertEqual(h.node_conf("Proxy-7"), {"ok": False, "error": "no such node"})
+        self.assertIsNone(chains_host.HostAPI(lambda line, timeout: None).node_conf("Proxy-7"))   # nothing cached
+
     def test_node_chain_bridge(self):
         lines = []
         answers = {"NODE_CHAIN_BRIDGE Proxy-240 chain-1 2000": json.dumps({"ok": True}),
@@ -767,6 +779,26 @@ class ExitNodeWatcherTest(unittest.TestCase):
         self.assertEqual(self.host.bridges[-1], ("Proxy-240", "-", 0))
         self.assertEqual(len(self.host.bridges), 3)
 
+    def test_sole_bridge_removed_the_exit_alone_runs_via_its_socket(self):
+        """13.11.2026: the only bridge removed - the chain of one hop (the exit node) leaves exit-node mode, the
+        node leaves the chain bridge, the chain runs with bridge1 = the node's own socket."""
+        w = self.make_busy()
+        w.step()
+        c1 = self.ids()[0]
+        self.assertEqual(self.host.bridges, [("Proxy-240", c1, 2000)])
+        self.data["chains"][0]["hops"] = self.data["chains"][0]["hops"][1:]
+        self.rt.alive[1340] = 80                                          # the node answers on its own route
+        w.step()
+        chain = chains_model.find(self.data, c1)
+        self.assertEqual([h["ref"] for h in chain["hops"]], ["Proxy-240"])
+        self.assertFalse(chain["exit_node"])
+        self.assertEqual(chains_model.node_index(chain), 0)
+        self.assertEqual(self.host.bridges[-1], ("Proxy-240", "-", 0))       # the node goes its own route
+        config = self.rt.started[-1][1]
+        self.assertEqual((config["via"], config["exit_port"], config["n_urls"]), (1340, None, 0))
+        st = self.saved_state[-1][c1]
+        self.assertEqual((st["error"], st["ok"], st["hops"]), ("", True, [True]))
+
     def test_mod_exit_keeps_the_bridge(self):
         w = self.make_busy()
         w.step()
@@ -1109,6 +1141,10 @@ class ProbeAgreementTest(unittest.TestCase):
             self.rt.probe = real
         self.assertEqual(len(timeouts), chains_watcher.PROBE_TRIES)
         self.assertLessEqual(self.clock.now - start, chains_watcher.PROBE_BUDGET_S + 1e-6)
+        # 17.11.2026: the first try gets the whole timeout (not budget / 3 = 4.3 s - live bridges answer in 3-6 s
+        # under load), the retries share the rest
+        self.assertEqual(timeouts[0], chains_watcher.PROBE_S)
+        self.assertGreaterEqual(chains_watcher.VIA_PROBE_S, 8.0)
         timeouts.clear()
         calls = iter([(False, None), (True, 210)])
         self.rt.probe = lambda port, timeout=8.0: (timeouts.append(timeout), next(calls))[1]
@@ -1329,10 +1365,10 @@ class ConsoleTest(unittest.TestCase):
         a = self.app
         self.assertEqual(a.root.state(), "withdrawn")
         w = a.widgets
-        for key in (f"card:{self.c1}", f"strip:{self.c1}", f"owner:{self.c1}", f"port:{self.c1}", f"run:{self.c1}",
+        for key in (f"card:{self.c1}", f"strip:{self.c1}", f"port:{self.c1}", f"run:{self.c1}",
                     f"auto:{self.c1}", f"check:{self.c1}", f"delete:{self.c1}", f"card:{self.c2}"):
             self.assertIn(key, w, key)
-        self.assertEqual(w[f"owner:{self.c1}"].cget("text"), "для: Приложение1 › Discord")
+        self.assertNotIn(f"owner:{self.c1}", w)          # made for discord1, but no program bound: no "для:"
         self.assertNotIn(f"owner:{self.c2}", w)
         self.assertEqual(w[f"port:{self.c1}"].cget("text"), ":1903")
         self.assertEqual(w[f"run:{self.c1}"].cget("text"), "■ Стоп")
@@ -1414,6 +1450,70 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual([h["ref"] for h in chains_model.find(self.saved(), self.c2)["hops"]],
                          ["Proxy-7", "Proxy-240"])
 
+    def _exit_node_chain(self):
+        """c1 = bridge1 Proxy-2 -> the exit Proxy-240 (WireGuard) in exit-node mode, the node on the chain bridge."""
+        a = self.app
+        data = chains_model.load()
+        c1 = chains_model.find(data, self.c1)
+        c1["hops"][0] = chains_model.hop("proxy", "Proxy-2")
+        c1["exit_node"], c1["node_hop"], c1["bridge_port"] = True, 1, 2000
+        a.data = chains_model.save(data)
+        a._data_json = chains_console._dump(a.data)
+        a.nodes = [dict(n, running=True, chain_bridge={"chain": self.c1, "port": 2000, "name": "x"})
+                   if n["sid"] == "Proxy-240" else n for n in NODES]
+        a.render()
+        return a
+
+    def test_sole_bridge_x_removes_it_and_the_exit_stays_alone(self):
+        """13.11.2026: "✕" on the only bridge (asked) - the chain is its exit alone (bridge1 via its own socket, no
+        node hop), it saves; "( + )" on the left still adds a bridge back."""
+        a = self._exit_node_chain()
+        strip = a.strips[self.c1]
+        self.assertIn("hop_remove:0", strip.widgets)
+        self.assertIn("hop_remove:1", strip.widgets)
+        self.assertEqual(strip.tips["hop_remove:0"].current_text(), "Удалить звено")
+        asked = []
+        self.assertFalse(a.ask_remove_hop(self.c1, 0, ask=lambda text: asked.append(text) or False))   # declined
+        self.assertIn("единственный мост", asked[0])
+        self.assertEqual(len(chains_model.find(self.saved(), self.c1)["hops"]), 2)
+        self.assertTrue(a.ask_remove_hop(self.c1, 0, ask=lambda text: True))
+        saved = chains_model.find(self.saved(), self.c1)
+        self.assertEqual([h["ref"] for h in saved["hops"]], ["Proxy-240"])
+        self.assertEqual(chains_model.node_index(saved), 0)                      # no node hop: plain bridge1
+        a.render()
+        strip = a.strips[self.c1]
+        self.assertNotIn("hop_remove:0", strip.widgets)                          # the last hop: no "✕"
+        self.assertTrue(strip.widgets["plus_left"].allowed)                     # a bridge can be added back
+        self.assertIn("удалено", a.lbl_status.cget("text"))
+
+    def test_sole_bridge_x_click_asks_first(self):
+        a = self._exit_node_chain()
+        with mock.patch.object(chains_console.ChainsConsole, "_ask", return_value=False) as ask:
+            fire(a.strips[self.c1].widgets["hop_remove:0"], "<Button-1>")
+        ask.assert_called_once()
+        self.assertEqual(len(chains_model.find(self.saved(), self.c1)["hops"]), 2)
+
+    def test_sole_bridge_of_a_chain_with_subs_stays(self):
+        """Sub-chains: every unit is its own bridge before the shared exit - the sole bridge is not removed."""
+        a = self._exit_node_chain()
+        with mock.patch.object(chains_console.chains_failover, "has_subs", return_value=True):
+            self.assertFalse(a.ask_remove_hop(self.c1, 0, ask=lambda text: True))
+            self.assertFalse(a.remove_hop(self.c1, 0))
+        self.assertIn("сабцепочки", a.lbl_status.cget("text"))
+        self.assertEqual(len(chains_model.find(self.saved(), self.c1)["hops"]), 2)
+
+    def test_service_chain_has_no_hop_x(self):
+        a = self.app
+        data = chains_model.load()
+        c1 = chains_model.find(data, self.c1)
+        c1["hops"][0] = chains_model.hop("proxy", "Proxy-2")
+        c1["service"], c1["node"] = chains_model.SERVICE_ONBRIDGE, "Proxy-240"
+        a.data = chains_model.save(data)
+        a._data_json = chains_console._dump(a.data)
+        a.render()
+        self.assertTrue(chains_model.is_service(chains_model.find(a.data, self.c1)))
+        self.assertFalse([k for k in a.strips[self.c1].widgets if k.startswith("hop_remove")])
+
     def test_hop_menu_items(self):
         menu = self.app.hop_menu(self.c1, 0, popup=False)
         at = menu_index(menu)
@@ -1428,6 +1528,27 @@ class ConsoleTest(unittest.TestCase):
         at = menu_index(menu)
         self.assertEqual(str(menu.entrycget(at["Вправо →"], "state")), "disabled")        # the exit: no "right"
         self.assertEqual(str(menu.entrycget(at["🔄 Автоподбор…"], "state")), "normal")     # a proxy hop: auto-pick
+
+    def test_owner_label_shows_the_bound_programs(self):
+        """"для: ..." = the programs bound to the chain now (13.11.2026), not the stored owner; none - no label."""
+        a = self.app
+        apps = apps_model.load()
+        inst = apps["instances"][0]
+        inst["apps"][0]["subs"].append({"proto": "chain", "proxies": [self.c1]})
+        for exe in ("Telegram.exe", r"D:\Games\steam.exe", "Slack.exe", "discord.EXE"):
+            app = apps_model.add_app(apps, inst["id"], exe, exe.split("\\")[-1].split(".")[0])
+            app["subs"].append({"proto": "chain", "proxies": [self.c2]})
+        a.apps = apps
+        a.render()
+        self.assertEqual(a.widgets[f"owner:{self.c1}"].cget("text"), "для: Discord.exe")
+        self.assertEqual(a.widgets[f"owner:{self.c2}"].cget("text"), "для: Telegram.exe, steam.exe, Slack.exe +1")
+        self.assertEqual(chains_console.bound_apps(apps, self.c2),
+                         ["Telegram.exe", "steam.exe", "Slack.exe", "discord.EXE"])
+        inst["apps"][0]["subs"] = [s for s in inst["apps"][0]["subs"] if s.get("proto") != "chain"]
+        a.apps = apps
+        a.render()                                        # unbound: the label goes with the redraw
+        self.assertNotIn(f"owner:{self.c1}", a.widgets)
+        self.assertEqual(chains_console.bound_label(None, self.c1), "")
 
     def test_delete_asks_and_names_the_users(self):
         apps = apps_model.load()

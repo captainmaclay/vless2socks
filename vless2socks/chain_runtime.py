@@ -30,6 +30,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -57,6 +58,12 @@ PROBE_TARGETS = (
     ("captive.apple.com", "/hotspot-detect.html", "200", "Success"),
 )
 PROBE_QUORUM = 2
+# ...and the quorum is not enough either (13.11.2026, chain-20 :1906): the half-dead AmneziaWG units passed all
+# three connectivity-check hosts above (204 / 200 / 200) while Discord, google, github, wikipedia - every real site -
+# timed out; the failover kept the broken unit active and Discord did not load. Connectivity-check hosts are
+# exactly what such a tunnel lets through. Now a real site must answer too: a TLS handshake (host by name - the
+# exit resolves it) with ONE of these (different providers; reachable from Russia and abroad).
+REAL_TARGETS = ("github.com", "www.microsoft.com", "www.wikipedia.org")
 START_TIMEOUT_S = 5.0                    # the chain-in port must open within this
 STOP_TIMEOUT_S = 3.0
 CONFIG_NAME = "config.json"
@@ -157,6 +164,24 @@ def server_dest(url: str) -> tuple[str, int]:
     return host.lower(), port
 
 
+#: bridge_dests entry "anything": the bridge port carries all the node's traffic (a WireGuard split tunnel node)
+ANY_DEST = ("*", 0)
+
+
+def split_tunnel_url(url: str) -> bool:
+    """A WireGuard link (not AmneziaWG) with AllowedIPs short of 0.0.0.0/0: such a node sends everything outside
+    AllowedIPs through its bridge (xray config_builder, decision of the user 17.11.2026) - the chain's bridge-in
+    lets it out with the bridge's IP (ANY_DEST) instead of the 15.7 lock."""
+    try:
+        server = parse_proxy_url(url, strict=False)
+    except Exception:                             # noqa: BLE001 - a bad link keeps the lock
+        return False
+    if not isinstance(server, WireGuardServer) or isinstance(server, AmneziaWGServer):
+        return False
+    allowed = {str(a).strip() for a in (getattr(server, "allowed_ips", None) or [])}
+    return bool(allowed) and not allowed & {"0.0.0.0/0", "::/0"}
+
+
 def server_key(url: str) -> str:
     """A short hash of the node's server host:port (no secret in it): two nodes with one key dial the same server
     (I3 by server, decision of the user 10.11.2026). "" - no server in the link."""
@@ -188,6 +213,8 @@ def _bridge_rules(tag: str, hop_tag: str, dests: list) -> list[dict]:
     """bridge-in `tag` -> `hop_tag` only for the node's server (host:port; a host name also by the IPs it resolves
     to now), everything else -> blackhole: the bridge's exit IP never reaches anyone but the node's server."""
     by_port: dict[int, tuple[set, set]] = {}
+    if tuple(ANY_DEST) in {tuple(d) for d in dests}:   # split tunnel WireGuard node: everything to the hop
+        return [{"type": "field", "inboundTag": [tag], "outboundTag": hop_tag}]
     for host, port in dests:
         ips, names = by_port.setdefault(int(port), (set(), set()))
         if _is_ip(host):
@@ -215,6 +242,9 @@ def _bridge_dests_of(bridge_dests: Optional[dict], i: int) -> list:
             host, port = str(item[0]).strip().strip("[]").lower(), int(item[1])
         except (TypeError, ValueError, IndexError):
             raise ChainError(f"звено {i + 1}: неверный адрес сервера для моста цепочки") from None
+        if (host, port) == ANY_DEST:
+            out.append(ANY_DEST)
+            continue
         if not host or not 1 <= port <= 65535:
             raise ChainError(f"звено {i + 1}: неверный адрес сервера для моста цепочки")
         out.append((host, port))
@@ -227,7 +257,7 @@ def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports
                        exit_port: Optional[int] = None, bridge_port: Optional[int] = None,
                        node_hop: Optional[int] = None, candidates: Optional[dict] = None,
                        socket_ports: Optional[dict] = None, reserve_bridges: Optional[dict] = None,
-                       bridge_dests: Optional[dict] = None) -> dict:
+                       bridge_dests: Optional[dict] = None, parallel: Optional[dict] = None) -> dict:
     """The xray config of a chain. `urls` - the URLs of the DIALLED hops 2..N in order (not the node hop, not the
     socket hops); `probe_ports` - one per hop.
     Socket hops (`socket_ports` - {hop index 1..N-1: local port of the running node}, decision of the user
@@ -250,7 +280,11 @@ def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports
     Bridge ports are closed to anything but the server (SYSTEM_PROFILE_SPEC.md 15.7): `bridge_dests` - {index i of
     the hop that dials through a bridge port (the node hop, a reserved hop): [(host, port), ...] of its server(s)
     (server_dest)}; that bridge inbound goes to the hop before only for these, everything else -> blackhole
-    `block`; no sniffing on it (the route is by the real target). No servers for a bridge port - ChainError."""
+    `block`; no sniffing on it (the route is by the real target). No servers for a bridge port - ChainError.
+    Parallel reserve nodes of a hop ("Резервный узел", decision of the user 18.11.2026; `parallel` - {hop index i
+    (0..N-1): {"probe": probe port of the hop's own proxy, "members": [(url, probe port), ...]}}): see
+    _add_levels - the hop becomes a LEVEL of 1 + len(members) outbounds: the hop's own proxy first, the reserves in
+    order only while it is dead (priority failover, 18.11.2026)."""
     hops = list((chain or {}).get("hops") or [])
     n = len(hops)
     if not n:
@@ -353,22 +387,126 @@ def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports
             outbounds.append(out)
             inbounds.append(_socks_in(f"cand-{i + 1}-{j}", int(cport), False))
             rules.append({"type": "field", "inboundTag": [f"cand-{i + 1}-{j}"], "outboundTag": out["tag"]})
+    observatory = _add_levels(parallel, n, ni if exit_mode else -1, sockets, inbounds, outbounds, rules)
     if bridge_rules:
         rules += bridge_rules
         outbounds.append({"tag": BLOCK_TAG, "protocol": "blackhole", "settings": {"response": {"type": "none"}}})
-    return {
+    # the last hop is a node through its own socket (the exit node, a socket hop): probe() of the chain port and of
+    # probe-N asks what that node lets through (a split-tunnel WireGuard node - its own subnets, 17.11.2026)
+    last = exit_port if exit_mode and ni == n - 1 else sockets.get(n - 1)
+    _note_exit_node([port] + probe_ports + [int(p) for items in (candidates or {}).values() for _u, p in items],
+                    [port, probe_ports[-1]], last)
+    out = {
         # no access log: it would list every site visited; warnings only
         "log": {"loglevel": "warning", "access": "none"},
         "inbounds": inbounds,
         "outbounds": outbounds,
         "routing": {"domainStrategy": "AsIs", "rules": rules},
     }
+    if observatory is not None:
+        out["routing"]["balancers"] = observatory.pop("balancers")
+        out["observatory"] = observatory
+    return out
+
+
+# ── "Резервный узел" in parallel with a hop (decision of the user 18.11.2026) ──
+# Priority failover (decision of the user 18.11.2026, after chain-16: a leastPing level sent ALL the traffic through
+# the faster reserve KAZAKHSTAN 4 instead of the main USA node - the exit country changed): the hop's own proxy
+# carries the traffic always; reserve 1, 2, 3 - in this order, only while every member before it is dead; back to the
+# main one as soon as it answers again. No balancing by speed.
+LEVEL_PREFIX = "lvl-"                    # the loopback inbound tag / balancer tag of a level: lvl-<k>[-<r>]
+PAR_PROBE_INTERVAL = "2s"                # observatory pause between rounds: a dead member leaves within this + the
+                                         # probe (refused - at once, silence - xray's 5 s) - as the ~2 s tick of the
+                                         # sub-chain switch / the main node probe (chains_units.TICK_S)
+PAR_STRATEGY = "random"                  # one member per balancer: random over [it] = it while the observatory says
+                                         # alive; with a fallbackTag xray filters by the observatory (26.10.21)
+PAR_MEMBER = "p"                         # hop<k>p0 - the hop's own proxy, hop<k>p<j> - parallel reserve node j
+
+
+def par_tag(k: int, j: int) -> str:
+    """The outbound of member j of level k (1-based hop number): j 0 - the hop's own proxy."""
+    return f"hop{int(k)}{PAR_MEMBER}{int(j)}"
+
+
+def level_tag(k: int, r: int = 0) -> str:
+    """The balancer (and its loopback inbound tag) of step r of level k: r 0 - lvl-<k> (the hop's own proxy), r >= 1 -
+    lvl-<k>-<r> (reserve r)."""
+    return f"{LEVEL_PREFIX}{int(k)}" if not r else f"{LEVEL_PREFIX}{int(k)}-{int(r)}"
+
+
+def _add_levels(parallel: Optional[dict], n: int, ni: int, sockets: dict, inbounds: list, outbounds: list,
+                rules: list) -> Optional[dict]:
+    """Hop k (= index i + 1) with parallel reserve nodes becomes a LEVEL (checked on xray 26.10.21, 18.11.2026; any
+    hop of the chain - hop 1, the node hop `ni`, a socket hop of `sockets` too):
+    its own outbound is renamed hop<k>p0, every reserve node j is hop<k>p<j> (a URL dialled through hop<k-1> like
+    the hop itself; hop 1 - "socket:<port>" of a running node; any level - "socket:<port>" of the reserve chain
+    "Резервный узел", member "@reserve", 18.11.2026: a socks outbound without dialerProxy - a path of its own), and
+    `hop<k>` becomes a loopback outbound into the routing (inbound tag lvl-<k>). PRIORITY FAILOVER (18.11.2026, second decision): a ladder of one-member balancers -
+        lvl-<k>   selector [hop<k>p0]  fallbackTag lvl-<k>-1 (loopback)
+        lvl-<k>-r selector [hop<k>p<r>] fallbackTag lvl-<k>-<r+1> (loopback) ... the last reserve: fallbackTag hop<k>p0
+    (strategy PAR_STRATEGY: with a fallbackTag xray keeps only the members the observatory sees alive; a member not
+    observed yet is not alive - so before the first round and with every member dead the ladder ends on the hop's
+    own proxy, as without reserves). So everything that used hop<k> - the next hop's dialerProxy, chain-in, probe-k,
+    bridge-in - goes through hop<k>p0 while it answers, else through the first live reserve in order (TCP and UDP);
+    one observatory (PROBE_URL every PAR_PROBE_INTERVAL, concurrent) over all the levels, no restart. A probe inbound
+    per member: par-<k>-<j> -> hop<k>p<j> (its own health; the mod shows which member carries the level by the same
+    order - chains_model.par_active). Returns the observatory with "balancers" or None."""
+    if not parallel:
+        return None
+    by_tag = {o.get("tag"): o for o in outbounds}
+    selectors: list[str] = []
+    balancers: list[dict] = []
+    for i, spec in sorted(((int(k), v) for k, v in parallel.items()), key=lambda x: x[0]):
+        spec = spec if isinstance(spec, dict) else {"members": list(spec or [])}
+        members = list(spec.get("members") or [])
+        if not members:
+            continue
+        k = i + 1
+        if not 0 <= i <= n - 1:
+            raise ChainError(f"резервный узел: неверное звено {k}")
+        # the node hop / a socket hop (18.11.2026, second round): its own outbound is the node's socket (no
+        # dialerProxy) - renamed hop<k>p0 as any other; the members are dialled through hop<k-1> (a URL) or are a
+        # running node's socket, so with the node's socket dead the level goes on through a member
+        own = by_tag.get(f"hop{k}")
+        if own is None:
+            raise ChainError(f"звено {k}: нет звена для резервного узла")
+        own["tag"] = par_tag(k, 0)
+        for j, (url, pport) in enumerate(members, 1):
+            sp = _socket_cand_port(url)
+            if sp < 0 or (i == 0 and not sp):
+                raise ChainError(f"резервный узел звена {k}: нужен порт запущенного узла")
+            out = _socket_outbound(par_tag(k, j), sp) if sp else _hop_outbound(k, url)
+            out["tag"] = par_tag(k, j)                   # dialled through hop<k-1> - the level before, too
+            outbounds.append(out)
+            inbounds.append(_socks_in(f"par-{k}-{j}", int(pport), False))
+            rules.append({"type": "field", "inboundTag": [f"par-{k}-{j}"], "outboundTag": par_tag(k, j)})
+        if spec.get("probe"):
+            inbounds.append(_socks_in(f"par-{k}-0", int(spec["probe"]), False))
+            rules.append({"type": "field", "inboundTag": [f"par-{k}-0"], "outboundTag": par_tag(k, 0)})
+        outbounds.append({"tag": f"hop{k}", "protocol": "loopback", "settings": {"inboundTag": level_tag(k)}})
+        m = len(members)
+        for r in range(m + 1):                           # r 0 - the hop's own proxy, 1..m - the reserves in order
+            if r < m:
+                fb = level_tag(k, r + 1)
+                outbounds.append({"tag": fb, "protocol": "loopback", "settings": {"inboundTag": fb}})
+            else:
+                fb = par_tag(k, 0)                       # every member dead / not observed yet: the hop's own proxy
+            rules.append({"type": "field", "inboundTag": [level_tag(k, r)], "balancerTag": level_tag(k, r)})
+            # the selector is a PREFIX: hop<k>p<r> never matches another member (at most MAX_PARALLEL = 3 reserves)
+            balancers.append({"tag": level_tag(k, r), "selector": [par_tag(k, r)],
+                              "strategy": {"type": PAR_STRATEGY}, "fallbackTag": fb})
+        selectors.append(f"hop{k}{PAR_MEMBER}")
+    if not balancers:
+        return None
+    return {"subjectSelector": selectors, "probeUrl": PROBE_URL, "probeInterval": PAR_PROBE_INTERVAL,
+            "enableConcurrency": True, "balancers": balancers}
 
 
 def signature(chain: dict, via: int, urls: list[str], exit_port: Optional[int] = None,
               bridge_port: Optional[int] = None, node_hop: Optional[int] = None,
               candidate_urls: Optional[list] = None, socket_ports: Optional[dict] = None,
-              private: Optional[list] = None, bridge_dests: Optional[dict] = None) -> str:
+              private: Optional[list] = None, bridge_dests: Optional[dict] = None,
+              parallel_urls: Optional[list] = None) -> str:
     """What makes two runs of a chain equal (hops, via, port, URLs, exit-node mode and its ports, the socket hops
     and their ports, the candidates - "socket:<port>" ones too, the private AmneziaWG copies of reserved hops -
     `private`, stable stand-ins of them, not their ports): restart only when it changed. The URLs are only
@@ -385,7 +523,10 @@ def signature(chain: dict, via: int, urls: list[str], exit_port: Optional[int] =
                        **({"sockets": sockets} if sockets else {}),
                        **({"bridge_dests": dests} if dests else {}),
                        **({"private": hashlib.sha256("\n".join(str(u) for u in private).encode("utf-8"))
-                           .hexdigest()} if private else {})}, sort_keys=True, ensure_ascii=False)
+                           .hexdigest()} if private else {}),
+                       # "Резервный узел" in parallel: "<hop index>:<sid>:<url | socket:port>" of every member
+                       **({"parallel": hashlib.sha256("\n".join(str(u) for u in parallel_urls).encode("utf-8"))
+                           .hexdigest()} if parallel_urls else {})}, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()[:32]
 
 
@@ -451,6 +592,7 @@ class ChainProcess:
     def __init__(self, chain_id: str, runtime_dir: Path, xray: Optional[Path] = None, popen=subprocess.Popen):
         self.chain_id = str(chain_id)
         self.dir = Path(runtime_dir) / self.chain_id
+        _note_runtime_dir(Path(runtime_dir))
         self.xray = Path(xray) if xray else None
         self._popen = popen
         self._proc = None
@@ -653,15 +795,321 @@ def _kill_private(chain_dir: Path) -> int:
 
 
 # ── probes ──
-def probe(port: int, timeout: float = 8.0) -> tuple[bool, Optional[int]]:
+# 18.11.2026 (CPU): probe() / probe_split() ran each probe in an event loop of its own (asyncio.new_event_loop ->
+# an IOCP port + a loopback socketpair - a TCP connection on Windows, left in TIME_WAIT on both ephemeral ports -
+# plus a default executor of its own whose 3-5 threads were made and ended per probe). The chains mod probes every
+# failover unit every 2 s: ~1900 such TIME_WAIT pairs on the loopback at a time (netstat), 12k TIME_WAIT in all
+# against the 16k ephemeral ports, ~150+ threads made a second; the kernel time of the mod was 0.96 core of its
+# 1.4. Now one long-lived loop in a daemon thread runs the same coroutines (run_coroutine_threadsafe), with one
+# shared executor that reuses its threads. Same targets, quorum, timeouts and result; PROBE_THREADS is far above the
+# handshakes ever open at once (a per-probe executor was capped at min(32, cpus + 4) per probe too), so nothing
+# queues. Called from that loop's own thread (never by the callers here) - a private loop as before.
+PROBE_THREADS = 512
+_probe_loop_lock = threading.Lock()
+_probe_loop_box: dict = {"loop": None, "thread": None}
+
+
+def _shared_probe_loop() -> asyncio.AbstractEventLoop:
+    with _probe_loop_lock:
+        loop, thread = _probe_loop_box["loop"], _probe_loop_box["thread"]
+        if loop is not None and thread is not None and thread.is_alive() and not loop.is_closed():
+            return loop
+        from concurrent.futures import ThreadPoolExecutor
+        loop = asyncio.new_event_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=PROBE_THREADS, thread_name_prefix="probe-io"))
+        thread = threading.Thread(target=loop.run_forever, daemon=True, name="chain-probe-loop")
+        thread.start()
+        _probe_loop_box.update(loop=loop, thread=thread)
+        return loop
+
+
+def _run_probe(make: Any, guard: float) -> Any:
+    """make() -> the coroutine of a probe, run to its end on the shared probe loop; its exception is raised here.
+    `guard` - seconds after which a probe that never ended (its own timeouts bound it far below) is cancelled and
+    TimeoutError raised: a stuck shared loop costs a failed probe, never a hung caller."""
+    if threading.current_thread() is _probe_loop_box["thread"]:
+        loop = asyncio.new_event_loop()                 # the old way (re-entered from the loop itself)
+        try:
+            return loop.run_until_complete(make())
+        finally:
+            loop.close()
+    fut = asyncio.run_coroutine_threadsafe(make(), _shared_probe_loop())
+    try:
+        return fut.result(guard)
+    except BaseException:
+        fut.cancel()
+        raise
+
+
+def _tls_ok(port: int, host: str, timeout: float) -> bool:
+    """A TLS handshake with host:443 (by name) through the SOCKS5 on 127.0.0.1:port."""
+    from .bridge import measure_server
+    try:
+        took = measure_server(int(port), host, 443, host, True, timeout)
+    except Exception:
+        return False
+    return not isinstance(took, bool) and took is not None
+
+
+# ── a split-tunnel exit node (17.11.2026) ──
+# chain-24 "On-Bridge · WorkProxy" / chain-25 "Ktalk · WorkProxy": the last hop is a WireGuard node (Proxy-7 :1030)
+# whose AllowedIPs are only the work subnets; everything else (www.gstatic.com, all of PROBE_TARGETS / REAL_TARGETS)
+# leaves the node by its fallbackProxy (the System Proxy :1015) or nowhere. The ordinary probe measured that fallback,
+# not the chain: "выход не отвечает" while the tunnel worked, the bridge was rotated and the node restarted again and
+# again. Through such a node the probe asks the addresses of the node's own AllowedIPs - read from the node's xray
+# config, nothing hard-coded: one of them sending anything back on SPLIT_PORTS is "works". Private addresses only
+# (they are reachable through the tunnel alone, so an answer cannot come by another way); the first address of a
+# subnet stands for the subnet. The address that answered is asked first next time (one connection per check).
+SPLIT_PORTS = (443, 80, 22)
+SPLIT_PARALLEL = 12                      # connections at once; the first answer ends the probe
+SPLIT_MAX_HOSTS = 16                     # addresses asked by one probe
+SPLIT_HELLO = b"HEAD / HTTP/1.0\r\n\r\n"    # an SSH server answers with its banner anyway, a TLS one with an alert
+NODE_CONFIG = "xray-config-{port}.json"  # == xray.runner.write_config: the xray config of the node on that port
+_DEFAULT_ROUTES = frozenset({"0.0.0.0/0", "::/0"})
+
+_exit_nodes: dict[int, int] = {}         # chain port / probe-N port -> local port of the node that is the last hop
+_runtime_dirs: list = []                 # folders of the nodes' configs (<runtime>; learnt from <runtime>/mods/chains)
+_split_cache: dict = {}                  # config path -> (mtime, targets)
+_split_good: dict[int, tuple] = {}       # node port -> (ip, port) that answered last
+
+
+def _note_runtime_dir(chains_dir: Path) -> None:
+    """ChainProcess(runtime_dir=<runtime>/mods/chains): the nodes' xray configs are in <runtime>."""
+    try:
+        root = Path(chains_dir).resolve().parent.parent
+    except (OSError, RuntimeError, ValueError):
+        return
+    if root not in _runtime_dirs:
+        _runtime_dirs.insert(0, root)
+
+
+def _note_exit_node(ports: list, last_ports: list, node_port: Optional[int]) -> None:
+    """A chain config was built: its ports forget what they meant before; the chain port and probe-N (the ways that
+    end at the last hop) remember the node of the last hop (`node_port`; None - the last hop is dialled by URL)."""
+    for p in ports:
+        try:
+            _exit_nodes.pop(int(p), None)
+        except (TypeError, ValueError):
+            continue
+    if node_port:
+        for p in last_ports:
+            _exit_nodes[int(p)] = int(node_port)
+
+
+def exit_node_port(port: int) -> int:
+    """The local port of the node that is the last hop of the chain behind `port` (chain port / probe-N); 0 - none."""
+    try:
+        return int(_exit_nodes.get(int(port)) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _node_config_paths(node_port: int) -> list[Path]:
+    dirs = list(_runtime_dirs) + [Path(__file__).resolve().parent.parent / "runtime"]
+    out: list[Path] = []
+    for d in dirs:
+        p = Path(d) / NODE_CONFIG.format(port=int(node_port))
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def _split_routes(config: dict) -> Optional[list[str]]:
+    """The AllowedIPs of the WireGuard outbound of a node's xray config when they are NOT the whole internet (a
+    split tunnel); None - not a WireGuard node or a full tunnel."""
+    found: list[str] = []
+    wg = False
+    for out in (config or {}).get("outbounds") or []:
+        if not isinstance(out, dict) or str(out.get("protocol") or "").lower() != "wireguard":
+            continue
+        wg = True
+        for peer in (out.get("settings") or {}).get("peers") or []:
+            for a in (peer or {}).get("allowedIPs") or []:
+                a = str(a).strip()
+                if a and a not in found:
+                    found.append(a)
+    if not wg or not found or _DEFAULT_ROUTES & set(found):
+        return None
+    return found
+
+
+def split_targets(routes: list) -> list[str]:
+    """The addresses a split-tunnel probe asks, in the order of `routes`: a private IPv4 host (/32) as it is, a
+    private subnet by its first address; at most SPLIT_MAX_HOSTS. Public addresses are not asked."""
+    hosts: list[str] = []
+    nets: list[str] = []
+    for r in routes or []:
+        try:
+            net = ipaddress.ip_network(str(r).strip(), strict=False)
+        except ValueError:
+            continue
+        if net.version != 4 or not net.is_private or net.is_loopback or net.is_link_local:
+            continue
+        if net.num_addresses == 1:
+            ip = str(net.network_address)
+            if ip not in hosts:
+                hosts.append(ip)
+        elif net.num_addresses > 2:
+            ip = str(net.network_address + 1)
+            if ip not in nets:
+                nets.append(ip)
+    out = hosts + [ip for ip in nets if ip not in hosts]
+    return out[:SPLIT_MAX_HOSTS]
+
+
+def node_split_targets(node_port: int) -> list[str]:
+    """split_targets of the node on `node_port` when it is a split-tunnel WireGuard node (read from its xray config,
+    cached by mtime); [] - not one / no config. Never raises."""
+    for path in _node_config_paths(node_port):
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        key = str(path)
+        cached = _split_cache.get(key)
+        if cached and cached[0] == mtime:
+            return list(cached[1])
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        routes = _split_routes(data if isinstance(data, dict) else {})
+        targets = split_targets(routes) if routes else []
+        _split_cache[key] = (mtime, targets)
+        return list(targets)
+    return []
+
+
+def probe_split(port: int, targets: list, timeout: float = 8.0, node_port: int = 0) -> tuple[bool, Optional[int]]:
+    """A probe through a split-tunnel node: (ok, ms). Every address of `targets` x SPLIT_PORTS through the SOCKS5 on
+    127.0.0.1:port (at most SPLIT_PARALLEL at once), the one that answered last time first; ok as soon as one sends
+    anything back (a refused / silent port and a dead tunnel send nothing). ms - until that answer."""
+    from .socks_client import open_via_socks5
+
+    pairs = [(str(ip), int(p)) for ip in targets or [] for p in SPLIT_PORTS]
+    good = _split_good.get(int(node_port or 0))
+    if good in pairs:
+        pairs.remove(good)
+        pairs.insert(0, good)
+    if not pairs:
+        return False, None
+    started = time.monotonic()
+
+    async def one(ip: str, p: int, sem: asyncio.Semaphore) -> Optional[tuple]:
+        async with sem:
+            left = timeout - (time.monotonic() - started)
+            if left <= 0.05:
+                return None
+            writer = None
+            try:
+                reader, writer = await asyncio.wait_for(
+                    open_via_socks5("127.0.0.1", int(port), ip, p, timeout=left), left)
+                writer.write(SPLIT_HELLO)
+                await writer.drain()
+                left = timeout - (time.monotonic() - started)
+                data = await asyncio.wait_for(reader.read(1), max(0.05, left))
+            except Exception:
+                return None
+            finally:
+                if writer is not None:
+                    writer.close()
+            return (time.monotonic() - started, (ip, p)) if data else None
+
+    async def run() -> Optional[tuple]:
+        sem = asyncio.Semaphore(SPLIT_PARALLEL)
+        rest = pairs
+        if good and pairs[0] == good:                   # the last good one alone first: one connection per check
+            try:                                        # half of the time at most: the rest is for the others
+                got = await asyncio.wait_for(one(*good, asyncio.Semaphore(1)), timeout / 2)
+            except asyncio.TimeoutError:
+                got = None
+            if got is not None:
+                return got
+            rest = pairs[1:]
+        tasks = [asyncio.ensure_future(one(ip, p, sem)) for ip, p in rest]
+        try:
+            for fut in asyncio.as_completed(tasks):
+                got = await fut
+                if got is not None:
+                    return got
+            return None
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    try:                                                # 18.11.2026: the shared probe loop (_run_probe)
+        got = _run_probe(lambda: asyncio.wait_for(run(), timeout + 1.0), timeout + 10.0)
+    except Exception:
+        got = None
+    if not got:
+        return False, None
+    took, pair = got
+    if node_port:
+        _split_good[int(node_port)] = pair
+    return True, max(1, int(round(took * 1000)))
+
+
+def _split_probe_of(port: int) -> Optional[tuple]:
+    """(node port, targets) when the way behind `port` ends at a split-tunnel node, else None."""
+    node = exit_node_port(port)
+    if not node:
+        return None
+    targets = node_split_targets(node)
+    return (node, targets) if targets else None
+
+
+def probe(port: int, timeout: float = 8.0, hosts: Any = ()) -> tuple[bool, Optional[int]]:
     """End-to-end probe through the SOCKS5 on 127.0.0.1:port: (ok, ms).
 
-    PROBE_QUORUM hosts of PROBE_TARGETS (independent providers) must answer as expected. All are asked in
-    parallel and the probe ends as soon as the quorum is reached (the rest cancelled) or can no longer be
-    reached - so it never takes longer than one `timeout`. ms - how long the first right answer took."""
+    PROBE_QUORUM hosts of PROBE_TARGETS (independent providers) must answer as expected, AND a real site must
+    answer: a TLS handshake with one of REAL_TARGETS, AND with every host of `hosts` (the sites of the
+    applications that go through this chain - discord.com for Discord; apps_model.probe_hosts). All are asked in
+    parallel and the probe ends as soon as everything is reached (the rest cancelled) or can no longer be - so it
+    never takes longer than one `timeout`. ms - how long the first right answer of the quorum took.
+    The way behind `port` ends at a split-tunnel WireGuard node (build_chain_config noted it; the node's AllowedIPs
+    are not the whole internet): probe_split through the node's own subnets instead - the internet hosts above and
+    `hosts` leave such a node by its fallback, not by the chain (17.11.2026, chain-24 / chain-25 WorkProxy)."""
     from .socks_client import http_get_via_socks5
 
+    split = _split_probe_of(port)
+    if split:
+        return probe_split(port, split[1], timeout, node_port=split[0])
     started = time.monotonic()
+    must = [str(h).strip() for h in (hosts or ()) if str(h or "").strip()]
+    must = list(dict.fromkeys(must))
+
+    async def tls(host: str) -> bool:
+        loop = asyncio.get_running_loop()
+        try:
+            return bool(await asyncio.wait_for(loop.run_in_executor(None, _tls_ok, port, host, timeout),
+                                               timeout + 1.0))
+        except Exception:
+            return False
+
+    async def real() -> bool:
+        """One of REAL_TARGETS answers (asked in parallel, the first success wins)."""
+        tasks = [asyncio.ensure_future(tls(h)) for h in REAL_TARGETS]
+        try:
+            for fut in asyncio.as_completed(tasks):
+                if await fut:
+                    return True
+            return False
+        finally:
+            for t in tasks:
+                t.cancel()
+
+    async def sites() -> bool:
+        """The real site and every application host answer."""
+        checks = [asyncio.ensure_future(real())] + [asyncio.ensure_future(tls(h)) for h in must]
+        try:
+            for fut in asyncio.as_completed(checks):
+                if not await fut:
+                    return False                        # one failed: no need to wait for the rest
+            return True
+        finally:
+            for t in checks:
+                t.cancel()
 
     async def one(target) -> Optional[float]:
         host, path, code, text = target
@@ -699,13 +1147,23 @@ def probe(port: int, timeout: float = 8.0) -> tuple[bool, Optional[int]]:
             await asyncio.gather(*tasks, return_exceptions=True)
         return done if len(done) >= need else []
 
-    loop = asyncio.new_event_loop()
-    try:
-        done = loop.run_until_complete(run())
+    async def both() -> list:
+        quorum, real_ok = asyncio.ensure_future(run()), asyncio.ensure_future(sites())
+        try:
+            for fut in asyncio.as_completed([quorum, real_ok]):
+                got = await fut
+                if not got:
+                    return []                           # either part failed: the probe failed
+            return quorum.result()
+        finally:
+            for t in (quorum, real_ok):
+                t.cancel()
+            await asyncio.gather(quorum, real_ok, return_exceptions=True)
+
+    try:                                                # 18.11.2026: the shared probe loop (_run_probe)
+        done = _run_probe(both, timeout + 10.0)         # a TLS thread still running ends by its own timeout
     except Exception:
         return False, None
-    finally:
-        loop.close()
     if not done:
         return False, None
     return True, max(1, int(round(min(done) * 1000)))

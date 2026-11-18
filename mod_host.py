@@ -17,6 +17,7 @@ import runpy
 import socket
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,7 +30,8 @@ from vless2socks.paths import APP_DIR, BUNDLE_DIR, FROZEN
 __all__ = ["MOD_API_VERSION", "MODS_DIR_NAME", "DISABLED_KEY", "ModError", "ModManifest", "mods_dirs",
            "load_manifest", "discover", "find", "is_enabled", "launch_command", "send_control", "open_mod",
            "code_stamp", "run_mod_in_process", "ipc_reply", "request_control", "ensure_running",
-           "backup_files", "valid_backup_path", "relay_table", "runtime_dir", "runtime_root", "BACKGROUND_FLAG", "HOST_IPC_COMMANDS"]
+           "backup_files", "valid_backup_path", "relay_table", "runtime_dir", "runtime_root", "BACKGROUND_FLAG", "HOST_IPC_COMMANDS",
+           "kept_services", "ServiceWatch", "WATCHDOG_KEY", "watchdog_on"]
 
 MOD_API_VERSION = 2
 MODS_DIR_NAME = "mods"
@@ -39,6 +41,7 @@ _ID_RE = re.compile(r"^[a-z0-9_-]+$")
 _IPC_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 BACKGROUND_FLAG = "--background"          # a service mod started with the host: no window, tray only
 MAX_REPLY_BYTES = 4 * 1024 * 1024         # request_control: longest reply read
+QUIT_WAIT_S = 10.0                        # ensure_running: a copy answering "QUITTING" frees its port within this
 #: host-side state of the mods (node tags / cards caches): <RUNTIME_ROOT>/<mod_id>/...
 RUNTIME_ROOT = APP_DIR / "runtime" / "mods"
 #: host IPC commands the host answers itself - a mod cannot take them over (relay_table)
@@ -47,7 +50,7 @@ HOST_IPC_COMMANDS = frozenset({
     "MOD_HELLO", "MOD_LIST", "MOD_CARDS", "MOD_NODE_TAGS",
     "NODE_LIST", "NODE_CHECK_IP", "NODE_SET_ON_BRIDGE", "NODE_SHOW", "NODE_BRIDGE_SETUP",
     "NODE_START", "NODE_STOP", "NODE_RESTART", "SERVICES_RESTART", "NODE_CONF",
-    "NODE_CHAIN_BRIDGE", "NODE_RESERVE", "ONBRIDGE_MIGRATE", "NODE_DELETE"})
+    "NODE_CHAIN_BRIDGE", "NODE_RESERVE", "ONBRIDGE_MIGRATE", "NODE_DELETE", "WEB"})
 
 
 class ModError(ValueError):
@@ -297,22 +300,162 @@ def request_control(m: ModManifest, line: str, timeout: float = 30.0) -> Optiona
 def ensure_running(m: ModManifest, popen=subprocess.Popen, wait=time.sleep, timeout: float = 8.0) -> bool:
     """True when the mod answers PING - started with ``--background`` first when it does not (then PING
     every 0.3 s up to ``timeout``). A mod without a control port cannot be checked: False.
+    17.11.2026: any reply but "OK" is "not alive" - "QUITTING" is a copy that is closing (it frees its port at once):
+    wait until the port is silent (<= QUIT_WAIT_S), start, and when the start still does not answer halfway through
+    ``timeout`` (it lost the port to the closing copy and exited) - start once more.
     Blocks: never call it on the Tk thread."""
     if not m.control_port:
         return False
-    if send_control(m, "PING") == "OK":
+    first = send_control(m, "PING")
+    if first == "OK":
         return True
+    closing = first is not None
+    if closing:
+        waited = 0.0
+        while waited < QUIT_WAIT_S:
+            reply = send_control(m, "PING", timeout=0.5)
+            if reply == "OK":                         # someone else started it meanwhile
+                return True
+            if reply is None:
+                break
+            wait(0.3)
+            waited += 0.3
+    cmd = launch_command(m, extra=[BACKGROUND_FLAG])
     try:
-        popen(launch_command(m, extra=[BACKGROUND_FLAG]), cwd=str(APP_DIR), close_fds=True)
+        popen(cmd, cwd=str(APP_DIR), close_fds=True)
     except OSError:
         return False
     waited = 0.0
+    again = closing
     while waited < timeout:
         wait(0.3)
         waited += 0.3
-        if send_control(m, "PING", timeout=0.5) == "OK":
+        reply = send_control(m, "PING", timeout=0.5)
+        if reply == "OK":
             return True
+        if again and reply is None and waited >= timeout / 2:
+            again = False
+            try:
+                popen(cmd, cwd=str(APP_DIR), close_fds=True)
+            except OSError:
+                pass
     return False
+
+
+WATCH_INTERVAL_S = 15.0         # ServiceWatch: one PING round this often
+WATCH_MISSES = 2                # PING missed this many rounds in a row -> started again (a --mod-restart helper
+                                # that QUITs a mod and starts it itself gets its gap)
+WATCH_BACKOFF_S = (30.0, 60.0, 120.0, 300.0)   # a start that did not answer: the next try only after this long
+WATCHDOG_KEY = "mods_watchdog"  # settings.json bool (Моды -> ⚙, default on): ServiceWatch starts the stopped mods
+
+
+def watchdog_on(settings_get=None) -> bool:
+    """settings ``mods_watchdog`` (read at call time; missing / unreadable -> on)."""
+    get = settings_get or settings_manager.get_setting
+    try:
+        val = get(WATCHDOG_KEY, True)
+    except Exception:
+        return True
+    return val is not False
+
+
+def kept_services(mods, settings_get=None) -> list:
+    """The mods the host keeps up while it runs: ``service`` (they have the --background start), a control port
+    to check them, not switched off (settings ``mods_disabled``, read at call time). Autostart settings do not
+    count: they only decide whether the window opens at start (16.11.2026)."""
+    return [m for m in mods if m.service and m.control_port and is_enabled(m, settings_get)]
+
+
+class ServiceWatch:
+    """The service mods live as long as the host (16.11.2026): ``run`` PINGs them every WATCH_INTERVAL_S in a
+    background thread and starts (``ensure``, i.e. --background, no window) the one that missed WATCH_MISSES
+    rounds; a start that does not answer backs off (WATCH_BACKOFF_S) - no restart storm. ``stop_all`` (host
+    exit) ends the watch and QUITs them: a chain or the apps TUN rides on the host's nodes, which go down with it.
+    settings ``mods_watchdog`` (WATCHDOG_KEY, read every round) off -> no PINGs, no starts; back on -> the first
+    round starts at once every kept mod that does not answer (no WATCH_MISSES wait, no backoff), as ``kick`` does.
+    ``ensure`` / ``send`` / ``clock`` / ``settings_get`` are injectable (gui passes its own mod_host reference)."""
+
+    def __init__(self, mods, ensure=None, send=None, settings_get=None, clock=time.monotonic,
+                 log: Optional[Callable[[str], None]] = None):
+        self.mods = list(mods)
+        self.ensure = ensure or ensure_running
+        self.send = send or send_control
+        self.settings_get = settings_get
+        self.clock = clock
+        self.log = log
+        self.stopped = False
+        self._misses: dict = {}
+        self._fails: dict = {}
+        self._next: dict = {}
+        self._off = False                   # the last round saw the watchdog off
+        self._lock = threading.Lock()       # check() from the watch thread and kick() from the web op
+
+    def _say(self, msg: str) -> None:
+        if self.log:
+            try:
+                self.log(msg)
+            except Exception:
+                pass
+
+    def check(self, force: bool = False) -> list:
+        """One round; the ids started in it. ``force`` (kick / the watchdog just turned on): a mod that does not
+        answer is started now - no WATCH_MISSES wait, no backoff."""
+        with self._lock:
+            if not watchdog_on(self.settings_get):
+                self._off = True
+                for d in (self._misses, self._fails, self._next):
+                    d.clear()
+                return []
+            if self._off:
+                self._off = False
+                force = True
+                self._say("🎛 [Mods] watcher on - starting the mods that do not answer")
+            return self._round(force)
+
+    def kick(self) -> list:
+        """The watchdog was just switched on (web Моды -> ⚙): start now every kept mod that does not answer.
+        Off -> nothing. Blocks (PING + starts): never on the Tk thread."""
+        if self.stopped:
+            return []
+        return self.check(force=True)
+
+    def _round(self, force: bool) -> list:
+        started = []
+        for m in kept_services(self.mods, self.settings_get):
+            if self.stopped:
+                break
+            if self.send(m, "PING") == "OK":
+                for d in (self._misses, self._fails, self._next):
+                    d.pop(m.id, None)
+                continue
+            self._misses[m.id] = self._misses.get(m.id, 0) + 1
+            if not force and (self._misses[m.id] < WATCH_MISSES or self.clock() < self._next.get(m.id, 0.0)):
+                continue
+            if self.ensure(m):
+                started.append(m.id)
+                for d in (self._misses, self._fails, self._next):
+                    d.pop(m.id, None)
+                self._say(f"🎛 [Mods] {m.id}: not answering - started again in the background")
+                continue
+            n = self._fails.get(m.id, 0)
+            self._fails[m.id] = n + 1
+            delay = WATCH_BACKOFF_S[min(n, len(WATCH_BACKOFF_S) - 1)]
+            self._next[m.id] = self.clock() + delay
+            self._say(f"⚠️ [Mods] {m.id}: does not start - next try in {int(delay)} s")
+        return started
+
+    def run(self, stop, interval: float = WATCH_INTERVAL_S) -> None:
+        """Rounds until ``stop`` (threading.Event) is set or stop_all ran; blocks: a daemon thread only."""
+        while not stop.wait(interval) and not self.stopped:
+            try:
+                self.check()
+            except Exception as err:
+                self._say(f"⚠️ [Mods] watch: {err}")
+
+    def stop_all(self) -> list:
+        """Host exit: no more starts, QUIT to every kept mod; the ids that answered OK."""
+        self.stopped = True
+        return [m.id for m in kept_services(self.mods, self.settings_get) if self.send(m, "QUIT") == "OK"]
 
 
 def _installed(mods) -> list:
@@ -357,6 +500,207 @@ def runtime_dir(mod_id: str) -> Path:
     return runtime_root() / mod_id
 
 
+# ── the instance lock of a mod (17.11.2026) ──
+# After QUIT a mod closes its control port at once (a new copy can bind it) but goes on stopping its chains / TUN for
+# up to quit()'s 8 s + EXIT_GRACE_S 12 s. A new copy started meanwhile shared the pid / config files of
+# runtime/mods/<id>/*, met the chain ports still taken and its kill_orphans could kill the xray the old copy was still
+# (re)starting. Now every copy writes <runtime_dir>/instance.lock = {"pid", "created", "name"} right after it bound
+# its control port (so it is the only new copy) and starts its traffic work (Watcher: kill_orphans, the chains / TUN)
+# only after the copy named in the lock before it is gone - at most PREVIOUS_WAIT_S, then that one process (the same
+# pid AND the same creation time: a reused pid is never touched) is killed. The lock is removed at exit (only when it
+# is still this copy's).
+INSTANCE_LOCK = "instance.lock"
+PREVIOUS_WAIT_S = 30.0          # the old copy: quit() 8 s + EXIT_GRACE_S 12 s + Tk / load margin
+PREVIOUS_KILL_WAIT_S = 5.0      # after TerminateProcess: until the old copy is really gone
+CREATED_SLACK_S = 1.0           # creation times of the same process read twice differ by rounding only
+
+
+def _proc_info(pid: int):
+    """(exe name, creation unix time) of a live process, None when it is gone (chain_runtime: no psutil)."""
+    from vless2socks.chain_runtime import _proc_info as info
+    return info(int(pid))
+
+
+def _kill_pid(pid: int) -> bool:
+    from vless2socks.chain_runtime import _kill
+    return _kill(int(pid))
+
+
+def instance_lock_path(mod_id: str) -> Path:
+    return runtime_dir(mod_id) / INSTANCE_LOCK
+
+
+def _read_record(path: Path) -> Optional[dict]:
+    try:
+        rec = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    try:
+        rec["pid"] = int(rec.get("pid") or 0)
+        rec["created"] = float(rec["created"]) if rec.get("created") is not None else None
+    except (TypeError, ValueError):
+        return None
+    return rec if rec["pid"] > 0 else None
+
+
+def _write_record(path: Path, rec: dict) -> bool:
+    path = Path(path)
+    tmp = path.with_name(f"{path.name}.{rec.get('pid')}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(rec), encoding="utf-8")
+        tmp.replace(path)
+        return True
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def process_record(pid: int, info=None) -> Optional[dict]:
+    """{"pid", "created", "name"} of a live process (None: gone / cannot be read)."""
+    got = (info or _proc_info)(pid)
+    if got is None:
+        return None
+    name, created = got
+    return {"pid": int(pid), "created": float(created), "name": str(name)}
+
+
+def same_process(rec: Optional[dict], info=None) -> bool:
+    """The process of the record is alive and it IS that process: the same creation time (a pid reused by another
+    process has a later one) and, when known, the same exe name. A record without a creation time - never."""
+    if not rec or not rec.get("pid") or rec.get("created") is None:
+        return False
+    got = (info or _proc_info)(rec["pid"])
+    if got is None:
+        return False
+    name, created = got
+    if abs(float(created) - float(rec["created"])) > CREATED_SLACK_S:
+        return False
+    return not rec.get("name") or str(rec["name"]).lower() == str(name).lower()
+
+
+class InstanceLock:
+    """The instance lock of one mod copy. take() right after the control port is bound; wait_previous() before the
+    traffic work starts (in a thread: the control port answers meanwhile); release() at exit."""
+
+    def __init__(self, mod_id: str, path: Optional[Path] = None, pid: Optional[int] = None, info=None, kill=None,
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+                 log: Optional[Callable[[str], None]] = None) -> None:
+        self.mod_id = mod_id
+        self.path = Path(path) if path is not None else instance_lock_path(mod_id)
+        self.pid = int(pid) if pid is not None else _own_pid()
+        self.info = info or _proc_info
+        self.kill = kill or _kill_pid
+        self.clock, self.sleep = clock, sleep
+        self.log = log or (lambda msg: None)
+        self.own: Optional[dict] = None
+        self.previous: Optional[dict] = None
+
+    def take(self) -> Optional[dict]:
+        """Read the copy before (a live one - self.previous) and write this copy's record. Returns self.previous."""
+        prev = _read_record(self.path)
+        if prev is not None and (prev["pid"] == self.pid or not same_process(prev, self.info)):
+            prev = None                               # gone / a reused pid / this very process
+        self.previous = prev
+        self.own = process_record(self.pid, self.info) or {"pid": self.pid, "created": None, "name": ""}
+        if not _write_record(self.path, self.own):
+            self.log(f"instance lock: cannot write {self.path}")
+        if prev is not None:
+            self.log(f"instance lock: the previous copy (pid {prev['pid']}) is still alive")
+        return prev
+
+    def wait_previous(self, limit: float = PREVIOUS_WAIT_S, step: float = 0.2) -> str:
+        """Until the previous copy is gone: "none" (there was none), "gone", "killed" (still alive after `limit` -
+        killed by its pid, only that process), "stuck" (could not be killed). The lock is written again after."""
+        prev = self.previous
+        if prev is None:
+            return "none"
+        start = self.clock()
+        result = "gone"
+        while same_process(prev, self.info):
+            if self.clock() - start >= limit:
+                self.log(f"instance lock: the previous copy (pid {prev['pid']}) still alive after {limit:.0f} s - "
+                         f"killing it")
+                self.kill(prev["pid"])
+                result = "stuck"
+                end = self.clock() + PREVIOUS_KILL_WAIT_S
+                while self.clock() < end:
+                    if not same_process(prev, self.info):
+                        result = "killed"
+                        break
+                    self.sleep(step)
+                break
+            self.sleep(step)
+        if result == "gone":
+            self.log(f"instance lock: the previous copy (pid {prev['pid']}) is gone after "
+                     f"{self.clock() - start:.1f} s")
+        elif result == "stuck":
+            self.log(f"instance lock: the previous copy (pid {prev['pid']}) could not be killed")
+        self.previous = None
+        if self.own is not None:                      # the old copy's release may have raced our first write
+            _write_record(self.path, self.own)
+        return result
+
+    def release(self) -> None:
+        """Remove the lock when it still names this copy (a newer copy's lock is left alone). Idempotent."""
+        rec = _read_record(self.path)
+        if rec is None or rec["pid"] != self.pid:
+            return
+        if self.own and self.own.get("created") is not None and rec.get("created") is not None \
+                and abs(rec["created"] - self.own["created"]) > CREATED_SLACK_S:
+            return
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+
+def _own_pid() -> int:
+    import os
+    return os.getpid()
+
+
+def listener_pid(port: int, run=subprocess.run) -> Optional[int]:
+    """The pid listening on 127.0.0.1:<port> (TCP), from one ``netstat -ano -p TCP`` run; None when not found."""
+    try:
+        out = run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=10,
+                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
+            local = parts[1]
+            if local.rsplit(":", 1)[-1] == str(port) and local.rsplit(":", 1)[0] in ("127.0.0.1", "0.0.0.0"):
+                try:
+                    return int(parts[4])
+                except ValueError:
+                    return None
+    return None
+
+
+def adopt_running(m: ModManifest, listener=None, info=None) -> Optional[int]:
+    """Before QUIT of a running copy (restart_cli): make sure the instance lock names it, so the new copy waits for
+    it. A copy of older code (no lock) or a lost lock: the pid listening on its control port is written (the copy
+    answered PING "OK" just now). Returns the pid in the lock, None when it cannot be found."""
+    path = instance_lock_path(m.id)
+    rec = _read_record(path)
+    if rec is not None and same_process(rec, info):
+        return rec["pid"]
+    pid = (listener or listener_pid)(m.control_port)
+    if not pid or pid == _own_pid():
+        return None
+    rec = process_record(pid, info)
+    if rec is None or not _write_record(path, rec):
+        return None
+    return pid
+
+
 def code_stamp(m: ModManifest) -> str:
     """mtime (whole seconds) of the newest ``*.py`` in the mod folder: a mod started from older code
     answers an older VERSION. "0" on error."""
@@ -387,17 +731,24 @@ RESTART_WAIT_S = 20.0           # QUIT -> the port free: a mod with traffic stop
 UPDATE_PENDING = "shown (newer code waits - its connections are kept)"
 
 
-def open_mod(m: ModManifest, popen=subprocess.Popen, wait=time.sleep) -> str:
+def _send_show(m: ModManifest, show: str) -> None:
+    """``show`` to the running copy; a copy without SHOW_TK (older code answers UNKNOWN) gets plain SHOW."""
+    if send_control(m, show) != "OK" and show != "SHOW":
+        send_control(m, "SHOW")
+
+
+def open_mod(m: ModManifest, popen=subprocess.Popen, wait=time.sleep, show: str = "SHOW") -> str:
     """Bring the mod's window up; start it when it is not running. A copy running older code: a mod without
     traffic is closed and started anew (an update reaches the screen without closing it by hand); a mod that
     carries traffic (manifest "carries_traffic": chains, the TUN) is only shown - restarting it would drop every
-    working connection (13.11.2026: opening "Цепочки" rebuilt all 8 chains); its window offers the update."""
+    working connection (13.11.2026: opening "Цепочки" rebuilt all 8 chains); its window offers the update.
+    ``show``: the control command for a running copy ("SHOW_TK" - chains' Tk window, gui.show_mod_tk)."""
     if m.control_port and send_control(m, "PING") == "OK":
         if _inside_bundle(m) or send_control(m, "VERSION") == code_stamp(m):
-            send_control(m, "SHOW")
+            _send_show(m, show)
             return "shown"
         if m.carries_traffic:
-            send_control(m, "SHOW")
+            _send_show(m, show)
             return UPDATE_PENDING
         return restart_mod(m, popen=popen, wait=wait, show_on_fail=True)
     _start(m, popen)
@@ -447,9 +798,42 @@ def restart_cli(argv: Sequence[str], popen=subprocess.Popen, wait=time.sleep) ->
     extra = ["--background"] if "--background" in args else []
     if send_control(m, "PING") != "OK":
         popen(launch_command(m, extra=extra), cwd=str(APP_DIR), close_fds=True)
-        return 0
-    restart_mod(m, popen=popen, wait=wait, extra=extra, wait_s=RESTART_WAIT_S)
+    else:
+        try:                                          # the new copy waits for this one (instance lock, 17.11.2026)
+            adopt_running(m)
+        except Exception:
+            pass
+        if restart_mod(m, popen=popen, wait=wait, extra=extra, wait_s=RESTART_WAIT_S) != "restarted (newer code)":
+            return 0
+    confirm_started(m, popen=popen, wait=wait, extra=extra)
     return 0
+
+
+RESTART_CONFIRM_S = 30.0        # restart_cli: the new copy must answer PING within this (one more start halfway)
+
+
+def confirm_started(m: ModManifest, popen=subprocess.Popen, wait=time.sleep, extra: Sequence[str] = (),
+                    timeout: float = RESTART_CONFIRM_S) -> bool:
+    """After a start: PING every 0.5 s until "OK" (True). 17.11.2026: the copy started by --mod-restart could
+    meet the old one still holding the port (it took "OK" from it and exited) and the mod stayed down until
+    ServiceWatch (~4 min) - so a mod not up halfway through ``timeout`` gets one more start (a second copy while
+    the first is alive only finds the port taken and exits). "Up" = PING "OK" from a copy that runs the code on
+    disk (VERSION == code_stamp; a bundle - any): an old copy still answering is not the new one."""
+    waited, again = 0.0, True
+    stamp = code_stamp(m)
+    while waited < timeout:
+        wait(0.5)
+        waited += 0.5
+        if send_control(m, "PING", timeout=0.5) == "OK" and (
+                _inside_bundle(m) or send_control(m, "VERSION", timeout=0.5) == stamp):
+            return True
+        if again and waited >= timeout / 2:
+            again = False
+            try:
+                popen(launch_command(m, extra=extra), cwd=str(APP_DIR), close_fds=True)
+            except OSError:
+                pass
+    return False
 
 
 def run_mod_in_process(mod_id: str, mods_dir: Optional[Path] = None, rest: Optional[Sequence[str]] = None) -> int:

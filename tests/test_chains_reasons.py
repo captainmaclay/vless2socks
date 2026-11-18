@@ -46,7 +46,7 @@ class StaleActiveTest(tf.RunnerBase):
         self.assertFalse(self.state()["ok"])
         self.assertIn("killswitch цепочки", self.state()["error"])    # the block error is not wiped by keep
         n = len(self.switches)
-        self.rt.alive[1310] = 60
+        self.rt.alive[self.run_.units[self.run_.order[0]].via] = 60     # its own bridge (never another unit's)
         self.assertTrue(self.u.repick(self.cid_, self.run_.order[0]))
         self.u.tick(self.cid_)
         self.assertEqual(len(self.switches), n + 1)                   # the front really goes back
@@ -160,7 +160,7 @@ class NodeRestartTest(tf.RunnerBase):
         self.u._ensure_front(self.run_)                             # the front restarts while in block
         self.assertEqual(self.host.restarts, [1340])                 # no NODE_RESTART in block
         self.assertTrue(lines(self.logs, "NODE_RESTART Proxy-240 deferred"))
-        self.rt.alive[1310] = 60
+        self.rt.alive[1262] = 60                                     # its own bridge (never another unit's)
         self.assertTrue(self.u.repick(self.cid(), "unit-1"))         # leaves block: the node once
         self.assertEqual(self.run_.front_target, "unit-1")
         self.assertEqual(self.host.restarts, [1340, 1340])
@@ -276,13 +276,15 @@ class DeathReasonTest(tf.RunnerBase):
             self.assertFalse(self.u.repick(self.cid(), "unit-1"))
         silent = lines(self.logs, "unit-1 repick: pool silent")
         self.assertEqual(len(silent), 1)                                # transitions only
-        self.assertIn("0/3 candidates answered", silent[0])
+        self.assertIn("0/1 candidates answered", silent[0])          # Proxy-2 / Proxy-3: held by unit-2 / unit-3
         self.assertIn("reason=pool_silent", silent[0])
-        self.rt.alive[1263] = 70
+        self.host.nodes.append(tf.node("Proxy-4", 1264, "Польша", bridge=True))   # a free bridge (17.11.2026)
+        self.u.runs[self.cid()].nodes = self.host.node_list()
+        self.rt.alive[1264] = 70
         self.assertTrue(self.u.repick(self.cid(), "unit-1"))
         line = lines(self.logs, "killswitch lifted")[-1]
-        self.assertIn("reason=repick: Proxy-1 -> Proxy-3 (Proxy-1 dropped: bridge (hop 1, Proxy-1 :1262) dead", line)
-        self.assertIn("1/3 pool candidates answered", line)
+        self.assertIn("reason=repick: Proxy-1 -> Proxy-4 (Proxy-1 dropped: bridge (hop 1, Proxy-1 :1262) dead", line)
+        self.assertIn("1/2 pool candidates answered", line)
         self.assertIn("reason=repick: unit-1 works again", lines(self.logs, ": switch block -> unit-1")[-1])
 
     def test_warmup_reason(self):

@@ -62,7 +62,7 @@ TEXTS = {
            "cand_unknown": "?",
            "hop_id_tip": "Служебный id звена: {id}", "lock_user": "🔒 Закреплено: автоподбор выключен\nЩелчок - открепить",
            "lock_fixed": "🔒 {why}", "type_tip": "Тип звена: {type}",
-           "globe_tip": "Щелчок - проверить сейчас",
+           "globe_tip": "Щелчок - проверить сейчас", "remove_tip": "Удалить звено",
            "socket": "через сокет :{port}", "socket_down": "через сокет · узел не запущен",
            "socket_plain": "через сокет", "clone": "⧉ копия {name}", "clone_short": "⧉ копия", "clone_tip": "Копия цепочки {name}"},
     "en": {"id_tip": "Service id: {id}", "rename_tip": "Service id: {id}\nDouble click - rename",
@@ -79,7 +79,7 @@ TEXTS = {
            "cand_unknown": "?",
            "hop_id_tip": "Hop service id: {id}", "lock_user": "🔒 Pinned: auto-pick off\nClick - unpin",
            "lock_fixed": "🔒 {why}", "type_tip": "Hop type: {type}",
-           "globe_tip": "Click - check now",
+           "globe_tip": "Click - check now", "remove_tip": "Remove the hop",
            "socket": "via the socket :{port}", "socket_down": "via the socket · the node is not running",
            "socket_plain": "via the socket", "clone": "⧉ copy of {name}", "clone_short": "⧉ copy", "clone_tip": "A copy of the chain {name}"},
 }
@@ -454,7 +454,7 @@ class ChainStrip(tk.Frame):
     def __init__(self, master, view: ChainView, *, compact: bool = False, on_add_left=None, on_add_right=None,
                  on_hop_click=None, on_hop_menu=None, on_rename=None, colors: Optional[dict] = None,
                  scale: float = 1.0, bg: Optional[str] = None, on_nested_click=None, on_globe_click=None,
-                 on_lock_click=None, bare: bool = False):
+                 on_lock_click=None, bare: bool = False, on_hop_remove=None):
         self.C = dict(C)
         self.bare = bare                               # hops only (the mini strip of a sub-chain)
         self.C.update(colors or {})
@@ -471,6 +471,9 @@ class ChainStrip(tk.Frame):
         self.on_nested_click = on_nested_click         # on_nested_click(chain id): the mini line of a nested chain
         self.on_globe_click = on_globe_click           # on_globe_click(index): -1 the whole chain, else the hop
         self.on_lock_click = on_lock_click             # on_lock_click(index): the 🔒 of a hop pinned by the user
+        # on_hop_remove(index): "✕" in the corner of a hop box (13.11.2026: the sole bridge1 too - the chain becomes
+        # its exit alone); shown while the chain has 2+ hops, None - no "✕" (the mini editors, service chains)
+        self.on_hop_remove = on_hop_remove
         self.widgets: dict[str, Any] = {}
         self.tips: dict[str, Any] = {}
         self.editor: Optional[tk.Entry] = None
@@ -728,6 +731,14 @@ class ChainStrip(tk.Frame):
         lock.kind = ""
         lock.bind("<Button-1>", lambda e, k=i, w=lock: self._lock_clicked(k, w.kind))
         self._tip(f"hop_lock:{i}", lock, lambda k=i: self._lock_tip(k))
+        if self.on_hop_remove and len(self.view.hops) > 1:   # the number of hops changes - the boxes are rebuilt
+            rm = tk.Label(line1, text="✕", bg=C_["surface"], fg=C_["muted"], font=f["small"], cursor="hand2")
+            rm.pack(side=tk.RIGHT, padx=(self.px(6), 0))
+            rm.bind("<Button-1>", lambda e, k=i: self.on_hop_remove and self.on_hop_remove(k))
+            rm.bind("<Enter>", lambda e, w=rm: w.configure(fg=C_["red"]), add="+")
+            rm.bind("<Leave>", lambda e, w=rm: w.configure(fg=C_["muted"]), add="+")
+            self._tip(f"hop_remove:{i}", rm, lambda: _t("remove_tip"))
+            self.widgets[f"hop_remove:{i}"] = rm
         proto = tk.Label(box, text=" ", bg=C_["surface"], fg=C_["purple"], font=f["small"], anchor="w")
         proto.pack(fill=tk.X, padx=inner_x)
         wrap = self.px(170 if self.compact else 210)

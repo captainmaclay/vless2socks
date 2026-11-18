@@ -159,6 +159,26 @@ def unit_view(chain: dict, uid: str, state: Optional[dict], nodes=(), apps=None,
     return view
 
 
+def _set(widget, **kw) -> None:
+    """widget.configure(**kw) only when a value differs from what this panel last gave it (18.11.2026, CPU: the
+    unchanged configure of the units' labels on every Watcher probe was ~10% of the samples of the mod, py-spy -
+    each one re-measures the text and re-requests the geometry). The labels are configured by this panel only (their
+    tooltips read the panel's data dict), so the remembered values are what the widget holds; a new widget (_build)
+    starts with nothing remembered."""
+    last = getattr(widget, "_v2s_cfg", None)
+    if last is None:
+        last = {}
+        try:
+            widget._v2s_cfg = last
+        except AttributeError:
+            widget.configure(**kw)
+            return
+    todo = {k: v for k, v in kw.items() if k not in last or last[k] != v}
+    if todo:
+        widget.configure(**todo)
+        last.update(todo)
+
+
 class UnitsPanel:
     """The units of one chain card: the badge of the main unit (in `main_parent` - the total line of the chain strip -
     when given, else at the top of the panel), a mini strip per sub-chain with its role, state, ping and "✕", the
@@ -204,21 +224,23 @@ class UnitsPanel:
             self._build(rows)
             return
         if self.hint is not None:
-            self.hint.configure(text=hint)
+            _set(self.hint, text=hint)
         for r in rows:
             w = self.rows.get(r["id"])
             if w is None:
                 continue
-            w["role"].configure(text=r["role"], fg=self._role_fg(r))
-            w["status"].configure(text=r["status"], fg=self.C[r["color"]])
+            _set(w["role"], text=r["role"], fg=self._role_fg(r))
+            _set(w["status"], text=r["status"], fg=self.C[r["color"]])
             if w.get("bridge") is not None:
-                w["bridge"].configure(text=r["bridge"])
-            w["ping"].configure(text=r["ping"])
+                _set(w["bridge"], text=r["bridge"])
+            _set(w["ping"], text=r["ping"])
             w["data"].clear()
             w["data"].update(r)
             if w.get("strip") is not None:
                 view = self._view(r["id"])
-                if view is not None:
+                # 18.11.2026 (CPU): the same view as drawn - nothing to redraw (a mini strip has no manual checks /
+                # rename of its own: what it shows is its view only; ChainView / HopView are dataclasses, == by value)
+                if view is not None and view != getattr(w["strip"], "view", None):
                     w["strip"].update_view(view)
 
     def _role_fg(self, r: dict) -> str:

@@ -182,6 +182,33 @@ class UnitHopModelTest(unittest.TestCase):
         self.assertNotIn("id", old["hop"])
         self.assertEqual({k: v for k, v in first.items() if k != "id"}, sub_hop)
 
+    def test_promote_swaps_main_and_sub(self):
+        """"★ сделать основной" (17.11.2026): the sub's hop 1 becomes hop 1 of the chain, the old main hop 1 becomes
+        that sub at its place; hops 2..N and the standard flag unchanged; refusals change nothing."""
+        cm.ensure_hop_id(self.d, self.c, 0)
+        main = copy.deepcopy(self.c["hops"][0])
+        cf.add_sub(self.c, NODES, None, self.d)
+        sub = cf.add_sub(self.c, NODES, None, self.d)
+        self.c["failover"] = cf.STANDARD
+        sub_hop, rest = copy.deepcopy(sub["hop"]), copy.deepcopy(self.c["hops"][1:])
+        cf.promote(self.c, sub["id"])
+        self.assertEqual(cf.main_id(self.c), sub["id"])
+        self.assertEqual({k: v for k, v in self.c["hops"][0].items() if k != "id"}, sub_hop)
+        self.assertEqual(self.c["hops"][0]["id"], main["id"])
+        self.assertEqual(self.c["hops"][1:], rest)
+        self.assertEqual([s["id"] for s in self.c["subs"]], ["unit-2", "unit-1"])     # the old main at its place
+        self.assertEqual(self.c["subs"][1]["hop"], {k: v for k, v in main.items() if k != "id"})
+        self.assertTrue(cf.is_standard(self.c))
+        before = copy.deepcopy(self.c)
+        for bad in (sub["id"], "unit-9"):                                  # the main one / no such sub
+            with self.assertRaises(ValueError):
+                cf.promote(self.c, bad)
+        self.assertEqual(self.c, before)
+        cf.promote(self.c, "unit-1")                                       # and back
+        self.assertEqual(self.c["hops"][0]["ref"], main["ref"])
+        with self.assertRaises(ValueError):
+            cf.promote(plain()["chains"][0], "unit-2")                     # no subs
+
     def test_sync_sets_refreshes_the_sub_hop(self):
         sub = cf.add_sub(self.c, NODES, None, self.d)
         sub["hop"]["pool"] = ["A-1"]
@@ -299,6 +326,19 @@ class RunnerUnitPoolTest(tf.RunnerBase):
         self.assertEqual(sub["hop"]["ref"], sub["ref"])                    # stored in its hop
         self.assertEqual(self.unit_cfg("unit-2")["via"], {"A-1": 1401, "A-2": 1403, "A-3": 1405}[sub["ref"]])
         self.assertFalse(chain_front.killed(self.unit_cfg("unit-2")))
+
+    def test_promote_moves_the_front_to_the_new_main_unit(self):
+        self.w.step()
+        self.u.tick(self.cid())
+        run = self.u.runs[self.cid()]
+        self.assertEqual(run.active, "unit-1")
+        cf.promote(self.data["chains"][0], "unit-2")                       # POST .../units/unit-2/promote
+        self.data = cm.normalize(self.data)
+        self.w.step()
+        self.assertEqual(run.order[0], "unit-2")
+        self.assertEqual(run.active, "unit-2")                             # the front followed the new main one
+        self.assertTrue(any("made the main one by the user" in x for x in self.logs))
+        self.assertEqual(self.chain()["unit"]["id"], "unit-2")             # not swapped back
 
     def test_repick_of_the_main_unit_uses_the_main_pool(self):
         self.w.step()

@@ -244,12 +244,18 @@ class MenuTest(_AppsBase):
 
 
 class OpenModTest(_AppsBase):
+    def setUp(self):
+        super().setUp()
+        web = mock.patch("host_web.launch.wants_web", return_value=False)    # the Tk path (SPEC main 15)
+        web.start()
+        self.addCleanup(web.stop)
+
     def test_open_and_focus_run_off_the_tk_thread(self):
         manifest = SimpleNamespace(id="apps", icon="📦")
         done = threading.Event()
         seen = {}
 
-        def open_mod(m):
+        def open_mod(m, show="SHOW"):
             seen["thread"] = threading.current_thread()
             return "started"
 
@@ -291,7 +297,7 @@ class OpenModTest(_AppsBase):
         manifest = SimpleNamespace(id="apps", icon="📦")
         done = threading.Event()
         with mock.patch.object(self.app, "_installed_mod", return_value=manifest), \
-                mock.patch.object(gui.mod_host, "open_mod", side_effect=lambda m: done.set() or "shown"), \
+                mock.patch.object(gui.mod_host, "open_mod", side_effect=lambda m, show="SHOW": done.set() or "shown"), \
                 mock.patch.object(gui.mod_host, "send_control") as sc:
             self.app.open_apps_mod()
             self.assertTrue(done.wait(5))

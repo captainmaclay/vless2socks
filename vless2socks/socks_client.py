@@ -132,6 +132,20 @@ async def _connect(reader, writer, host: str, port: int, timeout: float) -> None
         )
 
 
+def _no_time_wait(writer) -> None:
+    """SO_LINGER {on, 0} before the close: the GET is over (its answer read, or given up), the connection is reset
+    instead of staying in TIME_WAIT on our side (18.11.2026: the end-to-end probes of the chains mod, 3 such GETs per
+    unit every 2 s, kept thousands of loopback TIME_WAIT against the 16k ephemeral ports; see bridge._no_time_wait)."""
+    try:
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            import os
+            import socket
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH" if os.name == "nt" else "ii", 1, 0))
+    except Exception:  # noqa: BLE001 - never costs the GET
+        pass
+
+
 async def http_get_via_socks5(
     socks_host: str,
     socks_port: int,
@@ -151,6 +165,7 @@ async def http_get_via_socks5(
     try:
         return await _http_exchange(reader, writer, host, path, timeout)
     finally:
+        _no_time_wait(writer)
         writer.close()
         try:
             await writer.wait_closed()

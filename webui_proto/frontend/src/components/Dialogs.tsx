@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, Loader2, Star } from "lucide-react";
+import { AlertTriangle, Loader2, ShieldCheck, Star } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -9,8 +10,9 @@ import { cn } from "@/lib/utils";
 import { api, useAct } from "@/hooks";
 import { useUi } from "@/store";
 import { HOP_TYPES, protoTitle, roleOf, T } from "@/texts";
-import type { AppState, Chain, HopRef } from "@/types";
-import { CountryChip } from "./bits";
+import { RESERVE_SID, type AppState, type Chain, type HopRef } from "@/types";
+import { CountryChip, STATE_TEXT } from "./bits";
+import { isRsvSid, reserveOf } from "./ReserveChain";
 import { isBuiltin } from "./Sets";
 
 /** "Add hop / pick node": chains_picker - KindChooser (one proxy / favorites sets), search, type filter. */
@@ -21,7 +23,10 @@ export function NodePicker({ state }: { state: AppState }) {
   const [kind, setKind] = useState<"proxy" | "sets">("proxy");
   const [chosenSets, setChosenSets] = useState<string[]>([]);
   useEffect(() => { if (picker) { setType(""); setKind("proxy"); setChosenSets([]); } }, [picker]);
-  const chain = picker && picker.mode !== "new" ? state.chains.find((c) => c.id === picker.cid) : undefined;
+  // a scoped id "cid#uid" (the reserve list of hop 1 of failover unit `uid`) names the chain before "#"
+  const chain = picker && picker.mode !== "new" ? state.chains.find((c) => c.id === picker.cid.split("#")[0]) : undefined;
+  const parUnit = picker?.mode === "parallel" && picker.cid.includes("#") ? chain?.units?.find((u) => u.id === picker.cid.split("#")[1]) : undefined;
+  const parUnitName = parUnit ? (parUnit.main ? T.unit_main : T.unit_sub((chain?.units ?? []).filter((u) => !u.main).indexOf(parUnit) + 1)) : "";
   const unit = picker?.mode === "unit" ? chain?.units?.find((u) => u.id === picker.uid) : undefined;
 
   const title = useMemo(() => {
@@ -30,25 +35,30 @@ export function NodePicker({ state }: { state: AppState }) {
     if (picker.mode === "unit") return `${T.pick_title_replace("bridge1")} · ${T.unit_hop_note(picker.n)}`;
     const n = chain?.hops.length ?? 0;
     if (picker.mode === "replace") return T.pick_title_replace(roleOf(picker.index, n));
+    if (picker.mode === "parallel") return parUnit ? T.rsv_pick_title_unit(parUnitName) : T.rsv_pick_title(roleOf(picker.index, n));
     const role = picker.index === 0 ? "bridge1" : picker.index >= n ? T.exit_role : `bridge${picker.index + 1}`;
     return T.pick_title_insert(role);
-  }, [picker, chain]);
+  }, [picker, chain, parUnit, parUnitName]);
 
   const place = picker ? (picker.mode === "new" || picker.mode === "unit" ? 0 : picker.index) : 0;
-  const cmode = picker?.mode === "replace" || picker?.mode === "unit" ? "replace" : "insert";
+  const cmode = picker?.mode === "parallel" ? "parallel" : picker?.mode === "replace" || picker?.mode === "unit" ? "replace" : "insert";
   const cand = useQuery({
     queryKey: ["cand", picker],
     enabled: !!picker,
-    queryFn: () => api.candidates(picker && picker.mode !== "new" ? picker.cid : "new", place, cmode),
+    queryFn: () => api.candidates(picker && picker.mode === "unit" ? `${picker.cid}#${picker.uid}` : picker && picker.mode !== "new" ? picker.cid : "new", place, cmode),
     staleTime: 0,
     retry: false,
   });
-  const problems = useMemo(() => new Map((cand.data ?? []).map((n) => [n.id, n.problem])), [cand.data]);
+  const problems = useMemo(() => new Map((cand.data ?? []).map((n) => [n.id ?? n.sid ?? "", n.problem])), [cand.data]);
+  // "＋ резерв": "‖ Резервный узел" (the reserve service chain) first - candidates?mode=parallel gives it as {sid: "@reserve"}
+  const rsvCand = picker?.mode === "parallel" ? (cand.data ?? []).find((n) => isRsvSid(n.sid ?? n.id)) : undefined;
+  const rsvChain = reserveOf(state).chain;
 
-  const current = picker?.mode === "replace" ? chain?.hops[picker.index]?.ref : unit?.ref ?? undefined;
+  const current = picker?.mode === "parallel" && parUnit ? parUnit.ref ?? undefined
+    : picker?.mode === "replace" || picker?.mode === "parallel" ? chain?.hops[picker.index]?.ref : unit?.ref ?? undefined;
   const nodes = state.nodes.filter((n) => !type || n.proto === type);
   const sets = state.sets.filter((s) => !type || s.type === type || (s.types ?? []).includes(type));
-  const setsAllowed = picker?.mode !== "unit";
+  const setsAllowed = picker?.mode !== "unit" && picker?.mode !== "parallel";
 
   const run = (r: HopRef, setIds: string[]) => {
     if (!picker) return;
@@ -68,6 +78,9 @@ export function NodePicker({ state }: { state: AppState }) {
       });
     } else if (picker.mode === "unit") {
       void act(() => api.unitHop(picker.cid, picker.uid, r.ref), T.unit_hop_saved(picker.n));
+    } else if (picker.mode === "parallel") {
+      useUi.getState().setRsvPick(null);              // the add mode of the header ends with the first reserve node
+      void act(() => api.addParallel(picker.cid, picker.index, r.ref), parUnit ? T.rsv_unit_added(parUnitName) : T.rsv_added(roleOf(picker.index, chain?.hops.length ?? 0)));
     } else if (picker.mode === "insert") {
       void act(() => api.insertHop(picker.cid, picker.index, r).then(bind), what ?? "Звено добавлено");
     } else {
@@ -78,9 +91,14 @@ export function NodePicker({ state }: { state: AppState }) {
   const chooseSets = () => {
     // the real backend puts a proxy into the hop, then binds the sets (POST .../hops/{i}/sets)
     const ids = chosenSets;
-    const proxies = state.sets.filter((s) => ids.includes(s.id)).flatMap((s) => s.proxies ?? state.nodes.filter((n) => n.proto === s.type).map((n) => n.id));
+    // a set keeps the ids of proxies deleted from vless2socks: only the proxies that still exist may take the hop
+    // (live bug 16.11.2026: the first proxy of the set was a deleted one - "нет такого прокси")
+    const known = new Set(state.nodes.map((n) => n.id));
+    const proxies = state.sets.filter((s) => ids.includes(s.id))
+      .flatMap((s) => s.proxies ?? state.nodes.filter((n) => n.proto === s.type).map((n) => n.id))
+      .filter((p) => known.has(p));
     const first = proxies.find((p) => !problems.get(p)) ?? proxies[0];
-    if (!first) return;
+    if (!first) { toast.error(T.sets_pick_no_proxy); return; }
     run({ kind: "proxy", ref: first }, ids);
   };
 
@@ -89,7 +107,7 @@ export function NodePicker({ state }: { state: AppState }) {
       <DialogContent data-testid="dlg-picker" className="gap-3 p-0 sm:max-w-[600px]">
         <DialogHeader className="px-5 pt-5">
           <DialogTitle className="leading-snug">{title}</DialogTitle>
-          <DialogDescription>{kind === "proxy" ? T.kind_proxy_sub : T.kind_sets_sub}</DialogDescription>
+          <DialogDescription>{picker?.mode === "parallel" ? T.rsv_pick_sub : kind === "proxy" ? T.kind_proxy_sub : T.kind_sets_sub}</DialogDescription>
         </DialogHeader>
         {setsAllowed && (
           <div className="mx-5 grid grid-cols-2 gap-1 rounded-lg bg-secondary p-1 text-[13px]">
@@ -124,6 +142,28 @@ export function NodePicker({ state }: { state: AppState }) {
             <CommandInput placeholder={T.pick_search} autoFocus />
             <CommandList className="max-h-[min(360px,45vh)]">
               <CommandEmpty>{T.pick_none}</CommandEmpty>
+              {rsvCand && (
+                <CommandGroup heading={T.rc_pick_group} data-testid="picker-rsv-group">
+                  <CommandItem
+                    key="@reserve"
+                    data-testid="picker-node"
+                    data-reserve-chain="1"
+                    value={`${T.rsv_mode} ${rsvCand.name ?? ""} @reserve`}
+                    disabled={!!rsvCand.problem}
+                    onSelect={() => !rsvCand.problem && chooseProxy(RESERVE_SID)}
+                    className={cn(rsvCand.problem && "opacity-45")}
+                  >
+                    <ShieldCheck className="text-primary" />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium">{T.rc_card}</div>
+                      <div className="truncate text-[11px] text-muted-foreground">
+                        {rsvCand.problem ?? `${rsvChain?.name ?? rsvCand.name ?? T.rsv_mode} · ${T.rc_pick_sub}${rsvChain?.local_socks ? ` :${rsvChain.local_socks}` : ""}`}
+                      </div>
+                    </div>
+                    {rsvChain && <span className="w-[74px] text-right text-[11px] text-muted-foreground">{STATE_TEXT[rsvChain.state ?? "unknown"]}</span>}
+                  </CommandItem>
+                </CommandGroup>
+              )}
               {nodes.length > 0 && (
                 <CommandGroup heading={T.pick_proxies}>
                   {nodes.map((n) => {

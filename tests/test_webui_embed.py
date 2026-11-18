@@ -263,19 +263,24 @@ class DispatchTest(unittest.TestCase):
         with mock.patch.object(self.main, "load_config") as load, mock.patch.object(self.main, "run_server") as srv:
             rc = self.main.main(["--webui", "chains"])
         self.assertEqual(rc, 0)
-        self.fake.run.assert_called_once_with(mode="live", port=8765, server_only=False)
+        self.fake.run.assert_called_once_with(mode="live", port=8765, server_only=False, app="chains")
         load.assert_not_called()
         srv.assert_not_called()
 
     def test_options_pass_through(self):
         self.main.main(["--webui", "chains", "--server-only", "--port", "8771", "--mode", "sandbox"])
-        self.fake.run.assert_called_once_with(mode="sandbox", port=8771, server_only=True)
+        self.fake.run.assert_called_once_with(mode="sandbox", port=8771, server_only=True, app="chains")
 
     def test_unknown_tab(self):
         with mock.patch("sys.stderr"):
             self.assertEqual(self.main.run_webui(["--webui", "apps"]), 2)
+            self.assertEqual(self.main.run_webui(["--webui", "overview"]), 2)
             self.assertEqual(self.main.run_webui(["--webui"]), 2)
         self.fake.run.assert_not_called()
+
+    def test_main_window_is_app_main(self):
+        self.main.main(["--webui", "main"])
+        self.fake.run.assert_called_once_with(mode="live", port=8765, server_only=False, app="main")
 
     def test_dev_adds_backend_to_path(self):
         backend = str(ROOT / "webui_proto" / "backend")

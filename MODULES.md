@@ -739,7 +739,7 @@ Clean template with placeholder UUID for new users to fill in.
 | `doctor.bat` | `python main.py -c config.json --doctor` | Run full diagnostics |
 | `get_xray.bat` | `python -m tools.get_xray` | Download Xray-core binary |
 | `selftest.bat` | `python -m tools.selftest_all` | Run comprehensive self-test |
-| `test.bat` | `python -m unittest discover tests` | Run unit tests |
+| `test.bat` | `python -m unittest discover tests` | Run unit tests (устарело: Tk-набор не запускается, решение пользователя 15.11.2026; тесты - только `webui_proto/e2e/run_shards.mjs`, см. TESTING.md) |
 
 ---
 

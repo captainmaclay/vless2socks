@@ -991,7 +991,7 @@ VLESS-прокси (bridge1), и до заблокированного серв�
 
 ## 🧪 Тесты
 
-Полный прогон - всегда параллельно, через сабагентов, каждый модуль в своём процессе: порядок в [TESTING.md](TESTING.md), скрипт `tools/test_shards.py` (split / run / summary). Одна команда `run_tests.py --all` в одном процессе медленная и может зависнуть.
+Решение пользователя 15.11.2026: тесты - только шардированные тесты web-view интерфейса, одна команда `node webui_proto/e2e/run_shards.mjs` (`--affected` после правки, `--full` два раза до ALL GREEN перед отчётом / коммитом / после крупной правки; при правке фронтенда ещё `npx tsc --noEmit` в `webui_proto/frontend`). Порядок и ключи - в [TESTING.md](TESTING.md). Старый Tk-набор (`tools/test_shards.py`, `run_tests.py`, `python -m unittest tests.*`) устарел и не запускается.
 
 ## Лицензия
 

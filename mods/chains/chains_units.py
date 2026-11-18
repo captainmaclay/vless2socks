@@ -23,7 +23,10 @@ once on wake); the rest happens here, in one thread per chain:
 - tick() every TICK_S (~2 s): every unit not in killswitch is probed end to end in parallel - node mode with a
   VLESS / SOCKS5 node: a TLS / SOCKS5 handshake with the node's server through the unit's `probe-node`
   (bridge.measure_server); WireGuard / AmneziaWG nodes: generate_204 through the probe port of the hop before the
-  node; an ordinary chain: generate_204 through the probe port of the last hop. chains_failover.record: two
+  node; an ordinary chain: generate_204 through the probe port of the last hop ("generate_204" here and below =
+  chain_runtime.probe: the connectivity-check quorum AND a real site; 13.11.2026 also the sites of the programs of
+  mod "Приложения" that go through the chain - discord.com for Discord, apps_model.probe_hosts; the target is
+  ("probe", hop, hosts)). chains_failover.record: two
   failures in a row - killswitch (the unit is restarted closed: chain-in / chain-http / bridge-in -> blackhole) and a
   re-pick worker starts for it. chains_failover.choose_active: the active unit while it works, else the working one
   with the lowest ping - the front is switched through the xray API (`api bo`; when the API does not answer the
@@ -39,6 +42,21 @@ once on wake); the rest happens here, in one thread per chain:
   end-to-end probe must pass; only then the killswitch is lifted (the unit restarts open) and it may become active.
 - WireGuard / AmneziaWG node after a switch: its UDP session to the old unit is gone with it; the node is probed
   through its own socket for NODE_WATCH_S and restarted (NODE_RESTART) only when it does not come back by itself.
+- "Главный ∥ мост" (chains_model.parallel_main, 17.11.2026): the front's bal-bridge is a round robin over via-main
+  (the main node's socket, system_tun_port) and par-<active unit> (chain_front, `parallel`). A switch moves only
+  bal-chain (`api bo` of bal-bridge would fix one outbound) and replaces the bridge participant (set_par_bridge:
+  ado of the new one, then rmo of the old one) - no restart. The main node is probed every tick through its socket
+  (the same target as the units); MAIN_FAILS_OUT failures in a row - via-main out of the front (rmo), the first
+  success - back (ado). No via-main when the System TUN is off or the main node rides this chain's own node (a
+  loop). While the main node answers, the chain is not "все единицы лежат" (the node still reaches its server).
+  The units' bridge-in lets the observatory's probe through (www.gstatic.com:80, chain_front.PAR_PROBE_DEST).
+- "Дублирование через VPS" (vless2socks.dup_vps_model, dup_vps.json; 17.11.2026): a chain with the mode on (node mode)
+  runs its own udp_dup (`python -m vless2socks.udp_dup` / frozen `vless2socks.exe --udp-dup`, the args of
+  dup_vps_model.udp_dup_argv + --stats-file + --parent-pid) next to the front: started by keep(), watched every tick,
+  restarted after an exit with a backoff (DUP_BACKOFF_MIN_S doubling up to DUP_BACKOFF_MAX_S, reset after
+  DUP_STABLE_S of a stable run), stopped when the mode goes off / the chain stops; its stats file -> STATE "dup_vps".
+  The mode switched on / off on a running chain restarts the exit node (its xray gets / loses the "dup-wg" outbound,
+  xray/runner._apply_dup_vps). A chain without the mode: nothing of this runs.
 
 Injectable (the tests run keep / tick / repick without threads): the Watcher (host, runtime, load / save, clock),
 `measure` (bridge.measure_server), `server_of` (bridge.server_of), `switch` (chain_front.switch), `handler`
@@ -48,6 +66,10 @@ Injectable (the tests run keep / tick / repick without threads): the Watcher (ho
 from __future__ import annotations
 
 import copy
+import json
+import os
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -74,12 +96,26 @@ WORKERS = 8
 POOL_WORKERS = 40                                # re-pick: the whole pool at once (13.11.2026: 31 of 35 AmneziaWG
                                                  # servers of chain-20 dead - each one takes the full probe timeout,
                                                  # 8 at a time made one re-pick round ~30 s while the traffic waited)
+# whole-pool re-pick sweeps running at once over ALL units / chains (17.11.2026, chain-22 "Главный узел": its 7 units
+# in killswitch each swept 39 bridges x 40 workers every REPICK_S - ~270 probes of 6 connections at once, every
+# probe ran past PROBE_S, even the bridges answering in 0.6 s alone failed: "pool silent" forever)
+POOL_SWEEPS = 2
+_POOL_SWEEP = threading.BoundedSemaphore(POOL_SWEEPS)
 SOCKET_SCHEME = "socket:"
+ON_DEMAND_GAP_S = 60.0                           # lean startup: a bridge started on demand is not started again
+                                                 # (and the next ones wait) for this long while NODE_LIST shows it
+                                                 # stopped
 API_RETRY_S = (0.5, 1.5)                         # pauses before the 2nd / 3rd try of a failed `api bo` (13:58
                                                  # 11.11.2026: one try under the load of 243 xray starts failed and
                                                  # restarted every front and every exit node)
 UDP_NODES = ("wireguard", "amneziawg")           # node protocols whose session dies with the front (NODE_RESTART)
 BLOCK_ERROR = "все единицы лежат - killswitch цепочки, узел ждёт"
+MAIN_FAILS_OUT = 3                               # parallel mode: failed probes of the main node in a row -> via-main
+                                                 # leaves the front (rmo); the first passed one puts it back (ado)
+DUP_BACKOFF_MIN_S = 2.0                          # udp_dup exited: restarted after 2, 4, 8 ... s
+DUP_BACKOFF_MAX_S = 60.0
+DUP_STABLE_S = 60.0                              # a udp_dup that ran this long resets the backoff
+DUP_STATS_S = 5                                  # udp_dup --stats: the stats file is rewritten this often
 NO_FRONT = "<no front>"                        # _Run.front_target before the first front start
 # reason=<code> tokens of chains.log (grep): why a unit / chain / front / node went down or was restarted
 R_E2E_TIMEOUT, R_E2E_FAIL, R_PORT_CLOSED = "e2e_timeout", "e2e_fail", "port_closed"
@@ -87,6 +123,97 @@ R_BRIDGE_DEAD, R_BRIDGE_GONE, R_PROC_EXIT = "bridge_dead", "bridge_gone", "proc_
 R_SIG, R_API, R_POOL_SILENT, R_POOL_EMPTY = "sig_changed", "api_failed", "pool_silent", "pool_empty"
 R_WARMUP, R_REPICK, R_MANUAL, R_START, R_DRAIN = "warmup", "repick", "manual", "start", "drain"
 R_KILL, R_LIFT, R_NODE_WATCH = "killswitch", "lift", "node_watch"
+R_BRIDGE_TAKEN = "bridge_taken"                  # the unit's bridge is held by another unit / chain (BridgeClaims)
+ALL_BUSY = "все мосты пула заняты другими цепочками"
+
+
+class _Claim:
+    __slots__ = ("cid", "uid", "who", "rank", "since")
+
+    def __init__(self, cid: str, uid: str, who: str, rank: tuple, since: float) -> None:
+        self.cid, self.uid, self.who, self.rank, self.since = cid, uid, who, rank, since
+
+
+class BridgeClaims:
+    """Exclusive bridges at run time (decision of the user 17.11.2026: chains took bridges from each other - :1017 of
+    chain-22/unit-4 and chain-26/unit-2 at once, chain-14 unit-1 and unit-3 on Proxy-215, chain-17 on Proxy-156 of
+    the main node): one bridge (hop 1 proxy, its sid) belongs to at most ONE unit of all the chains the mod keeps up
+    - the units of every Units run (uid) and hop 1 of every plain chain the Watcher keeps (uid ""). A unit in
+    killswitch keeps its bridge. Every pick (re-pick, on-demand, auto-pick of a plain hop 1, a new sub) skips the
+    bridges held by another owner; an owner holds one bridge (a new claim releases its old one).
+    A conflict that is already there (two stored refs on one bridge - an old run, an edit, the main node's plan) is
+    settled by `rank` (smaller wins: the main node (System TUN), a manual / locked hop, the active unit), a tie - the
+    one that holds it already (it took it first); the loser re-picks (Units: killswitch + re-pick, reason
+    bridge_taken; plain: auto-pick), the holder never notices. A manual hop that loses runs on anyway (it cannot
+    re-pick) and is said in the log. Not a bridge: the main node's socket of "Главный ∥ мост" (via-main), the public
+    bridge port of a front, the duplicate VPS - they are ports, never claimed."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self.clock = clock
+        self._lock = threading.RLock()
+        self._by_sid: dict[str, _Claim] = {}
+
+    def holder(self, sid: str) -> Optional[_Claim]:
+        with self._lock:
+            return self._by_sid.get(str(sid or ""))
+
+    def owned(self, cid: str, uid: str = "") -> str:
+        """The bridge (cid, uid) holds ("" - none)."""
+        with self._lock:
+            return next((s for s, c in self._by_sid.items() if (c.cid, c.uid) == (cid, uid)), "")
+
+    def busy(self, sid: str, cid: str, uid: str = "") -> str:
+        """Why (cid, uid) may not take `sid` ("" - free or its own): "мост занят: <who>"."""
+        c = self.holder(sid)
+        if c is None or (c.cid, c.uid) == (cid, uid):
+            return ""
+        return f"мост занят: {c.who}"
+
+    def busy_set(self, cid: str, uid: str = "") -> set:
+        """Every bridge held by another owner than (cid, uid)."""
+        with self._lock:
+            return {s for s, c in self._by_sid.items() if (c.cid, c.uid) != (cid, uid)}
+
+    def claim(self, sid: str, cid: str, uid: str = "", who: str = "", rank: tuple = (), steal: bool = True) -> tuple:
+        """(cid, uid) takes `sid` (its old bridge is released): (True, None) - it was free / its own; (True, the
+        evicted claim) - held by another owner of a worse rank (a conflict that was there - the stored ref of the
+        claimant is that bridge: the claimant wins); (False, the holder) - held by another owner (an equal or better
+        rank: the holder keeps it). `steal` False (a pick of a NEW bridge): never from another owner."""
+        sid = str(sid or "")
+        if not sid:
+            return False, None
+        with self._lock:
+            cur = self._by_sid.get(sid)
+            if cur is not None and (cur.cid, cur.uid) != (cid, uid) and (not steal or not tuple(rank) < tuple(cur.rank)):
+                return False, cur
+            for s in [s for s, c in self._by_sid.items() if (c.cid, c.uid) == (cid, uid) and s != sid]:
+                del self._by_sid[s]
+            mine = cur is not None and (cur.cid, cur.uid) == (cid, uid)
+            self._by_sid[sid] = _Claim(cid, uid, who or f"{cid}/{uid or 'hop 1'}", tuple(rank),
+                                       cur.since if mine else self.clock())
+            return True, (None if cur is None or mine else cur)
+
+    def release(self, cid: str, uid: Optional[str] = None) -> None:
+        """The bridges of chain `cid` (uid None - every unit and its hop 1; else that unit / "" - the plain hop 1)."""
+        with self._lock:
+            for s in [s for s, c in self._by_sid.items() if c.cid == cid and (uid is None or c.uid == uid)]:
+                del self._by_sid[s]
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {s: (c.cid, c.uid) for s, c in self._by_sid.items()}
+
+
+def claim_rank(chain: Optional[dict], hop: Optional[dict], active: bool) -> tuple:
+    """BridgeClaims rank of an owner (smaller wins a conflict): the main node, a manual / locked hop 1, active."""
+    return (0 if chains_model.is_system_tun(chain) else 1, 0 if manual_hop(hop) else 1, 0 if active else 1)
+
+
+def manual_hop(hop: Optional[dict]) -> bool:
+    """Hop 1 set by hand (no auto-pick / locked): it never re-picks - its bridge is taken (BridgeClaims), and when it
+    loses a conflict it rides its bridge anyway."""
+    h = hop or {}
+    return bool(h.get("lock")) or not (chains_model.hop_auto(h) or h.get("pool_source"))
 
 
 def _front():
@@ -102,6 +229,74 @@ def _bridge():
 def _xray_path():
     from vless2socks.xray.binary import find_xray
     return find_xray()
+
+
+def _norm_dests(raw: Any) -> list:
+    """[(host, port)] as chain_runtime wants them in bridge_dests (host lower case, port int); items may be
+    (host, port) pairs or "host:port" strings ("[v6]:port" too); bad ones are skipped, no duplicates."""
+    out: list = []
+    for item in raw or []:
+        try:
+            if isinstance(item, str):
+                host, _sep, port = item.strip().rpartition(":")
+            else:
+                host, port = item[0], item[1]
+            host, port = str(host).strip().strip("[]").lower(), int(port)
+        except (TypeError, ValueError, IndexError):
+            continue
+        if host and 1 <= port <= 65535 and (host, port) not in out:
+            out.append((host, port))
+    return out
+
+
+def bridge_extra_dests(chain: Optional[dict]) -> list:
+    """More servers the node may reach through the bridge-in of `chain` (the 15.7 lock) besides its own server:
+    vless2socks.dup_vps_model.bridge_extra_dests(chain) (the duplicate VPS of the node, another module; missing /
+    failing - none). [(host, port)]."""
+    try:
+        from vless2socks import dup_vps_model
+        return _norm_dests(dup_vps_model.bridge_extra_dests(chain))
+    except ImportError:
+        return []
+    except Exception:
+        return []
+
+
+def _dup_model():
+    from vless2socks import dup_vps_model
+    return dup_vps_model
+
+
+def udp_dup_command(args: list, frozen: Optional[bool] = None, executable: Optional[str] = None) -> list:
+    """How udp_dup is started: dev - this python with `-m vless2socks.udp_dup` (cwd: the project root); frozen - the
+    same exe with `--udp-dup` (gui.main dispatches it to vless2socks.udp_dup.main)."""
+    frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
+    exe = executable or sys.executable
+    if frozen:
+        return [exe, "--udp-dup", *args]
+    return [exe, "-m", "vless2socks.udp_dup", *args]
+
+
+def _project_root() -> Path:
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def _spawn_dup(cmd: list, log_path: Path, cwd: Path):
+    """subprocess.Popen of udp_dup: no console window, its output appended to `log_path`."""
+    log_path = Path(log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    with open(log_path, "ab") as log:
+        return subprocess.Popen(cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                creationflags=flags)
+
+
+def par_probe_dest() -> tuple:
+    """Parallel mode: what the front's observatory dials through a unit's bridge-in (www.gstatic.com, 80)."""
+    try:
+        return tuple(_front().PAR_PROBE_DEST)
+    except Exception:
+        return ("www.gstatic.com", 80)
 
 
 class _Unit:
@@ -123,6 +318,7 @@ class _Unit:
         self.parts: dict = {}                       # what its running config was built of (the restart reason)
         self.last_ok: Optional[float] = None        # wall clock of its last passed end-to-end probe
         self.exit_logged = False                    # its xray exited: logged once
+        self.par_ports: dict = {}                   # "Резервный узел": {hop index: [(sid, probe port), ...]}
 
 
 class _Run:
@@ -169,6 +365,26 @@ class _Run:
         self.why: dict[str, tuple] = {}           # uid -> (reason code, text) of its last outage
         self.api_error = ""                       # why the last `api bo` failed (rc / stderr / timeout)
         self.repick_said: dict[str, str] = {}     # uid -> the last re-pick state logged (transitions only)
+        # "Главный ∥ мост" (parallel_main): the mode, the main node's socket port in it (0 - no via-main: the System
+        # TUN is off / it rides this chain's node), the bridge participant in the RUNNING front ((uid, its bridge
+        # port) | None), via-main in the running front, the main node's health (its probes through its socket)
+        self.parallel = False
+        self.par_main_port = 0
+        self.par_main_why = ""
+        self.par_bridge: Optional[tuple] = None
+        self.main_in_front = False
+        self.main_fails = 0
+        self.main_ok: Optional[bool] = None
+        self.main_ms: Optional[int] = None
+        # "Дублирование через VPS": the wanted udp_dup args (None - the mode is off), its process, the backoff, the
+        # node-side signature (the "dup-wg" outbound of the exit node; a change restarts the node; None - not seen yet)
+        self.dup_argv: Optional[list] = None
+        self.dup_proc: Any = None
+        self.dup_fails = 0
+        self.dup_retry_at = 0.0
+        self.dup_started = 0.0
+        self.dup_error = ""
+        self.dup_node_sig: Optional[str] = None
 
 
 def _wall(t: Optional[float]) -> str:
@@ -247,8 +463,16 @@ class Units:
                  server_of: Optional[Callable[[str], Any]] = None, switch: Optional[Callable[..., bool]] = None,
                  xray: Any = None, threads: bool = True, tick_s: float = TICK_S, handler: Any = None,
                  warmup_s: Optional[float] = None, profiles: Optional[Callable[[int], list]] = None,
-                 port_open: Optional[Callable[[int], bool]] = None) -> None:
+                 port_open: Optional[Callable[[int], bool]] = None,
+                 main_port: Optional[Callable[[dict, dict], Any]] = None,
+                 dup_popen: Optional[Callable[..., Any]] = None, dup_cfg: Optional[Callable[[], dict]] = None) -> None:
         self.w = watcher
+        # "Дублирование через VPS": (cmd, log_path, cwd) -> a Popen-like (poll / terminate / wait / kill / pid);
+        # () -> dup_vps.json settings (default dup_vps_model.load)
+        self._dup_popen = dup_popen or _spawn_dup
+        self._dup_cfg = dup_cfg
+        # parallel mode: (data, chain) -> (the main node's socket port | 0, why none) - default _main_port_of
+        self._main_port = main_port
         self._profiles = profiles or profiles_of_port     # node port -> SystemProfile numbers (the NODE_RESTART log)
         self._port_open = port_open or _port_open
         self._failed_in: dict[int, float] = {}            # port -> seconds its last failed probe took
@@ -262,6 +486,9 @@ class Units:
         self.tick_s = tick_s
         self.runs: dict[str, _Run] = {}
         self._lock = threading.RLock()
+        # exclusive bridges over every chain of the mod (the Watcher's one: its plain chains claim there too)
+        claims = getattr(watcher, "bridges", None)
+        self.claims: BridgeClaims = claims if isinstance(claims, BridgeClaims) else             BridgeClaims(getattr(watcher, "clock", None) or time.monotonic)
 
     # ── helpers ──
     @property
@@ -320,7 +547,21 @@ class Units:
                 if isinstance(took, bool) or took is None:
                     return False, None
                 return True, max(1, int(round(float(took) * 1000)))
-            ok, ms = self.rt.probe(int(port), timeout)
+            if target and target[0] == "node":
+                # the node's own socket: a split tunnel WireGuard node answers the internet probe by its fallback
+                # (the bridge), not by its tunnel - its own AllowedIPs subnets are asked instead (probe_split)
+                split = getattr(self.rt, "node_split_targets", None)
+                targets = split(int(port)) if callable(split) else []
+                if targets:
+                    ok, ms = self.rt.probe_split(int(port), targets, timeout, node_port=int(port))
+                else:
+                    ok, ms = self.rt.probe(int(port), timeout)
+                return bool(ok), ms if ok else None
+            hosts = tuple(target[2]) if target and len(target) > 2 and target[2] else ()
+            if hosts:
+                ok, ms = self.rt.probe(int(port), timeout, hosts=hosts)
+            else:
+                ok, ms = self.rt.probe(int(port), timeout)
             return bool(ok), ms if ok else None
         except Exception:
             return False, None
@@ -351,7 +592,8 @@ class Units:
         errs: list = []
         for k in range(1 + len(API_RETRY_S)):
             try:
-                res = fn(self.xray(), run.api_port, active, bool(run.bridge))
+                # "Главный ∥ мост": only bal-chain - bal-bridge stays the round robin (chain_front.switch)
+                res = fn(self.xray(), run.api_port, active, bool(run.bridge) and not run.parallel)
                 ok, detail = (bool(res[0]), str(res[1] or "")) if isinstance(res, tuple) else (bool(res), "")
             except Exception as e:
                 ok, detail = False, f"{type(e).__name__}: {e}"
@@ -433,8 +675,21 @@ class Units:
             for u in list(run.units.values()):
                 self._stop_unit(run, u)
             run.units.clear()
+            self.claims.release(cid)                 # its bridges are free for the other chains
             self._stop_proc(run.front, f"{cid}: front")
             run.front = None
+            if run.dup_proc is not None or run.dup_argv is not None:
+                self._dup_stop(run, "the chain stopped")
+                run.dup_argv = None
+                try:
+                    self.w._put(cid, dup_vps=None)
+                except Exception:
+                    pass
+        if run.parallel:
+            try:
+                self.w._put(cid, parallel=None)          # no front - no parallel paths shown
+            except Exception:
+                pass
         self.log(f"{cid}: front and units stopped")
 
     def stop_all(self) -> None:
@@ -467,7 +722,8 @@ class Units:
             # the chain as stored NOW (under the lock of the run: a re-pick stored meanwhile is never undone)
             fresh = self._load()
             chain = chains_model.find(fresh, cid) if fresh else None
-            if chain is None or not chains_failover.has_subs(chain):
+            # with subs, or "Главный ∥ мост" without them (chains_failover.solo_front: one unit, 18.11.2026)
+            if chain is None or not chains_failover.runs_front(chain):
                 self.stop(cid)
                 return
             try:
@@ -475,6 +731,10 @@ class Units:
             except Exception as e:
                 run.error = f"{type(e).__name__}: {e}"
                 self.log(f"{cid}: units: {run.error}")
+            try:
+                self._sync_dup(run)
+            except Exception as e:
+                self.log(f"{cid}: dup: {type(e).__name__}: {e}")
             self._publish(run, store=True)
         if self.threads and not run.stop.is_set() and (run.thread is None or not run.thread.is_alive()):
             run.thread = threading.Thread(target=self._loop, args=(run,), daemon=True, name=f"chains-units-{cid}")
@@ -509,6 +769,11 @@ class Units:
                 if not nurl:
                     raise rt.ChainError("звено-узел: нет данных прокси от vless2socks")
                 dests = [rt.server_dest(nurl)]
+                # WireGuard split tunnel node (WorkProxy :1030): what is outside AllowedIPs leaves through this
+                # bridge too, with the bridge's IP (decision of the user 17.11.2026) - the front's and the units'
+                # bridge-in carry it all, as chains_watcher does for a plain chain
+                if rt.split_tunnel_url(nurl):
+                    dests.append(rt.ANY_DEST)
             except rt.ChainError as err:
                 return self._fail(run, str(err))
             proto = next((str(x.get("proto") or "") for x in nodes if str(x.get("sid") or "") == sid), "")
@@ -521,7 +786,29 @@ class Units:
             else:
                 run.target = ("probe", ni - 1)          # WireGuard / AmneziaWG: generate_204 up to the hop before
             dialled = [(i, h) for i, h in enumerate(chain["hops"]) if i >= 1 and i != ni]
+        if run.target[0] == "probe":
+            # the sites of the programs that go through this chain must answer too (13.11.2026: Discord)
+            hosts = _app_hosts(apps, cid)
+            if hosts:
+                run.target = ("probe", run.target[1], hosts)
         run.bridge = int(bridge or 0)
+        # "Главный ∥ мост" (node mode only): the main node's socket next to the bridge in the front
+        par = bool(ni) and bool(run.bridge) and chains_model.parallel_main(chain)
+        mport, mwhy = self._main_port_of(data, chain) if par else (0, "")
+        if par != run.parallel or mport != run.par_main_port:
+            if par:
+                self.log(f"{cid}: parallel mode (main node ∥ bridge): "
+                         + (f"via-main :{mport}" if mport else f"no via-main - {mwhy}"))
+            elif run.parallel:
+                self.log(f"{cid}: parallel mode off")
+            run.main_fails, run.main_ok, run.main_ms = 0, None, None
+            run.main_in_front = bool(mport)
+        run.parallel, run.par_main_port, run.par_main_why = par, int(mport or 0), mwhy
+        if ni:                                   # more servers of the node (its duplicate VPS, dup_vps_model)
+            dests = dests + [d for d in bridge_extra_dests(chain) if d not in dests]
+        unit_dests = list(dests)
+        if par and par_probe_dest() not in unit_dests:
+            unit_dests.append(par_probe_dest())  # the observatory's probe of par-* crosses the unit's bridge-in
         # stable internal ports of every unit (after the public ones: they never take them)
         if self._edit(cid, lambda d, c: chains_failover.allocate_unit_ports(d, cid, node_ports, w.port_free,
                                                                             node_mode=bool(ni))):
@@ -546,24 +833,64 @@ class Units:
                 return self._fail(run, f"{role}: нет в vless2socks" if conf
                                   else f"{role}: нет данных прокси от vless2socks")
             urls.append(url)
-        run.build = {"urls": urls, "sockets": sockets, "exit_p": exit_p, "ni": ni, "dests": dests}
+        # "Резервный узел" in parallel with any hop (18.11.2026): hops 2..N - the same members in every unit (the node
+        # hop - next to the node's socket); hop 1 (third round) - every unit's OWN list (chains_failover.unit_parallel:
+        # the main unit - hop 1 of the chain, a sub - its "hop") next to its OWN bridge - the unit's bridge dead, the
+        # level goes on through a member of that unit
+        try:
+            par = w.parallel_members(chain, nodes, apps, ni, sockets, hop1=False)
+        except Exception as e:                   # noqa: BLE001 - never costs the chain
+            self.log(f"{cid}: parallel reserve nodes: {type(e).__name__}: {e}")
+            par = {}
+        par1: dict = {}
+        for u in chains_failover.front_units(chain):
+            try:
+                got = w.parallel_members(chains_failover.unit_chain(chain, u["id"]), nodes, apps, ni, sockets,
+                                         hop1=True, first_only=True).get(0)
+            except Exception as e:               # noqa: BLE001 - never costs the chain
+                self.log(f"{cid}: {u['id']}: parallel reserve nodes of hop 1: {type(e).__name__}: {e}")
+                got = None
+            if got:
+                par1[u["id"]] = got
+        run.build = {"urls": urls, "sockets": sockets, "exit_p": exit_p, "ni": ni, "dests": dests,
+                     "unit_dests": unit_dests, "parallel": par, "par1": par1}
         # the front still routes to block: its error stays (11.11.2026: it was wiped here every keep)
         run.error = BLOCK_ERROR if run.front is not None and run.front_target is None else ""
         # 4. the units
-        units = chains_failover.units(chain)
+        units = chains_failover.front_units(chain)
+        was_main = run.order[0] if run.order else None
         run.order = [u["id"] for u in units]
+        # "★ сделать основной" (chains_failover.promote, 17.11.2026): the stored main unit changed under a running
+        # front that routes to the former main one - the front follows to the new main one when it works
+        promoted = run.order[0] if (run.order and was_main and run.order[0] != was_main
+                                    and run.active == was_main and run.front is not None) else None
         for uid in [x for x in run.units if x not in run.order]:   # a removed sub
             self._stop_unit(run, run.units.pop(uid))
             run.health.pop(uid, None)
+            self.claims.release(cid, uid)
+        gone = run.active is not None and run.active not in run.order and run.front is not None
+        if run.active is not None and run.active not in run.order and not gone:
+            run.active = None                    # removed while no front runs: _ensure_front picks the best one
+        if run.active is None and run.front_target == NO_FRONT:
+            # the very first start only (no front yet): the main unit. A front in block keeps active None -
+            # resetting it here made _choose think the front already routed to the main unit (11.11.2026)
+            run.active = run.order[0] if run.order else None
+        self.claims.release(cid, "")             # the plain hop 1 of this chain (it ran without subs before)
+        # every unit claims its stored bridge (BridgeClaims, 17.11.2026): (True, evicted | None) / (False, holder)
+        for u in units:
+            self._claim(run, chain, u["id"], u["ref"])
+        claimed = {u["id"]: self._held(cid, u["id"], u["ref"]) for u in units}   # after all: one may evict another
         pools = {}                               # every unit: the pool of ITS hop 1 (10.11.2026)
         fresh = getattr(w, "_fresh", None)
         if fresh is not None:                    # the bridges the other chains hold NOW (parallel step)
             with w._pick_lock:
                 fresh(data)
         for u in units:
+            # the bridge it holds at run time stays in its pool whatever the stored refs of another chain say
+            mine = u["ref"] if claimed[u["id"]][0] else ""
             try:
                 pools[u["id"]] = {c["sid"]: c for c in chains_failover.bridge_pool(chain, nodes, apps, data,
-                                                                                    uid=u["id"])}
+                                                                                    uid=u["id"], keep_taken=mine)}
             except Exception as e:
                 self.log(f"{cid}: {u['id']}: pool: {type(e).__name__}: {e}")
                 pools[u["id"]] = {}
@@ -573,26 +900,25 @@ class Units:
             if node is not None:
                 candidates.append((u["ref"], chains_model._node_port(node), bool(node.get("running"))))
         w._start_stopped(chain, [c for c in candidates if c[1]], nodes, apps)
-        gone = run.active is not None and run.active not in run.order and run.front is not None
-        if run.active is not None and run.active not in run.order and not gone:
-            run.active = None                    # removed while no front runs: _ensure_front picks the best one
-        if run.active is None and run.front_target == NO_FRONT:
-            # the very first start only (no front yet): the main unit. A front in block keeps active None -
-            # resetting it here made _choose think the front already routed to the main unit (11.11.2026)
-            run.active = run.order[0] if run.order else None
-        seen: set = set()
         for u in units:
             uid = u["id"]
             ur = run.units.setdefault(uid, _Unit(uid))
             h = run.health.setdefault(uid, chains_failover.UnitHealth(uid))
             ur.port, ur.bridge_port = int(u["port"]), int(u["bridge_port"])
-            exclusive = _exclusive(chain, uid)              # favorites bridges are never shared (10.11.2026)
             cand = pools.get(uid, {}).get(u["ref"])
-            if exclusive and u["ref"] in seen:
-                cand = None                                     # an earlier unit of this chain has this bridge
-            seen.add(u["ref"])
+            got, other = claimed[uid]
+            taken = ""
+            if not got and other is not None and not manual_hop(_unit_hop(chain, uid)):
+                cand = None                     # one bridge - one unit over every chain (17.11.2026): re-pick
+                taken = f"мост {u['ref']} занят: {other.who} - подбирает другой"
             via = int(cand["port"]) if cand and cand.get("running") and cand.get("port") else 0
             ur.ref = u["ref"]
+            if taken and not h.kill:
+                self.log(f"{cid}: {uid} killswitch; reason={R_BRIDGE_TAKEN}: its bridge {u['ref']} is held by"
+                         f" {other.who} (it holds it first / outranks) - a free bridge is re-picked")
+                h.error = f"killswitch: {taken}"
+                self._killswitch(run, ur, h, taken, diag=(R_BRIDGE_TAKEN, taken, False))
+                continue
             if not via and not h.kill:                           # its bridge left the pool / is not running
                 self._killswitch(run, ur, h, "мост не в пуле, занят или не запущен" if not cand
                                  else "мост не запущен")
@@ -605,10 +931,83 @@ class Units:
         if gone:                                 # the active unit was removed: the best one left (or block)
             self._switch_to(run, chains_failover.choose_active(None, run.health),
                             (R_MANUAL, f"the active unit {run.active} was removed (sub-chain deleted)"))
+        elif promoted and run.health.get(promoted) is not None and run.health[promoted].eligible():
+            self._switch_to(run, promoted, (R_MANUAL, f"{promoted} made the main one by the user"))
         # 5. the front
         if self._ensure_front(run):
             self.w._fails.pop(cid, None)
             self.w._retry_at.pop(cid, None)
+        self._probe_parallel(run)
+
+    def _probe_parallel(self, run: _Run) -> None:
+        """"Резервный узел": the health of the parallel members as the ACTIVE unit sees them (its par-* probe
+        inbounds) -> STATE "par" (chains_watcher._probe_parallel), in a thread - keep() never waits for it."""
+        ur = run.units.get(run.active or "") if run.active else None
+        ports = dict(ur.par_ports) if ur is not None and ur.par_ports else {}
+        probe = getattr(self.w, "_probe_parallel", None)
+        if probe is None:
+            return
+        if not ports:
+            probe(run.cid, {})
+            return
+        if getattr(run, "par_probing", False):
+            return
+        run.par_probing = True
+
+        def work():
+            try:
+                probe(run.cid, ports)
+            finally:
+                run.par_probing = False
+        threading.Thread(target=work, daemon=True, name=f"par-probe-{run.cid}").start()
+
+    # ── exclusive bridges (BridgeClaims, decision of the user 17.11.2026) ──
+    def _who(self, run: _Run, uid: str) -> str:
+        name = str((run.chain or {}).get("name") or "") or run.cid
+        return f"{name} ({run.cid}/{uid})" if uid else f"{name} ({run.cid})"
+
+    def _claim(self, run: _Run, chain: dict, uid: str, sid: str, steal: bool = True) -> tuple:
+        """Unit `uid` claims bridge `sid` (its rank: the main node / manual hop / active unit). An evicted owner is
+        logged here; it leaves the bridge by itself (its next keep / tick: killswitch + re-pick)."""
+        if not sid:
+            return False, None
+        if not _claims_on(chain):
+            return True, None
+        try:
+            hop = chains_failover.unit_hop(chain, uid)
+        except KeyError:
+            hop = (chain.get("hops") or [{}])[0]
+        got, other = self.claims.claim(sid, run.cid, uid, self._who(run, uid),
+                                       claim_rank(chain, hop, run.active == uid), steal=steal)
+        if got and other is not None:
+            self.log(f"{run.cid}: {uid}: bridge {sid} was held by {other.who} too - it stays with {uid} (the main node"
+                     f" / a manual hop / the active unit outranks); {other.who} re-picks; reason={R_BRIDGE_TAKEN}")
+        elif not got and other is not None and steal and manual_hop(hop):
+            key = f"shared:{sid}:{other.cid}/{other.uid}"
+            if run.repick_said.get(f"{uid}#claim") != key:
+                run.repick_said[f"{uid}#claim"] = key
+                self.log(f"{run.cid}: {uid}: its manual bridge {sid} is held by {other.who} - a manual hop rides it"
+                         f" anyway (it never re-picks); reason={R_BRIDGE_TAKEN}")
+        return got, other
+
+    def _held(self, cid: str, uid: str, sid: str) -> tuple:
+        """(True, None) - (cid, uid) holds `sid` now; (False, the holder | None)."""
+        run = self.runs.get(cid)
+        if run is not None and run.chain and not _claims_on(run.chain):
+            return True, None
+        c = self.claims.holder(sid)
+        if c is not None and (c.cid, c.uid) == (cid, uid):
+            return True, None
+        return False, c
+
+    def _lost(self, run: _Run, ur: _Unit) -> Optional[_Claim]:
+        """Another owner holds the bridge of this (auto) unit now (it outranked it): that holder, else None."""
+        if not ur.ref:
+            return None
+        got, other = self._held(run.cid, ur.uid, ur.ref)
+        if got or other is None or manual_hop(_unit_hop(run.chain, ur.uid)):
+            return None
+        return other
 
     def _fail(self, run: _Run, why: str) -> None:
         run.error = why
@@ -622,7 +1021,11 @@ class Units:
         if b.get("sockets"):
             extra["socket_ports"] = dict(b["sockets"])
         if b.get("dests"):
-            extra["bridge_dests"] = {b["ni"]: list(b["dests"])}
+            extra["bridge_dests"] = {b["ni"]: list(b.get("unit_dests") or b["dests"])}
+        upar = self._unit_par(run, ur)
+        if upar:
+            extra["parallel_urls"] = [f"{i}:{sid}:{u}" for i, items in sorted(upar.items())
+                                      for sid, u in items]
         sig = self.rt.signature(uchain, ur.via, b.get("urls") or [], exit_port=b.get("exit_p"),
                                 bridge_port=ur.bridge_port if b.get("exit_p") else None,
                                 node_hop=b.get("ni") or None, **extra)
@@ -645,7 +1048,22 @@ class Units:
                     "exit node port": b.get("exit_p") or 0, "node hop": b.get("ni") or 0,
                     "hop URLs": hashlib.sha256(urls.encode("utf-8")).hexdigest()[:8],
                     "socket hops": str(sorted((b.get("sockets") or {}).items())),
-                    "node server": str(b.get("dests") or ""), "killswitch": "on" if ur.kill else "off"})
+                    "node server": str(b.get("unit_dests") or b.get("dests") or ""),
+                    # "Резервный узел": hops 2..N shared + hop 1 of THIS unit (its own list)
+                    "parallel": hashlib.sha256("\n".join(f"{i}:{sid}:{u}" for i, items in sorted(
+                        self._unit_par(run, ur).items()) for sid, u in items).encode("utf-8")).hexdigest()[:8],
+                    "killswitch": "on" if ur.kill else "off"})
+        return out
+
+    @staticmethod
+    def _unit_par(run: _Run, ur: _Unit) -> dict:
+        """{hop index: [(sid, url | "socket:<port>")]} of the unit's xray: hops 2..N - shared by every unit, hop 1 - the
+        unit's own reserve list (run.build "par1", chains_failover.unit_parallel; 18.11.2026 third round)."""
+        b = run.build or {}
+        out = {int(i): list(items) for i, items in (b.get("parallel") or {}).items() if int(i) != 0 and items}
+        own = (b.get("par1") or {}).get(ur.uid)
+        if own:
+            out[0] = list(own)
         return out
 
     def _unit_chain(self, run: _Run, ur: _Unit) -> dict:
@@ -692,7 +1110,21 @@ class Units:
         if b.get("sockets"):
             kw["socket_ports"] = dict(b["sockets"])
         if b.get("dests"):
-            kw["bridge_dests"] = {b["ni"]: list(b["dests"])}
+            kw["bridge_dests"] = {b["ni"]: list(b.get("unit_dests") or b["dests"])}
+        par_ports: dict = {}
+        upar = self._unit_par(run, ur)
+        if upar:                                 # "Резервный узел" in parallel with any hop (hop 1: next to ur.ref)
+            run_par: dict = {}
+            for i, items in sorted(upar.items()):
+                items = [(sid, url) for sid, url in items if not (i == 0 and sid == ur.ref)]   # never its own bridge
+                if not items:
+                    continue
+                p0 = self.rt.free_port()
+                members = [(sid, url, self.rt.free_port()) for sid, url in items]
+                run_par[i] = {"probe": p0, "members": [(url, pp) for _s, url, pp in members]}
+                ref = ur.ref if i == 0 else str(((run.chain.get("hops") or [])[i] or {}).get("ref") or "")
+                par_ports[i] = [(ref, p0)] + [(sid, pp) for sid, _u, pp in members]
+            kw["parallel"] = run_par
         try:
             cfg = self.rt.build_chain_config(self._unit_chain(run, ur), ur.via, b.get("urls") or [], probes,
                                              exit_port=b.get("exit_p"),
@@ -715,6 +1147,7 @@ class Units:
             self.log(f"{run.cid}: {ur.uid}: start: {str(e)[:200]}")
             return False
         ur.proc, ur.sig, ur.probes, ur.config, ur.parts = proc, sig, probes, cfg, parts
+        ur.par_ports = par_ports
         ur.exit_logged = False
         self.log(f"{run.cid}: {ur.uid} started via :{ur.via} on :{ur.port}"
                  + (f", bridge :{ur.bridge_port}" if b.get("exit_p") else "") + (" (killswitch)" if ur.kill else "")
@@ -760,10 +1193,14 @@ class Units:
         server changed (or it is not running); units added / removed through its API (restart if that fails)."""
         b = run.build
         cover = {uid: (u.port, u.bridge_port if run.bridge else 0) for uid, u in run.units.items()}
-        sig = _front().front_signature(run.port, run.bridge or None, b.get("dests"))
+        par_cfg = self._par_cfg(run)
+        sig = _front().front_signature(run.port, run.bridge or None, b.get("dests"), par_cfg)
         parts = {"public port": run.port, "public bridge port": run.bridge or 0,
                  "node server": ",".join(sorted(f"{h}:{p}" for h, p in (b.get("dests") or [])))}
-        if _alive(run.front) and run.front_sig == sig and run.api_port and self._sync_front(run, cover):
+        if par_cfg is not None:
+            parts["parallel"] = f"main node :{run.par_main_port}" if run.par_main_port else "bridge only"
+        if (_alive(run.front) and run.front_sig == sig and run.api_port and self._sync_front(run, cover)
+                and self._sync_par(run)):
             return True
         if run.front_why:
             why = run.front_why
@@ -783,9 +1220,15 @@ class Units:
         units = [{"id": uid, "port": u.port, "bridge_port": u.bridge_port} for uid, u in run.units.items()]
         active = run.active if run.active in run.health and not run.health[run.active].kill else \
             chains_failover.choose_active(run.active, run.health)
+        if par_cfg is not None:
+            par_cfg = dict(par_cfg, bridge=active)
         try:
             api = self.rt.free_port()
-            cfg = _front().build_front_config(run.port, units, active, api, run.bridge or None, b.get("dests"))
+            if par_cfg is None:
+                cfg = _front().build_front_config(run.port, units, active, api, run.bridge or None, b.get("dests"))
+            else:
+                cfg = _front().build_front_config(run.port, units, active, api, run.bridge or None, b.get("dests"),
+                                                  parallel=par_cfg)
             proc = self.rt.ChainProcess(_front().front_dir(run.cid), Path(self.w.runtime_dir()))
             proc.start(cfg)
         except Exception as e:
@@ -796,6 +1239,9 @@ class Units:
         run.front_units = cover
         run.active = active
         run.front_target = active
+        run.par_bridge = (active, run.units[active].bridge_port) if (
+            par_cfg is not None and active and active in run.units) else None
+        run.main_in_front = bool(par_cfg is not None and par_cfg.get("main") and run.par_main_port)
         if active is None:
             run.error = BLOCK_ERROR
         self.w._ip_at.pop(run.cid, None)
@@ -807,6 +1253,132 @@ class Units:
         if run.node and run.bridge:
             self._node_after_front(run, why)
         return True
+
+    # ── "Главный ∥ мост" (parallel mode) ──
+    def _main_port_of(self, data: dict, chain: dict) -> tuple:
+        """(the main node's socket port | 0, why none): 0 when the System TUN is off / has no main node, or when the
+        main node rides this chain's own node NOW (system_tun_current_sids) - via-main would loop into itself."""
+        if self._main_port is not None:
+            try:
+                got = self._main_port(data, chain)
+            except Exception as e:
+                return 0, f"{type(e).__name__}: {e}"
+            if isinstance(got, tuple):
+                return int(got[0] or 0), str(got[1] if len(got) > 1 else "")
+            return int(got or 0), "" if got else "no main node"
+        try:
+            if not chains_model.system_tun_on():
+                return 0, "System TUN is off"
+            if chains_model.system_tun_chain(data) is None:
+                return 0, "no main node"
+            node = str(chain.get("node") or "")
+            if not node:                         # an ordinary chain (18.11.2026): the ref of its node hop
+                ni = chains_model.node_index(chain)
+                node = str((chain.get("hops") or [{}])[ni].get("ref") or "") if ni else ""
+            if node and node in chains_model.system_tun_current_sids(data):
+                return 0, f"the main node rides this chain's node {node} (a loop)"
+            return int(chains_model.system_tun_port()), ""
+        except Exception as e:
+            return 0, f"{type(e).__name__}: {e}"
+
+    def _par_cfg(self, run: _Run) -> Optional[dict]:
+        """The `parallel` of chain_front.build_front_config / front_signature (None - the mode is off)."""
+        if not run.parallel or not run.bridge:
+            return None
+        return {"main_port": run.par_main_port, "main": bool(run.par_main_port) and run.main_in_front,
+                "bridge": run.active}
+
+    def _par_api(self, name: str):
+        """chain_front.set_par_bridge / set_via_main - of the injected handler when it has them (tests)."""
+        if self._handler is not None:
+            return getattr(self._handler, name, None)
+        return getattr(_front(), name)
+
+    def _sync_par(self, run: _Run) -> bool:
+        """Parallel mode: the bridge participant of the running front follows the active unit (`ado` of the new one,
+        then `rmo` of the old one; no active unit - the old one stays while its unit exists: the observatory keeps a
+        dead one out). False - the API failed (restart the front)."""
+        if not run.parallel or not run.bridge or run.front is None:
+            return True
+        cur = run.par_bridge
+        uid = run.active if run.active in run.units else (cur[0] if cur and cur[0] in run.units else None)
+        want = (uid, run.units[uid].bridge_port) if uid else None
+        if want == cur:
+            return True
+        fn = self._par_api("set_par_bridge")
+        if fn is None:
+            run.par_bridge = want
+            return True
+        try:
+            ok = bool(fn(self.xray(), run.api_port, want[0] if want else None, want[1] if want else 0,
+                         cur[0] if cur else None))
+        except Exception:
+            ok = False
+        if not ok:
+            det = self._api_detail(self._handler or _front())
+            run.front_why = f"reason={R_API}: parallel bridge participant -> {uid or 'none'} failed" + (
+                f": {det}" if det else "")
+            self.log(f"{run.cid}: parallel: bridge participant {cur[0] if cur else 'none'} -> {uid or 'none'}"
+                     " failed - the front restarts" + (f": {det}" if det else ""))
+            return False
+        run.par_bridge = want
+        self.log(f"{run.cid}: parallel: bridge participant {cur[0] if cur else 'none'} -> {uid or 'none'}"
+                 " (api ado / rmo, no restart; via-main untouched)")
+        return True
+
+    def _main_health(self, run: _Run, ok: bool, ms: Optional[int]) -> None:
+        """Parallel mode: one probe of the main node through its socket. MAIN_FAILS_OUT failures in a row -
+        via-main out of the running front; the first success - back in."""
+        if ok:
+            run.main_fails, run.main_ok, run.main_ms = 0, True, ms
+            if not run.main_in_front and self._set_main(run, run.par_main_port):
+                run.main_in_front = True
+                self.log(f"{run.cid}: parallel: the main node answers again ({ms} ms) - via-main back in the front")
+            return
+        run.main_fails += 1
+        run.main_ms = None
+        if run.main_fails < MAIN_FAILS_OUT:
+            return
+        run.main_ok = False
+        if run.main_in_front and self._set_main(run, 0):
+            run.main_in_front = False
+            code, text = self._probe_fail(run.par_main_port)
+            self.log(f"{run.cid}: parallel: the main node :{run.par_main_port} failed {run.main_fails} probes -"
+                     f" via-main out of the front (the bridge carries alone); reason={code}: {text}")
+
+    def _set_main(self, run: _Run, port: int) -> bool:
+        """via-main into (`port`) / out of (0) the running front. False - the API failed (tried again next tick)."""
+        if run.front is None or not run.api_port:
+            return False
+        fn = self._par_api("set_via_main")
+        if fn is None:
+            return True
+        try:
+            ok = bool(fn(self.xray(), run.api_port, int(port or 0) or None))
+        except Exception:
+            ok = False
+        if not ok:
+            det = self._api_detail(self._handler or _front())
+            self.log(f"{run.cid}: parallel: api {'ado' if port else 'rmo'} via-main failed"
+                     + (f": {det}" if det else ""))
+        return ok
+
+    def main_alive(self, run: _Run) -> bool:
+        """Parallel mode: the main node carries the node's traffic now (in the front and not failed)."""
+        return bool(run.parallel and run.par_main_port and run.main_in_front and run.main_ok is not False)
+
+    def _par_state(self, run: _Run) -> Optional[dict]:
+        """The live state of both paths (STATE "parallel"; None - the mode is off): main - the main node's socket,
+        bridge - the bridge participant (its unit's health)."""
+        if not run.parallel:
+            return None
+        uid = run.par_bridge[0] if run.par_bridge else None
+        h = run.health.get(uid) if uid else None
+        b_alive = None if h is None or (h.ok is None and not h.kill) else bool(h.eligible() and h.ok)
+        return {"main": {"alive": run.main_ok if run.par_main_port else False, "ms": run.main_ms,
+                         "port": run.par_main_port or None, "in_front": run.main_in_front,
+                         "off": run.par_main_why or None},
+                "bridge": {"alive": b_alive, "ms": h.ms if h is not None and b_alive else None, "unit_id": uid}}
 
     @staticmethod
     def _api_detail(h) -> str:
@@ -823,7 +1395,8 @@ class Units:
         sid, port, proto = run.node
         if proto in UDP_NODES:
             reason = f"the front restarted ({why}) - the {proto} node's UDP session died with the old front"
-            if run.front_target is None:
+            # parallel mode: the node's bridge is not in block while via-main is in the front
+            if run.front_target is None and not (run.parallel and run.main_in_front):
                 run.node_pending = reason
                 self.log(f"{run.cid}: NODE_RESTART {sid} deferred: the front routes to block - once it leaves block;"
                          f" {self.affects(port)}")
@@ -858,6 +1431,14 @@ class Units:
         if run is None:
             return
         with run.lock:
+            for ur in list(run.units.values()):         # its bridge went to an owner that outranks it: re-pick
+                h = run.health.get(ur.uid)
+                other = self._lost(run, ur) if h is not None and not h.kill else None
+                if other is not None:
+                    why = f"мост {ur.ref} занят: {other.who} - подбирает другой"
+                    self.log(f"{cid}: {ur.uid} killswitch; reason={R_BRIDGE_TAKEN}: its bridge {ur.ref} went to"
+                             f" {other.who} (it outranks) - a free bridge is re-picked")
+                    self._killswitch(run, ur, h, why, diag=(R_BRIDGE_TAKEN, why, False))
             for ur in run.units.values():               # a unit xray that exited by itself: logged once
                 if ur.proc is not None and not ur.exit_logged and not _alive(ur.proc):
                     ur.exit_logged = True
@@ -869,8 +1450,11 @@ class Units:
             todo = [(ur.uid, self._probe_port(run, ur)) for ur in run.units.values()
                     if _alive(ur.proc) and not run.health.get(ur.uid, chains_failover.UnitHealth("")).kill]
             target = run.target
+            # "Главный ∥ мост": the main node is probed through its socket with the same target (its path to the
+            # node's server)
+            mport = int(run.par_main_port or 0) if run.parallel and _alive(run.front) else 0
         todo = [(uid, p) for uid, p in todo if p]
-        res = self._many([p for _u, p in todo], target)
+        res = self._many([p for _u, p in todo] + ([mport] if mport else []), target)
         warming = self._warming(run, [uid for uid, p in todo if not res.get(p, (False, None))[0]])
         with run.lock:
             if run.stop.is_set():
@@ -917,9 +1501,12 @@ class Units:
                     self.log(f"{cid}: {ur.uid} failed {chains_failover.FAILS_TO_SWITCH} probes - killswitch;"
                              f" reason={code}: {text}")
                     self._killswitch(run, ur, h, "", diag=(code, text, bool(b_ok)))
+            if mport and run.parallel and mport == run.par_main_port:
+                self._main_health(run, *res.get(mport, (False, None)))
             self._drained(run)
             self._choose(run)
             self._node_watch(run)
+            self._dup_watch(run)
             self._publish(run)
 
     def _warming(self, run: _Run, failed: list) -> set:
@@ -1077,6 +1664,10 @@ class Units:
                 run.front_why = f"reason={R_API}: {run.api_error}"
                 run.front_sig = ""
                 self._ensure_front(run)
+        # "Главный ∥ мост": only the bridge participant follows (via-main untouched, no restart)
+        if run.parallel and run.front is not None and not self._sync_par(run):
+            run.front_sig = ""
+            self._ensure_front(run)
         if old == new:                             # the front already routes there: nothing changed for traffic
             if new is not None:
                 run.error = ""
@@ -1104,7 +1695,7 @@ class Units:
             stored = chains_model.find(self._load() or {}, run.cid)
             if stored is not None:
                 run.chain = stored
-                run.order = [u["id"] for u in chains_failover.units(stored)] or run.order
+                run.order = [u["id"] for u in chains_failover.front_units(stored)] or run.order
         node = run.node
         if node and node[2] in UDP_NODES and not restarted:
             run.node_watch = self.w.clock() + NODE_WATCH_S
@@ -1120,7 +1711,7 @@ class Units:
             # for that; the watch counts again from when the path works
             run.node_watch = max(run.node_watch, self.w.clock() + NODE_WATCH_S)
             return
-        ok, _ms = self.measure(run.node[1], ("probe", 0), PROBE_S)
+        ok, _ms = self.measure(run.node[1], ("node",), PROBE_S)
         if ok:
             run.node_watch = None
             return
@@ -1150,6 +1741,48 @@ class Units:
                 run.repicking.discard(uid)
         threading.Thread(target=work, daemon=True, name=f"chains-repick-{run.cid}-{uid}").start()
 
+    def _start_more(self, run: _Run, uid: str, full: list, bad: set) -> None:
+        """Lean startup (chains_model.lean_reserve, 16.11.2026): the Watcher keeps up only the bridges the units ride
+        and a few spares, so when no running bridge of the unit's pool works, the next stopped candidates of the
+        pool (not refused lately, never tried ones first, in pool order) are started through the host
+        (Watcher._start_stopped) - chains_model.ON_DEMAND_START per round; while one of them is not shown running
+        yet (ON_DEMAND_GAP_S) no more are started; the next re-pick measures them once NODE_LIST shows them running.
+        Off (lean off) - nothing: the Watcher keeps the whole pool up."""
+        try:
+            if chains_model.lean_reserve() is None:
+                return
+        except Exception:
+            return
+        start = getattr(self.w, "_start_stopped", None)
+        if start is None:
+            return
+        now = self.w.clock()
+        od = self.__dict__.setdefault("_on_demand_at", {})      # sid -> clock of its on-demand start
+        stopped = [(c["sid"], int(c["port"]), False) for c in full
+                   if not c["running"] and c["port"] and c["sid"] not in bad]
+        recent = {s for s, at in od.items() if now - at < ON_DEMAND_GAP_S}
+        if any(s in recent for s, _p, _r in stopped):
+            return                                  # started a moment ago, NODE_LIST does not show it running yet
+        # never tried ones first (a node that would not come up is not tried again before the others)
+        want = sorted(stopped, key=lambda x: x[0] in od)[:chains_model.ON_DEMAND_START]
+        if not want:
+            return
+        # booked (stopped later when no one uses it), at most ON_DEMAND_MAX unused at once (chains_on_demand)
+        admit = getattr(self.w, "_od_admit", None)
+        if admit is not None:
+            ok = {w[0] for w in admit(want, run.nodes, f"{run.cid}/{uid}")}
+            want = [w for w in want if w[0] in ok]
+            if not want:
+                return
+        for s, _p, _r in want:
+            od[s] = now
+        self.log(f"{run.cid}: {uid}: no working running bridge in its pool - starting on demand:"
+                 f" {', '.join(s for s, _p, _r in want)}; reason={R_POOL_EMPTY}")
+        try:
+            start(run.chain, want, run.nodes, run.apps)
+        except Exception as e:
+            self.log(f"{run.cid}: {uid}: on-demand start: {type(e).__name__}: {e}")
+
     def repick(self, cid: str, uid: str) -> bool:
         """One try for a unit in killswitch: True - a working bridge was found and the end-to-end probe passed (the
         killswitch is off), or the unit is gone / not in killswitch."""
@@ -1161,35 +1794,59 @@ class Units:
             if h is None or ur is None or not h.kill:
                 return True
             chain, nodes, apps, target = run.chain, run.nodes, run.apps, run.target
-            others = {u.ref for u in run.units.values() if u.uid != uid and not run.health[u.uid].kill}
             now = self.w.clock()
             bad = {s for s, at in (run.bad.get(uid) or {}).items() if now - at < BAD_S}
+            # the bridges every other unit / chain holds (its own units too, in killswitch as well): never taken
+            # (BridgeClaims, decision of the user 17.11.2026)
+            busy = self.claims.busy_set(cid, uid) if _claims_on(chain) else set()
+            mine = ur.ref if self._held(cid, uid, ur.ref)[0] else ""
+        held: list = []
         try:
             try:
                 data = self.w.load()        # the bridges of the other chains (exclusive favorites bridges)
             except Exception:
                 data = None
             # the pool of THIS unit's hop 1 (10.11.2026); exclusive favorites, never Russia / Belarus
-            pool = [c for c in chains_failover.bridge_pool(chain, nodes, apps, data, uid=uid)
-                    if c["running"] and c["port"]]
-            if _exclusive(chain, uid):
-                pool = [c for c in pool if c["sid"] not in others]
+            raw = [c for c in chains_failover.bridge_pool(chain, nodes, apps, data, uid=uid, keep_taken=mine)
+                   if c["port"]]
+            full = [c for c in raw if c["sid"] not in busy]
+            held = [c for c in raw if c["sid"] in busy]
+            pool = [c for c in full if c["running"]]
         except Exception as e:
             self.log(f"{cid}: {uid}: pool: {e}")
-            pool = []
+            pool = full = []
         if not pool:
+            self._start_more(run, uid, full, bad)
             with run.lock:
-                h.error = "killswitch: нет живого моста в пуле"
-                self._say(run, uid, R_POOL_EMPTY, f"{cid}: {uid} repick: no running free bridge in its pool;"
-                                                  f" reason={R_POOL_EMPTY}")
+                if held and not full:
+                    h.error = f"killswitch: {ALL_BUSY} ({len(held)}) - ждёт свободный"
+                    self._say(run, uid, f"{R_POOL_EMPTY}:busy",
+                              f"{cid}: {uid} repick: all {len(held)} bridges of its pool are held by other chains /"
+                              f" units - none taken, stays in killswitch; reason={R_POOL_EMPTY}")
+                else:
+                    h.error = "killswitch: нет живого моста в пуле" + (
+                        f" ({len(held)} заняты другими цепочками - запускает свободные)" if held else "")
+                    self._say(run, uid, R_POOL_EMPTY, f"{cid}: {uid} repick: no running free bridge in its pool"
+                                                      + (f" ({len(held)} held by other chains / units)" if held
+                                                         else "") + f"; reason={R_POOL_EMPTY}")
             return False
         # a server target: the handshake through the candidate's own socket; else generate_204 through it
         cand_target = target if target and target[0] == "server" else ("probe", 0)
-        res = self._many([int(c["port"]) for c in pool], cand_target, workers=POOL_WORKERS)
-        good = [(res.get(int(c["port"]), (False, None))[1], c) for c in pool
-                if res.get(int(c["port"]), (False, None))[0]]
+        # its own bridge first, alone: answers - no sweep of the whole pool (17.11.2026)
+        own = next((c for c in pool if int(c["port"]) == int(ur.via or 0) and c["sid"] not in bad), None)
+        good = []
+        if own is not None:
+            ok, ms = self.measure(int(own["port"]), cand_target)
+            if ok:
+                good = [(ms, own)]
+        if not good:
+            with _POOL_SWEEP:               # never many sweeps at once: they starve each other past PROBE_S
+                res = self._many([int(c["port"]) for c in pool], cand_target, workers=POOL_WORKERS)
+            good = [(res.get(int(c["port"]), (False, None))[1], c) for c in pool
+                    if res.get(int(c["port"]), (False, None))[0]]
         answered = f"{len(good)}/{len(pool)}"
         if not good:
+            self._start_more(run, uid, full, bad)
             with run.lock:
                 h.error = "killswitch: ни один мост пула не отвечает"
                 names = ", ".join(str(c["sid"]) for c in pool[:6]) + (", ..." if len(pool) > 6 else "")
@@ -1197,7 +1854,7 @@ class Units:
                                                    f" ({names}); reason={R_POOL_SILENT}")
             return False
         old_ref = ur.ref
-        good.sort(key=lambda x: (x[1]["sid"] in bad, x[1]["sid"] in others, x[0] if x[0] is not None else 10 ** 9))
+        good.sort(key=lambda x: (x[1]["sid"] in bad, x[0] if x[0] is not None else 10 ** 9))
         for _ms, c in good[:3]:
             with run.lock:
                 if run.stop.is_set() or run.units.get(uid) is not ur:
@@ -1213,10 +1870,21 @@ class Units:
                             return False
                         chains_failover.set_ref(ch, uid, sid)
                         return True
+                    # still free NOW over every chain of the mod (a pick never takes a bridge from its holder)
+                    got, other = self._claim(run, chain, uid, sid, steal=False)
+                    if not got:
+                        self._say(run, uid, f"busy:{sid}", f"{cid}: {uid} repick: bridge {sid} was taken by"
+                                  f" {other.who if other else '?'} meanwhile - next; reason={R_BRIDGE_TAKEN}")
+                        continue
                     if self._edit(cid, put) is False:
                         run.bad.setdefault(uid, {})[sid] = self.w.clock()
+                        self.claims.release(cid, uid)
+                        if ur.ref:
+                            self._claim(run, chain, uid, ur.ref, steal=False)     # back on its old one
                         continue
                     ur.ref = sid
+                elif not self._claim(run, chain, uid, c["sid"], steal=False)[0]:
+                    continue                    # its own one went to another owner meanwhile
                 ur.via = int(c["port"])
                 if not self._start_unit(run, ur, True):
                     continue
@@ -1252,6 +1920,127 @@ class Units:
             run.repick_said[uid] = key
             self.log(msg)
 
+    # ── "Дублирование через VPS" (udp_dup of the chain) ──
+    def _dup_settings(self) -> dict:
+        return (self._dup_cfg or _dup_model().load)()
+
+    def _dup_stats_path(self, run: _Run) -> Path:
+        return Path(self.w.runtime_dir()) / f"udp_dup_{run.cid}.json"
+
+    def _dup_want(self, run: _Run) -> tuple:
+        """(udp_dup args | None - the mode is off for this chain, the node-side signature "" - off). Only node mode
+        (the exit node dials the public bridge port: the bridge path of udp_dup); a broken / missing model - off."""
+        if not run.node or not run.bridge:
+            return None, ""
+        try:
+            m = _dup_model()
+            cfg = self._dup_settings()
+            if not m.enabled_for(run.chain, cfg):
+                return None, ""
+            args = list(m.udp_dup_argv(dict(run.chain, bridge_port=run.bridge), cfg))
+            sig = json.dumps(m.wireguard_outbound(cfg), sort_keys=True)
+        except Exception as e:
+            if run.dup_error != f"model: {e}":
+                run.dup_error = f"model: {e}"
+                self.log(f"{run.cid}: dup: dup_vps_model: {type(e).__name__}: {e} - duplication off")
+            return None, ""
+        args += ["--stats", str(DUP_STATS_S), "--stats-file", str(self._dup_stats_path(run)),
+                 "--parent-pid", str(os.getpid())]
+        return args, sig
+
+    def _sync_dup(self, run: _Run) -> None:
+        """keep(): the wanted udp_dup of the chain (re)started / stopped; the mode switched on / off (or its WireGuard
+        settings changed) on a running chain - the exit node restarts (its xray config gets / loses "dup-wg")."""
+        want, sig = self._dup_want(run)
+        if want != run.dup_argv:
+            if run.dup_proc is not None:
+                self._dup_stop(run, "the settings changed" if want else "duplication off")
+            if want is not None:
+                self.log(f"{run.cid}: dup: duplication through the VPS on (udp_dup {' '.join(want[:4])} ...)")
+            run.dup_argv = want
+            run.dup_fails, run.dup_retry_at = 0, 0.0
+            if want is None:
+                run.dup_error = ""
+        if run.node:                             # (a keep that failed before the node is known: nothing to compare)
+            if run.dup_node_sig is not None and sig != run.dup_node_sig:
+                self._node_restart(run, "duplication through the VPS " + ("on / changed" if sig else "off")
+                                   + " - the node's xray config changes (dup-wg)")
+            run.dup_node_sig = sig
+        self._dup_watch(run)
+
+    def _dup_watch(self, run: _Run) -> None:
+        """Every tick: a udp_dup that exited is restarted after the backoff; a stable one resets it."""
+        if run.dup_argv is None or run.stop.is_set():
+            return
+        now = self.w.clock()
+        p = run.dup_proc
+        if p is not None:
+            try:
+                rc = p.poll()
+            except Exception:
+                rc = -1
+            if rc is None:
+                if run.dup_fails and now - run.dup_started >= DUP_STABLE_S:
+                    run.dup_fails = 0
+                return
+            run.dup_proc = None
+            self._dup_backoff(run, now, f"udp_dup exited (code {rc})")
+            return
+        if now < run.dup_retry_at:
+            return
+        cmd = udp_dup_command(run.dup_argv)
+        log_path = Path(self.w.runtime_dir()) / f"udp_dup_{run.cid}.log"
+        try:
+            run.dup_proc = self._dup_popen(cmd, log_path, _project_root())
+        except Exception as e:
+            run.dup_proc = None
+            self._dup_backoff(run, now, f"udp_dup did not start: {type(e).__name__}: {e}")
+            return
+        run.dup_started = now
+        run.dup_error = ""
+        self.log(f"{run.cid}: dup: udp_dup started (pid {getattr(run.dup_proc, 'pid', '?')}), log {log_path}")
+
+    def _dup_backoff(self, run: _Run, now: float, why: str) -> None:
+        run.dup_fails += 1
+        delay = min(DUP_BACKOFF_MAX_S, DUP_BACKOFF_MIN_S * 2 ** (run.dup_fails - 1))
+        run.dup_retry_at = now + delay
+        run.dup_error = f"{why} - перезапуск через {delay:g} с"
+        self.log(f"{run.cid}: dup: {why} - restart in {delay:g} s (failure {run.dup_fails})")
+
+    def _dup_stop(self, run: _Run, why: str) -> None:
+        p, run.dup_proc = run.dup_proc, None
+        if p is not None:
+            try:
+                if p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(3)
+                    except Exception:
+                        p.kill()
+                        p.wait(3)
+            except Exception:
+                pass
+            self.log(f"{run.cid}: dup: udp_dup stopped ({why})")
+        try:
+            self._dup_stats_path(run).unlink()
+        except OSError:
+            pass
+
+    def _dup_state(self, run: _Run) -> Optional[dict]:
+        """STATE "dup_vps": None - the mode is off for the chain; {running, error, stats} - stats: the last JSON of
+        udp_dup --stats-file (None until written / while it does not run)."""
+        if run.dup_argv is None:
+            return None
+        running = _alive_popen(run.dup_proc)
+        stats = None
+        if running:
+            try:
+                stats = json.loads(self._dup_stats_path(run).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                stats = None
+        return {"running": running, "error": run.dup_error or None,
+                "stats": stats if isinstance(stats, dict) else None}
+
     # ── state ──
     def state(self, cid: str) -> dict:
         run = self.runs.get(cid)
@@ -1273,16 +2062,25 @@ class Units:
         act = run.health.get(run.active) if run.active else None
         ok = False if act is None else None if act.ok is None and not act.kill else act.eligible()
         upd: dict = dict(units=st.get("units", []), active=st.get("active"), running=self.running(run.cid),
-                         port=(run.chain or {}).get("port"))
-        if run.error or ok is not None:
+                         port=(run.chain or {}).get("port"), parallel=self._par_state(run),
+                         dup_vps=self._dup_state(run))
+        err = run.error
+        main_up = self.main_alive(run) and run.main_ok is True
+        if main_up and err == BLOCK_ERROR:
+            err = ""                             # "Главный ∥ мост": the node reaches its server through the main node
+        if main_up and not err and ok is not True:
+            ok = "main"                          # no unit works, the main node does: the node's traffic flows
+        if err or ok is not None:
             # a verdict of this round: "проверено" moves (13.11.2026: it stayed at the last plain-chain check,
             # a day old, while the units were probed every tick - the card looked checked and healthy)
             try:
                 upd["at"] = self.w.now_text()
             except Exception:
                 pass
-        if run.error:
-            upd.update(ok=False, ping_ms=None, error=run.error, hops=[None] * n)
+        if err:
+            upd.update(ok=False, ping_ms=None, error=err, hops=[None] * n)
+        elif ok == "main":
+            upd.update(ok=True, ping_ms=run.main_ms, error="", hops=[None] + [True] * (n - 1))
         elif ok is True:
             via = run.units[run.active].via if run.active in run.units else None
             upd.update(ok=True, ping_ms=act.ms, error="", hops=[True] * n, via=via)
@@ -1329,6 +2127,30 @@ class Units:
                 return
 
 
+def _app_hosts(apps: Any, cid: str) -> tuple:
+    """The sites of the programs of mod "Приложения" that go through chain `cid` (apps_model.probe_hosts)."""
+    if not isinstance(apps, dict):
+        return ()
+    try:
+        import apps_model
+        return tuple(apps_model.probe_hosts(apps, cid))
+    except Exception:
+        return ()
+
+
+def _claims_on(chain: Optional[dict]) -> bool:
+    """The units of this chain hold their bridges (BridgeClaims): not a chain that rides a node's own socket (its hop
+    1 carries none of its traffic - chains_model.rides_node_socket, as bridge_holders)."""
+    return not chains_model.rides_node_socket(chain)
+
+
+def _unit_hop(chain: Optional[dict], uid: str) -> dict:
+    try:
+        return chains_failover.unit_hop(chain or {}, uid)
+    except (KeyError, IndexError, TypeError):
+        return ((chain or {}).get("hops") or [{}])[0]
+
+
 def _exclusive(chain: dict, uid: str) -> bool:
     """Hop 1 of unit `uid` is a favorites bridge (never shared with another unit / chain, 10.11.2026)."""
     try:
@@ -1351,6 +2173,14 @@ def _port_open(port: int, timeout: float = 0.5) -> bool:
         with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
             return True
     except OSError:
+        return False
+
+
+def _alive_popen(proc) -> bool:
+    """A Popen(-like) still running."""
+    try:
+        return bool(proc is not None and proc.poll() is None)
+    except Exception:
         return False
 
 

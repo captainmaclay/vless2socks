@@ -15,7 +15,10 @@ One step (`step()`, every INTERVAL s in its own thread and at once on `wake()`):
    running / starting or the rules changed since the last start (apps_model.signature), the TUN is (re)started -
    the ONLY TUN start of the mod - and its result is awaited in the background.
 5. A failed start (or a TUN that did not come up) -> back off BACKOFF s (30, 60, 120, 300) before the next try;
-   the text is in the state the window shows.
+   the text is in the state the window shows. A failure because the NETWORK is gone (16.11.2026: after sleep mihomo
+   fails "[TUN] default interface lost by monitor" until Wi-Fi / the VPN tunnel is back - NET_ERRORS) is no back-off:
+   state "net_wait", no start while no network interface is up (app_tun.list_interfaces), a try every step once one
+   is (INTERVAL), the back-off counter is not raised - the TUN comes back seconds after the network does.
 6. Egress (vless2socks/app_tun.py choose_egress / egress_problem, LeakGuard SPEC §11 item 10): the TUN never goes
    out through the physical adapter while a VPN client of app_tun.VPN_CLIENTS (Happ, Throne, ...) runs. A start
    refused for that (EgressUnsafe) is retried at once when the client's tunnel comes up (not after the back-off);
@@ -35,6 +38,36 @@ from typing import Any, Callable, Optional
 import apps_model
 
 INTERVAL = 10.0
+#: mihomo / helper texts of "no network right now" (sleep, Wi-Fi reconnect, the VPN tunnel re-created): no back-off
+NET_ERRORS = ("default interface lost", "no available network interface", "network is unreachable",
+              "no such network interface", "interface not found")
+
+
+def is_net_error(text: str) -> bool:
+    low = str(text or "").lower()
+    return any(e in low for e in NET_ERRORS)
+
+
+def network_up(ifs: Optional[list] = None) -> bool:
+    """Is any network interface up besides our own TUN (a physical adapter or a VPN tunnel)? No data - True."""
+    try:
+        from vless2socks import app_tun
+        ifs = app_tun.list_interfaces() if ifs is None else ifs
+        tun_name = app_tun.TUN_NAME
+    except Exception:
+        return True
+    if not ifs:
+        return True
+    return any(getattr(i, "up", False) and getattr(i, "alias", "") != tun_name
+               and (getattr(i, "hardware", False) or _is_vpn(i)) for i in ifs)
+
+
+def _is_vpn(nif) -> bool:
+    try:
+        from vless2socks import app_tun
+        return any(c.owns(nif) for c in app_tun.vpn_clients())
+    except Exception:
+        return False
 START_GAP = 60.0
 BACKOFF = (30.0, 60.0, 120.0, 300.0)
 WAIT_START_S = 30.0
@@ -100,6 +133,8 @@ class Watcher:
         self._waiting = False
         self._paused = False
         self._egress_wait = False                # the last start was refused: a VPN client is up without its TUN
+        self._net_wait = False                   # the last start failed because the network is gone (NET_ERRORS)
+        self.net_up: Callable[[], bool] = network_up   # tests put a fake here
         self.state: dict[str, Any] = {"result": "", "watcher": False, "tun": "stopped", "msg": "", "error": "",
                                       "retry_at": 0.0, "apps": [], "host": None, "nodes": None}
 
@@ -271,6 +306,12 @@ class Watcher:
                 self.log(f"TUN: {problem} - restart")
             elif self._egress_wait and self._egress_ready():
                 self._retry_at = 0.0             # the VPN tunnel came up: no need to wait for the back-off
+            if not problem and self._net_wait and state not in ("running", "starting"):
+                if not self.net_up():            # still no network: wait for it, no start, no error colour
+                    self._set(result="net_wait", watcher=True, tun=state, msg=msg, apps=labels, host=True,
+                              nodes=nodes)
+                    return "net_wait"
+                self._retry_at = 0.0             # the network is back: try at once
             if not problem and self.clock() < self._retry_at:
                 self._set(result="backoff", watcher=True, tun=state, msg=msg, apps=labels, host=True, nodes=nodes)
                 return "backoff"
@@ -286,9 +327,10 @@ class Watcher:
             self._owned = True
             self._waiting = True
             self._egress_wait = False
+            self._net_wait = False
             self.log("TUN: " + "; ".join(f"{r.label} -> {r.ports}" for r in rules))
-            self._set(result="started", watcher=True, tun="starting", msg="", error="", apps=labels, host=True,
-                      nodes=nodes)
+            self._set(result="started", watcher=True, tun="starting", msg="", error="", net_wait=False, apps=labels,
+                      host=True, nodes=nodes)
         self.spawn(self._await_start)
         return "started"
 
@@ -305,19 +347,25 @@ class Watcher:
                 return
             if state == "running":
                 self._fails, self._retry_at = 0, 0.0
-                self._set(tun="running", msg=msg, error="")
+                self._net_wait = False
+                self._set(tun="running", msg=msg, error="", net_wait=False)
             else:
                 self._sig = None                    # the next step (after the back-off) starts again
                 self._failed(msg or "TUN не запустился")
                 self._set(tun=state, msg=msg)
 
     def _failed(self, error: str) -> None:
-        delay = BACKOFF[min(self._fails, len(BACKOFF) - 1)]
-        self._fails += 1
+        if is_net_error(error):                  # no network (sleep / reconnect): no back-off, wait for the network
+            self._net_wait = True
+            delay = INTERVAL
+        else:
+            self._net_wait = False
+            delay = BACKOFF[min(self._fails, len(BACKOFF) - 1)]
+            self._fails += 1
         self._retry_at = self.clock() + delay
-        self.log(f"TUN: {error} - retry in {int(delay)} s")
+        self.log(f"TUN: {error} - " + ("waiting for the network" if self._net_wait else f"retry in {int(delay)} s"))
         with self._lock:
-            self.state.update(error=error, retry_at=self._retry_at)
+            self.state.update(error=error, retry_at=self._retry_at, net_wait=self._net_wait)
 
     def _start_stopped(self, data: dict, nodes: list) -> None:
         by_sid = {str(n.get("sid") or ""): n for n in nodes}

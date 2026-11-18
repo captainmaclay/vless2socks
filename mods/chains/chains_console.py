@@ -30,8 +30,10 @@ through _ui (a queue the Tk thread empties).
 
 from __future__ import annotations
 
+import atexit
 import copy
 import json
+import os
 import queue
 import socket
 import subprocess
@@ -59,6 +61,7 @@ import chains_failover  # noqa: E402
 import chains_subs_ui  # noqa: E402
 import chains_texts  # noqa: E402
 import globe_check  # noqa: E402
+import mod_host  # noqa: E402
 import chains_model  # noqa: E402
 import chains_host  # noqa: E402
 import chains_picker  # noqa: E402
@@ -74,6 +77,7 @@ APP_ID = "vless2socks.ChainsConsole"            # its own taskbar group
 CONSOLE_PORT = env_port(mod_port_var(MOD_ID), 10196)
 CONTROL_MAX = 64 * 1024
 CONTROL_READ_S = 2.0
+VIEWS_CACHE_MAX_S = 30.0          # the cached VIEWS reply (same revision, nodes and state) is reused this long at most
 UI_TICK_MS = 50
 WATCH_S = 2.0                                   # mtime poll of settings.json
 NODES_EVERY = 2                                 # NODE_LIST every this many watch ticks
@@ -284,15 +288,29 @@ def nodes_key(nodes: Optional[list]) -> str:
                        for n in nodes], ensure_ascii=False)
 
 
-def owner_label(apps_data: Optional[dict], owner: str) -> str:
-    """"Приложение1 › Discord" of the application a chain was made for; its service name when it is gone."""
-    if not owner:
-        return ""
-    for inst in (apps_data or {}).get("instances", []) if isinstance(apps_data, dict) else []:
-        for app in inst.get("apps", []) or []:
-            if app.get("sys") == owner:
-                return f"{inst.get('name', '')} › {app.get('name') or owner}"
-    return owner
+OWNER_APPS_SHOWN = 3                            # "для: a.exe, b.exe, c.exe +2" - the rest in the tooltip
+
+
+def bound_apps(apps_data: Optional[dict], cid: str) -> list:
+    """The programs going through chain `cid` (the "+ App.exe · N" page, app_list_page.rows_of): their .exe file
+    names without the folder, each once, in the stored order. The chain's stored "owner" (the app it was made
+    for) is not shown any more (13.11.2026): it went stale when the app was renamed, removed or re-bound."""
+    out, seen = [], set()
+    for r in app_list_page.rows_of(apps_data, cid):
+        name = (r.exe or r.name or r.key).replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            out.append(name)
+    return out
+
+
+def bound_label(apps_data: Optional[dict], cid: str) -> str:
+    """"Discord.exe, Telegram.exe +2" for the card head; "" - no program goes through the chain (no label)."""
+    names = bound_apps(apps_data, cid)
+    text = ", ".join(names[:OWNER_APPS_SHOWN])
+    if len(names) > OWNER_APPS_SHOWN:
+        text += t("owner_more", n=len(names) - OWNER_APPS_SHOWN)
+    return text
 
 
 DEDUPE_GROUPS_SHOWN = 10                        # the confirm of "Удалить копии AmneziaWG" lists this many groups
@@ -342,6 +360,8 @@ class ChainsConsole:
         self._quitting = False
         self.background = background
         self._jobs: "queue.SimpleQueue" = queue.SimpleQueue()
+        self._states_queued = False              # 18.11.2026: a Watcher redraw is waiting (_watcher_changed)
+        self._states_stale = False               # 18.11.2026: redraws skipped while the window was hidden
         self.host = host or chains_host.HostAPI()
         self.watcher = watcher or chains_watcher.Watcher(self.host, on_change=self._watcher_changed, log=log)
         self.data = chains_model.load()
@@ -407,6 +427,7 @@ class ChainsConsole:
             set_window_icons(self.root, ico)
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         self.root.bind("<Configure>", self._on_configure, add="+")
+        self.root.bind("<Map>", self._on_map, add="+")    # 18.11.2026: the redraws skipped while hidden
         self._start_tray()
         self._start_workers()
         self._take_jobs()
@@ -469,7 +490,36 @@ class ChainsConsole:
         return box.get("v")
 
     def _watcher_changed(self) -> None:
-        self._ui(self.update_states)
+        """18.11.2026 (CPU): the Watcher calls this on EVERY probe result it writes (dozens a second with the failover
+        units); each one queued a full update_states - ~37% of the GIL time of the mod and most of its Tk thread
+        (0.35 core; the label configure / text measuring of a window that is not even shown, py-spy). Now: one
+        pending redraw at a time (a change that comes while one waits is drawn by it - it reads the state when it
+        runs), and none while the window is withdrawn / iconic: it is drawn once on <Map> (_on_map). What is drawn
+        when the window is seen is the same; VIEWS / VIEW (the web window) never read the Tk widgets."""
+        if self._states_queued:
+            return
+        self._states_queued = True
+        self._ui(self._states_job)
+
+    def _states_job(self) -> None:
+        self._states_queued = False              # first: a change from now on queues a new redraw
+        try:
+            hidden = self.root.state() in ("withdrawn", "iconic")
+        except self.tk.TclError:
+            hidden = False
+        if hidden:
+            self._states_stale = True
+            return
+        self._states_stale = False
+        self.update_states()
+
+    def _on_map(self, event=None) -> None:
+        """The window is shown again (deiconify / restored from the taskbar): the states skipped while hidden."""
+        if event is not None and getattr(event, "widget", self.root) is not self.root:
+            return                               # <Map> of a child widget (the binding of the toplevel)
+        if self._states_stale:
+            self._states_stale = False
+            self.update_states()
 
     def _start_workers(self) -> None:
         def watch():
@@ -490,8 +540,33 @@ class ChainsConsole:
                     log(f"watch: {e}")
                 tick += 1
                 time.sleep(WATCH_S)
-        self.watcher.start()
+        self._start_watcher()
         threading.Thread(target=watch, daemon=True, name="chains-watch").start()
+
+    def _start_watcher(self) -> None:
+        """The Watcher (kill_orphans, the chains) starts only after the previous copy of the mod is gone (17.11.2026:
+        after QUIT the old copy frees the control port at once but stops its chains for up to ~20 s more - sharing
+        the pid / config files of runtime/mods/chains/* and the chain ports with this one). The instance lock
+        (mod_host.InstanceLock, set by main(); tests: None) is taken here - the control port is already ours - and
+        waited for in a thread: PING / VIEWS answer meanwhile."""
+        lock = _INSTANCE
+        if lock is None:
+            self.watcher.start()
+            return
+        try:
+            lock.take()
+        except Exception as e:
+            log(f"instance lock: {type(e).__name__}: {e}")
+        if lock.previous is None:
+            self.watcher.start()
+            return
+
+        def after_previous():
+            lock.wait_previous()
+            if self._quitting:
+                return
+            self.watcher.start()
+        threading.Thread(target=lambda: _quiet(after_previous), daemon=True, name="chains-wait-previous").start()
 
     # ── data ──
     def reload(self, outside: bool = False) -> None:
@@ -703,7 +778,7 @@ class ChainsConsole:
         facts = {"chain": chain, "lang": chains_texts.settings_language(), "std_n": chains_subs_ui.standard_units(),
                  "lit": self.highlight == cid, "select": self.select_mode,
                  "view": chain_strip.view_to_dict(chain_strip.view_of(chain, {}, nodes, self.apps, data=self.data)),
-                 "owner": owner_label(self.apps, chain.get("owner", "")),
+                 "owner": bound_label(self.apps, cid),
                  "apps_n": self._apps_count(cid),
                  "service": self.node_title(chain.get("node", "")) if chains_model.is_service(chain) else None,
                  "add": list(chains_subs_ui.add_state(chain, nodes, self.apps)),
@@ -814,7 +889,8 @@ class ChainsConsole:
             on_hop_click=lambda i: self.replace_hop(cid, i), on_hop_menu=lambda i, e: self.hop_menu(cid, i, e),
             on_lock_click=lambda i: self.toggle_lock(cid, i),
             on_rename=lambda name: self.rename(cid, name), on_nested_click=lambda other: self.focus_chain(other),
-            on_globe_click=lambda i: self.globe_check(cid, i))
+            on_globe_click=lambda i: self.globe_check(cid, i),
+            on_hop_remove=None if chains_model.is_service(chain) else (lambda i: self.ask_remove_hop(cid, i)))
         strip.pack(fill=tk.X, pady=px((4, 4)))
         for (ccid, index), st in self.checks.items():     # a check still running / red survives a rebuild
             if ccid == cid:
@@ -827,12 +903,23 @@ class ChainsConsole:
             lbl.pack(side=tk.LEFT, padx=px((14, 6)), fill=tk.X, expand=True)
             Tooltip(lbl, lambda: t("service_tip"))
             self.widgets[f"service:{cid}"] = lbl
-        who = owner_label(self.apps, chain.get("owner", ""))
+        if chains_model.is_system_tun(chain):       # the main node (System TUN): always first, never deleted
+            lbl = tk.Label(strip.head, text=t("system_tun", port=int(chain.get("port") or 0)), bg=C["card"],
+                           fg=C["peach"], font=("Segoe UI", 9, "bold"), anchor="w")
+            lbl.pack(side=tk.LEFT, padx=px((14, 6)), fill=tk.X, expand=True)
+            Tooltip(lbl, lambda: t("system_tun_tip"))
+            self.widgets[f"system_tun:{cid}"] = lbl
+            # the direct set "Главный узел - прямые": re-probe now (the host does it; also every 30 min / new network)
+            rd = self._button(strip.head_extra, t("direct_refresh"), C["peach"], self.refresh_direct, font=9, pad=6,
+                              tip=self.direct_tip)
+            rd.pack(side=tk.LEFT, padx=px(2))
+            self.widgets[f"direct_refresh:{cid}"] = rd
+        who = bound_label(self.apps, cid)           # the programs bound to the chain now, not the stored "owner"
         if who:
             lbl = tk.Label(strip.head, text=t("owner", who=who), bg=C["card"], fg=C["subtext"], font=("Segoe UI", 9),
                            anchor="w")
             lbl.pack(side=tk.LEFT, padx=px((14, 6)), fill=tk.X, expand=True)    # a narrow window cuts its end
-            Tooltip(lbl, t("owner", who=who))
+            Tooltip(lbl, t("owner", who=", ".join(bound_apps(self.apps, cid))))
             self.widgets[f"owner:{cid}"] = lbl
         bar = strip.head_extra
         port = int(chain.get("port") or 0)
@@ -859,6 +946,17 @@ class ChainsConsole:
         cb.pack(side=tk.LEFT, padx=px((6, 2)))
         Tooltip(cb, lambda: t("auto_tip"))
         self.widgets[f"auto:{cid}"] = cb
+        if not chains_model.is_system_tun(chain):    # "Напрямую, мимо TUN" (System TUN addendum 16.11.2026)
+            bvar = tk.BooleanVar(master=self.root, value=chains_model.tun_bypass(chain))
+            bcb = tk.Checkbutton(bar, text=t("tun_bypass"), variable=bvar,
+                                 command=lambda: self.set_tun_bypass(cid, bvar.get()),
+                                 bg=C["card"], fg=C["teal"] if bvar.get() else C["subtext"], activebackground=C["card"],
+                                 activeforeground=C["text"], selectcolor=C["control"], font=("Segoe UI", 9), bd=0,
+                                 highlightthickness=0)
+            bcb.var = bvar
+            bcb.pack(side=tk.LEFT, padx=px((6, 2)))
+            Tooltip(bcb, lambda: t("tun_bypass_tip") if chains_model.system_tun_on() else t("tun_bypass_off_tip"))
+            self.widgets[f"tun_bypass:{cid}"] = bcb
         chk = self._button(bar, t("check"), C["teal"], lambda: self.check(cid), font=9, pad=6,
                            tip=lambda: t("check_tip"))
         chk.pack(side=tk.LEFT, padx=px(2))
@@ -893,7 +991,7 @@ class ChainsConsole:
         foot.pack(fill=tk.X, padx=px((14, 6)), pady=px((0, 6)))
         can, text = chains_subs_ui.add_state(chain, self.nodes or [], self.apps)
         sub = self._button(foot, t("sub_add"), C["peach"] if can else C["muted"], lambda: self.add_sub(cid), font=8,
-                           pad=5, tip=(lambda: t("sub_add_tip", max=chains_failover.MAX_SUBS)) if can
+                           pad=5, tip=(lambda: t("sub_add_tip")) if can
                            else (lambda: text))
         sub.pack(side=tk.LEFT)
         self.widgets[f"sub_add:{cid}"] = sub
@@ -955,14 +1053,23 @@ class ChainsConsole:
         self._paint_run(cid)
 
     # ── failover sub-chains (SYSTEM_PROFILE_SPEC.md 15.8 C) ──
+    def _busy_bridges(self, cid: str) -> set:
+        """The bridges the running chains / units of OTHER owners hold now (chains_units.BridgeClaims): a new sub
+        never takes one (17.11.2026). The chain's own units are excluded by free_bridge itself."""
+        claims = getattr(self.watcher, "bridges", None)
+        try:
+            return {s for s, (c, _u) in claims.snapshot().items() if c != cid} if claims is not None else set()
+        except Exception:
+            return set()
+
     def add_sub(self, cid: str) -> Optional[dict]:
-        """"＋ Сабцепочка": a copy of the chain with its own bridge (chains_failover.add_sub; up to MAX_SUBS); the
+        """"＋ Сабцепочка": a copy of the chain with its own bridge (chains_failover.add_sub; no limit); the
         Watcher starts it on its own ports. The reason in the status line when it is not possible."""
         chain = self.chain(cid)
         if chain is None:
             return None
         try:
-            sub = chains_failover.add_sub(chain, self.nodes or [], self.apps, self.data)
+            sub = chains_failover.add_sub(chain, self.nodes or [], self.apps, self.data, busy=self._busy_bridges(cid))
         except ValueError as e:
             self.status(t("sub_failed", error=e))
             return None
@@ -1161,7 +1268,8 @@ class ChainsConsole:
                 self.render()
                 return False
             try:
-                made = chains_failover.apply_standard(self.data, chain, self.nodes or [], self.apps)
+                made = chains_failover.apply_standard(self.data, chain, self.nodes or [], self.apps,
+                                                      busy=self._busy_bridges(cid))
             except ValueError as e:
                 self.status(t("std_failed", name=name, error=e))
                 self.render()                         # the check goes back
@@ -1239,7 +1347,8 @@ class ChainsConsole:
                 continue
             snapshot = copy.deepcopy(chain)
             try:
-                chains_failover.apply_standard(self.data, chain, self.nodes or [], self.apps)
+                chains_failover.apply_standard(self.data, chain, self.nodes or [], self.apps,
+                                               busy=self._busy_bridges(cid))
             except ValueError as e:
                 chain.clear()
                 chain.update(snapshot)
@@ -1421,6 +1530,21 @@ class ChainsConsole:
             chain["auto"] = bool(on)
             self.commit()
 
+    def set_tun_bypass(self, cid: str, on: bool) -> bool:
+        """"↗ мимо TUN" of a chain (chains_model.set_tun_bypass): the host restarts its nodes with the new binding
+        (gui VlessApp._system_tun_tick). False - refused (the main node / no chain)."""
+        chain = self.chain(cid)
+        if chain is None or chains_model.tun_bypass(chain) == bool(on):
+            return False
+        try:
+            chains_model.set_tun_bypass(self.data, cid, bool(on))
+        except (KeyError, ValueError) as e:
+            self.status(str(e))
+            return False
+        self.commit()
+        self.status(t("tun_bypass_on" if on else "tun_bypass_off", name=chain.get("name") or cid))
+        return True
+
     def toggle_run(self, cid: str) -> None:
         if self.watcher.is_running(cid):
             self.stop_chain(cid)
@@ -1507,6 +1631,9 @@ class ChainsConsole:
     def delete(self, cid: str, ask: Optional[Callable[[str], bool]] = None) -> bool:
         chain = self.chain(cid)
         if chain is None:
+            return False
+        if chains_model.is_system_tun(chain):        # the main node: only the option switches it off
+            self.status(t("system_tun_locked"))
             return False
         users = chains_model.users(self.apps, cid)
         if chains_model.is_service(chain):
@@ -1627,10 +1754,48 @@ class ChainsConsole:
         chain = self.chain(cid)
         if chain is None or self._locked(chain, -1):
             return False
+        if self._sole_bridge(chain, index) and chains_failover.has_subs(chain):
+            self.status(t("sole_bridge_subs"))      # every unit = its own bridge + the shared exit: nothing to drop
+            return False
         if not chains_model.remove_hop(chain, index):
             self.status(t("last_hop"))
             return False
         self.commit()
+        return True
+
+    @staticmethod
+    def _sole_bridge(chain: dict, index: int) -> bool:
+        """Hop 1 of a chain of 2: the only bridge before the exit (removing it leaves the exit alone, 13.11.2026)."""
+        return index == 0 and len(chain.get("hops") or []) == 2
+
+    def ask_remove_hop(self, cid: str, index: int, ask: Optional[Callable[[str], bool]] = None) -> bool:
+        """"✕" on a hop box (asked, as "✕" of a sub-chain): remove_hop. The sole bridge too - the chain keeps its
+        exit alone (bridge1 via its own socket, the node leaves the chain bridge); "( + )" adds a bridge back."""
+        chain = self.chain(cid)
+        if chain is None or self._locked(chain, -1):
+            return False
+        hops = chain.get("hops") or []
+        if not 0 <= index < len(hops):
+            return False
+        if len(hops) <= 1:
+            self.status(t("last_hop"))
+            return False
+        if self._sole_bridge(chain, index) and chains_failover.has_subs(chain):
+            self.status(t("sole_bridge_subs"))
+            return False
+        nodes = self.nodes or []
+        title = chains_model.hop_title(hops[index], nodes, self.apps)
+        name = chain.get("name") or cid
+        if self._sole_bridge(chain, index):
+            text = t("ask_remove_sole_bridge", title=title, name=name,
+                     exit=chains_model.hop_title(hops[1], nodes, self.apps))
+        else:
+            text = t("ask_remove_hop", role=chains_model.role(index, len(hops)), title=title, name=name)
+        if not self._ask(ask, text):
+            return False
+        if not self.remove_hop(cid, index):
+            return False
+        self.status(t("hop_removed", title=title))
         return True
 
     def hop_menu(self, cid: str, index: int, event=None, popup: bool = True):
@@ -2565,10 +2730,51 @@ class ChainsConsole:
         n = len(chains_model.set_users(self.data, set_id))
         if not self._ask(ask, t("set_delete_ask", name=st["name"], n=n)):
             return False
-        chains_model.remove_set(self.data, set_id)
+        try:
+            chains_model.remove_set(self.data, set_id)
+        except ValueError as e:                      # the service set "Главный узел - прямые"
+            self.status(str(e))
+            return False
         self.commit()
         self.status(t("set_deleted", name=st["name"]))
         return True
+
+    # ── the direct set of the main node ("Главный узел - прямые", 16.11.2026) ──
+    def direct_view(self) -> dict:
+        """chains_model.direct_set_view of the stored set + the last probe of the host (runtime file) + "probe":
+        {"running", "at", "asked", "alive", "error"}."""
+        try:
+            from vless2socks import direct_probe
+            probe = direct_probe.load_state()
+        except Exception:
+            probe = {}
+        view = chains_model.direct_set_view(self.data, self.nodes or [], probe=probe)
+        view["probe"] = {k: probe.get(k) for k in ("at", "asked", "alive", "error", "reason")}
+        return view
+
+    def direct_tip(self) -> str:
+        v = self.direct_view()
+        p = v["probe"]
+        when = time.strftime("%H:%M", time.localtime(p["at"])) if isinstance(p.get("at"), (int, float)) else "-"
+        lines = [t("direct_tip", n=v["total"], manual=v["manual"], when=when,
+                   alive=p.get("alive") if p.get("alive") is not None else "-", asked=p.get("asked") or 0)]
+        for key in ("problem", "warning"):
+            if v.get(key):
+                lines.append("⚠ " + v[key])
+        if p.get("error"):
+            lines.append("⚠ " + str(p["error"]))
+        return "\n".join(lines)
+
+    def refresh_direct(self) -> bool:
+        """"⟳ прямые": ask the host to probe now which VLESS proxies work directly (direct_probe.request_refresh -
+        the host starts the probe at its next tick and rewrites the set; REFRESH brings it here)."""
+        try:
+            from vless2socks import direct_probe
+            ok = direct_probe.request_refresh()
+        except Exception:
+            ok = False
+        self.status(t("direct_asked") if ok else t("direct_failed"))
+        return ok
 
     def set_rows(self) -> list:
         return chains_picker.set_rows(self.data, self.nodes or [])
@@ -2688,24 +2894,68 @@ class ChainsConsole:
         "apps" (copies of their JSON - the Tk thread may be changing self.data in place right now) and the
         NODE_LIST list (replaced whole, never changed in place). No Tk round trip: answers while a modal is open.
         On the Tk thread itself (nothing changes under it) - what the window has now."""
+        data, apps, nodes, _key = self._parsed_snapshot()
+        return data, apps, nodes, self.state()
+
+    def _parsed_snapshot(self) -> tuple:
+        """(data, apps, nodes, key) of _view_snapshot without the state. 17.11.2026: off the Tk thread the parsed
+        "chains" / "apps" are cached by their committed JSON (the revision: a commit replaces _data_json /
+        _apps_json) - a VIEWS poll every second no longer runs json.loads of both under the GIL of 40 probe threads.
+        The parsed objects are shared by the callers: read only. key - what VIEWS caches its reply by."""
         data_json, apps_json, nodes = self._data_json, self._apps_json, self.nodes
-        if threading.current_thread() is self._tk_thread:
+        on_tk = threading.current_thread() is self._tk_thread
+        if on_tk:
             data_json, apps_json = _dump(self.data), _dump(self.apps)
-        try:
-            data = json.loads(data_json)
-        except (TypeError, ValueError):
-            data = {"chains": []}
-        try:
-            apps = json.loads(apps_json)
-        except (TypeError, ValueError):
-            apps = None
-        return data if isinstance(data, dict) else {"chains": []}, apps, list(nodes or []), self.state()
+        cached = None if on_tk else getattr(self, "_snap_cache", None)
+        if cached is not None and cached[0] == data_json and cached[1] == apps_json:
+            data, apps = cached[2], cached[3]
+        else:
+            try:
+                data = json.loads(data_json)
+            except (TypeError, ValueError):
+                data = {"chains": []}
+            try:
+                apps = json.loads(apps_json)
+            except (TypeError, ValueError):
+                apps = None
+            data = data if isinstance(data, dict) else {"chains": []}
+            if not on_tk:
+                self._snap_cache = (data_json, apps_json, data, apps)
+        key = None if on_tk else (data_json, apps_json, nodes)      # held: no id() reuse
+        return data, apps, list(nodes or []), key
+
+    def _views_reply(self) -> str:
+        """The VIEWS line. Cached by (the parsed revision, the NODE_LIST list object, the language, the state) for up to
+        VIEWS_CACHE_MAX_S: an idle mod answers the WebUI's poll every second without view_of over all cards."""
+        data, apps, nodes, key = self._parsed_snapshot()
+        state = self.state()
+        try:                                          # + the language: the texts of the views follow it at once
+            state_key = json.dumps([chains_texts.settings_language(), state], sort_keys=True, ensure_ascii=False,
+                                   default=str)
+        except Exception:
+            state_key = None
+        now = time.monotonic()
+        cached = getattr(self, "_views_cache", None)
+        if (key is not None and state_key is not None and cached is not None and cached[0][0] == key[0]
+                and cached[0][1] == key[1] and cached[0][2] is key[2] and cached[1] == state_key
+                and now - cached[2] < VIEWS_CACHE_MAX_S):
+            return cached[3]
+        chains = [c for c in data.get("chains") or [] if isinstance(c, dict)]
+        views = [self.view_dict(c, data, apps, nodes, state) for c in chains]
+        reply = json.dumps({"ok": True, "views": views}, ensure_ascii=False)
+        if key is not None and state_key is not None:
+            self._views_cache = (key, state_key, now, reply)
+        return reply
 
     def view_dict(self, chain: dict, data: dict, apps, nodes: list, state: dict) -> dict:
         """The view of the card of `chain` as JSON-safe dict (VIEW / VIEWS): chain_strip.view_to_dict + service,
         owner, users, auto. No secrets: names, refs, ports, check results only."""
         d = chain_strip.view_to_dict(chain_strip.view_of(chain, state, nodes, apps, data=data))
         d["service"] = chains_model.is_service(chain)
+        d["system_tun"] = chains_model.is_system_tun(chain)
+        d["tun_bypass"] = chains_model.tun_bypass(chain)
+        if d["system_tun"]:
+            d["system_tun_label"] = chains_model.system_tun_label(chain)
         d["owner"] = str(chain.get("owner") or "")
         d["users"] = chains_model.users(apps, str(chain.get("id") or ""))
         d["auto"] = bool(chain.get("auto"))
@@ -2716,8 +2966,8 @@ class ChainsConsole:
         verb, _, rest = line.strip().partition(" ")
         verb = verb.upper()
         rest = rest.strip()
-        if verb == "PING":
-            return "OK"
+        if verb == "PING":                           # a copy that is closing is not alive (17.11.2026: a new host got
+            return "QUITTING" if self._quitting else "OK"   # "OK" from it and never started the mod)
         if verb == "VERSION":
             return CODE_STAMP
         if verb == "SHOW":
@@ -2727,6 +2977,7 @@ class ChainsConsole:
             self._ui(self.show)
             return "OK"
         if verb == "QUIT":
+            self._begin_quit()                       # the port is free now, before the Tk thread takes the job
             self._ui(self.quit)
             return "OK"
         if verb == "REFRESH":
@@ -2779,11 +3030,10 @@ class ChainsConsole:
             if verb == "VIEW" and not rest:
                 return json.dumps({"ok": False, "error": "usage: VIEW <chain id>"})
             try:
+                if verb == "VIEWS":
+                    return self._views_reply()
                 data, apps, nodes, state = self._view_snapshot()
                 chains = [c for c in data.get("chains") or [] if isinstance(c, dict)]
-                if verb == "VIEWS":
-                    views = [self.view_dict(c, data, apps, nodes, state) for c in chains]
-                    return json.dumps({"ok": True, "views": views}, ensure_ascii=False)
                 chain = chains_model.find({"chains": chains}, rest)
                 if chain is None:
                     return json.dumps({"ok": False, "error": "no such chain"})
@@ -2837,15 +3087,30 @@ class ChainsConsole:
         self.root.after(150, lambda: self.root.attributes("-topmost", False))
         self.root.focus_force()
 
-    def quit(self) -> None:
+    def _begin_quit(self) -> None:
+        """_quitting first (PING -> QUITTING), then the control port closed at once - not after the chains stopped
+        (up to 8 s and more under load): a new host / ensure_running sees the mod as gone and starts a new copy
+        (17.11.2026: it got "OK" from this dying copy and the service stayed down for minutes). Idempotent."""
         self._quitting = True
-        stopper = threading.Thread(target=lambda: _quiet(self.watcher.stop), daemon=True, name="chains-quit")
-        stopper.start()
-        stopper.join(8.0)                              # every chain process of this mod goes down with it
         try:
             self._srv.close()
         except (AttributeError, OSError):
             pass
+
+    def quit(self) -> None:
+        self._begin_quit()
+        log("quit: control port closed, stopping the chains")
+        units = getattr(self.watcher, "units", None)     # the unit loops end now, not when stop_all gets the lock
+        for run in list((getattr(units, "runs", None) or {}).values()):
+            try:
+                run.stop.set()
+            except Exception:
+                pass
+        stopper = threading.Thread(target=lambda: _quiet(self.watcher.stop), daemon=True, name="chains-quit")
+        stopper.start()
+        stopper.join(8.0)                              # every chain process of this mod goes down with it
+        if stopper.is_alive():                         # a long step holds the watcher's lock: main() exits hard
+            log("quit: the chains are still stopping after 8 s - the process ends anyway (a new copy kills the rest)")
         try:
             if self._tray is not None:
                 self._tray.stop()
@@ -2980,6 +3245,9 @@ def main(argv: Optional[list] = None) -> int:
     background = "--background" in args
     if send_console("PING" if background else "SHOW") == "OK":
         return 0
+    global _INSTANCE
+    _INSTANCE = mod_host.InstanceLock(MOD_ID, log=log)   # taken once the control port is ours (_start_watcher)
+    atexit.register(_INSTANCE.release)
     web = not background and webui_default()
     try:
         app = ChainsConsole(background=background or web)   # web default: the Tk window stays hidden
@@ -2990,7 +3258,28 @@ def main(argv: Optional[list] = None) -> int:
     if web:
         app.root.after(0, app.show_default)
     app.root.mainloop()
+    _exit_soon(EXIT_GRACE_S, _INSTANCE)
     return 0
+
+
+EXIT_GRACE_S = 12.0     # after the window closed (QUIT): the process is gone within this, whatever threads remain
+_INSTANCE: Optional["mod_host.InstanceLock"] = None   # the instance lock of this copy (main(); tests: None)
+
+
+def _exit_soon(grace: float, lock=None) -> None:
+    """17.11.2026: after QUIT the old copy lived on for minutes - the interpreter shutdown waited for the probe
+    executors of the unit loops (daemon threads kept ticking, re-starting xray units next to the new copy and logging
+    "cannot schedule new futures after interpreter shutdown"). A daemon timer ends the process for sure; the xray left
+    behind are killed by the next copy (kill_orphans, by their pid files) - which starts its Watcher only after
+    this process is gone (the instance lock `lock`: released here, right before the forced exit; a normal exit
+    releases it in atexit)."""
+    def bye():
+        time.sleep(grace)
+        log(f"exit: still alive {grace:.0f} s after the window closed - forced exit")
+        if lock is not None:
+            _quiet(lock.release)
+        os._exit(0)
+    threading.Thread(target=bye, daemon=True, name="chains-exit").start()
 
 
 if __name__ == "__main__":

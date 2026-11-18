@@ -45,6 +45,7 @@ import json
 import os
 import re
 import socket
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
@@ -68,6 +69,21 @@ NODE_HOP_PROTOS = ("amneziawg",)
 HOP_KINDS = ("proxy", "group")
 #: the service chain of the On-Bridge of a node (chain "service")
 SERVICE_ONBRIDGE = "on_bridge"
+#: the main node (System TUN, build/system_tun_brief.md, 16.11.2026): the ONE chain the system TUN goes through
+SERVICE_SYSTEM_TUN = "system_tun"
+SYSTEM_TUN_NAME = "Главный узел"
+SYSTEM_TUN_SET = "all:vless"                # the OLD hop 1 pool of the main node (replaced by the direct set)
+#: the service favorites set "Главный узел - прямые" (16.11.2026): the VLESS proxies that work DIRECTLY through the
+#: physical adapter - the only hop 1 pool of the main node. A set of data["sets"] with "service": this value and
+#: "auto": [sids the probe added]; a member that is not in "auto" was added by hand (never removed by a re-probe).
+SERVICE_DIRECT_SET = "system_tun_direct"
+DIRECT_SET_NAME = "Главный узел - прямые"
+DIRECT_SET_TYPE = "vless"
+DIRECT_AUTO, DIRECT_MANUAL = "auto", "manual"
+NO_DIRECT = "нет узлов, работающих напрямую"
+DIRECT_FEW = "в наборе прямых только один рабочий узел - у главного узла нет резерва"
+DIRECT_SET_LOCKED = "служебный набор \"Главный узел - прямые\" удалить нельзя"
+SYSTEM_TUN_LOCKED = "Главный узел нельзя удалить - выключите \"Главный узел + системный TUN\" в настройках"
 #: hop 1 "pool_source" of a service chain: the pool is every bridge of NODE_LIST (dynamic)
 POOL_BRIDGE = "bridge"
 #: why the hops of a service chain (but its bridge) cannot be changed in the window of chains
@@ -145,6 +161,10 @@ def _clean_hops(raw: Any) -> list[dict]:
             h["id"] = item["id"]
         if item.get("type") in HOP_TYPES:
             h["type"] = item["type"]
+        if item["kind"] == "group":                             # "Резервный узел" next to an app group hop 1 too
+            par = _clean_pool(item.get(PARALLEL_KEY))[:MAX_PARALLEL]
+            if par:
+                h[PARALLEL_KEY] = par
         if item["kind"] == "proxy":
             if item.get("lock") is True:
                 h["lock"] = True
@@ -155,6 +175,9 @@ def _clean_hops(raw: Any) -> list[dict]:
             elif item.get("socket") is True and out:            # hops 2..N (hop 1 always uses the node socket)
                 h["socket"] = True
             _store_sets(h, hop_sets(item))
+            par = [x for x in _clean_pool(item.get(PARALLEL_KEY)) if x != h["ref"]][:MAX_PARALLEL]
+            if par:                                             # "Резервный узел" in parallel (18.11.2026)
+                h[PARALLEL_KEY] = par
             pool = _clean_pool(item.get("pool"))
             dynamic = not out and item.get("pool_source") == POOL_BRIDGE      # hop 1 of a service chain
             if item.get("auto") is True or pool or dynamic:
@@ -171,10 +194,17 @@ def _clean_hops(raw: Any) -> list[dict]:
 
 
 def _clean_pool(raw: Any) -> list[str]:
+    # 18.11.2026 (CPU): "not in out" on the list made it quadratic - the pools of the sets ("Все VLESS", hundreds of
+    # sids) are cleaned on every load / pool count (~5% of the GIL samples of the chains mod, py-spy); a set of the
+    # seen ones, the same list in the same order
     out: list[str] = []
+    seen: set = set()
     for sid in raw if isinstance(raw, list) else []:
-        if isinstance(sid, str) and sid.strip() and sid.strip() not in out:
-            out.append(sid.strip())
+        if isinstance(sid, str):
+            s = sid.strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
     return out
 
 
@@ -195,6 +225,15 @@ def normalize(raw: Any) -> dict:
         if not isinstance(raw, dict):
             return out
         items = [c for c in (raw.get("chains") if isinstance(raw.get("chains"), list) else []) if isinstance(c, dict)]
+        # the main node (System TUN): exactly one, always first (its port is reserved before the others' ports)
+        main = next((c for c in items if c.get("service") == SERVICE_SYSTEM_TUN and _clean_hops(c.get("hops"))),
+                    None)
+        if main is not None:
+            items = [main] + [c for c in items if c is not main]
+        # the reserve node (18.11.2026): exactly one chain keeps the flag "reserve_node" (never the main node / an
+        # On-Bridge service chain); it may have no hops yet
+        rsv_raw = next((c for c in items if c.get(RESERVE_NODE_KEY) is True and c is not main
+                        and c.get("service") != SERVICE_ONBRIDGE), None)
         counter = max(_int(raw.get("counter")), 0)
         for c in items:
             m = _ID_RE.match(str(c.get("id") or ""))
@@ -212,7 +251,10 @@ def normalize(raw: Any) -> dict:
                 cid = f"chain-{counter}"
             seen_ids.add(cid)
             port = _int(c.get("port"))
-            if port not in CHAIN_PORTS or port in seen_ports:
+            system_tun = c is main
+            if system_tun:                    # its port is the setting system_tun.port (any, not CHAIN_PORTS)
+                port = port if 1 <= port <= 65535 - HTTP_OFFSET else 0
+            elif port not in CHAIN_PORTS or port in seen_ports:
                 port = 0
             if port:
                 seen_ports.add(port)
@@ -242,7 +284,23 @@ def normalize(raw: Any) -> dict:
                      "bridge_port": bridge}
             if service:
                 chain["service"], chain["node"] = SERVICE_ONBRIDGE, c["node"].strip()
-            elif isinstance(c.get("clone_of"), str) and _ID_RE.match(c["clone_of"]):
+            elif system_tun:
+                chain["service"] = SERVICE_SYSTEM_TUN
+            if c is rsv_raw and not service:
+                chain[RESERVE_NODE_KEY] = True
+                for h in hops:                    # never a reserve of itself
+                    if RESERVE_ID in (h.get(PARALLEL_KEY) or []):
+                        h[PARALLEL_KEY] = [x for x in h[PARALLEL_KEY] if x != RESERVE_ID]
+                        if not h[PARALLEL_KEY]:
+                            del h[PARALLEL_KEY]
+            if c.get("tun_bypass") is True and not system_tun:     # "Напрямую, мимо TUN" (16.11.2026)
+                chain["tun_bypass"] = True
+            # "Главный ∥ мост" (17.11.2026): any chain but the main node (18.11.2026, decision of the user: any chain
+            # may have "Прямой режим" + "Главный ∥ мост"); an explicit false is kept too - it beats settings
+            # "parallel_main_default" of the On-Bridge chains (no key - the chain follows the default)
+            if isinstance(c.get("parallel_main"), bool) and not system_tun:
+                chain["parallel_main"] = c["parallel_main"]
+            if isinstance(c.get("clone_of"), str) and _ID_RE.match(c["clone_of"]):
                 chain["clone_of"] = c["clone_of"]
             out["chains"].append(chain)
             pairs.append((c, chain))
@@ -253,6 +311,13 @@ def normalize(raw: Any) -> dict:
             except Exception:                 # a broken "subs" never costs the chain itself
                 chain.pop("subs", None)
                 chain.pop("unit", None)
+            if chain.get(RESERVE_NODE_KEY):   # its sub-chains: never a reserve of itself either
+                for s in chain.get("subs") or []:
+                    h = s.get("hop") if isinstance(s, dict) else None
+                    if isinstance(h, dict) and RESERVE_ID in (h.get(PARALLEL_KEY) or []):
+                        h[PARALLEL_KEY] = [x for x in h[PARALLEL_KEY] if x != RESERVE_ID]
+                        if not h[PARALLEL_KEY]:
+                            del h[PARALLEL_KEY]
         out["counter"] = counter
         _normalize_hop_ids(out, raw)
         _normalize_sets(out, raw)
@@ -307,8 +372,13 @@ def _normalize_sets(out: dict, raw: dict) -> None:
         seen.add(sid)
         name = _clean_name(s.get("name")) or _free_name(_set_default_name(types), names)
         names.add(name)
-        sets_.append({"id": sid, "name": name, "type": types[0], "types": types,
-                      "proxies": _clean_pool(s.get("proxies"))})
+        entry = {"id": sid, "name": name, "type": types[0], "types": types,
+                 "proxies": _clean_pool(s.get("proxies"))}
+        if s.get("service") == SERVICE_DIRECT_SET and not any(x.get("service") for x in sets_):
+            # the direct set of the main node: exactly one; "auto" - the members the probe added
+            entry["service"] = SERVICE_DIRECT_SET
+            entry["auto"] = [x for x in _clean_pool(s.get("auto")) if x in entry["proxies"]]
+        sets_.append(entry)
     for c in out["chains"]:
         for h in list(c["hops"]) + _sub_hops(c):
             ids = hop_sets(h)
@@ -694,6 +764,10 @@ exit_port = node_port                       # the name of the first version (the
 
 
 def remove_chain(data: dict, cid: str) -> bool:
+    """Remove the chain; the main node (System TUN) and the reserve node are never removed (only the option is
+    switched off)."""
+    if is_system_tun(find(data, cid)) or is_reserve_chain(find(data, cid)):
+        return False
     before = len(data.get("chains", []))
     data["chains"] = [c for c in data.get("chains", []) if c.get("id") != cid]
     return len(data["chains"]) != before
@@ -731,6 +805,9 @@ def replace_hop(chain: dict, index: int, hop_: dict) -> None:
         if hop_sets(old) and old.get("kind") == "proxy":
             _store_sets(new, hop_sets(old))             # sync_sets fills the pool
             new["auto"], new["pool"] = True, [hop_["ref"]]
+        par = [s for s in hop_parallel(old) if s != hop_["ref"]]
+        if par:                                         # the place keeps its parallel reserve nodes
+            new[PARALLEL_KEY] = par
     if hop_.get("type") in HOP_TYPES:
         new["type"] = hop_["type"]
 
@@ -854,6 +931,511 @@ def reserve_pool(hop_: Optional[dict]) -> list[str]:
     if hop_auto(h):
         sids += _clean_pool(h.get("pool"))
     return _clean_pool(sids)
+
+
+# ── "Резервный узел" in parallel with a hop (decision of the user 18.11.2026) ──
+# hop["parallel"] = [sid, ...]: proxies that run AT THE SAME TIME as the hop at its level (as "Главный ∥ мост" does
+# for the bridge): the chain's xray holds every one of them next to the hop's own proxy; PRIORITY FAILOVER (decision
+# of the user 18.11.2026, after chain-16 went out through the faster reserve KZ instead of the main US node): the
+# hop's own proxy carries the level always, reserve 1, 2, 3 - in this order only while all before it are dead, back
+# to the main one as soon as it answers (chain_runtime._add_levels: a ladder of one-member balancers + fallbackTag,
+# observatory every 2 s; par_active - which member carries the level now) - no restart, no re-pick. ANY hop of the row (decision
+# of the user 18.11.2026, second round): hop 1 (also an app group, also of a chain with sub-chains / "Главный ∥ мост"
+# - there every unit has ITS OWN list next to its own bridge: the main unit - this hop, a sub - its "hop" (third
+# round, chains_failover.PAR_OWN / unit_parallel; an older shared list is copied to every sub on read)) - running
+# nodes through their sockets; hops
+# 2..N (also the node hop, a socket hop, a reserved hop: the member is an alternative outbound of the same level
+# next to the hop's own socket / private copy) - VLESS / WireGuard / SOCKS5 dialled through the level before, and
+# next to a node / socket / reserved hop also a node of its own process (AmneziaWG, OpenVPN) through its socket.
+# settings.json "parallel_nodes" (⚙ / the chain card switch "Резервный узел"): false - every stored member is kept
+# but nothing runs ("＋" hidden, the cards inactive).
+PARALLEL_KEY = "parallel"
+MAX_PARALLEL = 3
+PARALLEL_NODES_KEY = "parallel_nodes"
+PAR_OFF = "«Резервный узел» выключен в настройках - включите его (⚙ или переключатель «Резервный узел» в карточке)"
+PAR_FULL = f"у звена уже {MAX_PARALLEL} резервных узла - больше нельзя"
+# kept for older importers (18.11.2026, first round: these hops had no "＋"); no longer returned by parallel_problem
+PAR_FRONT = ("bridge1 цепочки с сабцепочками или «Главный ∥ мост» уже резервируют единицы (у каждой свой мост): "
+             "добавьте сабцепочку")
+PAR_GROUP = "bridge1 - группа приложения: у неё свой порядок резерва"
+PAR_NODE = ("звено-узел работает своим процессом (свой ключ, мост цепочки): параллельный узел ему не поставить - "
+            "путь к узлу резервируют «Главный ∥ мост» и сабцепочки")
+PAR_SOCKET = ("звено через сокет узла: узел держит свой маршрут - параллельный резервный узел не поддерживается "
+              "(выключите «через сокет узла»)")
+PAR_RESERVE = "резервное звено (приватные копии ключей) - параллельный резервный узел не поддерживается"
+
+
+def parallel_nodes_enabled(get: Optional[Callable[..., Any]] = None) -> bool:
+    """settings.json "parallel_nodes" ("Резервный узел", ⚙): True by default and when the settings cannot be read
+    (the members stored before the switch existed keep running); only an explicit false turns it off."""
+    if get is None:
+        try:
+            import settings_manager
+            get = settings_manager.get_setting
+        except Exception:
+            return True
+    try:
+        return get(PARALLEL_NODES_KEY, True) is not False
+    except Exception:
+        return True
+
+
+def hop_parallel(hop_: Optional[dict]) -> list[str]:
+    """The parallel reserve nodes of a hop (sids, at most MAX_PARALLEL, never the hop's own ref): a proxy hop or an
+    app group hop 1."""
+    h = hop_ or {}
+    if h.get("kind") not in HOP_KINDS:
+        return []
+    ref = str(h.get("ref") or "") if h.get("kind") == "proxy" else ""
+    return [s for s in _clean_pool(h.get(PARALLEL_KEY)) if s != ref][:MAX_PARALLEL]
+
+
+def hop_parallel_nodes(hop_: Optional[dict]) -> list[str]:
+    """hop_parallel without the special member RESERVE_ID ("@reserve" - the chain "Резервный узел", not a proxy):
+    the proxies a hop holds as reserves (node starts, ref counts, bridge claims, the direct plan of the TUN)."""
+    return [s for s in hop_parallel(hop_) if s != RESERVE_ID]
+
+
+def _runs_front(chain: dict) -> bool:
+    try:
+        import chains_failover
+        return chains_failover.runs_front(chain)
+    except Exception:                          # noqa: BLE001 - no settings: as without the front
+        return bool(chain.get("subs"))
+
+
+def parallel_problem(chain: Optional[dict], index: int, front: Optional[bool] = None,
+                     enabled: Optional[bool] = None) -> str:
+    """Why hop `index` cannot run parallel reserve nodes ("" - it can; the stored ones of such a hop are not used).
+    Any hop of the row can (18.11.2026); only settings "parallel_nodes" off (`enabled` - its value, None - read)
+    stops them all. `front` - kept for the callers (hop 1 of a front chain runs them in every unit now)."""
+    hops = (chain or {}).get("hops") or []
+    if not 0 <= index < len(hops):
+        return "нет такого звена"
+    if not (parallel_nodes_enabled() if enabled is None else enabled):
+        return PAR_OFF
+    if hops[index].get("kind") not in HOP_KINDS:
+        return "звено не поддерживает резервный узел"
+    return ""
+
+
+def own_process_member(chain: dict, index: int) -> bool:
+    """A node of its own process (AmneziaWG, OpenVPN) may be a reserve node of hop `index` through its own socket
+    (no dialerProxy - as the hop itself): hop 1, the node hop, a socket hop, a reserved hop (its own outbound is a
+    socket / private copy too)."""
+    hops = (chain or {}).get("hops") or []
+    if not 0 <= index < len(hops):
+        return False
+    h = hops[index]
+    return index == 0 or (index >= 1 and index == node_index(chain)) or hop_socket(h) or hop_reserve(h)
+
+
+def _unit_bridges(chain: dict) -> list[str]:
+    """The bridges (hop 1 refs) of the chain's failover sub-chains."""
+    out = []
+    for s in (chain or {}).get("subs") or []:
+        if not isinstance(s, dict):
+            continue
+        hop_ = s.get("hop") if isinstance(s.get("hop"), dict) else {}
+        ref = str(s.get("ref") or hop_.get("ref") or "")
+        if ref:
+            out.append(ref)
+    return out
+
+
+def parallel_candidate_problem(chain: dict, index: int, sid: str, nodes=(), apps_data=None,
+                               front: Optional[bool] = None, enabled: Optional[bool] = None,
+                               rsv: Any = None) -> str:
+    """Why proxy `sid` cannot be a parallel reserve node of hop `index` ("" - it can). `sid` RESERVE_ID ("@reserve")
+    - the chain "Резервный узел" (reserve_member_problem; `rsv` - that chain / RSV_NONE when there is none / None -
+    not checked). "@reserve" may stand at several levels of one chain (each level dials the reserve chain's port)."""
+    why = parallel_problem(chain, index, front, enabled)
+    if why:
+        return why
+    hops = chain.get("hops") or []
+    h = hops[index]
+    sid = str(sid or "").strip()
+    if not sid:
+        return "не выбран прокси"
+    if sid == RESERVE_ID:
+        if RESERVE_ID in hop_parallel(h):
+            return RESERVE_TWICE
+        return reserve_member_problem(chain, rsv)
+    if h.get("kind") == "proxy" and sid == str(h.get("ref") or ""):
+        return "это сам узел звена"
+    if sid in hop_parallel(h):
+        return "уже резервный узел этого звена"
+    for i, o in enumerate(hops):
+        if i != index and ((o.get("kind") == "proxy" and str(o.get("ref") or "") == sid) or sid in hop_parallel(o)):
+            return f"уже в цепочке ({role(i, len(hops))})"
+    if sid in _unit_bridges(chain):
+        return "уже мост сабцепочки этой цепочки"
+    node = _node(nodes, sid)
+    if nodes and node is None:
+        return "нет такого прокси"
+    geo = geo_problem(chain, sid, nodes, apps_data) if nodes else ""
+    if geo:
+        return geo
+    if index == 0:                              # through its own socket, as hop 1 itself
+        if nodes and not _node_port(node):
+            return "у узла нет локального порта"
+        base = [dict(x) for x in hops]
+        base[0] = {k: v for k, v in hops[0].items() if k != PARALLEL_KEY}
+        base[0]["kind"] = "proxy"               # an app group hop 1: the member is a proxy in its place
+        base[0]["ref"] = "\x00"                 # hop_problem: a new proxy at place 1, not "the same one"
+        why = hop_problem(base, 0, hop("proxy", sid), nodes, apps_data, chain_id=str(chain.get("id") or ""))
+        return why if why != "это звено уже есть в цепочке" else "уже в цепочке"
+    proto = str((node or {}).get("proto") or "")
+    if nodes and proto not in CHAIN_PROTOS:
+        if own_process_member(chain, index):    # next to a node / socket / reserved hop: through its own socket
+            return "" if _node_port(node) else "у узла нет локального порта"
+        return (f"{proto_title(proto) or 'этот тип'} работает в своём процессе: параллельно обычному звену 2..N - "
+                "только VLESS / WireGuard / SOCKS5 (узел своего процесса - к звену-узлу или звену через сокет узла)")
+    cb = chain_bridge_of(node)
+    if cb and cb.get("chain") != chain.get("id"):
+        return f"узел уже едет по цепочке {cb.get('name') or cb.get('chain')}: параллельно его не поставить"
+    if proto == "wireguard" and _busy_wg(chain, hop("proxy", sid), nodes, apps_data):
+        return ("ключ WireGuard занят (узел запущен или стоит в приложении) - два сеанса одного ключа выбивают "
+                "друг друга")
+    return ""
+
+
+def add_parallel(chain: dict, index: int, sid: str, nodes=(), apps_data=None, front: Optional[bool] = None,
+                 enabled: Optional[bool] = None, rsv: Any = None) -> dict:
+    """"＋ параллельно": proxy `sid` (or RESERVE_ID - the chain "Резервный узел") becomes a parallel reserve node of
+    hop `index`. ValueError - the reason. `rsv` - as parallel_candidate_problem."""
+    hops = (chain or {}).get("hops") or []
+    if 0 <= index < len(hops) and len(hop_parallel(hops[index])) >= MAX_PARALLEL:
+        raise ValueError(PAR_FULL)
+    why = parallel_candidate_problem(chain, index, sid, nodes, apps_data, front, enabled, rsv)
+    if why:
+        raise ValueError(why)
+    h = hops[index]
+    h[PARALLEL_KEY] = hop_parallel(h) + [str(sid).strip()]
+    return h
+
+
+def remove_parallel(chain: dict, index: int, sid: str) -> bool:
+    """"×" of a parallel reserve node: False - hop `index` has no such node."""
+    hops = (chain or {}).get("hops") or []
+    if not 0 <= index < len(hops):
+        return False
+    h = hops[index]
+    cur = hop_parallel(h)
+    if sid not in cur:
+        return False
+    left = [s for s in cur if s != sid]
+    if left:
+        h[PARALLEL_KEY] = left
+    else:
+        h.pop(PARALLEL_KEY, None)
+    return True
+
+
+def set_parallel(chain: dict, index: int, sids: Iterable[str], nodes=(), apps_data=None,
+                 front: Optional[bool] = None, enabled: Optional[bool] = None, rsv: Any = None) -> dict:
+    """The whole list of parallel reserve nodes of hop `index` (PATCH {parallel: [...]}): [] - none. Every new one is
+    checked as add_parallel; nothing changes on a ValueError."""
+    hops = (chain or {}).get("hops") or []
+    if not 0 <= index < len(hops):
+        raise IndexError(index)
+    want = _clean_pool(list(sids or []))
+    if len(want) > MAX_PARALLEL:
+        raise ValueError(PAR_FULL)
+    h = hops[index]
+    keep = copy.deepcopy(h)
+    h.pop(PARALLEL_KEY, None)
+    try:
+        for sid in want:
+            add_parallel(chain, index, sid, nodes, apps_data, front, enabled, rsv)
+    except ValueError:
+        h.clear()
+        h.update(keep)
+        raise
+    return h
+
+
+# ── "Резервный узел" card: the global pool of reserve nodes (decision of the user 18.11.2026) ──
+# settings.json "reserve_pool" = {"nodes": [sid, ...] (priority 1..N, at most MAX_POOL), "auto": bool,
+# "default_all": bool}: the card "Резервный узел" (right after the main node in the chain list) keeps it; "＋ резерв"
+# of a hop offers these nodes first; "default_all" (off by default - no chain restarts unexpectedly) - a level WITHOUT
+# its own reserves takes the first fitting pool nodes (at most MAX_PARALLEL; "auto" - the healthy ones first) as its
+# reserves; a hop's own list ("parallel") always wins. No key - an empty pool, nothing changes (no migration needed:
+# the stored per-hop lists and "parallel_nodes" are kept as they are).
+RESERVE_POOL_KEY = "reserve_pool"
+MAX_POOL = 10
+
+
+def reserve_pool_settings(get: Optional[Callable[..., Any]] = None, raw: Any = None) -> dict:
+    """(NOT reserve_pool(hop) - the reserve of a hop, a different function with an older name) settings "reserve_pool" normalized: {"nodes": [sid, ...], "auto": bool, "default_all": bool}; `raw` - the stored
+    value as is (None - read through `get` / settings_manager)."""
+    if raw is None:
+        if get is None:
+            try:
+                import settings_manager
+                get = settings_manager.get_setting
+            except Exception:
+                get = None
+        try:
+            raw = get(RESERVE_POOL_KEY, None) if get is not None else None
+        except Exception:
+            raw = None
+    raw = raw if isinstance(raw, dict) else {}
+    return {"nodes": _clean_pool(raw.get("nodes"))[:MAX_POOL], "auto": raw.get("auto") is True,
+            "default_all": raw.get("default_all") is True}
+
+
+def pool_order(pool: dict, nodes=()) -> list[str]:
+    """The pool nodes in the order a level takes them: the priority order; "auto" - the healthy ones (NODE_LIST
+    "healthy") first, each group in priority order."""
+    sids = list((pool or {}).get("nodes") or [])
+    if not (pool or {}).get("auto") or not nodes:
+        return sids
+    ok = {str(n.get("sid") or "") for n in nodes or () if isinstance(n, dict) and n.get("healthy")}
+    return [s for s in sids if s in ok] + [s for s in sids if s not in ok]
+
+
+def pool_fit(chain: dict, index: int, nodes=(), apps_data=None, pool: Optional[dict] = None,
+             limit: int = MAX_PARALLEL, enabled: Optional[bool] = None) -> list[str]:
+    """The pool nodes (pool_order) that fit hop `index` as reserves next to its own list (parallel_candidate_problem,
+    the ones taken counted), at most `limit`."""
+    pool = reserve_pool_settings() if pool is None else pool
+    hops = (chain or {}).get("hops") or []
+    if not 0 <= index < len(hops) or limit <= 0:
+        return []
+    tmp = dict(chain)
+    tmp["hops"] = [dict(h) for h in hops]
+    out: list[str] = []
+    for sid in pool_order(pool, nodes):
+        if len(out) >= limit:
+            break
+        tmp["hops"][index][PARALLEL_KEY] = hop_parallel(hops[index]) + out
+        try:
+            why = parallel_candidate_problem(tmp, index, sid, nodes, apps_data, enabled=enabled)
+        except Exception:                      # noqa: BLE001 - a broken node never breaks the chain
+            why = "?"
+        if not why:
+            out.append(sid)
+    return out
+
+
+def pool_levels(chain: Optional[dict], nodes=(), apps_data=None, pool: Optional[dict] = None,
+                enabled: Optional[bool] = None, rsv: Any = None) -> dict[int, list[str]]:
+    """{hop index: [RESERVE_ID]} - with settings "reserve_pool" "default_all" on, every level WITHOUT its own list
+    takes the chain "Резервный узел" ("@reserve") as its reserve (18.11.2026: the reserve node is a service chain,
+    no longer a pool of proxies). {} - off / "Резервный узел" off / the chain is the reserve chain itself / `rsv`
+    RSV_NONE (no reserve chain) / a cycle through the main node (reserve_member_problem). `rsv` - the reserve chain
+    (reserve_chain(data)); None - not checked (the runner leaves the member out while it has no port)."""
+    pool = reserve_pool_settings() if pool is None else pool
+    if not pool.get("default_all"):
+        return {}
+    if not (parallel_nodes_enabled() if enabled is None else enabled):
+        return {}
+    hops = (chain or {}).get("hops") or []
+    if not hops or reserve_member_problem(chain or {}, rsv):
+        return {}
+    return {i: [RESERVE_ID] for i, h in enumerate(hops) if h.get("kind") in HOP_KINDS and not hop_parallel(h)}
+
+
+def level_parallel(chain: Optional[dict], index: int, nodes=(), apps_data=None, pool: Optional[dict] = None,
+                   levels: Optional[dict] = None, rsv: Any = None) -> tuple[list[str], bool]:
+    """(the reserves hop `index` runs, True - they come from "reserve_pool" "default_all" = the chain "Резервный
+    узел"): its own list, else pool_levels (`levels` - computed once by the caller)."""
+    hops = (chain or {}).get("hops") or []
+    if not 0 <= index < len(hops):
+        return [], False
+    own = hop_parallel(hops[index])
+    if own:
+        return own, False
+    if levels is None:
+        levels = pool_levels(chain, nodes, apps_data, pool, rsv=rsv)
+    got = list(levels.get(index) or [])
+    return got, bool(got)
+
+
+def par_active(rows: Iterable[Any]) -> int:
+    """Which member of a "Резервный узел" level carries its traffic (priority failover, 18.11.2026 second decision -
+    the same order as chain_runtime._add_levels): `rows` - the members in order (0 - the hop's own proxy, then the
+    reserves), each a bool / None or a dict with "ok"; the first one that answers (ok True). None answers - 0: the
+    xray ladder ends on the hop's own proxy (as before the first observation)."""
+    for j, r in enumerate(rows or []):
+        ok = r.get("ok") if isinstance(r, dict) else r
+        if ok is True:
+            return j
+    return 0
+
+
+# ── "Резервный узел" as a SERVICE CHAIN (decision of the user 18.11.2026, webui_proto/docs/RESERVE_CHAIN_CONTRACT.md) ──
+# The reserve node is no longer a pool of proxies but ONE ordinary chain with the flag "reserve_node": true (made by
+# the main node's pattern: ensure_reserve_chain on the switch-on, never removed - hidden while settings
+# "parallel_nodes" is off), with every customization of a chain (hops, auto, sets, "Прямой режим", sub-chains /
+# failover units). Its own local port (CHAIN_PORTS) is the reserve of other chains: a level's member RESERVE_ID
+# ("@reserve") in hop "parallel" (and in a unit's own list) is an outbound into the SOCKS port of the reserve chain
+# (the chains mod: "socket:<port>", chain_runtime._add_levels - the same priority failover ladder, observatory 2 s);
+# the reserve chain down - its port does not answer - the member is dead. "reserve_pool" "default_all" gives the
+# levels without their own list "@reserve" (pool_levels). The old "reserve_pool" "nodes" are migrated once into the
+# new chain: hop 1 - the first node ("auto" - an auto hop over all of them), a failover sub-chain per next node.
+RESERVE_ID = "@reserve"
+RESERVE_NODE_KEY = "reserve_node"
+RESERVE_CHAIN_NAME = "Резервный узел"
+RESERVE_LOCKED = "Резервный узел нельзя удалить - выключите «Резервный узел» в настройках (⚙)"
+RESERVE_SELF = "Резервный узел не может быть резервом самого себя"
+RESERVE_NONE = "Резервный узел ещё не создан - включите «Резервный узел» (⚙)"
+RESERVE_TWICE = "Резервный узел уже стоит резервом этого звена"
+RESERVE_CYCLE = ("цикл: Резервный узел идёт через Главный узел («Главный ∥ мост» или без «Прямого режима») - "
+                 "Главному узлу его резервом не взять")
+RESERVE_CYCLE_OFF = ("Главный узел берёт Резервный узел резервом: Резервному узлу нельзя идти через Главный узел "
+                     "(«Главный ∥ мост» / выключить «Прямой режим») - сначала снимите «@reserve» у Главного узла")
+
+
+def is_reserve_chain(chain: Optional[dict]) -> bool:
+    """The service chain "Резервный узел" (flag "reserve_node": true; one per system, never the main node)."""
+    return bool((chain or {}).get(RESERVE_NODE_KEY) is True)
+
+
+def reserve_chain(data: Optional[dict]) -> Optional[dict]:
+    return next((c for c in (data or {}).get("chains", []) if isinstance(c, dict) and is_reserve_chain(c)), None)
+
+
+def reserve_rides_main(rc: Optional[dict], default: Optional[bool] = None) -> bool:
+    """The reserve chain reaches the net through the main node: "Главный ∥ мост" on or "Прямой режим" off."""
+    return bool(rc) and (parallel_main(rc, default) or not tun_bypass(rc, default))
+
+
+def uses_reserve(chain: Optional[dict]) -> bool:
+    """A hop / a unit of the chain holds RESERVE_ID in its own list."""
+    return any(RESERVE_ID in hop_parallel(h) for h in list((chain or {}).get("hops") or []) + _sub_hops(chain or {}))
+
+
+def main_uses_reserve(data: Optional[dict]) -> bool:
+    return uses_reserve(system_tun_chain(data))
+
+
+def reserve_member_problem(chain: dict, rsv: Any = None) -> str:
+    """Why `chain` cannot take RESERVE_ID as a reserve ("" - it can): the reserve chain itself (no self reference);
+    `rsv` - the reserve chain (dict) / False - there is none / None - not checked; the main node while the reserve
+    chain rides the main node (a cycle: the main node dead -> its reserve -> through the main node)."""
+    if is_reserve_chain(chain):
+        return RESERVE_SELF
+    if rsv is None:
+        return ""
+    if not isinstance(rsv, dict):
+        return RESERVE_NONE
+    if str(rsv.get("id") or "") == str((chain or {}).get("id") or ""):
+        return RESERVE_SELF
+    if is_system_tun(chain) and reserve_rides_main(rsv):
+        return RESERVE_CYCLE
+    return ""
+
+
+def rsv_of(data: Optional[dict]) -> Any:
+    """The `rsv` argument of the "@reserve" checks for `data`: the reserve chain, False - none."""
+    return reserve_chain(data) or False
+
+
+def ensure_reserve_chain(data: dict, nodes=(), enabled: Optional[bool] = None, pool: Optional[dict] = None,
+                         create: bool = True) -> tuple[Optional[dict], bool]:
+    """The chain "Резервный узел": made on the first switch-on (`enabled` - settings "parallel_nodes", None - read;
+    `create`), once, never removed (hidden while off). A new chain takes over the old "reserve_pool" "nodes" (`pool`,
+    None - read; nodes NODE_LIST drops unknown ones when given): hop 1 - the first node (pool "auto" - an auto hop
+    over all of them), a failover sub-chain per next node in priority order; an empty pool - a chain without hops
+    (the user builds it). "Прямой режим" on (the reserve never rides the main node it may back up). Returns (the
+    chain or None, changed); the caller clears "reserve_pool" "nodes" after a migration (reserve_migrated)."""
+    if enabled is None:
+        enabled = parallel_nodes_enabled()
+    chain = reserve_chain(data)
+    if chain is not None or not (enabled and create):
+        return chain, False
+    pool = reserve_pool_settings() if pool is None else pool
+    sids = [s for s in pool.get("nodes") or [] if s != RESERVE_ID and (not nodes or _node(nodes, s) is not None)]
+    hops: list[dict] = []
+    if sids:
+        first: dict = {"kind": "proxy", "ref": sids[0]}
+        if pool.get("auto"):
+            first.update(auto=True, pool=list(sids))
+        hops.append(first)
+    taken = {c.get("name", "") for c in data.get("chains", [])}
+    chain = new_chain(data, hops=hops, name=_free_name(RESERVE_CHAIN_NAME, taken), auto=True)
+    chain.update(named=True, owner="", tun_bypass=True)
+    chain[RESERVE_NODE_KEY] = True
+    if len(sids) > 1:
+        chain["unit"] = {"id": "unit-1", "port": 0, "bridge_port": 0}
+        chain["subs"] = [{"id": f"unit-{k}", "ref": s, "port": 0, "bridge_port": 0,
+                          "hop": {"kind": "proxy", "ref": s}, "par_own": True} for k, s in enumerate(sids[1:], 2)]
+    return chain, True
+
+
+def reserve_migrated(pool: Optional[dict]) -> dict:
+    """settings "reserve_pool" after the migration into the reserve chain: the nodes are gone (the chain holds them),
+    "default_all" stays."""
+    p = pool or {}
+    return {"nodes": [], "auto": False, "default_all": p.get("default_all") is True}
+
+
+def apply_reserve(chain: dict, hop: Optional[int] = None, unit: Optional[str] = None, add: bool = True,
+                  rsv: Any = None, enabled: Optional[bool] = None,
+                  front: Optional[bool] = None) -> tuple[list[dict], list[dict]]:
+    """"Применить" / "снять" the reserve chain ("@reserve") as a reserve of chain `chain`: `unit` - hop 1 of that
+    failover unit (its own list; `hop` None / 0); `hop` - that level (0 with sub-chains - the main unit's hop 1);
+    neither - every level AND every unit's hop 1. Returns (done [{hop, unit}], skipped [{hop, unit, reason}]).
+    IndexError / KeyError - no such hop / unit."""
+    import chains_failover
+    hops = chain.get("hops") or []
+    targets: list[tuple[int, Optional[str]]] = []
+    if unit:
+        if hop not in (None, 0):
+            raise IndexError(hop)
+        if chains_failover.unit_of(chain, unit) is None:
+            raise KeyError(unit)
+        targets = [(0, None if unit == chains_failover.main_id(chain) else unit)]
+    elif hop is not None:
+        if not 0 <= hop < len(hops):
+            raise IndexError(hop)
+        targets = [(hop, None)]
+    else:
+        targets = [(i, None) for i in range(len(hops))]
+        targets += [(0, u["id"]) for u in chains_failover.units(chain) if not u["main"]]
+    done: list[dict] = []
+    skipped: list[dict] = []
+    for i, uid in targets:
+        h = chains_failover.unit_hop(chain, uid) if uid else hops[i]
+        row = {"hop": i, "unit": uid}
+        cur = hop_parallel(h)
+        if not add:
+            if RESERVE_ID in cur:
+                left = [s for s in cur if s != RESERVE_ID]
+                if left:
+                    h[PARALLEL_KEY] = left
+                else:
+                    h.pop(PARALLEL_KEY, None)
+                done.append(row)
+            else:
+                skipped.append(dict(row, reason="Резервного узла у звена нет"))
+            continue
+        if RESERVE_ID in cur:
+            skipped.append(dict(row, reason=RESERVE_TWICE))
+            continue
+        if len(cur) >= MAX_PARALLEL:
+            skipped.append(dict(row, reason=PAR_FULL))
+            continue
+        probe = chains_failover.unit_chain(chain, uid) if uid else chain
+        why = parallel_candidate_problem(probe, i, RESERVE_ID, (), None, front, enabled, rsv)
+        if why:
+            skipped.append(dict(row, reason=why))
+            continue
+        h[PARALLEL_KEY] = cur + [RESERVE_ID]
+        done.append(row)
+    return done, skipped
+
+
+def parallel_refs(chain: Optional[dict]) -> list[tuple[int, str]]:
+    """(hop index, sid) of every parallel reserve node a chain may run (hops whose parallel_problem is "" without
+    the front check - the runner decides that one)."""
+    out: list[tuple[int, str]] = []
+    for i, h in enumerate((chain or {}).get("hops") or []):
+        for sid in hop_parallel(h):
+            out.append((i, sid))
+    return out
 
 
 def reserve_owner(data: Optional[dict], sid: str, ids: Optional[Iterable[str]] = None) -> str:
@@ -996,6 +1578,8 @@ def clone_chain(data: dict, cid: str, nodes=(), owner: str = "", name: str = "")
                 pool = effective_pool(h, nodes, own) if nodes else _clean_pool(h.get("pool"))
                 c = {"kind": "proxy", "ref": h.get("ref") or (pool[0] if pool else ""), "auto": True,
                      "pool": _clean_pool([h.get("ref")] + pool) if h.get("ref") else pool}
+                if hop_parallel(h):                     # the parallel bridges go with the copy
+                    c[PARALLEL_KEY] = hop_parallel(h)
             elif i == node_index(src):
                 c = {"kind": "proxy", "ref": str(src.get("node") or h.get("ref") or ""), "socket": True}
         hops.append(c)
@@ -1226,11 +1810,13 @@ def update_set(data: dict, set_id: str, name: Optional[str] = None, proxies: Opt
         s["name"] = _free_name(_clean_name(name), taken)
     if proxies is not None:
         s["proxies"] = _clean_pool(list(proxies))
-    if types is not None:
+    if types is not None and s.get("service") != SERVICE_DIRECT_SET:    # the direct set stays VLESS
         kinds = _clean_types(list(types))
         if not kinds:
             raise ValueError("неизвестный тип набора")
         s["type"], s["types"] = kinds[0], kinds
+    if s.get("service") == SERVICE_DIRECT_SET:      # a member put in by hand is a manual one
+        s["auto"] = [x for x in _clean_pool(s.get("auto")) if x in s["proxies"]]
     return s
 
 
@@ -1242,7 +1828,9 @@ def set_users(data: dict, set_id: str) -> list[tuple[dict, int]]:
 
 def remove_set(data: dict, set_id: str) -> int:
     """Remove a user set; it leaves the "sets" of every hop (a hop left with none keeps its last pool as its own).
-    Returns how many hops were bound."""
+    Returns how many hops were bound. ValueError - the service direct set of the main node (never removed)."""
+    if (find_set(data, set_id) or {}).get("service") == SERVICE_DIRECT_SET:
+        raise ValueError(DIRECT_SET_LOCKED)
     users_ = set_users(data, set_id)
     for c, i in users_:
         h = c["hops"][i]
@@ -1346,6 +1934,67 @@ def set_union(data: Optional[dict], set_ids: Iterable[str], nodes=(), types: Opt
             if x not in out:
                 out.append(x)
     return out
+
+
+def next_in_order(order: Iterable[str], current: str, usable: Optional[Iterable[str]] = None) -> str:
+    """The proxy after `current` in `order` (wraps around; `current` itself is never returned): the first one of
+    `usable` (None - any). `current` not in `order` - the first usable of `order`. "" - none."""
+    seq = _clean_pool(list(order or []))
+    ok = None if usable is None else set(usable)
+    start = seq.index(current) + 1 if current in seq else 0
+    for k in range(len(seq)):
+        sid = seq[(start + k) % len(seq)]
+        if sid != current and (ok is None or sid in ok):
+            return sid
+    return ""
+
+
+def next_sets(chain: Optional[dict], index: int) -> list[str]:
+    """The favorites sets the GUI shows as chosen for hop `index` - the range of the "→ next" button: a proxy hop -
+    its "sets"; the bridge of a service chain - its sets only while the bridge source is "sets" (with the group
+    🌉 Bridge a leftover "sets" key is not a choice). [] - no button."""
+    hops = (chain or {}).get("hops") or []
+    if not 0 <= index < len(hops):
+        return []
+    h = hops[index]
+    if not isinstance(h, dict) or h.get("kind") != "proxy":
+        return []
+    if h.get("pool_source") == POOL_BRIDGE and bridge_source(h) != BRIDGE_SRC_SETS:
+        return []
+    return hop_sets(h)
+
+
+def next_set_node(data: Optional[dict], chain: dict, index: int, nodes=(), apps_data=None) -> str:
+    """The "→ next from the favorites" button (decision of the user 16.11.2026): the proxy of the hop's favorites
+    sets (set_union in the order of the sets, as the GUI chose them) after the current one, wrapping around; with
+    NODE_LIST only the ones the auto-pick may take there (pool_candidates without a reason). ValueError: no sets,
+    no other proxy."""
+    hops = (chain or {}).get("hops") or []
+    if not 0 <= index < len(hops):
+        raise IndexError(index)
+    h = hops[index]
+    ids = next_sets(chain, index)
+    if not ids:
+        raise ValueError("у звена нет наборов избранного")
+    if h.get("pool_source") == POOL_BRIDGE:
+        # the bridge of a service chain: ONLY the bridges ticked in the bridge panel - the union of its sets
+        # (onbridge_sources) minus the unticked ones ("pool_exclude"); never the group 🌉 Bridge / the old pool
+        excl = set(_clean_pool(h.get("pool_exclude")))
+        order = [s for s in onbridge_sources(data, chain, nodes) if s not in excl]
+    else:
+        order = set_union(data, ids, nodes, types=hop_set_types(h, nodes, apps_data))
+    # only the proxies of the chosen sets themselves (fix 16.11.2026: the button walked other sets / direct
+    # proxies): every filter below may only drop items of this list, never add any
+    allowed = set(set_union(data, ids, nodes))
+    order = [s for s in order if s in allowed]
+    usable = None
+    if nodes:
+        usable = [c["sid"] for c in pool_candidates(chain, index, sids=order, nodes=nodes, apps_data=apps_data,
+                                                    data=data) if not c["why"]]
+    sid = next_in_order(order, str(h.get("ref") or ""), usable)
+    if not sid:
+        raise ValueError("в наборах избранного нет другого подходящего прокси")
+    return sid
 
 
 def set_size(data: Optional[dict], set_id: str, nodes=()) -> int:
@@ -1752,6 +2401,9 @@ def pool_candidates(chain: dict, index: int, sids: Optional[Iterable[str]] = Non
         own = str((chain or {}).get("node") or "") if is_service(chain) else ""
         sids = effective_pool(hops[index], nodes, own) if hops[index].get("kind") == "proxy" else []
     out: list[dict] = []
+    # 18.11.2026: the geo setting once per call, not per candidate (a stat of settings.json each time - py-spy on
+    # the chains mod: the top stat caller, pool_candidates -> geo_problem -> geo_block_on)
+    geo_on = geo_block_on()
     for sid in sids:
         node = _node(nodes, str(sid))
         item = {"sid": str(sid), "name": hop_title(hop("proxy", str(sid)), nodes, apps_data),
@@ -1767,7 +2419,7 @@ def pool_candidates(chain: dict, index: int, sids: Optional[Iterable[str]] = Non
                                for i, h in enumerate(hops)):
                 why = "это звено уже есть в цепочке"
             if not why:
-                why = geo_problem(chain, str(sid), nodes, apps_data)
+                why = geo_problem(chain, str(sid), nodes, apps_data, geo_on)
             item["why"] = why
         else:
             base = [h for h in hops]
@@ -1794,7 +2446,7 @@ def pool_candidates(chain: dict, index: int, sids: Optional[Iterable[str]] = Non
                     if owner:
                         why = f"зарезервирован цепочкой {owner}"
                 if not why:
-                    why = geo_problem(chain, str(sid), nodes, apps_data)
+                    why = geo_problem(chain, str(sid), nodes, apps_data, geo_on)
                 item["why"] = why
                 out.append(item)
                 continue
@@ -1806,16 +2458,96 @@ def pool_candidates(chain: dict, index: int, sids: Optional[Iterable[str]] = Non
             if not why and index == 0 and not item["port"]:
                 why = "у узла нет порта"
             if not why and index == 0:      # a favorites bridge is never shared (decision of the user 10.11.2026)
-                why = bridge_taken(data, chain, str(sid))
+                why = bridge_taken(data, chain, str(sid), nodes)
             if not why and item["proto"] in RESERVE_PROTOS:
                 owner = _reserved_by_other(str(sid), node, data, str((chain or {}).get("id") or ""))
                 if owner:
                     why = f"зарезервирован цепочкой {owner}"
             if not why:
-                why = geo_problem(chain, str(sid), nodes, apps_data)
+                why = geo_problem(chain, str(sid), nodes, apps_data, geo_on)
             item["why"] = why
         out.append(item)
+    # the Watcher's stop-list / pauses (18.11.2026): never auto-picked; the node a user-set hop holds stays usable
+    h = hops[index]
+    for item in out:
+        if not item["why"] and (item["sid"] != str(h.get("ref") or "") or _picks_itself(h)):
+            item["why"] = watcher_hold(item["sid"])
     return out
+
+
+# ── the Watcher's stop-list and pauses (node_backoff, runtime/watcher_backoff.json; decision of the user 18.11.2026) ──
+# The auto-pick of the chains (a hop's pool, an On-Bridge bridge, a failover unit's bridge, the spares of the lean
+# start "по запросу") never takes a node the user put on the Watcher's stop-list or a node the Watcher paused (it did
+# not come up several times in a row). A hop the USER set (a fixed / locked one, a reserve node) keeps its node - it
+# is not skipped silently: the API marks it (Hop.watcher_hold, ParallelNode.watcher_hold) and the scheme shows it.
+# The state file is read here (read-only, re-read when its mtime changes): node_backoff caches its state per process
+# for the Watcher's own counters - the chains mod must see the GUI's changes without touching those counters.
+HOLD_STOP = "узел в стоп-листе Watcher"
+HOLD_PAUSE = "узел на паузе Watcher"
+_HOLD_CACHE: dict = {"path": None, "mtime": None, "stop": set(), "until": {}}
+HOLD_STAT_S = 0.5                # 18.11.2026: the state file is stat'ed at most this often (_hold_state)
+
+
+def _hold_state() -> tuple[set, dict]:
+    try:
+        import node_backoff
+        path = node_backoff.state_path()
+    except Exception:                                      # noqa: BLE001 - no module / settings: no hold
+        return set(), {}
+    c = _HOLD_CACHE
+    # 18.11.2026 (CPU): watcher_hold runs per candidate of every pool count (pool_candidates, many per second from the
+    # units' keep) and each one did a stat of the state file (~2% of the samples, py-spy). The stat at most every
+    # HOLD_STAT_S: a stop-list / pause change is seen up to 0.5 s later (the Watcher's pauses are minutes long)
+    now = time.monotonic()
+    if c["path"] == str(path) and now - c.get("checked", -1e9) < HOLD_STAT_S:
+        return c["stop"], c["until"]
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        mtime = None
+    c["checked"] = now
+    if c["path"] != str(path) or c["mtime"] != mtime:
+        stop, until = set(), {}
+        if mtime is not None:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                raw = raw if isinstance(raw, dict) else {}
+                stop = {str(k) for k in (raw.get("stoplist") or {}) if k}
+                for k, v in (raw.get("nodes") or {}).items():
+                    try:
+                        u = float((v or {}).get("until") or 0) if isinstance(v, dict) else 0.0
+                    except (TypeError, ValueError):
+                        u = 0.0
+                    if k and u > 0:
+                        until[str(k)] = u
+            except (OSError, ValueError):
+                stop, until = set(), {}
+        c.update(path=str(path), mtime=mtime, stop=stop, until=until)
+    return c["stop"], c["until"]
+
+
+def watcher_hold(sid: Any, now: Optional[float] = None) -> str:
+    """Why the Watcher holds node `sid` ("" - it does not): HOLD_STOP (the user's stop-list) or HOLD_PAUSE with the
+    end of the pause ("узел на паузе Watcher до 14:20")."""
+    sid = str(sid or "").strip()
+    if not sid:
+        return ""
+    try:
+        stop, until = _hold_state()
+    except Exception:                                      # noqa: BLE001 - never costs a chain
+        return ""
+    if sid in stop:
+        return HOLD_STOP
+    u = until.get(sid, 0.0)
+    if u > (time.time() if now is None else now):
+        return f"{HOLD_PAUSE} до {time.strftime('%H:%M', time.localtime(u))}"
+    return ""
+
+
+def _picks_itself(h: dict) -> bool:
+    """The hop takes its node by auto-pick (auto / a dynamic bridge pool) and is not locked by the user."""
+    return bool((hop_auto(h) or h.get("pool_source")) and not h.get("lock"))
 
 
 def remove_hop(chain: dict, index: int) -> bool:
@@ -2115,7 +2847,13 @@ def effective_pool(hop_: Optional[dict], nodes=(), own: str = "") -> list[str]:
         # favorites bridges: the pool computed from the sets (_sync_bridge_sets) is stored in "pool"
         sids = _clean_pool(h.get("pool"))
         if nodes:
-            sids = [s for s in sids if not bridge_unfit(_node(nodes, s), own)]
+            # 18.11.2026: one sid -> node index instead of a linear _node() per pool entry (quadratic on every
+            # view of the chains mod - py-spy: ~17% of its CPU in _node via effective_pool / view_of)
+            by_sid = {}
+            for n in nodes:
+                if isinstance(n, dict):
+                    by_sid.setdefault(str(n.get("sid") or ""), n)
+            sids = [s for s in sids if not bridge_unfit(by_sid.get(s), own)]
         pref = str(h.get("pref") or "")
         if pref in sids:
             sids.remove(pref)
@@ -2324,7 +3062,7 @@ def _apply_bridges(data: dict, chain: dict, nodes=(), empty: str = LAST_SOURCE) 
         raise ValueError(empty)
     first["pool"] = pool
     if pool:
-        free = [s for s in pool if not bridge_taken(data, chain, s)]     # favorites bridges are never shared
+        free = [s for s in pool if not bridge_taken(data, chain, s, nodes)]     # favorites bridges are never shared
         first["ref"] = _bridge_ref(first, free or pool, nodes)
     return pool
 
@@ -2469,7 +3207,7 @@ def bridge_holders(data: Optional[dict], chain: Optional[dict]) -> dict[str, tup
     out: dict[str, tuple[str, bool]] = {}
     me = str((chain or {}).get("id") or "")
     for c in (data or {}).get("chains", []) if isinstance(data, dict) else []:
-        if not isinstance(c, dict) or str(c.get("id") or "") == me:
+        if not isinstance(c, dict) or str(c.get("id") or "") == me or rides_node_socket(c):
             continue
         name = str(c.get("name") or c.get("id") or "")
         rank_main = _outranks(data, c, chain or {})
@@ -2483,14 +3221,78 @@ def bridge_holders(data: Optional[dict], chain: Optional[dict]) -> dict[str, tup
             who = f"{name} ({uid})" if uid else name
             if sid not in out or (rank and not out[sid][1]):
                 out[sid] = (who, rank)
+        # parallel bridges of hop 1 ("Резервный узел", 18.11.2026): never picked by another chain; a chain that has
+        # one of them now keeps it (rank False: no ping-pong)
+        for sid in hop_parallel_nodes((c.get("hops") or [{}])[0]):
+            if sid not in out:
+                out[sid] = (f"{name} (∥ bridge1)", False)
+        for uid, sh in sub_hops.items():                # every sub-chain's own reserve list (18.11.2026)
+            for sid in hop_parallel_nodes(sh):
+                if sid not in out:
+                    out[sid] = (f"{name} ({uid} ∥ bridge1)", False)
     return out
 
 
-def bridge_taken(data: Optional[dict], chain: Optional[dict], sid: str) -> str:
+def rides_node_socket(chain: Optional[dict]) -> bool:
+    """The last hop of the chain is a node through its own socket (hop_socket, e.g. chain-25 "Ktalk · WorkProxy" ->
+    :1030): the chain port goes straight to that socket (chain_runtime: chain-in -> hop N), hop 1 carries none of
+    its traffic - such a chain holds no favorites bridge (bridge_holders, 17.11.2026)."""
+    hops = (chain or {}).get("hops") or []
+    return len(hops) >= 2 and hop_socket(hops[-1])
+
+
+def exit_route(data: Optional[dict], chain: Optional[dict], nodes=()) -> Optional[dict]:
+    """The chain that carries the exit node of `chain` when that exit is the node's own socket (18.11.2026, chain-29
+    "Discord · USA_SOCKS-1" - the clone of the On-Bridge chain-19 "On-Bridge · USA_SOCKS-1"): the last hop is a socket
+    hop (rides_node_socket - the chain port goes straight to :1306, its hop 1 carries none of its traffic) and that
+    node is the NODE HOP of another chain (its service On-Bridge chain, or NODE chain_bridge): the node reaches its
+    server through that chain's front, so "Главный ∥ мост" of `chain` runs there (main node ∥ bridge up to the exit
+    node). None - no such chain (the exit is dialled, or the node rides nothing). The main node is never a route."""
+    if not rides_node_socket(chain):
+        return None
+    hops = (chain or {}).get("hops") or []
+    sid = str(hops[-1].get("ref") or "")
+    own = str((chain or {}).get("id") or "")
+    if not sid:
+        return None
+
+    def ok(c: Optional[dict]) -> bool:
+        if not c or c.get("id") == own or is_system_tun(c):
+            return False
+        i = node_index(c)
+        return bool(i) and str(((c.get("hops") or [])[i]).get("ref") or "") == sid
+
+    cb = chain_bridge_of(_node(nodes, sid)) if nodes else None
+    if cb:
+        c = find(data or {}, str(cb.get("chain") or ""))
+        if ok(c):
+            return c
+    found = [c for c in (data or {}).get("chains", []) if ok(c)]
+    found.sort(key=lambda c: not is_service(c))          # the node's own service On-Bridge chain first
+    return found[0] if found else None
+
+
+def has_exit_node(data: Optional[dict], chain: Optional[dict], nodes=()) -> bool:
+    """The chain has an exit node for "Главный ∥ мост" (the main node ∥ the bridge up to that node's server): its own
+    node hop (node_index), or its exit is the socket of a node that rides another chain (exit_route)."""
+    return bool(node_index(chain or {})) or exit_route(data, chain, nodes) is not None
+
+
+def shares_bridges(chain: Optional[dict], nodes=()) -> bool:
+    """The service On-Bridge chain of the Work_Proxy WireGuard node (NODE "work_proxy", :1030 - one WG session, the
+    user's work network): its hop 1 takes any live bridge of its pool, also one another chain holds (17.11.2026:
+    "pool silent 0/N" while every live favorites bridge was held by other chains kept the work network down)."""
+    if not is_service(chain):
+        return False
+    node = _node(nodes, str((chain or {}).get("node") or ""))
+    return bool((node or {}).get("work_proxy")) and str((node or {}).get("proto") or "") == "wireguard"
+
+
+def bridge_taken(data: Optional[dict], chain: Optional[dict], sid: str, nodes=()) -> str:
     """Why the favorites hop 1 of `chain` cannot take bridge `sid` ("" - it can): another chain or unit holds it.
     A bridge the chain (hop 1 or one of its failover units) has now is refused only by a holder that outranks
-    the chain."""
-    if data is None or not favorites_bridge(chain):
+    the chain. A chain that shares bridges (shares_bridges: On-Bridge of a WireGuard node, `nodes` given) - never."""
+    if data is None or not favorites_bridge(chain) or shares_bridges(chain, nodes):
         return ""
     got = bridge_holders(data, chain).get(str(sid or ""))
     if got is None:
@@ -2536,6 +3338,13 @@ def allocate_port(data: dict, cid: str, node_ports=(), is_free: Optional[Callabl
     import chains_failover
     others |= chains_failover.unit_ports(data, "port")       # the internal ports of failover sub-chains (15.8 C)
     current = _int(chain.get("port"))
+    if is_system_tun(chain):                # the main node: always the port of the setting system_tun.port
+        port = system_tun_port()
+        if port in others or port in nodes:
+            raise RuntimeError(f"порт главного узла :{port} занят другой цепочкой / прокси - смените его в настройках")
+        chain["port"] = port
+        return port
+    others |= reserved_ports()              # the socket of the main node (whether the option is on or not)
     if current in CHAIN_PORTS and current not in others and current not in nodes:
         return current
     for p in CHAIN_PORTS:
@@ -2565,6 +3374,7 @@ def allocate_bridge_port(data: dict, cid: str, is_free: Optional[Callable[[int],
     others = {c.get("bridge_port") for c in data.get("chains", []) if c is not chain and c.get("bridge_port")}
     import chains_failover
     others |= chains_failover.unit_ports(data, "bridge_port")   # the units' internal bridge ports (15.8 C)
+    others |= reserved_ports()              # the socket of the main node
     current = _int(chain.get("bridge_port"))
     if current in BRIDGE_PORTS and current not in others:
         return current
@@ -2573,6 +3383,606 @@ def allocate_bridge_port(data: dict, cid: str, is_free: Optional[Callable[[int],
             chain["bridge_port"] = p
             return p
     raise RuntimeError("нет свободного порта моста для цепочки (2000-2099)")
+
+
+# ── the main node: the chain of the System TUN (build/system_tun_brief.md, decision of the user 16.11.2026) ──
+def _system_tun_setting(get: Optional[Callable[..., Any]] = None) -> dict:
+    import settings_manager
+    if get is None:
+        return settings_manager.get_system_tun()
+    return settings_manager.normalize_system_tun(get(settings_manager.SYSTEM_TUN_KEY, None))
+
+
+def system_tun_on(get: Optional[Callable[..., Any]] = None) -> bool:
+    """settings.json "system_tun" "enabled" (off by default; False when the settings cannot be read)."""
+    try:
+        return bool(_system_tun_setting(get)["enabled"])
+    except Exception:
+        return False
+
+
+def system_tun_port(get: Optional[Callable[..., Any]] = None) -> int:
+    """settings.json "system_tun" "port" - the front of the main node (1888 by default)."""
+    try:
+        return int(_system_tun_setting(get)["port"])
+    except Exception:
+        return 1888
+
+
+def reserved_ports(get: Optional[Callable[..., Any]] = None) -> set[int]:
+    """The ports no other chain / unit / bridge port may take: the socket of the main node and its HTTP port."""
+    p = system_tun_port(get)
+    return {p, http_port(p)}
+
+
+def is_system_tun(chain: Optional[dict]) -> bool:
+    """The chain of the main node (service "system_tun"): one, always first, never removed; otherwise an ordinary
+    chain (hops may be added, hop 1 is auto-picked from its pool / sets, the lock works)."""
+    return bool((chain or {}).get("service") == SERVICE_SYSTEM_TUN)
+
+
+def system_tun_chain(data: Optional[dict]) -> Optional[dict]:
+    return next((c for c in (data or {}).get("chains", []) if is_system_tun(c)), None)
+
+
+def system_tun_label(chain: Optional[dict], port: int = 0) -> str:
+    """The mark of the main node in the lists: "Главный узел · TUN · :1888"."""
+    p = int(port or (chain or {}).get("port") or 0)
+    return f"{SYSTEM_TUN_NAME} · TUN" + (f" · :{p}" if p else "")
+
+
+def _proto_sids(nodes, proto: str) -> list[str]:
+    out: list[str] = []
+    for n in nodes or ():
+        sid = str(n.get("sid") or "") if isinstance(n, dict) else ""
+        if sid and str(n.get("proto") or "") == proto and sid not in out:
+            out.append(sid)
+    return out
+
+
+# ── the direct set of the main node: "Главный узел - прямые" (16.11.2026) ──
+def direct_set(data: Optional[dict]) -> Optional[dict]:
+    """The service favorites set of the main node (SERVICE_DIRECT_SET), None - not made yet."""
+    return next((s for s in (data or {}).get("sets", []) or []
+                 if isinstance(s, dict) and s.get("service") == SERVICE_DIRECT_SET), None)
+
+
+def ensure_direct_set(data: dict) -> tuple[dict, bool]:
+    """The direct set, made empty when missing (a user set of data["sets"]: shown and edited as any favorites
+    set, type VLESS). A set of that name (VLESS) that lost its service mark (an older normalize dropped it) gets it
+    back with auto = [] - every member a manual one - instead of a twin "... 2" (17.11.2026). Returns (the set,
+    made)."""
+    s = direct_set(data)
+    if s is not None:
+        if not isinstance(s.get("auto"), list):
+            s["auto"] = []
+        return s, False
+    s = next((x for x in data.get("sets", []) or [] if isinstance(x, dict) and not x.get("service")
+              and x.get("name") == DIRECT_SET_NAME and (x.get("types") or [x.get("type")]) == [DIRECT_SET_TYPE]),
+             None)
+    if s is not None:
+        s["service"], s["auto"] = SERVICE_DIRECT_SET, []
+        return s, True
+    s = new_set(data, DIRECT_SET_NAME, DIRECT_SET_TYPE)
+    s["service"], s["auto"] = SERVICE_DIRECT_SET, []
+    return s, True
+
+
+def direct_set_sids(data: Optional[dict], nodes=()) -> list[str]:
+    """The members of the direct set in their order; with NODE_LIST - only the VLESS proxies the host knows."""
+    s = direct_set(data)
+    sids = _clean_pool((s or {}).get("proxies"))
+    if nodes:
+        sids = [x for x in sids if str((_node(nodes, x) or {}).get("proto") or "") == DIRECT_SET_TYPE]
+    return sids
+
+
+def direct_set_mode(data: Optional[dict], sid: str) -> str:
+    """"auto" (added by the probe), "manual" (added by hand: a re-probe never removes it), "" - not a member."""
+    s = direct_set(data) or {}
+    if sid not in _clean_pool(s.get("proxies")):
+        return ""
+    return DIRECT_AUTO if sid in _clean_pool(s.get("auto")) else DIRECT_MANUAL
+
+
+def direct_set_add(data: dict, sid: str, nodes=()) -> dict:
+    """Add a proxy to the direct set BY HAND (an auto member becomes a manual one). ValueError: not a VLESS proxy of
+    NODE_LIST (when `nodes` is given). Returns the set."""
+    sid = str(sid or "").strip()
+    if not sid:
+        raise ValueError("нет узла")
+    if nodes:
+        node = _node(nodes, sid)
+        if node is None:
+            raise ValueError(f"нет узла {sid}")
+        if str(node.get("proto") or "") != DIRECT_SET_TYPE:
+            raise ValueError("в набор прямых добавляются только узлы VLESS")
+    s, _made = ensure_direct_set(data)
+    if sid not in s["proxies"]:
+        s["proxies"] = _clean_pool(list(s["proxies"]) + [sid])
+    s["auto"] = [x for x in _clean_pool(s.get("auto")) if x != sid]
+    return s
+
+
+def direct_set_remove(data: dict, sid: str) -> bool:
+    """Take a proxy out of the direct set (a manual or an auto one; an auto one comes back with the next probe
+    that finds it alive). False - it was not a member."""
+    s = direct_set(data)
+    sid = str(sid or "")
+    if s is None or sid not in _clean_pool(s.get("proxies")):
+        return False
+    s["proxies"] = [x for x in _clean_pool(s.get("proxies")) if x != sid]
+    s["auto"] = [x for x in _clean_pool(s.get("auto")) if x != sid]
+    return True
+
+
+def direct_probe_candidates(nodes) -> list[str]:
+    """The proxies a direct probe asks: every VLESS proxy of NODE_LIST."""
+    return _proto_sids(nodes, DIRECT_SET_TYPE)
+
+
+def apply_direct_probe(data: dict, results: dict, nodes=()) -> dict:
+    """Put the result of a direct probe ({sid: True | False}; a proxy that was not asked - no key) into the direct
+    set: an alive proxy joins it as "auto"; an "auto" member that failed leaves; a manual member stays whatever the
+    result; a member that is no longer a VLESS proxy of NODE_LIST leaves (with `nodes`). NOT ONE proxy alive (no
+    network at all - not "these servers are cut") - nothing is removed. Returns {"added", "removed", "alive",
+    "outage", "changed"}."""
+    s, made = ensure_direct_set(data)
+    known = set(_proto_sids(nodes, DIRECT_SET_TYPE)) if nodes else None
+    res = {str(k): bool(v) for k, v in (results or {}).items() if known is None or str(k) in known}
+    alive = [sid for sid, ok in res.items() if ok]
+    outage = bool(res) and not alive
+    proxies, auto = _clean_pool(s.get("proxies")), _clean_pool(s.get("auto"))
+    added: list[str] = []
+    removed: list[str] = []
+    for sid in list(proxies):
+        gone = known is not None and sid not in known
+        if gone or (sid in auto and res.get(sid) is False and not outage):
+            proxies.remove(sid)
+            removed.append(sid)
+    order = [x for x in _proto_sids(nodes, DIRECT_SET_TYPE) if x in res] if nodes else list(res)
+    for sid in order:
+        if res[sid] and sid not in proxies:
+            proxies.append(sid)
+            auto.append(sid)
+            added.append(sid)
+    auto = [x for x in auto if x in proxies]
+    changed = made or proxies != _clean_pool(s.get("proxies")) or auto != _clean_pool(s.get("auto"))
+    s["proxies"], s["auto"] = proxies, auto
+    return {"added": added, "removed": removed, "alive": len(alive), "outage": outage, "changed": bool(changed)}
+
+
+def system_tun_problem(data: Optional[dict], nodes=()) -> str:
+    """Why the main node (and the system TUN) cannot come up ("" - it can): the direct set is empty - NO_DIRECT;
+    the chain is not made yet."""
+    chain = system_tun_chain(data)
+    if chain is not None and main_hop1_user_sets(data, chain):
+        # hop 1 on the user's own favorites set(s) (decision of the user 17.11.2026): the direct set is not needed
+        h = (chain.get("hops") or [{}])[0]
+        return "" if str(h.get("ref") or "") or effective_pool(h, nodes) else NO_DIRECT
+    if not direct_set_sids(data, nodes):
+        return NO_DIRECT
+    if chain is None:
+        return "главный узел ещё не создан"
+    return ""
+
+
+def direct_set_view(data: Optional[dict], nodes=(), servers: Optional[dict] = None, probe: Optional[dict] = None
+                    ) -> dict:
+    """The direct set for the windows / the web UI: {"set" (its id or None), "name", "items": [{"sid", "name",
+    "host", "port", "mode" auto | manual, "ok" (the last probe: True / False / None - not asked), "ms", "error",
+    "at" (epoch s of that probe)}], "total", "manual", "alive" (members whose last probe passed; None - no probe
+    yet), "problem" (NO_DIRECT when empty), "warning" (DIRECT_FEW: fewer than 2 alive)}. `servers` - {sid: (host,
+    port)}, `probe` - the state of vless2socks.direct_probe ({"results": {sid: {"ok", "ms", "error", "at"}}})."""
+    s = direct_set(data)
+    results = (probe or {}).get("results") if isinstance((probe or {}).get("results"), dict) else {}
+    items: list[dict] = []
+    for sid in _clean_pool((s or {}).get("proxies")):
+        node = _node(nodes, sid) or {}
+        hp = (servers or {}).get(sid) or ("", 0)
+        r = results.get(sid) if isinstance(results.get(sid), dict) else {}
+        items.append({"sid": sid, "name": str(node.get("name") or sid), "host": str(hp[0] or ""),
+                      "port": _int(hp[1]), "mode": direct_set_mode(data, sid),
+                      "ok": r.get("ok") if isinstance(r.get("ok"), bool) else None,
+                      "ms": _int(r.get("ms")) or None, "error": str(r.get("error") or ""),
+                      "at": r.get("at") if isinstance(r.get("at"), (int, float)) else None})
+    probed = any(i["ok"] is not None for i in items)
+    alive = sum(1 for i in items if i["ok"] is True) if probed else None
+    live = len(items) if alive is None else alive + sum(1 for i in items if i["ok"] is None)
+    return {"set": (s or {}).get("id"), "name": str((s or {}).get("name") or DIRECT_SET_NAME), "items": items,
+            "total": len(items), "manual": sum(1 for i in items if i["mode"] == DIRECT_MANUAL), "alive": alive,
+            "problem": "" if items else NO_DIRECT, "warning": DIRECT_FEW if items and live < 2 else ""}
+
+
+def main_hop1_user_sets(data: Optional[dict], chain: Optional[dict] = None) -> list[str]:
+    """The favorites sets the USER chose for hop 1 of the main node (decision of the user 17.11.2026: "разрешить ему
+    свой набор избранного") - kept as they are: never rebound to the direct set on a refresh / restart / migration;
+    auto-pick, failover and the "→ next" button walk them. [] - hop 1 has no sets or only the direct set (the
+    DEFAULT: hop 1 then follows the direct set, _direct_hop1)."""
+    chain = system_tun_chain(data) if chain is None else chain
+    hops = (chain or {}).get("hops") or []
+    if not hops or not isinstance(hops[0], dict):
+        return []
+    ids = hop_sets(hops[0])
+    d = direct_set(data)
+    if not ids or (d is not None and ids == [d.get("id")]):
+        return []
+    return ids
+
+
+def _direct_hop1(data: dict, chain: dict, nodes=()) -> bool:
+    """The DEFAULT of hop 1 of the main node: a hop with NO sets is bound to the direct set (the same for a hop
+    bound to the direct set alone): "sets" = [the set], the current proxy is a member (a running one first; a
+    stranger is replaced, the lock does not hold it), the pool = the members. A hop on sets the user chose
+    (main_hop1_user_sets) / a group hop / no direct set - untouched. True - changed."""
+    s = direct_set(data)
+    hops = chain.get("hops") or []
+    if s is None or not hops or hops[0].get("kind") != "proxy" or hops[0].get("pool_source"):
+        return False
+    if main_hop1_user_sets(data, chain):
+        return False
+    h = hops[0]
+    before = json.dumps(h, sort_keys=True, default=str)
+    members = direct_set_sids(data, nodes)
+    if members and str(h.get("ref") or "") not in members:
+        running = [x for x in members if (_node(nodes, x) or {}).get("running")]
+        h["ref"] = (running or members)[0]
+    ref = str(h.get("ref") or "")
+    if h.get("type") and h["type"] != DIRECT_SET_TYPE:
+        h["type"] = DIRECT_SET_TYPE
+    _store_sets(h, [s["id"]])
+    h["auto"] = True
+    # the same pool sync_sets computes for a hop bound to the set (no flip-flop between the two writers)
+    h["pool"] = _clean_pool(([ref] if ref else []) + set_union(data, [s["id"]], nodes, types=[DIRECT_SET_TYPE]))
+    return json.dumps(h, sort_keys=True, default=str) != before
+
+
+def ensure_system_tun_chain(data: dict, nodes=(), port: Optional[int] = None, enabled: Optional[bool] = None,
+                            create: bool = True) -> tuple[Optional[dict], bool]:
+    """The chain of the main node: made on the first switch-on (`enabled` and `create`; once, never removed when
+    the option goes off), its port follows the setting (`port`), it is first in data["chains"]. Hop 1 - a VLESS
+    proxy auto-picked by default from the service set "Главный узел - прямые" (direct_set: the proxies a probe found
+    working directly + the ones added by hand); the set itself is made here (empty) on the switch-on. An EMPTY set
+    - no chain is made (system_tun_problem: NO_DIRECT). Sets the USER chose for hop 1 (any favorites set, also
+    "Все VLESS") are kept - never rebound to the direct set (decision of the user 17.11.2026); the direct set is
+    only the default of a hop 1 with no sets. Returns (the chain or None, changed)."""
+    if port is None:
+        port = system_tun_port()
+    if enabled is None:
+        enabled = system_tun_on()
+    port = int(port)
+    changed = False
+    if enabled and create:
+        _set, changed = ensure_direct_set(data)
+    chain = system_tun_chain(data)
+    if chain is None:
+        if not (enabled and create):
+            return None, False
+        members = direct_set_sids(data, nodes)
+        if not members:
+            return None, changed
+        running = [s for s in members if (_node(nodes, s) or {}).get("running")]
+        ref = (running or members)[0]
+        first = {"kind": "proxy", "ref": ref, "auto": True, "pool": [ref]}
+        taken = {c.get("name", "") for c in data.get("chains", [])}
+        chain = new_chain(data, hops=[first], name=_free_name(SYSTEM_TUN_NAME, taken), auto=True)
+        chain.update(named=True, owner="", service=SERVICE_SYSTEM_TUN)
+        changed = True
+    changed = _direct_hop1(data, chain, nodes) or changed
+    if chain.get("port") != port:
+        chain["port"] = port
+        changed = True
+    for c in data.get("chains", []):            # no other chain on the main node's port (allocated again)
+        if c is not chain and c.get("port") in (port, http_port(port)):
+            c["port"] = 0
+            changed = True
+    chains = data.get("chains", [])
+    if chains and chains[0] is not chain:
+        chains.remove(chain)
+        chains.insert(0, chain)
+        changed = True
+    return chain, changed
+
+
+def _entry_refs(chain: dict) -> list[str]:
+    """The proxies whose node processes a chain dials out of the PC through NOW: hop 1 (and the bridge of every
+    failover unit) and the socket hops 2..N - only the current refs, never the auto-pick candidates."""
+    out: list[str] = []
+    for _uid, sid in _unit_refs(chain):
+        if sid not in out:
+            out.append(sid)
+    for h in [(chain.get("hops") or [{}])[0]] + _sub_hops(chain):   # parallel bridges of hop 1 of every unit
+        for sid in hop_parallel_nodes(h):
+            if sid not in out:
+                out.append(sid)
+    for h in (chain.get("hops") or [])[1:]:
+        if isinstance(h, dict) and hop_socket(h) and h.get("ref") and str(h["ref"]) not in out:
+            out.append(str(h["ref"]))
+    return out
+
+
+def tun_held_sids(data: Optional[dict]) -> set[str]:
+    """The proxies another chain (not the main node, not "Напрямую, мимо TUN") holds NOW as its entry (_entry_refs:
+    hop 1 / the bridge of a failover unit / a socket hop) - they dial their servers through the system TUN = through
+    the main node (decision of the user 17.11.2026), so they are never direct only because the main node COULD pick
+    them; the main node does not pick them either (bridge_taken: a favorites hop 1 never shares a bridge)."""
+    out: set[str] = set()
+    for c in (data or {}).get("chains", []) if isinstance(data, dict) else []:
+        if isinstance(c, dict) and not tun_bypass(c):
+            out.update(_entry_refs(c))
+    return out
+
+
+def system_tun_current_sids(data: Optional[dict]) -> list[str]:
+    """The proxies the main node rides NOW: hop 1 (+ the bridges of its failover units) and its socket hops 2..N.
+    They go out directly ALWAYS - through the TUN they would loop into the main node itself; the host rebinds such
+    a node at once (gui.VlessApp._system_tun_rebind: no restart gap). Empty - no main node."""
+    chain = system_tun_chain(data)
+    return _entry_refs(chain) if chain is not None else []
+
+
+def system_tun_direct_sids(data: Optional[dict], nodes=()) -> list[str]:
+    """The proxies of the main node that dial their servers DIRECTLY through the physical adapter (sendThrough = its
+    IP), the rule of 17.11.2026 (decision of the user: every other chain - also the On-Bridge chains on bridges of the
+    direct set - goes THROUGH the main node):
+    - the current hop 1, the bridges of its failover units and the socket hops 2..N (system_tun_current_sids) -
+      always (hop 1 on the direct set - while it is a member): through the TUN they would loop into the main node;
+    - the auto-pick candidates of those hops (hop 1 on the direct set - only its members; on the user's own sets -
+      their pool + the members of the direct set, the fallback) - so that the main node can probe them and switch
+      while its hop 1 is dead (through the TUN a candidate would be probed through the dead main node) - EXCEPT the
+      ones another chain holds now as its entry (tun_held_sids): those go through the main node, and the main node
+      does not pick them (bridge_taken); should it take one anyway, it becomes current - direct at once.
+    Empty - no main node."""
+    chain = system_tun_chain(data)
+    if chain is None:
+        return []
+    # hop 1 on the direct set (the default): ONLY its members (16.11.2026) - a proxy that does not work directly
+    # is neither hop 1 (the host re-picks a member in the same tick, ensure_system_tun_chain) nor a candidate; an
+    # empty set - the main node is not up, nothing of hop 1 is direct; hop 1 on sets the USER chose (17.11.2026):
+    # every candidate of its pool
+    own_sets = bool(main_hop1_user_sets(data, chain))
+    members = None if own_sets else set(direct_set_sids(data, nodes))
+    first = str(((chain.get("hops") or [{}])[0] or {}).get("ref") or "")
+    out: list[str] = [sid for sid in _entry_refs(chain)
+                      if members is None or sid != first or sid in members]
+    held = tun_held_sids(data) - set(out)
+
+    def add(sid: str, only: Optional[set] = None) -> None:
+        if sid and sid not in out and sid not in held and (only is None or sid in only):
+            out.append(sid)
+
+    def candidates(h: Optional[dict], only: Optional[set] = None) -> None:
+        if isinstance(h, dict) and h.get("kind") == "proxy" and hop_auto(h):
+            for sid in effective_pool(h, nodes):
+                add(sid, only)
+
+    hops = chain.get("hops") or []
+    if hops:
+        candidates(hops[0], members)
+    if own_sets:
+        # ... and the members of the direct set: the fallback of hop 1 when the user's sets are all dead (17.11.2026)
+        for sid in direct_set_sids(data, nodes):
+            add(sid)
+    for h in _sub_hops(chain):
+        candidates(h)
+    for h in hops[1:]:
+        if hop_socket(h):
+            candidates(h)
+    return out
+
+
+def tun_bypass(chain: Optional[dict], default: Optional[bool] = None) -> bool:
+    """"Напрямую, мимо TUN" (build/system_tun_brief.md, addendum 16.11.2026): the chain's hops and the bridges of
+    its hop 1 go out directly (bin/xray-direct.exe + the physical IP) while the System TUN is on. The main node -
+    always; an On-Bridge chain in "Главный ∥ мост" (parallel_main) - always too: its bridge path must not ride the
+    main node, it is the second path next to it. `default` - as parallel_main."""
+    return bool(is_system_tun(chain) or (chain or {}).get("tun_bypass") is True or parallel_main(chain, default))
+
+
+#: settings.json: "Главный ∥ мост" of the service On-Bridge chains without their own "parallel_main" (17.11.2026)
+PARALLEL_MAIN_DEFAULT_KEY = "parallel_main_default"
+
+
+def parallel_main_default(get: Optional[Callable[..., Any]] = None) -> bool:
+    """settings.json "parallel_main_default" (False by default and when the settings cannot be read)."""
+    if get is None:
+        try:
+            import settings_manager
+            get = settings_manager.get_setting
+        except Exception:
+            return False
+    try:
+        return get(PARALLEL_MAIN_DEFAULT_KEY, False) is True
+    except Exception:
+        return False
+
+
+def parallel_main(chain: Optional[dict], default: Optional[bool] = None) -> bool:
+    """"Главный ∥ мост" (active-active, 17.11.2026): the service On-Bridge chain's node reaches its server through
+    the main node (System TUN socket) AND the current bridge at once (round robin in the front, chain_front), no
+    switching between them; a change of the bridge changes only the bridge participant. Any chain but the main node
+    (18.11.2026: an ordinary chain with a locked exit node too - chains_failover.solo_front). The chain's own
+    "parallel_main" (true / false) wins; no key - `default` (None: settings "parallel_main_default"), which is the
+    default of the service On-Bridge chains only (an ordinary chain without its own value - off)."""
+    if not chain or is_system_tun(chain):
+        return False
+    own = chain.get("parallel_main")
+    if isinstance(own, bool):
+        return own
+    if not is_service(chain):
+        return False
+    return bool(parallel_main_default() if default is None else default)
+
+
+def parallel_main_source(chain: Optional[dict]) -> str:
+    """"chain" - the chain has its own "parallel_main"; "default" - it follows settings "parallel_main_default"."""
+    return "chain" if isinstance((chain or {}).get("parallel_main"), bool) else "default"
+
+
+def set_parallel_main(data: dict, cid: str, on: Optional[bool], default: Optional[bool] = None) -> dict:
+    """Switch "Главный ∥ мост" of a chain: True / False - stored explicitly (beats the default), None - back to
+    settings "parallel_main_default" (the key removed). Any chain (18.11.2026) but the main node. KeyError - no such
+    chain; ValueError - the main node.
+    On for a chain whose exit node rides another chain (exit_route, chain-29 -> its On-Bridge chain-19): the two
+    paths run in THAT chain's front (the node's one session to its server), so that chain is switched on too when it
+    is off (its own true); off never touches it (other chains may ride the same node). `default` - as
+    parallel_main."""
+    chain = find(data, cid)
+    if chain is None:
+        raise KeyError(cid)
+    if is_system_tun(chain):
+        raise ValueError("«Главный ∥ мост» - не для главного узла")
+    if is_reserve_chain(chain) and on is True and main_uses_reserve(data):
+        raise ValueError(RESERVE_CYCLE_OFF)
+    if on is None:
+        chain.pop("parallel_main", None)
+    else:
+        chain["parallel_main"] = bool(on)
+    if on is True:
+        route = exit_route(data, chain)
+        if route is not None and not parallel_main(route, default):
+            route["parallel_main"] = True
+    return chain
+
+
+def set_tun_bypass(data: dict, cid: str, on: bool, default: Optional[bool] = None) -> dict:
+    """Switch "Напрямую, мимо TUN" of a chain (the main node: always on - refused; a chain in "Главный ∥ мост" -
+    its own or by settings "parallel_main_default" (`default`, as parallel_main): always on while that mode is on -
+    turning it off is refused). KeyError - no such chain."""
+    chain = find(data, cid)
+    if chain is None:
+        raise KeyError(cid)
+    if is_system_tun(chain):
+        raise ValueError("главный узел и так идёт напрямую")
+    if not on and parallel_main(chain, default):
+        raise ValueError("в режиме «Главный ∥ мост» цепочка всегда идёт напрямую - сначала выключите его")
+    if not on and is_reserve_chain(chain) and main_uses_reserve(data):
+        raise ValueError(RESERVE_CYCLE_OFF)
+    if on:
+        chain["tun_bypass"] = True
+    else:
+        chain.pop("tun_bypass", None)
+    return chain
+
+
+def _chain_sids(chain: dict, nodes=()) -> list[str]:
+    """The proxies a chain "Напрямую, мимо TUN" runs NOW: the ref of each proxy hop (the bridge of a service chain,
+    the node of it) and the bridge of each failover unit - not the auto-pick candidates (17.11.2026: a candidate -
+    e.g. every bridge of the group 🌉 Bridge - would take the other chains' bridges past the main node; a candidate
+    the chain switches to becomes direct on the next tick of the host)."""
+    out: list[str] = []
+    for h in list(chain.get("hops") or []) + _sub_hops(chain):
+        if isinstance(h, dict) and h.get("kind") in HOP_KINDS:
+            own = [str(h.get("ref") or "")] if h.get("kind") == "proxy" else []
+            for sid in own + hop_parallel_nodes(h):                     # + its parallel reserve nodes
+                if sid and sid not in out:
+                    out.append(sid)
+    for _uid, sid in _unit_refs(chain):
+        if sid not in out:
+            out.append(sid)
+    return out
+
+
+def tun_direct_plan(data: Optional[dict], nodes=(), node_flags: Iterable[str] = ()) -> dict[str, list]:
+    """{sid: [(kind, id), ...]} of every proxy that goes out directly while the System TUN is on: ("main", sid) -
+    the main node (system_tun_direct_sids: its current hop 1 / unit bridges / socket hops + its auto-pick candidates
+    no other chain holds), ("node", sid) - the node's own flag (`node_flags`: sids with instances.json
+    "tun_bypass"), ("chain", chain id) - the current hops / bridges of a chain with "tun_bypass" (_chain_sids).
+    Every other node - also a bridge of an On-Bridge chain that is in the direct set - goes through the TUN = through
+    the main node (17.11.2026)."""
+    plan: dict[str, list] = {}
+
+    def add(sid: str, why: tuple) -> None:
+        if sid and why not in plan.setdefault(sid, []):
+            plan[sid].append(why)
+
+    for sid in system_tun_direct_sids(data, nodes):
+        add(sid, ("main", sid))
+    for sid in node_flags or ():
+        add(str(sid), ("node", str(sid)))
+    for c in (data or {}).get("chains", []):
+        if tun_bypass(c) and not is_system_tun(c):
+            for sid in _chain_sids(c, nodes):
+                add(sid, ("chain", str(c.get("id") or "")))
+    return plan
+
+
+def _resolve_a(host: str) -> list[str]:
+    host = str(host or "").strip().strip("[]")
+    if not host:
+        return []
+    try:
+        import ipaddress
+        ip = ipaddress.ip_address(host)
+        return [str(ip)] if ip.version == 4 else []
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return []
+    out: list[str] = []
+    for info in infos:
+        ip = info[4][0]
+        if ip not in out:
+            out.append(ip)
+    return out
+
+
+def leakguard_state(data: Optional[dict], setting: dict, servers: dict, xray: str = "",
+                    resolve: Optional[Callable[[str], list]] = None, nodes=(), node_flags: Iterable[str] = (),
+                    direct_xray: str = "", probe: Optional[bool] = None) -> dict:
+    """runtime/system_tun.json for LeakGuard (build/system_tun_brief.md 6; system_tun.write_leakguard_state adds
+    "updated"): `setting` - settings "system_tun" (normalized), `servers` - {sid: (host, port)} of the proxies
+    (from their links), `resolve(host) -> [IPv4]` (default: A records now). "current" - hop 1 of the main node
+    now, "pool" - system_tun_direct_sids (the hops of the main node), each with its IPs; "direct_xray" - the copy
+    of xray the direct nodes run, "direct" - the white list (tun_direct_plan): {"kind": main|node|chain, "id",
+    "name", "socket" (the local port of the node / the chain front), "sid", "host", "port", "ips"} per proxy and
+    reason. "probe" - [{"sid", "host", "port", "ips"}] of every candidate of the direct probe
+    (direct_probe_candidates: every VLESS proxy - what bin/xray-direct.exe dials while probing), written while
+    `probe` (default: setting "enabled") - ALSO when the direct set is empty and "enabled" is false, so that
+    LeakGuard can let the probe through and the set can fill."""
+    resolve = resolve or _resolve_a
+    chain = system_tun_chain(data)
+    cache: dict[str, list] = {}
+
+    def item(sid: str) -> Optional[dict]:
+        hp = servers.get(sid)
+        if not hp:
+            return None
+        host, port = str(hp[0] or ""), int(hp[1] or 0)
+        if host not in cache:
+            try:
+                cache[host] = sorted(set(resolve(host) or []))
+            except Exception:
+                cache[host] = []
+        return {"sid": sid, "host": host, "port": port, "ips": list(cache[host])}
+
+    cur_sid = str(((chain or {}).get("hops") or [{}])[0].get("ref") or "") if chain else ""
+    pool = [x for x in (item(s) for s in system_tun_direct_sids(data, nodes)) if x is not None]
+    direct: list[dict] = []
+    for sid, whys in tun_direct_plan(data, nodes, node_flags).items():
+        it = item(sid)
+        if it is None:
+            continue
+        node = _node(nodes, sid) or {}
+        for kind, ident in whys:
+            if kind == "chain":
+                c = find(data or {}, ident) or {}
+                name, sock = str(c.get("name") or ident), int(c.get("port") or 0)
+            else:
+                name, sock = str(node.get("name") or sid), _node_port(node) if node else 0
+            direct.append({"kind": kind, "id": ident, "name": name, "socket": sock, "sid": sid,
+                           "host": it["host"], "port": it["port"], "ips": list(it["ips"])})
+    # an empty direct set: the main node and the TUN are not up - LeakGuard keeps the rules of the option off
+    return {"version": 1, "enabled": bool(setting.get("enabled")) and chain is not None and bool(
+        pool or not system_tun_problem(data, nodes)),
+            "port": int(setting.get("port") or 0), "tun_name": str(setting.get("tun_name") or ""),
+            "chain": str((chain or {}).get("id") or ""), "xray": str(xray or ""),
+            "current": item(cur_sid) if cur_sid else None, "pool": pool,
+            "direct_xray": str(direct_xray or ""), "direct": direct,
+            "probe": [x for x in (item(s) for s in direct_probe_candidates(nodes)) if x is not None]
+            if (bool(setting.get("enabled")) if probe is None else probe) else []}
 
 
 # ── links from the mod "apps" ──
@@ -2658,86 +4068,180 @@ def needed(data: dict, apps_data) -> list[str]:
         for inst, _app, ids in _app_chain_uses(apps_data):
             if inst.get("auto", True):
                 used.update(ids)
-    return [c["id"] for c in (data or {}).get("chains", []) if c.get("auto") or c.get("id") in used]
+    tun_on: Optional[bool] = None
+    out: list[str] = []
+    for c in (data or {}).get("chains", []):
+        if is_system_tun(c):
+            # the main node (17.11.2026, decision of the user): kept up - its failover units pick and probe their
+            # bridges - ALSO while the option is off ("off" = no TUN / system routes, gui VlessApp._system_tun_tick),
+            # so that the switch-on puts the TUN over an already found live unit at once (no restart, no killswitch
+            # / blackhole wait); only while hop 1 has a proxy: the direct set (the default) / the user's sets (else
+            # NO_DIRECT - nothing to keep warm)
+            if tun_on is None:
+                tun_on = not system_tun_problem(data)
+            if tun_on:
+                out.append(c["id"])
+            continue
+        if is_reserve_chain(c):
+            # the reserve node (18.11.2026): kept up while settings "parallel_nodes" is on and it has a hop (other
+            # chains' levels dial its port); off - stopped and hidden, never removed
+            if c.get("hops") and parallel_nodes_enabled():
+                out.append(c["id"])
+            continue
+        if c.get("auto") or c.get("id") in used:
+            out.append(c["id"])
+    return out
 
 
 #: start tiers of the nodes the chains need (startup order): hop 1 candidates / bridges, other hops, exit nodes
 TIER_HOP1, TIER_HOP, TIER_EXIT = 0, 1, 2
 
+#: Lean startup (16.11.2026, SYSTEM_PROFILE_SPEC.md 27.7): the Watcher keeps up (and starts at program start) only
+#: the nodes the chains use NOW - the ref / pref of every hop and unit, the node of a service chain, the exits riding
+#: a chain - plus LEAN_RESERVE_KEY spare candidates per chain from its pools, not every proxy of every pool / set.
+#: The chains mod starts the next stopped candidates itself when no running one works (on-demand start).
+LEAN_KEY = "lean_startup"
+LEAN_RESERVE_KEY = "chains_bridge_reserve"
+DEFAULT_LEAN_RESERVE = 1
+MAX_LEAN_RESERVE = 10
+#: candidates the chains mod starts per round when its running pool is empty / silent (lean only)
+ON_DEMAND_START = 2
 
-def start_tiers(data: Optional[dict], apps_data, instances: Iterable[Any] = ()) -> dict:
+
+def lean_reserve(get: Optional[Callable[..., Any]] = None) -> Optional[int]:
+    """The spare candidates per chain while the lean startup is on (0..MAX_LEAN_RESERVE), None - off (the Watcher
+    keeps up every pool / set member, as before 16.11.2026)."""
+    if get is None:
+        import settings_manager
+        get = settings_manager.get_setting
+    try:
+        if get(LEAN_KEY, True) is False:
+            return None
+        raw = get(LEAN_RESERVE_KEY, DEFAULT_LEAN_RESERVE)
+        n = DEFAULT_LEAN_RESERVE if isinstance(raw, bool) else int(raw)
+    except Exception:
+        return DEFAULT_LEAN_RESERVE
+    return max(0, min(MAX_LEAN_RESERVE, n))
+
+
+def start_tiers(data: Optional[dict], apps_data, instances: Iterable[Any] = (), reserve: Optional[int] = None) -> dict:
     """{sid: tier} of the nodes the chains kept up (needed: auto chains + the ones apps use) wait for: hop 1 refs /
     pools / user favorites sets / apps group members and the bridges of service chains (tier 0), the refs and
     pools of hops 2..N and the node of a service chain (1), the exit nodes riding such a chain (2). The built-in
     sets "all:<type>" are not expanded (every proxy of a type). `instances`: the live proxies (is_bridge_node,
-    chain_bridge - duck typed). {} when the data cannot be read."""
+    chain_bridge - duck typed). {} when the data cannot be read.
+    `reserve` (lean startup, lean_reserve()): not None - of the pools / favorites sets / apps groups only the refs
+    and prefs of the hops and units are taken, plus `reserve` spare candidates per chain (the first ones of its
+    auto pools in order that no chain uses yet and no chain reserved); a locked hop - only its ref."""
     try:
         keep = set(needed(data, apps_data))
     except Exception:
         return {}
+    lean = reserve is not None
     tiers: dict = {}
+    spares: dict = {}                                    # lean: chain id -> [(tier, [candidate sids])]
 
     def add(sid, tier):
         if isinstance(sid, str) and sid and tier < tiers.get(sid, 99):
             tiers[sid] = tier
 
-    def add_hop(h, tier):
+    def add_hop(h, tier, cid=""):
+        for sid in hop_parallel_nodes(h):               # parallel reserve nodes run all the time (any hop, 18.11)
+            add(sid, tier)
         if h.get("kind") == "group":
             sub = _group_sub(apps_data, h.get("ref", ""))[2]
-            for sid in (sub or {}).get("proxies") or []:
+            sids = list((sub or {}).get("proxies") or [])
+            if lean:                                     # the group's order is its reserve order
+                for sid in sids[:1]:
+                    add(sid, tier)
+                spares.setdefault(cid, []).append((tier, sids[1:]))
+                return
+            for sid in sids:
                 add(sid, tier)
             return
         if h.get("kind") != "proxy" or h.get("reserve"):      # reserved hops run private copies
             return
         add(h.get("ref"), tier)
         add(h.get("pref"), tier)
-        for sid in h.get("pool") or []:
-            add(sid, tier)
+        cands = list(h.get("pool") or [])
         for ref in hop_sets(h):
             s = find_set(data, ref)
             if s and not s.get("builtin"):
-                for sid in s.get("proxies") or []:
-                    add(sid, tier)
+                cands += list(s.get("proxies") or [])
+        cands = [x for x in cands if not watcher_hold(x)]   # the Watcher's stop-list / pauses: never a candidate
+        if lean:
+            if hop_auto(h):                              # a locked / fixed hop never takes another proxy
+                spares.setdefault(cid, []).append((tier, cands))
+            return
+        for sid in cands:
+            add(sid, tier)
 
     instances = list(instances or ())
     try:
         for c in data.get("chains", []) or []:
             if c.get("id") not in keep:
                 continue
+            cid = str(c.get("id"))
             hops = list(c.get("hops") or [])
             first = hops[0] if hops else {}
             for i, h in enumerate(hops):
-                add_hop(h, TIER_HOP1 if i == 0 else TIER_HOP)
+                add_hop(h, TIER_HOP1 if i == 0 else TIER_HOP, cid)
             for h in _sub_hops(c):                             # hop 1 of failover sub-chains
-                add_hop(h, TIER_HOP1)
+                add_hop(h, TIER_HOP1, cid)
+            for s in c.get("subs") or []:                      # the bridge a unit rides now
+                if isinstance(s, dict):
+                    add(s.get("ref"), TIER_HOP1)
             if is_service(c):
                 add(c.get("node"), TIER_HOP)
                 if first.get("pool_source") == POOL_BRIDGE and bridge_source(first) != BRIDGE_SRC_SETS:
-                    for inst in instances:                    # bridges of the group 🌉 Bridge
+                    for inst in instances:                    # bridges of the group Bridge
                         if getattr(inst, "is_bridge_node", lambda: False)():
                             add((getattr(inst, "cfg", None) or {}).get("sid"), TIER_HOP1)
         for inst in instances:
             cb = getattr(inst, "chain_bridge", lambda: None)()
             if cb and cb.get("chain") in keep:
                 add((getattr(inst, "cfg", None) or {}).get("sid"), TIER_EXIT)
+        if lean and reserve:
+            _add_spares(tiers, spares, reserve)
     except Exception:
         pass
     return tiers
 
 
-def needed_nodes(instances: Iterable[Any] = (), data: Optional[dict] = None, apps_data=None) -> set:
+def _add_spares(tiers: dict, spares: dict, reserve: int) -> None:
+    """Lean startup: `reserve` spare candidates per chain (in chain order), each one used by no chain yet - so two
+    chains on one favorites set get their own spares (favorites bridges are exclusive). Never filtered by the live
+    proxies: the set must be the same whether the Watcher asks for all proxies or for one (is_chain_node([inst])); a
+    node a chain reserved is never started by the Watcher anyway (gui.node_reserved)."""
+    for _cid, pools in spares.items():
+        got = 0
+        for tier, cands in pools:
+            for sid in cands:
+                if got >= reserve:
+                    break
+                if not isinstance(sid, str) or not sid or sid in tiers or watcher_hold(sid):
+                    continue
+                tiers[sid] = tier
+                got += 1
+
+
+def needed_nodes(instances: Iterable[Any] = (), data: Optional[dict] = None, apps_data=None,
+                 reserve: Any = "setting") -> set:
     """sids of the nodes the chains kept up need (start_tiers keys) - Auto-Rotation keeps them up and never stops
     them (SYSTEM_PROFILE_SPEC.md 27). "chains" / "apps" are read from the settings when not given; an empty set
-    when they cannot be read."""
+    when they cannot be read. `reserve`: "setting" - lean_reserve() (the lean startup is on by default), None - every
+    pool / set member (as before 16.11.2026), a number - lean with that many spares per chain."""
     try:
         if data is None:
             data = load()
         if apps_data is None:
             import apps_model
             apps_data = apps_model.load()
+        if reserve == "setting":
+            reserve = lean_reserve()
     except Exception:
         return set()
-    return set(start_tiers(data, apps_data, instances))
+    return set(start_tiers(data, apps_data, instances, reserve))
 
 
 # ── copies of one WireGuard / AmneziaWG key (decision of the user 11.11.2026) ──
@@ -2758,6 +4262,8 @@ def node_ref_counts(data: Optional[dict], apps_data=None) -> dict[str, int]:
         if is_service(c):
             add(c.get("node"))
         for h in list(c.get("hops") or []) + _sub_hops(c):
+            for sid in hop_parallel_nodes(h):           # an app group hop 1 too (18.11.2026)
+                add(sid)
             if h.get("kind") != "proxy":
                 continue
             add(h.get("ref"))
@@ -2830,6 +4336,13 @@ def replace_node_refs(data: dict, mapping: dict[str, str]) -> int:
             if not any(is_service(o) and o.get("node") == new for o in data["chains"]):
                 c["node"], n = new, n + 1
         for h in list(c.get("hops") or []) + _sub_hops(c):
+            if h.get("kind") == "group" and isinstance(h.get(PARALLEL_KEY), list):     # an app group hop 1
+                par, k = _swap_list(h[PARALLEL_KEY], mapping)
+                n += k
+                if par:
+                    h[PARALLEL_KEY] = par
+                else:
+                    h.pop(PARALLEL_KEY, None)
             if h.get("kind") != "proxy":
                 continue
             if h.get("ref") in mapping:
@@ -2843,6 +4356,14 @@ def replace_node_refs(data: dict, mapping: dict[str, str]) -> int:
                 h["pool_exclude"] = left
             if h.get("pref") in mapping:
                 h["pref"], n = mapping[h["pref"]], n + 1
+            if isinstance(h.get(PARALLEL_KEY), list):
+                par, k = _swap_list(h[PARALLEL_KEY], mapping)
+                par = [x for x in par if x != h.get("ref")]
+                n += k
+                if par:
+                    h[PARALLEL_KEY] = par
+                else:
+                    h.pop(PARALLEL_KEY, None)
         for s in c.get("subs") or [] if isinstance(c.get("subs"), list) else []:
             if isinstance(s, dict) and isinstance(s.get("hop"), dict):
                 s["ref"] = s["hop"].get("ref", s.get("ref"))      # "ref" mirrors hop 1 of the sub

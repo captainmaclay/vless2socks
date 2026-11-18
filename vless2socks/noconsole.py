@@ -21,14 +21,36 @@ from typing import Any
 __all__ = ["no_window_kwargs"]
 
 
+def _has_console() -> bool:
+    """Подключён ли текущий процесс к консоли (в том числе скрытой, без окна).
+
+    GetConsoleWindow() для консоли от CREATE_NO_WINDOW возвращает 0, поэтому
+    проверяем через GetConsoleProcessList: >0 значит консоль есть.
+    """
+    try:
+        import ctypes
+        buf = (ctypes.c_uint32 * 1)()
+        return ctypes.windll.kernel32.GetConsoleProcessList(buf, 1) > 0
+    except Exception:
+        return False
+
+
 def no_window_kwargs() -> dict[str, Any]:
-    """Аргументы для subprocess, прячущие окно консоли дочернего процесса."""
+    """Аргументы для subprocess, прячущие окно консоли дочернего процесса.
+
+    Если у нас уже есть (скрытая) консоль — например, main.py прокси, запущенный
+    GUI с CREATE_NO_WINDOW, — ребёнок наследует её: без флага не создаётся новый
+    conhost.exe. Сотни лишних conhost исчерпывали desktop heap, и новые
+    консольные процессы падали с 0xc0000142.
+    """
     if sys.platform != "win32":
         return {}
 
     startupinfo = subprocess.STARTUPINFO()
     startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startupinfo.wShowWindow = subprocess.SW_HIDE
+    if _has_console():
+        return {"startupinfo": startupinfo}
     return {
         "creationflags": subprocess.CREATE_NO_WINDOW,
         "startupinfo": startupinfo,

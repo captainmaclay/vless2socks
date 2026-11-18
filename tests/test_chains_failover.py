@@ -301,9 +301,12 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(cf.add_sub(c, more, None, d)["ref"], "Proxy-5")
         self.assertEqual(len(c["subs"]), 3)
         self.assertEqual([u["id"] for u in cf.units(c)], ["unit-1", "unit-2", "unit-3", "unit-4"])
-        with self.assertRaises(ValueError) as e:
-            cf.add_sub(c, more, None, d)
-        self.assertIn("не больше 3", str(e.exception))
+        # no limit on the count (17.11.2026): a 4th, 5th sub - as long as a free bridge is there
+        more += [node("Proxy-6", 1391, "Норвегия"), node("Proxy-7", 1392, "Дания")]
+        self.assertEqual([cf.add_sub(c, more, None, d)["ref"] for _ in range(2)], ["Proxy-6", "Proxy-7"])
+        self.assertEqual(len(c["subs"]), 5)
+        n = chains_model.normalize(json.loads(json.dumps(d)))["chains"][0]      # normalize keeps them all
+        self.assertEqual([s["id"] for s in n["subs"]], ["unit-2", "unit-3", "unit-4", "unit-5", "unit-6"])
 
     def test_sub_problem(self):
         d = plain_chains()
@@ -317,6 +320,24 @@ class ModelTest(unittest.TestCase):
         g = {"hops": [{"kind": "group", "ref": "discord1.vless"}, {"kind": "proxy", "ref": "Proxy-77"}]}
         self.assertIn("группа", cf.sub_problem(g, NODES))
         self.assertIn("нет звеньев", cf.sub_problem({"hops": []}))
+
+    def test_service_chain_gets_a_manual_sub_and_the_onbridge_sync_keeps_it(self):
+        """Any chain may get a sub-chain, the service On-Bridge one too (17.11.2026): add_sub has no service gate,
+        and neither make_onbridge_chain (the existing chain is returned), set_onbridge_pool (only hop 1) nor
+        normalize drop the user's units."""
+        d = service_chains()
+        c = d["chains"][0]
+        self.assertTrue(chains_model.is_service(c))
+        self.assertEqual(cf.sub_problem(c, NODES), "")
+        sub = cf.add_sub(c, NODES, None, d)
+        self.assertTrue(sub["ref"])
+        self.assertNotEqual(sub["ref"], c["hops"][0]["ref"])
+        self.assertIs(chains_model.make_onbridge_chain(d, "Proxy-77", NODES), c)
+        chains_model.set_onbridge_pool(d, "Proxy-77", nodes=NODES)
+        n = chains_model.normalize(json.loads(json.dumps(d)))["chains"][0]
+        self.assertEqual(n.get("service"), chains_model.SERVICE_ONBRIDGE)
+        self.assertEqual([s["id"] for s in n["subs"]], [sub["id"]])
+        self.assertEqual(n["subs"][0]["ref"], sub["ref"])
 
     def test_normalize_keeps_and_cleans(self):
         d = plain_chains()
@@ -547,6 +568,57 @@ class RunnerTest(RunnerBase):
                          [("unit-1", True, False), ("unit-2", True, False), ("unit-3", True, False)])
         self.assertEqual(self.switches, [])
 
+    def test_one_hop_chain_with_subs_runs(self):
+        """A chain of ONE hop gets subs too (17.11.2026): a sub is an alternative hop 1 alone (no hops 2..N); every
+        unit its own bridge, its own ports, the front on the public port; the real xray config of such a unit builds."""
+        d = chains_model.empty()
+        c = chains_model.new_chain(d, hops=[{"kind": "proxy", "ref": "Proxy-1", "auto": True, "pool": list(POOL)}],
+                                   nodes=NODES, auto=True)
+        c["port"] = 1904
+        chains_model.set_failover_sets(d, ["all:vless"])
+        d = chains_model.normalize(d)
+        c = d["chains"][0]
+        self.assertEqual(cf.sub_problem(c, NODES), "")
+        self.assertEqual([cf.add_sub(c, NODES, None, d)["ref"] for _ in range(2)], ["Proxy-2", "Proxy-3"])
+        self.make(chains=chains_model.normalize(d))
+        self.assertEqual(self.w.step(), "done")
+        c = self.chain()
+        self.assertEqual(len(c["hops"]), 1)
+        ports = [c["unit"]["port"]] + [s["port"] for s in c["subs"]]
+        self.assertEqual(len(set(ports)), 3)
+        self.assertNotIn(1904, ports)
+        for uid, via in (("unit-1", 1262), ("unit-2", 1310), ("unit-3", 1263)):
+            cfg = self.unit_cfg(uid)
+            self.assertEqual((cfg["via"], cfg["n_urls"], len(cfg["probes"])), (via, 0, 1))
+        self.assertEqual(self.front_cfg()["inbounds"][0]["port"], 1904)
+        self.u.tick(self.cid())
+        self.assertEqual([(u["id"], u["ok"]) for u in self.state()["units"]],
+                         [("unit-1", True), ("unit-2", True), ("unit-3", True)])
+        # the real config of a one-hop unit: hop 1 - its own bridge socket, no dialled hops
+        uc = cf.unit_chain(c, "unit-2")
+        uc["port"] = c["subs"][0]["port"]
+        real = chain_runtime.build_chain_config(uc, 1310, [], [41001])
+        unit = chain_front.unit_config(real, kill=False)
+        self.assertIn("chain-in", [i.get("tag") for i in unit["inbounds"]])
+
+    def test_more_subs_than_the_old_limit_run(self):
+        """No limit on the count (17.11.2026): 5 subs - 6 units, every one its own bridge and ports."""
+        more = NODES + [node(f"Proxy-{k}", 1390 + k, f"B{k}", bridge=True) for k in (5, 6, 7)]
+        d = plain_chains()
+        c = d["chains"][0]
+        refs = [cf.add_sub(c, more, None, d)["ref"] for _ in range(5)]
+        self.assertEqual(len(set(refs) | {c["hops"][0]["ref"]}), 6)
+        self.make(chains=chains_model.normalize(d), nodes=more)
+        self.assertEqual(self.w.step(), "done")
+        c = self.chain()
+        self.assertEqual(len(c["subs"]), 5)
+        ports = [c["unit"]["port"]] + [s["port"] for s in c["subs"]]
+        self.assertEqual(len(set(ports)), 6)
+        self.assertTrue(all(ports))
+        self.assertEqual(len({u["id"] for u in cf.units(c)}), 6)
+        for u in cf.units(c):
+            self.assertTrue(self.unit_cfg(u["id"]))
+
     def test_two_failures_switch_to_the_lowest_ping_and_swap_roles(self):
         self.make()
         self.add_subs(2)
@@ -617,10 +689,12 @@ class RunnerTest(RunnerBase):
         self.assertIn("killswitch цепочки", st["error"])
         self.assertTrue(all(u["kill"] for u in st["units"]))
         self.assertFalse(self.u.repick(self.cid(), "unit-1"))           # no live bridge: stays closed
-        self.rt.alive[1310] = 60                                        # a bridge is back
+        self.rt.alive[1310] = 60                                        # a bridge is back - but unit-2 holds it:
+        self.assertFalse(self.u.repick(self.cid(), "unit-1"))           # never shared (17.11.2026)
+        self.rt.alive[1262] = 50                                        # its own bridge is back
         self.assertTrue(self.u.repick(self.cid(), "unit-1"))
         self.assertEqual(self.switches[-1], (api, "unit-1", False))
-        self.assertEqual(self.unit_cfg("unit-1")["via"], 1310)
+        self.assertEqual(self.unit_cfg("unit-1")["via"], 1262)
         self.assertTrue(self.state()["ok"])
 
     def test_api_failure_restarts_the_front_with_the_new_selector(self):
@@ -883,9 +957,9 @@ class UnitRowsTest(unittest.TestCase):
         ok, text = chains_subs_ui.add_state(c, NODES)
         self.assertTrue(ok)
         cf.add_sub(c, NODES + [node("Proxy-5", 1390, "Швеция")], None, d)
-        ok, text = chains_subs_ui.add_state(c, NODES)
-        self.assertFalse(ok)
-        self.assertIn("не больше 3", text)
+        ok, text = chains_subs_ui.add_state(c, NODES)                   # no limit on the count (17.11.2026)
+        self.assertTrue(ok)
+        self.assertNotIn("не больше", text)
 
 
 class ConsoleSubsTest(unittest.TestCase):

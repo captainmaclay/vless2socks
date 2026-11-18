@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { api, useAct, useAppState } from "@/hooks";
+import { scoped } from "@/api";
 import { useUi } from "@/store";
 import { T } from "@/texts";
 import type { Chain, Hop } from "@/types";
@@ -86,7 +87,7 @@ export function BridgePanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; on
   const own = chain.service_node ? nodeName(chain.service_node) : chain.name;
   const poolN = (c: unknown) => ((c as Chain)?.bridge?.pool ?? b.pool).length;
 
-  const toGroup = () => act(() => api.bridgeSource(chain.id, "group"), (r) => T.bridge_source_group(own, poolN(r)));
+  const toGroup = () => act(() => api.bridgeSource(scoped(chain), "group"), (r) => T.bridge_source_group(own, poolN(r)));
   const toSets = () =>
     pickSets({
       title: T.bridge_mode_sets.replace("…", ""),
@@ -94,7 +95,7 @@ export function BridgePanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; on
       initial: setIds,
       min: 1,
       ok: T.save,
-      onOk: (ids) => act(() => api.bridgeSource(chain.id, "sets", ids), (r) => T.bridge_source_sets(own, ids.map(setName).join(", "), poolN(r))),
+      onOk: (ids) => act(() => api.bridgeSource(scoped(chain), "sets", ids), (r) => T.bridge_source_sets(own, ids.map(setName).join(", "), poolN(r))),
     });
   const addSets = () =>
     pickSets({
@@ -104,11 +105,11 @@ export function BridgePanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; on
       allowed: state?.sets.filter((s) => !setIds.includes(s.id)).map((s) => s.id),
       why: "уже в источнике",
       ok: "Добавить",
-      onOk: (ids) => act(() => api.bridgeAddSets(chain.id, ids), (r) => T.bridge_source_sets(own, [...setIds, ...ids].map(setName).join(", "), poolN(r))),
+      onOk: (ids) => act(() => api.bridgeAddSets(scoped(chain), ids), (r) => T.bridge_source_sets(own, [...setIds, ...ids].map(setName).join(", "), poolN(r))),
     });
-  const removeSet = (id: string) => act(() => api.bridgeRemoveSet(chain.id, id), (r) => T.bridge_source_sets(own, setIds.filter((x) => x !== id).map(setName).join(", "), poolN(r)));
+  const removeSet = (id: string) => act(() => api.bridgeRemoveSet(scoped(chain), id), (r) => T.bridge_source_sets(own, setIds.filter((x) => x !== id).map(setName).join(", "), poolN(r)));
   const exclude = (sid: string, on: boolean) =>
-    act(() => api.bridgeExclude(chain.id, sid, on), (r) => (on ? T.bridge_excluded(nodeName(sid), poolN(r)) : T.bridge_included(nodeName(sid), poolN(r))));
+    act(() => api.bridgeExclude(scoped(chain), sid, on), (r) => (on ? T.bridge_excluded(nodeName(sid), poolN(r)) : T.bridge_included(nodeName(sid), poolN(r))));
   const drop = () => {
     onDone?.();
     ask({
@@ -117,7 +118,7 @@ export function BridgePanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; on
       action: "Удалить мост",
       testid: "dlg-confirm-bridge-drop",
       onOk: () =>
-        act(() => api.bridgeDrop(chain.id), (r) => {
+        act(() => api.bridgeDrop(scoped(chain)), (r) => {
           const d = (r as { dropped?: { old: string; new: string } })?.dropped;
           return d ? T.bridge_dropped(nodeName(d.old), nodeName(d.new)) : "Мост удалён";
         }),

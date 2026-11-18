@@ -32,6 +32,8 @@ export interface Hop {
   role?: string;
   pool?: string[];
   sets?: string[];
+  /** the sets the "→ next" button walks (chains_model.next_sets); [] - no button. Absent (mock) - `sets` */
+  next_sets?: string[];
   lock_reason?: string | null;
   node_hop?: boolean;
   /** live: [cid, name, "A → B"]; mock: {id,name,text} */
@@ -44,6 +46,39 @@ export interface Hop {
   fav_n?: number | null;
   reserve_n?: number | null;
   reserve_ok?: boolean | null;
+  /** "Резервный узел" in parallel: the stacked nodes of the hop's level (at most Meta.max_parallel) */
+  parallel?: ParallelNode[];
+  /** why "＋ параллельно" is off (null - on): node hop / socket hop / reserved hop / hop 1 of a front chain / full */
+  parallel_problem?: string | null;
+  /** priority failover (18.11.2026): who carries this level now - 0 the hop itself, j reserve j, null unknown */
+  par_carrier?: number | null;
+  /** the node of the hop is on the Watcher's stop-list / paused (node_backoff): "узел в стоп-листе Watcher" ... */
+  watcher_hold?: string | null;
+}
+
+/** "Резервный узел" in parallel with a hop (Hop.parallel, 18.11.2026): a proxy that runs at the same time as the hop
+ * at its level - priority failover: the hop carries the traffic, the reserves (in order) only while it is dead. */
+export interface ParallelNode {
+  sid: string;
+  label: string;
+  type?: string | null;
+  country?: string | null;
+  flag?: string | null;
+  port?: number | null;
+  running?: boolean | null;
+  /** its own probe (STATE "par"): ok / dead / unknown */
+  status: HopStatus | null;
+  ping_ms: number | null;
+  /** false - stored but not used now (the hop cannot run parallel nodes: Hop.parallel_problem) */
+  active?: boolean;
+  /** true - this reserve carries the level now (the hop and the reserves before it are dead), false - waiting */
+  in_use?: boolean | null;
+  /** true - not stored at the hop: "@reserve" by default (GET /api/reserve default_all, the level has no own reserves) */
+  pool?: boolean;
+  /** sid "@reserve": the cid of the reserve service chain (the card links to it) */
+  chain?: string | null;
+  /** the Watcher's stop-list / pause of this node (null - not held) */
+  watcher_hold?: string | null;
 }
 
 /** A failover unit (main chain or a sub-chain) - chains_failover.units + the runner state. */
@@ -63,6 +98,13 @@ export interface Unit {
   running?: boolean | null;
   country?: string | null;
   type?: string | null;
+  /** "Резервный узел" of hop 1 of THIS unit (18.11.2026): its own list next to its own bridge (at most Meta.max_parallel;
+   * the main unit - Hop.parallel of hop 1 of the chain) */
+  parallel?: ParallelNode[];
+  /** why "＋ резерв" of this unit is off (null - on) */
+  parallel_problem?: string | null;
+  /** the unit's bridge is on the Watcher's stop-list / paused */
+  watcher_hold?: string | null;
 }
 
 /** Hop 1 of a service On-Bridge chain: where the bridges come from (API.md "Chain.bridge", server.bridge_json). */
@@ -104,6 +146,129 @@ export interface ChainApp {
   others?: number | null;
 }
 
+/** Chain.via_main (server.systun_via): the state of the main node (chain `chain`) and the node that dials through it. */
+export interface ViaMain {
+  chain: string;
+  name: string;
+  port: number;
+  state: ChainState | null;
+  exit_ip?: string | null;
+  exit_country?: string | null;
+  ping_ms?: number | null;
+  error?: string | null;
+  /** the adapter v2s-system: running | starting */
+  tun: string;
+  /** hop 1 of the main node now */
+  current: { sid: string; name: string } | null;
+  /** the node of this chain that dials into the TUN */
+  entry: { sid: string; name: string };
+  /** the entry node rides this chain (a chain inside a chain) */
+  through: string | null;
+}
+
+/** Chain.parallel_paths: main node -> exit node and bridge -> exit node, each alive or not. */
+export interface ParallelPath { alive: boolean; ms: number | null }
+/** The id of "Резервный узел" in Hop.parallel / Unit.parallel / candidates?mode=parallel (RESERVE_CHAIN_CONTRACT.md,
+ * 18.11.2026): the level's reserve goes through the local SOCKS of the reserve service chain. */
+export const RESERVE_SID = "@reserve";
+
+/** GET /api/reserve: "Резервный узел" - the reserve service chain (Chain.reserve_node) and where "@reserve" stands. */
+export interface ReserveApplied {
+  cid: string;
+  name: string;
+  /** hop index (0-based) */
+  hop: number;
+  /** a failover sub-chain of that chain (its own hop 1) */
+  unit?: string | null;
+  /** as the backend (server.reserve_json): reserve - "@reserve" stored in the level's own list; pool - "@reserve" by
+   * default_all (the level has no own reserves); own - only the level's own reserve proxies (no "@reserve") */
+  via: "own" | "pool" | "reserve";
+  state: "standby" | "active" | "dead";
+}
+export interface ReserveInfo {
+  /** cid of the reserve service chain; null - not created yet */
+  chain: string | null;
+  enabled: boolean;
+  default_all: boolean;
+  applied: ReserveApplied[];
+}
+export interface ReserveApplyReply {
+  ok?: boolean;
+  /** hops (0-based) that took / dropped "@reserve" */
+  applied?: number[] | { hop: number; unit?: string | null }[];
+  skipped?: { hop: number; reason: string }[];
+  reserve?: ReserveInfo;
+}
+
+/** Chain.par_reserve: a level whose traffic its reserve carries now (the hop's own proxy is dead) */
+export interface ParReserve {
+  index: number;
+  sid: string;
+  label: string;
+  country?: string | null;
+  flag?: string | null;
+}
+
+/** Chain.par_route: the chain that carries the exit node (the node rides it) */
+export interface ParRoute {
+  id: string;
+  name: string;
+  parallel: boolean;
+  /** the CURRENT bridge of that chain (its active unit's) - the real first link of this chain's traffic: the scheme
+   * shows it instead of the chain's own hop 1, which carries none of it (18.11.2026) */
+  bridge?: RouteBridge | null;
+}
+export interface RouteBridge {
+  sid: string;
+  label: string;
+  type?: string | null;
+  country?: string | null;
+  flag?: string | null;
+  status: HopStatus | null;
+  ping_ms: number | null;
+  /** the unit of that chain whose bridge it is (null - no sub-chains) and how many units the chain has */
+  unit_id?: string | null;
+  units?: number;
+  /** labels of that unit's reserve nodes ("Резервный узел") */
+  parallel?: string[];
+}
+export interface ParallelPaths { main: ParallelPath; bridge: ParallelPath & { unit_id?: string } }
+
+/** One path of udp_dup ("Дублирование через VPS"): its stats as `udp_dup --stats-file` writes them. */
+export interface DupVpsPath {
+  name: string;
+  alive: boolean;
+  rtt_ms?: number | null;
+  first?: number;
+  dups?: number;
+  failures?: number;
+  last_error?: string;
+}
+/** udp_dup stats of the chain (the last --stats-file JSON) */
+export interface DupVpsStats {
+  listen?: string;
+  remote?: string;
+  uptime_s?: number;
+  from_wg?: number;
+  to_wg?: number;
+  unique_replies?: number;
+  dropped_no_path?: number;
+  alive?: number;
+  paths?: DupVpsPath[];
+}
+/** Chain.dup_vps: "Дублирование через VPS" of the chain (dup_vps.json, PATCH {dup_vps}) */
+export interface DupVps {
+  /** the mode is on for this chain */
+  enabled: boolean;
+  /** the VPS settings (dup_vps.json) can run; otherwise `problems` say why */
+  ready: boolean;
+  problems: string[];
+  /** udp_dup of the chain runs (null - unknown / the mode off) */
+  running?: boolean | null;
+  error?: string | null;
+  stats?: DupVpsStats | null;
+}
+
 export interface Chain {
   id: string;
   name: string;
@@ -118,10 +283,44 @@ export interface Chain {
   // extras
   service?: boolean;
   service_node?: string | null;
+  /** "Резервный узел": the reserve service chain (one per system, RESERVE_CHAIN_CONTRACT.md) - pinned right after the
+   * main node, cannot be deleted (off in ⚙ hides it); "@reserve" at a level goes through its local SOCKS */
+  reserve_node?: boolean;
+  /** the main node: the service chain "system_tun" (build/system_tun_brief.md) - always first, cannot be deleted */
+  system_tun?: boolean;
+  /** "Напрямую, мимо TUN": the hops and hop 1 bridges go out directly while the System TUN is on (main node - always) */
+  tun_bypass?: boolean;
+  /** the main node as the first link before hop 1: the hop 1 node dials its server through the system TUN; null - the
+   * chain goes past it (direct node / "↗ мимо TUN" / main node off or not up / the main node itself) */
+  via_main?: ViaMain | null;
+  /** "Главный ∥ мост" (On-Bridge chains with a locked exit node): the main node and the current bridge both reach the
+   * exit node at once (active-active, PATCH {parallel_main}) - no switching between them */
+  parallel_main?: boolean;
+  /** where parallel_main comes from: "chain" - the chain's own true / false, "default" - settings
+   * "parallel_main_default" (PATCH {parallel_main: null} goes back to it) */
+  parallel_main_source?: "chain" | "default";
+  /** the live state of both parallel paths (parallel_main on) */
+  parallel_paths?: ParallelPaths | null;
+  /** the chain has an exit node for the two paths: its own node hop, or its exit is the socket of a node that rides
+   * another chain (par_route) - "нет конечного узла" only without one */
+  exit_node?: boolean;
+  /** the exit is the socket of a node riding this chain (its On-Bridge chain, chains_model.exit_route): the main node ∥
+   * the bridge run in ITS front; `parallel` - that chain has "Главный ∥ мост" on (null - the exit is not such a socket) */
+  /** priority failover of "Резервный узел": the levels a reserve carries now (the real path; [] - all on their own) */
+  par_reserve?: ParReserve[];
+  par_route?: ParRoute | null;
+  /** "Дублирование через VPS" (service On-Bridge chains with sub-chains): every packet of the exit node over the main
+   * node and the bridge at once to the user's VPS (udp_dup) */
+  dup_vps?: DupVps | null;
+  /** the chain has failover sub-chains (runs as a front + units): "Главный ∥ мост" and the duplication act only then */
+  has_subchains?: boolean;
   clone_of?: string | null;
   apps?: ChainApp[];
   standard?: boolean;
   units?: Unit[];
+  /** the chain as failover sub-chain `unit` sees it (GET /api/chains/{cid}/units/{uid}): hop 1 - the unit's own,
+   * hops 2..N shared; the hop 1 endpoints then go with ?unit=uid (api.scoped) */
+  unit?: string | null;
   can_add_left?: string | null;
   can_add_right?: string | null;
   bridge?: BridgeInfo | null;
@@ -136,6 +335,11 @@ export interface Chain {
 }
 
 export interface NodeInfo {
+  /** candidates?mode=parallel: the first item {"sid": "@reserve"} - "Резервный узел" (the reserve chain) */
+  sid?: string;
+  /** "@reserve": the cid and state of the reserve chain */
+  chain?: string | null;
+  state?: ChainState | null;
   id: string;
   name: string;
   proto: string;
@@ -169,8 +373,87 @@ export interface Meta {
   mod_version?: string | null;
   host_up?: boolean | null;
   max_hops?: number;
+  /** subs the standard failover adds (STANDARD_UNITS - 1); "＋ Сабцепочка" itself has no limit */
   max_subs?: number;
+  /** parallel reserve nodes per hop ("Резервный узел") */
+  max_parallel?: number;
   hop_types?: string[];
+}
+
+/** settings.json "system_tun" + the main node chain (GET/PUT /api/settings/system_tun, GET /api/state "system_tun"). */
+export interface SystemTun {
+  enabled: boolean;
+  /** the service socket of the main node: SOCKS5 127.0.0.1:<port> */
+  port: number;
+  /** the TUN adapter name - shown only */
+  tun_name: string;
+  /** id of the main node chain; null - not created yet (the core creates it at the first enabling) */
+  chain: string | null;
+  /** hop 1 of the main node now */
+  current: { sid: string; name: string } | null;
+  /** enabling needs administrator rights (UAC) */
+  admin?: boolean;
+  state?: ChainState | null;
+  /** the port range (the front also listens on port + 10000 - HTTP) */
+  port_min?: number;
+  port_max?: number;
+  /** "Идут напрямую (белый список)": the main node, chains and nodes with "tun_bypass" and their local sockets */
+  direct?: SystemTunDirect[];
+  /** the service set "Главный узел - прямые": hop 1 of the main node is auto-picked only from it */
+  direct_set?: DirectSet;
+  /** VLESS proxies outside the set (to add by hand) */
+  direct_candidates?: DirectCandidate[];
+}
+
+/** One proxy of the direct set + the result of its last direct probe. */
+export interface DirectSetNode {
+  sid: string;
+  name: string;
+  host: string;
+  port: number;
+  /** auto - added by the probe (a failed probe removes it); manual - added by the user (never removed by the probe) */
+  mode: "auto" | "manual";
+  /** the last probe: true / false; null - not asked yet */
+  ok: boolean | null;
+  ms: number | null;
+  /** ISO 8601 */
+  checked: string | null;
+}
+
+export interface DirectSet {
+  nodes: DirectSetNode[];
+  /** a probe runs now: poll GET /api/settings/system_tun every ~2 s */
+  probing: boolean;
+  /** the last finished probe, ISO 8601; null - never */
+  checked: string | null;
+  alive: number;
+  /** fewer than 2 alive proxies - the main node has no reserve */
+  warning: string;
+  /** "нет узлов, работающих напрямую" (an empty set: the main node and the TUN do not come up) / the probe error */
+  error: string;
+}
+
+export interface DirectCandidate {
+  sid: string;
+  name: string;
+  host: string;
+  port: number;
+}
+
+/** POST /api/settings/system_tun/direct/refresh, POST .../direct, DELETE .../direct/{sid} */
+export interface DirectSetReply {
+  direct_set: DirectSet;
+  direct_candidates?: DirectCandidate[];
+}
+
+export interface SystemTunDirect {
+  kind: "main" | "chain" | "node" | string;
+  id: string;
+  name: string;
+  socket: number | null;
+  host?: string | null;
+  /** from runtime/system_tun.json of the core (live), else [] */
+  ips?: string[];
 }
 
 export interface AppState {
@@ -178,7 +461,14 @@ export interface AppState {
   nodes: NodeInfo[];
   sets: SetInfo[];
   failover_sets?: string[];
+  /** ⚙ settings "parallel_main_default": "Главный ∥ мост" of the service On-Bridge chains without their own value */
+  parallel_main_default?: boolean;
+  /** ⚙ settings "parallel_nodes" ("Резервный узел", no key - on): off - no "＋" of a reserve node, nothing runs */
+  parallel_nodes?: boolean;
+  /** "Резервный узел": cid of the reserve service chain (Chain.reserve_node), null - not created yet */
+  reserve_chain?: string | null;
   meta: Meta;
+  system_tun?: SystemTun;
 }
 
 /** A diff of one chain: any runtime field of Chain, hops by index, units by id. */
@@ -205,7 +495,7 @@ export interface HopRef {
   ref: string;
 }
 
-export type HopPatch = Partial<Pick<Hop, "socket" | "fast" | "reserve" | "lock">> & { type?: string; ref?: string };
+export type HopPatch = Partial<Pick<Hop, "socket" | "fast" | "reserve" | "lock">> & { type?: string; ref?: string; parallel?: string[] };
 
 export interface HopMenuState {
   hop_id?: string | null;

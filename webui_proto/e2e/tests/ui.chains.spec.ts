@@ -11,7 +11,8 @@ test("chain list renders", async ({ page }) => {
 
 test("select chain updates detail", async ({ page }) => {
   await open(page);
-  const second = L(page).rows().nth(1);
+  // the first ordinary chain (the main node and «Резервный узел» carry a plaque over the name)
+  const second = page.locator('[data-testid="chain-row"]:not([data-systun]):not([data-reserve])').nth(1);
   const name = (await second.innerText()).split("\n")[0].trim();
   await second.click();
   await expect(L(page).detailName()).toHaveText(name);

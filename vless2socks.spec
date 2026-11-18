@@ -89,6 +89,8 @@ MOD_IMPORTS = [
     'vless2socks.chain_runtime',
     'vless2socks.chain_awg',
     'vless2socks.chain_front',
+    'vless2socks.dup_vps_model',   # "Дублирование через VPS": the model + udp_dup (exe --udp-dup, chains_units)
+    'vless2socks.udp_dup',
     'globe_check',               # manual check by a click on a globe (08.11.2026): host, mods chains and apps
     'runpy',
 ]
@@ -122,6 +124,22 @@ WEBUI_IMPORTS = sorted(
     'clr_loader',
     'pythonnet',
 ]
+# the main window web UI: backend package main_ui (+ sandbox) and the host side host_web - both import their tab
+# modules by name at run time (importlib), so every module is listed (tests excluded)
+def _pkg_modules(base, pkg):
+    out = []
+    top = os.path.join(base, *pkg.split('.'))
+    for folder, dirs, files in os.walk(top):
+        dirs[:] = [d for d in dirs if d != '__pycache__']
+        rel = os.path.relpath(folder, base).replace(os.sep, '.')
+        for name in files:
+            if name.endswith('.py') and not name.startswith('test_'):
+                out.append(rel if name == '__init__.py' else f'{rel}.{name[:-3]}')
+    return sorted(out)
+
+
+WEBUI_IMPORTS += _pkg_modules(WEBUI_BACKEND, 'main_ui') if WEBUI_PATHS else []
+WEBUI_IMPORTS += _pkg_modules(root, 'host_web')
 WEBUI_DATAS = []
 if os.path.isfile(os.path.join(WEBUI_DIST, 'index.html')):
     for folder, dirs, files in os.walk(WEBUI_DIST):

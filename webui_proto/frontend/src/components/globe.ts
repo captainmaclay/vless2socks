@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { toast } from "sonner";
 import { api } from "@/hooks";
+import { scoped } from "@/api";
 import { T } from "@/texts";
 import type { CheckEvent, Chain } from "@/types";
 
@@ -14,7 +15,8 @@ export function useGlobe(chain: Chain, index: number, role: string) {
     const id = `globe-${chain.id}-${index}`;
     toast.loading(`🌐 ${role}: проверка…`, { id });
     try {
-      const r = await api.globe(chain.id, index);
+      // a sub-chain view (Chain.unit): hop 1 is that unit's own node - ?unit= (17.11.2026)
+      const r = await api.globe(scoped(chain, index), index);
       if (r?.ip) {
         toast.success(T.globe_res(role, r.ip, r.ms), { id });
       } else if (r?.started) {
@@ -33,6 +35,8 @@ export function useGlobe(chain: Chain, index: number, role: string) {
         });
       } else if (r?.chain) {
         toast.success(`🌐 ${role}: ${r.chain.exit_ip ?? T.ok}`, { id });
+      } else if (r?.ok) {                       // live ?unit=: the sub-chain's hop-1 node probed at once
+        toast.success(`🌐 ${role}: ${r.ms != null ? `${T.ok} · ${r.ms} мс` : T.ok}`, { id });
       } else {
         toast.error(`🌐 ${role}: ${r?.error ?? T.fail}`, { id });
       }

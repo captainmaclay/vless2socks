@@ -359,6 +359,32 @@ def apps_of_chain(data: dict, cid: str) -> list[tuple[dict, dict]]:
     return [(inst, app) for inst in data["instances"] for app in inst["apps"] if cid in chain_ids(app)]
 
 
+# The site each known program needs (lower-case .exe -> hosts): the probe of a chain that carries the program
+# checks a TLS handshake with them too (chain_runtime.probe hosts=). 13.11.2026: chain-20 passed every probe while
+# its active unit let no real site through - Discord did not load and the failover never switched.
+APP_PROBE_HOSTS: dict[str, tuple[str, ...]] = {
+    "discord.exe": ("discord.com",),
+    "discordptb.exe": ("discord.com",),
+    "discordcanary.exe": ("discord.com",),
+    "telegram.exe": ("telegram.org",),
+    "ayugram.exe": ("telegram.org",),
+}
+
+
+def probe_hosts(data: Optional[dict], cid: str) -> tuple[str, ...]:
+    """The hosts the probe of chain `cid` must reach: the sites of the programs that go through it (in their
+    stored order, no repeats; () when none is known or `data` is not there). Never raises."""
+    try:
+        out: list[str] = []
+        for _inst, app in apps_of_chain(data or empty(), cid):
+            for h in APP_PROBE_HOSTS.get(str(app.get("exe") or "").lower(), ()):
+                if h not in out:
+                    out.append(h)
+        return tuple(out)
+    except Exception:
+        return ()
+
+
 def attach_chain(data: dict, cid: str, exe_raw: str, iid: str = "", name: str = "") -> tuple[dict, bool]:
     """"+ App.exe" of a chain: the program goes through `cid` - its chain subgroup first, the chain first in it.
     A program already known (the same .exe; the one in instance `iid` first) gets the chain; else a new application

@@ -1,12 +1,14 @@
-import { CopyPlus, Pencil, Play, Plus, Square, Trash2, Loader2, ShieldCheck, Layers } from "lucide-react";
+import { CopyPlus, Pencil, Play, Plus, Square, Trash2, Loader2, ShieldCheck, Layers, Globe2, Settings } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { api, useAct, useAppState } from "@/hooks";
 import { useUi } from "@/store";
 import { T } from "@/texts";
-import type { Chain } from "@/types";
+import type { Chain, SystemTun } from "@/types";
 import { CountryChip, STATE_TEXT, StateDot } from "./bits";
+import { RsvChainPlaque, RSV_ID, useReserveChain } from "./ReserveChain";
 
 export function useChainActions() {
   const act = useAct();
@@ -23,6 +25,8 @@ export function useChainActions() {
         return T.copied(c.name, n?.name ?? "");
       }),
     remove: (c: Chain) => {
+      if (c.system_tun) { toast.error(T.systun_locked); return; }
+      if (c.reserve_node) { toast.error(T.rc_locked); return; }
       const users = c.users?.length ? c.users : (c.apps ?? []).map((a) => a.label || a.sys);
       const node = c.service_node ? nodes.find((n) => n.id === c.service_node)?.name ?? c.service_node : "";
       ui.ask({
@@ -38,9 +42,20 @@ export function useChainActions() {
   };
 }
 
-export function ChainList({ chains }: { chains: Chain[] }) {
+/** The main node (System TUN) first, right after it "Резервный узел" (the reserve service chain), then the rest. */
+export const sysTunFirst = (chains: Chain[]) => [
+  ...chains.filter((c) => c.system_tun),
+  ...chains.filter((c) => c.reserve_node && !c.system_tun),
+  ...chains.filter((c) => !c.system_tun && !c.reserve_node),
+];
+/** a chain that cannot be deleted: the main node, "Резервный узел" */
+export const lockedOf = (c?: Chain | null) => (c?.system_tun ? T.systun_locked : c?.reserve_node ? T.rc_locked : "");
+
+export function ChainList({ chains: raw }: { chains: Chain[] }) {
   const { selectedId, select, openPicker, selectMode } = useUi();
   const a = useChainActions();
+  const sysTun = useAppState().data?.system_tun;
+  const chains = sysTunFirst(raw);
   const sel = chains.find((c) => c.id === selectedId) ?? null;
   const running = sel && (sel.state === "up" || sel.state === "starting");
   return (
@@ -55,16 +70,19 @@ export function ChainList({ chains }: { chains: Chain[] }) {
               {running ? <Square className="text-dead" /> : <Play className="text-ok" />}
             </Button>
           </Tip>
-          <Tip text={T.delete_tip}><Button size="icon-sm" variant="ghost" data-testid="btn-list-delete" disabled={!sel} onClick={() => sel && a.remove(sel)}><Trash2 className="text-destructive" /></Button></Tip>
+          <Tip text={lockedOf(sel) || T.delete_tip}>
+            <span><Button size="icon-sm" variant="ghost" data-testid="btn-list-delete" disabled={!sel || !!lockedOf(sel)} onClick={() => sel && a.remove(sel)}><Trash2 className="text-destructive" /></Button></span>
+          </Tip>
         </div>
       </div>
       {selectMode && <SelectBar chains={chains} />}
       <div className="min-h-0 flex-1 overflow-y-auto p-2">
+        {sysTun && !chains.some((c) => c.system_tun) && <SysTunPlaceholder st={sysTun} />}
         {chains.length === 0 && <p className="p-4 text-sm text-muted-foreground">{T.empty}</p>}
         <ul className="flex flex-col gap-1">
           {chains.map((c) => (
             <li key={c.id}>
-              <ChainRow chain={c} active={c.id === selectedId} onClick={() => select(c.id)} />
+              <ChainRow chain={c} active={c.id === selectedId} onClick={() => select(c.id)} sysTun={c.system_tun ? sysTun : undefined} />
             </li>
           ))}
         </ul>
@@ -77,7 +95,7 @@ export function ChainList({ chains }: { chains: Chain[] }) {
 function SelectBar({ chains }: { chains: Chain[] }) {
   const { checked, setChecked } = useUi();
   const act = useAct();
-  const maxSubs = useAppState().data?.meta?.max_subs ?? 2;
+  const stdSubs = useAppState().data?.meta?.max_subs ?? 2;   // subs of the standard failover
   const names = (ids: string[]) => ids.map((id) => chains.find((c) => c.id === id)?.name ?? id).join(", ");
   const sp = () => act(() => api.selectSystemProfile().then((r) => { setChecked(r.ids ?? []); return r; }), (r) => T.select_sp_done((r as { ids?: string[] })?.ids?.length ?? 0));
   const std = () =>
@@ -98,7 +116,7 @@ function SelectBar({ chains }: { chains: Chain[] }) {
       </div>
       <div className="flex flex-wrap gap-1">
         <Tip text={T.select_sp_tip}><Button size="xs" variant="outline" data-testid="btn-select-sp" onClick={() => void sp()}>{T.select_sp}</Button></Tip>
-        <Tip text={T.select_std_tip(maxSubs + 1)}>
+        <Tip text={T.select_std_tip(stdSubs + 1)}>
           <span><Button size="xs" variant="outline" data-testid="btn-select-std" disabled={!checked.length} onClick={() => void std()}><ShieldCheck />{T.select_std}</Button></span>
         </Tip>
       </div>
@@ -106,9 +124,59 @@ function SelectBar({ chains }: { chains: Chain[] }) {
   );
 }
 
-function ChainRow({ chain: c, active, onClick }: { chain: Chain; active: boolean; onClick: () => void }) {
+/** The main node plaque: "Главный узел · TUN · :<port>", on / off, "∥ Резерв · вкл/выкл" (settings "parallel_nodes"
+ * right after the main node), hop 1 now. */
+export function SysTunPlaque({ st, chain, className }: { st?: SystemTun; chain?: Chain; className?: string }) {
+  const port = st?.port ?? chain?.local_socks ?? 0;
+  const on = !!st?.enabled;
+  const cur = st?.current?.name ?? chain?.hops[0]?.label ?? "";
+  return (
+    <div data-testid="systun-plaque" data-enabled={on ? "1" : "0"} className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px]", className)}>
+      <Tip text={T.systun_tip}>
+        <span className="inline-flex items-center gap-1 rounded bg-primary/15 px-1.5 py-px font-semibold text-primary"><Globe2 className="size-3" />{T.systun_badge(port)}</span>
+      </Tip>
+      <span data-testid="systun-onoff" className={cn("rounded px-1 py-px font-medium", on ? "bg-ok/15 text-ok" : "bg-muted text-muted-foreground")}>{on ? T.systun_state_on : T.systun_state_off}</span>
+      <RsvChip chain={chain} />
+      {cur && <span data-testid="systun-current" className="truncate text-muted-foreground">{T.systun_now(cur)}</span>}
+    </div>
+  );
+}
+
+/** "∥ Резерв · вкл/выкл" next to the main node: settings "parallel_nodes" - a link to the chain "Резервный узел"
+ * (off - ⚙, where it is switched on). */
+function RsvChip({ chain }: { chain?: Chain }) {
+  const { on, cid } = useReserveChain();
+  const ui = useUi();
+  const n = chain?.hops.reduce((s, h) => s + (h.parallel?.length ?? 0), 0) ?? 0;
+  return (
+    <Tip text={T.rsv_plaque_tip(on, n)}>
+      <button data-testid="rsv-plaque" data-on={on ? "1" : "0"} data-chain={cid ?? undefined}
+        onClick={(e) => { e.stopPropagation(); if (on) ui.select(cid ?? RSV_ID); else ui.openSettings(true); }}
+        className={cn("cursor-pointer rounded px-1 py-px font-medium", on ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground")}>
+        {T.rsv_plaque(on)}{n ? ` · ${n}` : ""}
+      </button>
+    </Tip>
+  );
+}
+
+/** The main node before the core created its chain: a dim card with a link to the settings. */
+function SysTunPlaceholder({ st }: { st: SystemTun }) {
+  const openSettings = useUi((s) => s.openSettings);
+  return (
+    <div data-testid="systun-card" data-state="none" className="mb-1 flex flex-col gap-1.5 rounded-lg border border-dashed px-3 py-2.5 opacity-70">
+      <SysTunPlaque st={st} />
+      <p className="text-[12px] text-muted-foreground">{T.systun_none}</p>
+      <div>
+        <Button size="xs" variant="outline" data-testid="systun-open-settings" onClick={() => openSettings(true)}><Settings />{st.enabled ? T.systun_to_settings : T.systun_enable}</Button>
+      </div>
+    </div>
+  );
+}
+
+function ChainRow({ chain: c, active, onClick, sysTun }: { chain: Chain; active: boolean; onClick: () => void; sysTun?: SystemTun }) {
   const a = useChainActions();
-  const { selectMode, checked, toggleChecked } = useUi();
+  const { selectMode, checked, toggleChecked, openSettings } = useUi();
+  const sysOff = !!c.system_tun && !sysTun?.enabled;
   const running = c.state === "up" || c.state === "starting";
   const subs = Math.max(0, (c.units?.length ?? 0) - 1);
   const isChecked = checked.includes(c.id);
@@ -118,6 +186,9 @@ function ChainRow({ chain: c, active, onClick }: { chain: Chain; active: boolean
       tabIndex={0}
       data-testid="chain-row"
       data-chain={c.id}
+      data-systun={c.system_tun ? (sysOff ? "off" : "on") : undefined}
+      data-reserve={c.reserve_node ? "1" : undefined}
+      data-state={c.state ?? "unknown"}
       onClick={onClick}
       onDoubleClick={() => a.rename(c)}
       onKeyDown={(e) => e.key === "Enter" && onClick()}
@@ -125,8 +196,12 @@ function ChainRow({ chain: c, active, onClick }: { chain: Chain; active: boolean
         "group flex cursor-pointer flex-col gap-1 rounded-lg border border-transparent px-3 py-2.5 transition-colors outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring/40",
         active && "border-border bg-accent hover:bg-accent",
         selectMode && isChecked && "border-primary/50",
+        (c.system_tun || c.reserve_node) && "border-primary/30 bg-primary/5",
+        sysOff && "opacity-60",
       )}
     >
+      {c.system_tun && <SysTunPlaque st={sysTun} chain={c} />}
+      {c.reserve_node && !c.system_tun && <RsvChainPlaque chain={c} />}
       <div className="flex items-start gap-2">
         {selectMode && (
           <Tip text={T.select_card_tip}>
@@ -142,6 +217,9 @@ function ChainRow({ chain: c, active, onClick }: { chain: Chain; active: boolean
         )}
         <StateDot state={c.state} className="mt-[5px]" />
         <span className="line-clamp-2 min-w-0 flex-1 text-[14px] leading-5 font-semibold break-words">{c.name}</span>
+        {c.tun_bypass && !c.system_tun && (
+          <Tip text={`↗ ${T.bypass}: ${T.bypass_tip}`}><span data-testid="chain-direct" className="mt-0.5 shrink-0 rounded bg-peach/15 px-1 text-[11px] font-semibold text-peach">↗ {T.direct_badge}</span></Tip>
+        )}
         <Tip text={running ? T.stop_tip : T.start_tip}>
           <button
             onClick={(e) => { e.stopPropagation(); if (running) a.stop(c); else a.start(c); }}
@@ -170,7 +248,9 @@ function ChainRow({ chain: c, active, onClick }: { chain: Chain; active: boolean
       <div className="flex h-[18px] items-center gap-1.5 pl-[18px] text-[12px]">
         <CountryChip cc={c.exit_country} />
         <span className={cn("truncate font-mono tabular", c.exit_ip ? "text-foreground/90" : "text-muted-foreground/60")}>{c.exit_ip ?? (c.state == null || c.state === "unknown" ? "—" : "выход не проверен")}</span>
-        {c.service ? (
+        {c.reserve_node ? (
+          <span className="ml-auto truncate text-[11px] text-primary">служебная · резерв</span>
+        ) : c.service ? (
           <span className="ml-auto truncate text-[11px] text-peach">служебная · On-Bridge</span>
         ) : c.owner ? (
           <span className="ml-auto truncate text-[11px] text-muted-foreground">{T.owner(c.owner)}</span>
@@ -178,6 +258,11 @@ function ChainRow({ chain: c, active, onClick }: { chain: Chain; active: boolean
           <span className="ml-auto truncate text-[11px] text-muted-foreground">{T.owner(c.apps[0].sys)}{c.apps.length > 1 ? ` +${c.apps.length - 1}` : ""}</span>
         ) : null}
       </div>
+      {sysOff && (
+        <div className="pl-[18px]">
+          <Button size="xs" variant="outline" data-testid="systun-open-settings" onClick={(e) => { e.stopPropagation(); openSettings(true); }}><Settings />{T.systun_enable}</Button>
+        </div>
+      )}
     </div>
   );
 }

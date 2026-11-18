@@ -20,6 +20,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "check_all_tip": "Проверить все запущенные цепочки сейчас",
         "empty": "Цепочек пока нет. Нажмите \"+ Новая цепочка\" и выберите первое звено (bridge1).",
         "owner": "для: {who}",
+        "owner_more": " +{n}",
         "port": ":{port}",
         "port_tip": "Локальный порт цепочки: SOCKS5 :{port}, HTTP :{http}",
         "port_none": ":-",
@@ -52,6 +53,30 @@ TEXTS: dict[str, dict[str, str]] = {
         "ask_delete_users": "Удалить цепочку \"{name}\"?\n\nЕё используют приложения:\n{users}\n\n"
                             "Из их порядка резерва она пропадёт.",
         "service": "служебная · On-Bridge узла {name}",
+        "system_tun": "Главный узел · TUN · :{port}",
+        "system_tun_tip": "Главный узел: через него идёт системный TUN (весь трафик ПК и узлы vless2socks без своего "
+                          "выхода). Bridge1 - автоподбор по умолчанию из набора \"Главный узел - прямые\" (узлы "
+                          "VLESS, которые работают напрямую через физический адаптер: их находит проба, плюс "
+                          "добавленные вручную); выбранный вами набор избранного сохраняется, и автоподбор ходит "
+                          "по нему. Звенья можно добавлять как у обычной цепочки. Удалить нельзя - "
+                          "только выключить в настройках (\"Главный узел + системный TUN\")",
+        "direct_refresh": "⟳ прямые",
+        "direct_tip": "Обновить набор \"Главный узел - прямые\": проверить, какие узлы VLESS работают напрямую.\n"
+                      "В наборе: {n} (вручную: {manual}). Последняя проба: {when}, живых {alive} из {asked}.\n"
+                      "Автоматически - раз в 30 минут и при смене сети. Узлы, добавленные вручную, не удаляются",
+        "direct_asked": "Проба узлов напрямую запрошена - набор \"Главный узел - прямые\" обновится через несколько "
+                        "секунд",
+        "direct_failed": "Не удалось запросить пробу узлов напрямую",
+        "system_tun_locked": "Главный узел нельзя удалить - выключите \"Главный узел + системный TUN\" в настройках",
+        "main_fallback": "работает запасной набор прямых: {sid} - ни один узел выбранных наборов не отвечает, "
+                         "они проверяются снова каждые 2 минуты",
+        "tun_bypass": "↗ мимо TUN",
+        "tun_bypass_tip": "Напрямую, мимо TUN: звенья цепочки и мосты bridge1 выходят напрямую через физический "
+                          "адаптер (bin/xray-direct.exe), не через главный узел",
+        "tun_bypass_off_tip": "Напрямую, мимо TUN (действует при включённом главном узле TUN): звенья цепочки и мосты "
+                              "bridge1 выходят напрямую через физический адаптер, не через главный узел",
+        "tun_bypass_on": "Цепочка {name}: напрямую, мимо TUN",
+        "tun_bypass_off": "Цепочка {name}: через главный узел TUN",
         "service_tip": "Служебная цепочка On-Bridge: звено 2 - сам узел (свой сокет и ключ, выходной IP тот же), "
                        "bridge1 - мост из группы 🌉 Bridge с автоподбором по пингу. Нет живого моста - узел ждёт, "
                        "напрямую не ходит. Включается и настраивается в Обзоре vless2socks (ПКМ карточки узла)",
@@ -194,6 +219,13 @@ TEXTS: dict[str, dict[str, str]] = {
         "copied": "Создана копия {src}: {name}",
         "copy_error": "Копия: {error}",
         "last_hop": "Последнее звено цепочки удалить нельзя",
+        "ask_remove_hop": "Удалить звено {role} ({title}) цепочки \"{name}\"?",
+        "ask_remove_sole_bridge": "Удалить единственный мост {title} цепочки \"{name}\"?\n\n"
+                                  "Цепочка останется из одного звена - выхода {exit}: он станет bridge1 и пойдёт "
+                                  "через свой сокет (свой маршрут узла). Мост можно вернуть кнопкой ( + ) слева.",
+        "sole_bridge_subs": "У цепочки есть сабцепочки: каждая единица - свой мост перед общим выходом. "
+                            "Чтобы убрать мост, сначала удалите сабцепочки",
+        "hop_removed": "Звено {title} удалено",
         "running": "работает",
         "stopped": "остановлена",
         "starting": "запускается…",
@@ -271,7 +303,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "sets_reserve_none": "Запущенных узлов для остановки нет.",
         # failover sub-chains (SYSTEM_PROFILE_SPEC.md 15.8 C)
         "sub_add": "＋ Сабцепочка",
-        "sub_add_tip": "Добавить сабцепочку - копию цепочки со своим мостом на своих портах (до {max}). При отказе "
+        "sub_add_tip": "Добавить сабцепочку - копию цепочки со своим мостом на своих портах. При отказе "
                        "основной (2 пробы подряд) фронт цепочки сразу переключается на здоровую сабцепочку с "
                        "наименьшим пингом; порты клиентов и мост узла не меняются",
         "sub_add_no": "＋ Сабцепочка - нельзя: {why}",
@@ -373,6 +405,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "check_all_tip": "Check every running chain now",
         "empty": "No chains yet. Press \"+ New chain\" and choose the first hop (bridge1).",
         "owner": "for: {who}",
+        "owner_more": " +{n}",
         "port": ":{port}",
         "port_tip": "Local port of the chain: SOCKS5 :{port}, HTTP :{http}",
         "port_none": ":-",
@@ -405,6 +438,28 @@ TEXTS: dict[str, dict[str, str]] = {
         "ask_delete_users": "Delete the chain \"{name}\"?\n\nApplications use it:\n{users}\n\n"
                             "It disappears from their fallback order.",
         "service": "service · On-Bridge of the node {name}",
+        "system_tun": "Main node · TUN · :{port}",
+        "system_tun_tip": "The main node: the system TUN goes through it (all PC traffic and the vless2socks nodes "
+                          "without an exit of their own). Bridge1 is auto-picked by default from the set \"Главный "
+                          "узел - прямые\" (the VLESS nodes that work directly through the physical adapter: found "
+                          "by the probe, plus the ones added by hand); a favorites set you choose is kept and the "
+                          "auto-pick walks it. Hops may be added as "
+                          "in any chain. It cannot be deleted - only switched off in the settings",
+        "direct_refresh": "⟳ direct",
+        "direct_tip": "Refresh the set \"Главный узел - прямые\": check which VLESS nodes work directly.\n"
+                      "In the set: {n} (by hand: {manual}). Last probe: {when}, alive {alive} of {asked}.\n"
+                      "Automatically - every 30 minutes and when the network changes. Nodes added by hand stay",
+        "direct_asked": "The direct probe is requested - the set will be updated in a few seconds",
+        "direct_failed": "Could not request the direct probe",
+        "tun_bypass": "↗ past TUN",
+        "tun_bypass_tip": "Directly, past the TUN: the hops of the chain and the bridges of bridge1 go out directly "
+                          "through the physical adapter (bin/xray-direct.exe), not through the main node",
+        "tun_bypass_off_tip": "Directly, past the TUN (works while the main node TUN is on)",
+        "tun_bypass_on": "Chain {name}: directly, past the TUN",
+        "tun_bypass_off": "Chain {name}: through the main node TUN",
+        "system_tun_locked": "The main node cannot be deleted - switch off \"Main node + system TUN\" in the settings",
+        "main_fallback": "the fallback direct set works: {sid} - no node of the chosen sets answers, they are "
+                         "checked again every 2 minutes",
         "service_tip": "The service On-Bridge chain: hop 2 is the node itself (its own socket and key, the same exit "
                        "IP), bridge1 - a bridge of the group 🌉 Bridge auto-picked by ping. No live bridge - the node "
                        "waits, never goes direct. Turned on and set up in the vless2socks Overview (right click on "
@@ -546,6 +601,13 @@ TEXTS: dict[str, dict[str, str]] = {
         "copied": "Copy of {src} made: {name}",
         "copy_error": "Copy: {error}",
         "last_hop": "The last hop of a chain cannot be removed",
+        "ask_remove_hop": "Remove hop {role} ({title}) of the chain \"{name}\"?",
+        "ask_remove_sole_bridge": "Remove the only bridge {title} of the chain \"{name}\"?\n\n"
+                                  "The chain keeps one hop - the exit {exit}: it becomes bridge1 and goes through "
+                                  "its own socket (the node's own route). Add a bridge back with ( + ) on the left.",
+        "sole_bridge_subs": "The chain has sub-chains: each unit is its own bridge before the shared exit. "
+                            "Remove the sub-chains first to drop the bridge",
+        "hop_removed": "Hop {title} removed",
         "running": "running",
         "stopped": "stopped",
         "starting": "starting…",
@@ -622,7 +684,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "sets_reserve_none": "No running nodes to stop.",
         # failover sub-chains (SYSTEM_PROFILE_SPEC.md 15.8 C)
         "sub_add": "＋ Sub-chain",
-        "sub_add_tip": "Add a sub-chain - a copy of the chain with its own bridge on its own ports (up to {max}). When "
+        "sub_add_tip": "Add a sub-chain - a copy of the chain with its own bridge on its own ports. When "
                        "the main one fails (2 probes in a row) the front of the chain switches at once to the healthy "
                        "sub-chain with the lowest ping; the client ports and the node's bridge stay",
         "sub_add_no": "＋ Sub-chain - not possible: {why}",

@@ -64,6 +64,15 @@ i18n (ru): i18n.py:832-847 (`nav_mods`, `mod_start`, `mod_stale_hint`, `mod_disa
 Все пути сводятся к `mod_host.open_mod(m)` в фоне (+ опционально `FOCUS <arg>`):
 `open_mod` 6711 (вкладка, "Открыть", трей, "▶ Запустить", автостарт), `open_apps_mod(app_sys)` 10333,
 `open_chains_mod(chain_id)` 10365, `open_profiles_console` 6744 (= open_mod("profiles")).
+**С 15.11.2026 (SPEC main, решение 15)** при settings `webui_default` (по умолчанию True) эти пути открывают веб-вид
+основного окна на `mods/<id>[/<focus>]` (`host_web/launch.py open_main_webui(app, route)`), а мод только запускается в
+фоне (`--background`). Исключение - Профиль: свое отдельное веб-окно `app_window --app profiles` (`/profiles`,
+`open_mod_window`: окно + мод в фоне; так же автозапуск профилей и веб ⚙ `POST /mods/profiles/window`). Tk-окно мода - явно: op `mods.open` -> `app.show_mod_tk`
+(`SHOW_TK` всем модам). `webui_default=False` - как описано здесь.
+Сами моды Профиль и Приложения (15.11.2026): их SHOW (значок в трее мода, повторный запуск, SHOW от хоста) при
+`webui_default` открывает веб-вид: Приложения - основное окно на `mods/apps`, Профиль - свое окно
+(`show_default` -> launch.open_profiles_webui / open_main_webui), Tk-окно -
+команда `SHOW_TK` и пункт трея мода "🖥 Старый вид (Tk)"; без SHOW_TK (старый код) mod_host шлёт SHOW.
 Окна модов в этом проекте не переделываем, кроме Цепочек (уже есть веб-вид).
 
 ### 1.4 app_list_page.py

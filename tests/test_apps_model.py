@@ -403,3 +403,29 @@ class ChainSubgroupTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProbeHostsTest(unittest.TestCase):
+    """13.11.2026: the probe of a chain asks the sites of the programs that go through it (chain-20 / Discord)."""
+
+    def _data(self):
+        d = M.empty()
+        inst = M.add_instance(d, "A")
+        dc = M.add_app(d, inst["id"], "Discord.exe")
+        M.set_proxies(dc, M.CHAIN, ["chain-20", "chain-8"])
+        tg = M.add_app(d, inst["id"], r"C:\x\Telegram.exe")
+        M.set_proxies(tg, M.CHAIN, ["chain-20"])
+        kt = M.add_app(d, inst["id"], "ktalk.exe")
+        M.set_proxies(kt, M.CHAIN, ["chain-9"])
+        return d
+
+    def test_hosts_of_the_chain_programs(self):
+        d = self._data()
+        self.assertEqual(M.probe_hosts(d, "chain-20"), ("discord.com", "telegram.org"))
+        self.assertEqual(M.probe_hosts(d, "chain-8"), ("discord.com",))
+        self.assertEqual(M.probe_hosts(d, "chain-9"), ())          # an unknown program: nothing extra
+        self.assertEqual(M.probe_hosts(d, "chain-1"), ())
+
+    def test_never_raises(self):
+        self.assertEqual(M.probe_hosts(None, "chain-20"), ())
+        self.assertEqual(M.probe_hosts({"bad": 1}, "chain-20"), ())

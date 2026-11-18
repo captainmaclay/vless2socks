@@ -1,9 +1,12 @@
 /** MOCK backend: ?mock=1, or automatically when /api/state fails. In-memory state, the same contract as /api.
  * Extra URL switches for screenshots / e2e: &mode=live (header badge "живые данные"), &moddown=1 (the "mod" SSE
- * event {up:false} - the banner), &nullrt=1 (runtime fields null, as live mode with the mod down). */
+ * event {up:false} - the banner), &nullrt=1 (runtime fields null, as live mode with the mod down), &systun=off (the main
+ * node is switched off in the settings), &systun=none (its chain is not created yet), &direct=empty (the direct set
+ * of the main node is empty), &direct=one (one alive proxy in it: the warning), &probe=<ms> (how long the imitated
+ * direct probe runs, 1500). */
 import type {
-  AppState, AwgPreview, BridgeInfo, Chain, ChainApp, Hop, HopMenuState, HopPatch, HopRef, ModEvent, NodeInfo, SetInfo,
-  StatusEvent, Unit,
+  AppState, AwgPreview, BridgeInfo, Chain, ChainApp, Hop, HopMenuState, HopPatch, HopRef, ModEvent, NodeInfo, ParallelNode, SetInfo,
+  DirectSet, DirectSetNode, ReserveApplied, ReserveInfo, StatusEvent, SystemTun, Unit,
 } from "./types";
 
 export class ApiError extends Error {
@@ -18,8 +21,35 @@ const params = new URLSearchParams(typeof location !== "undefined" ? location.se
 const MODE = params.get("mode") === "live" ? "live" : "sandbox";
 const MOD_DOWN = params.has("moddown");
 const NULL_RT = params.has("nullrt");
+const SYSTUN = params.get("systun");
+const DIRECT = params.get("direct");
+const PROBE_MS = Number(params.get("probe")) || 1500;
+/** "Главный ∥ мост" demo: ?par=1 - chain-4 starts with parallel_main; ?pardead=main|bridge - that path reported dead */
+const PAR = params.has("par");
+/** ?pardefault=1 - settings "parallel_main_default" on at start */
+let parDefault = params.get("pardefault") === "1";
+/** ?rsvoff=1 - settings "parallel_nodes" ("Резервный узел") off at start (no key - on) */
+let parNodes = params.get("rsvoff") !== "1";
+const PAR_DEAD = params.get("pardead");
+/** "Резервный узел" - the reserve service chain (RESERVE_CHAIN_CONTRACT.md, 18.11.2026): ?rsvdefault=1 - "резерв по
+ * умолчанию для всех узлов" on at start; ?rsvat=<cid>:<hop> - where "@reserve" stands at start (default chain-3:2,
+ * "none" - nowhere); ?rsvchain=down - the reserve chain is stopped (its "@reserve" levels: dead). The chain itself: one hop
+ * + two sub-chains (the migration of the old pool: node 1 - hop 1, every next node - a sub-chain). */
+let rsvDefault = params.get("rsvdefault") === "1";
+const RSV = "@reserve";
+const RSV_CID = "chain-90";
+const RSV_AT = params.get("rsvat") ?? "chain-3:2";
+const RSV_SELF = "Резервный узел не может резервировать сам себя";
+const RSV_NONE = "«Резервный узел» ещё не создан - включите его в ⚙";
+const rsvChain = () => chains.find((c) => c.reserve_node);
+/** "Дублирование через VPS" demo: ?dup=1 - the VPS settings (dup_vps.json) ready; ?dup=on - ready and chain-4 has the
+ * mode on; absent - not ready (the checkbox is disabled with the problems). ?par / ?dup also give chain-4 a sub-chain
+ * (both switches act only on a chain with sub-chains). */
+const DUP = params.get("dup");
+const DUP_READY = DUP === "1" || DUP === "on";
+const DUP_PROBLEMS = ["не задан адрес VPS", "нет ключа клиента WireGuard (gen-keys)", "нет публичного ключа сервера WireGuard"];
 
-type MNode = NodeInfo & { rides?: string; key?: string };
+type MNode = NodeInfo & { rides?: string; key?: string; tun_bypass?: boolean };
 
 let NODES: MNode[] = [
   { id: "n-nl-ams1", name: "NL Amsterdam · Aeza", proto: "vless", country: "NL", host: "185.184.195.70", port: 1081, running: true },
@@ -31,7 +61,7 @@ let NODES: MNode[] = [
   { id: "n-se-sto2", name: "SE Stockholm · AmneziaWG 2", proto: "amneziawg", country: "SE", host: "31.13.190.4", port: 1271, running: false, key: "k2" },
   { id: "n-se-sto3", name: "SE Stockholm · AmneziaWG 3", proto: "amneziawg", country: "SE", host: "31.13.190.4", port: 1272, running: false, key: "k2" },
   { id: "n-kz-ala", name: "KZ Almaty · мост", proto: "vless", country: "KZ", host: "5.188.33.20", port: 1090, running: true, bridge: true },
-  { id: "n-tr-ist", name: "TR Istanbul · SOCKS", proto: "socks5", country: "TR", host: "185.123.101.7", port: 1091, running: false },
+  { id: "n-tr-ist", name: "TR Istanbul · SOCKS", proto: "socks5", country: "TR", host: "185.123.101.7", port: 1091, running: false, tun_bypass: true },
   { id: "n-us-nyc", name: "US New York · OpenVPN", proto: "openvpn", country: "US", host: "104.238.150.2", port: 1092, running: false },
   { id: "n-pl-waw", name: "PL Warsaw · WG", proto: "wireguard", country: "PL", host: "51.68.140.33", port: 1264, running: true, key: "k3" },
   { id: "n-ch-zrh", name: "CH Zürich · VLESS (по цепочке)", proto: "vless", country: "CH", host: "84.17.53.150", port: 1093, running: true, rides: "chain-1" },
@@ -51,7 +81,7 @@ let USER_SETS: MSet[] = [
 ];
 let setSeq = 3;
 let failoverSets: string[] = ["set-1"];
-const MAX_SUBS = 2;
+const STD_SUBS = 2;                    // subs of the standard failover; "＋ Сабцепочка" has no limit
 
 const builtinSets = (): SetInfo[] =>
   HOP_TYPES.map((t) => ({ id: `all:${t}`, name: `Все ${TYPE_TITLES[t]}`, type: t, types: [t], builtin: true, size: NODES.filter((n) => n.proto === t).length }));
@@ -107,6 +137,110 @@ function makeHop(index: number, r: HopRef, extra: Partial<Hop> = {}): Hop {
   };
 }
 
+// ── "Резервный узел" in parallel with a hop (server: chains_model.parallel_problem / parallel_candidate_problem) ──
+const MAX_PARALLEL = 3;
+const PAR_FULL = `у звена уже ${MAX_PARALLEL} резервных узла - больше нельзя`;
+const PAR_OFF = "«Резервный узел» выключен в настройках - включите его (⚙ или переключатель «Резервный узел» в карточке)";
+
+/** why the hop cannot run parallel reserve nodes ("" - it can), not counting the full level: any hop of the row
+ * (18.11.2026, second round) - only settings "parallel_nodes" off stops them */
+function parBase(_c: MChain, _h: Hop): string {
+  return parNodes ? "" : PAR_OFF;
+}
+
+function parCandidate(c: MChain, h: Hop, sid: string): string {
+  const why = parBase(c, h);
+  if (why) return why;
+  if (sid === RSV) {                                    // "‖ Резервный узел": the reserve chain's local SOCKS
+    if (c.reserve_node) return RSV_SELF;
+    if (!rsvChain()) return RSV_NONE;
+    if ((h.parallel ?? []).some((p) => p.sid === RSV)) return "уже резерв этого звена";
+    return "";
+  }
+  if (sid === h.ref) return "это сам узел звена";
+  if ((h.parallel ?? []).some((p) => p.sid === sid)) return "уже резервный узел этого звена";
+  const other = c.hops.find((x) => x.index !== h.index && ((x.kind === "proxy" && x.ref === sid) || (x.parallel ?? []).some((p) => p.sid === sid)));
+  if (other) return `уже в цепочке (${other.index === c.hops.length - 1 ? "выход" : `bridge${other.index + 1}`})`;
+  if (c.units.some((u) => !u.main && u.ref === sid)) return "уже мост сабцепочки этой цепочки";
+  const n = NODES.find((x) => x.id === sid);
+  if (!n) return "нет такого прокси";
+  if (h.index === 0) return n.port ? "" : "у узла нет локального порта";
+  if (!["vless", "wireguard", "socks5"].includes(n.proto)) {
+    // next to the node hop / a socket / reserved hop: a node of its own process through its socket
+    if (h.node_hop || h.socket || h.reserve) return n.port ? "" : "у узла нет локального порта";
+    return `${TYPE_TITLES[n.proto] ?? n.proto} работает в своём процессе: параллельно обычному звену 2..N - только VLESS / WireGuard / SOCKS5 (узел своего процесса - к звену-узлу или звену через сокет узла)`;
+  }
+  if (n.rides && n.rides !== c.id) return "узел уже едет по другой цепочке: параллельно его не поставить";
+  if (n.proto === "wireguard" && n.running) return "ключ WireGuard занят (узел запущен или стоит в приложении) - два сеанса одного ключа выбивают друг друга";
+  return "";
+}
+
+/** the levels without their own reserves take "@reserve" ("default_all" on) */
+function defaultLevels(c: MChain): Set<number> {
+  const m = new Set<number>();
+  if (!rsvDefault || !parNodes || !rsvChain() || c.reserve_node) return m;
+  for (const h of c.hops) if (!(h.parallel ?? []).length && !parCandidate(c, h, RSV)) m.add(h.index);
+  return m;
+}
+
+/** the live state of "@reserve" at a level of chain `c` (its own state up): the reserve chain up - ok, else dead */
+function rsvStatus(c: MChain): { status: ParallelNode["status"]; ping_ms: number | null } {
+  const r = rsvChain();
+  if (c.state !== "up" || !r || !parNodes) return { status: "unknown", ping_ms: null };
+  if (r.state !== "up") return { status: "dead", ping_ms: null };
+  const ms = r.hops.reduce((t, h) => t + (h.ping_ms ?? 0), 0);
+  return { status: "ok", ping_ms: ms || 120 };
+}
+
+function reserveOut(): ReserveInfo {
+  const applied: ReserveApplied[] = [];
+  const r = rsvChain();
+  for (const c of chains) {
+    if (c.reserve_node) continue;
+    const o = out(c);
+    for (const h of o.hops) {
+      const list = h.parallel ?? [];
+      if (!list.length) continue;
+      // via as server.reserve_json: reserve - "@reserve" stored, pool - by default_all, own - only own proxies
+      const p = list.find((x) => x.sid === RSV);
+      const mine = p ? [p] : list;
+      applied.push({ cid: c.id, name: c.name, hop: h.index, unit: null, via: !p ? "own" : p.pool ? "pool" : "reserve",
+        state: mine.some((x) => x.in_use) ? "active" : mine.every((x) => x.status === "dead") ? "dead" : "standby" });
+    }
+    for (const u of o.units ?? []) {
+      const p = u.main ? undefined : (u.parallel ?? []).find((x) => x.sid === RSV);
+      if (!p) continue;
+      applied.push({ cid: c.id, name: c.name, hop: 0, unit: u.id, via: "reserve", state: p.status === "dead" ? "dead" : "standby" });
+    }
+  }
+  return { chain: r?.id ?? null, enabled: parNodes, default_all: rsvDefault, applied };
+}
+
+/** the reserve service chain: created at the first enabling (settings "parallel_nodes"), never deleted */
+function makeReserveChain(): MChain {
+  return {
+    id: RSV_CID, name: "Резервный узел", owner: "", enabled: true, state: params.get("rsvchain") === "down" ? "down" : "up", reserve_node: true, tun_bypass: true,
+    local_socks: 1990, local_http: 11990, exit_ip: "116.203.44.9", exit_country: "DE",
+    hops: [makeHop(0, { kind: "proxy", ref: "n-de-fra" }, { status: "ok", ping_ms: 58, auto: true, sets: ["all:vless"] })],
+    units: [
+      { id: "u-main", main: true, ref: "n-de-fra", bridge: nodeName("n-de-fra"), status: "ok", ping_ms: 58, active: true },
+      { id: "u-r1", main: false, ref: "n-nl-ams2", bridge: nodeName("n-nl-ams2"), status: "ok", ping_ms: 77, active: false },
+      { id: "u-r2", main: false, ref: "n-lv-rix", bridge: nodeName("n-lv-rix"), status: "ok", ping_ms: 64, active: false },
+    ],
+  };
+}
+
+function parNode(sid: string): ParallelNode {
+  if (sid === RSV) {
+    const r = rsvChain();
+    return { sid, label: "Резервный узел", type: null, country: r?.exit_country ?? null, port: r?.local_socks ?? null, chain: r?.id ?? null,
+      running: r ? r.state === "up" : null, status: "unknown", ping_ms: null, active: true };
+  }
+  const n = NODES.find((x) => x.id === sid);
+  return { sid, label: n?.name ?? sid, type: n?.proto ?? null, country: n?.country ?? null, port: n?.port ?? null,
+    running: n ? !!n.running : null, status: "unknown", ping_ms: null, active: true };
+}
+
 /** sets bound to a hop: label shows the current proxy, ref stays a proxy (as the real backend) */
 function bindHopSets(h: Hop, ids: string[]) {
   const all = ids.flatMap(setProxies);
@@ -124,7 +258,7 @@ const apps: Record<string, ChainApp[]> = {
   "chain-2": [{ sys: "chrome.exe", label: "Приложение2 › Chrome", path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" }],
 };
 
-type MChain = Chain & { units: Unit[] };
+type MChain = Chain & { units: Unit[]; dup_on?: boolean };
 
 function initial(): MChain[] {
   const c1: MChain = {
@@ -152,7 +286,7 @@ function initial(): MChain[] {
     ],
   };
   const c3: MChain = {
-    id: "chain-3", name: "Резерв US", owner: "", enabled: false, state: "down",
+    id: "chain-3", name: "Резерв US", owner: "", enabled: false, state: "down", tun_bypass: true,
     local_socks: 1903, local_http: 11903, exit_ip: null, exit_country: "US", units: [],
     hops: [
       makeHop(0, { kind: "proxy", ref: "n-ch-zrh" }),
@@ -162,13 +296,102 @@ function initial(): MChain[] {
   };
   const c4: MChain = {
     id: "chain-4", name: "On-Bridge: PL Warsaw · WG", owner: "", enabled: true, state: "up", service: true,
-    service_node: "n-pl-waw", local_socks: 1904, local_http: 11904, exit_ip: "51.68.140.33", exit_country: "PL", units: [],
+    service_node: "n-pl-waw", ...(PAR ? { parallel_main: true } : {}), local_socks: 1904, local_http: 11904, exit_ip: "51.68.140.33", exit_country: "PL", units: [],
     hops: [
       makeHop(0, { kind: "proxy", ref: "n-kz-ala" }, { status: "ok", ping_ms: 52, auto: true, pool: ["n-kz-ala", "n-lv-rix", "n-ee-tll"] }),
       makeHop(1, { kind: "proxy", ref: "n-pl-waw" }, { status: "ok", ping_ms: 140, node_hop: true, socket: true, port: 1264 }),
     ],
   };
-  return [c1, c2, c3, c4];
+  if (PAR || DUP) {
+    c4.units = [
+      { id: "u-main", main: true, ref: "n-kz-ala", bridge: nodeName("n-kz-ala"), status: "ok", ping_ms: 192, active: true },
+      { id: "u-1", main: false, ref: "n-ee-tll", bridge: nodeName("n-ee-tll"), status: "ok", ping_ms: 230, active: false },
+    ];
+    c4.dup_on = DUP === "on";
+  }
+  // the main node (System TUN, build/system_tun_brief.md): hop 1 auto-picked from all VLESS; kept up (warm) also while
+  // the option is off (chains_model.needed, 17.11.2026) - "off" = no TUN only
+  const c0: MChain = {
+    id: "chain-0", name: "Главный узел", owner: "", enabled: SYSTUN !== "off", state: "up", system_tun: true, tun_bypass: true,
+    local_socks: 1888, local_http: null, exit_ip: "185.184.195.70", exit_country: "NL", units: [],
+    hops: [makeHop(0, { kind: "proxy", ref: "n-nl-ams1" }, { status: "ok", ping_ms: 44, auto: true, sets: ["all:vless"] })],
+  };
+  const all = SYSTUN === "none" ? [c1, c2, c3, c4] : [c0, c1, c2, c3, c4];
+  if (parNodes) {
+    const r = makeReserveChain();
+    all.push(r);
+    const [cid, hop] = RSV_AT.split(":");
+    const h = all.find((c) => c.id === cid)?.hops[Number(hop)];
+    if (h) h.parallel = [...(h.parallel ?? []), { sid: RSV, label: "Резервный узел", type: null, country: r.exit_country, port: r.local_socks, chain: r.id, running: true, status: "unknown", ping_ms: null, active: true }];
+  }
+  return all;
+}
+
+const sysTun = { enabled: SYSTUN !== "off" && SYSTUN !== "none", port: 1888, tun_name: "v2s-system" };
+const SYSTUN_LOCKED = "Главный узел удалить нельзя - выключите его в настройках (⚙ «Главный узел — TUN на всю систему»)";
+// the direct set of the main node ("Главный узел - прямые"): members + the imitated direct probe
+const NO_DIRECT = "нет узлов, работающих напрямую";
+const DIRECT_FEW = "в наборе прямых только один рабочий узел - у главного узла нет резерва";
+/** what the imitated probe finds working directly: sid -> ms */
+const DIRECT_ALIVE: Record<string, number> = { "n-nl-ams1": 44, "n-de-fra": 61, "n-nl-ams2": 187, "n-lv-rix": 95 };
+type MDirect = { sid: string; mode: "auto" | "manual"; ok: boolean | null; ms: number | null; checked: string | null };
+const T0 = "2026-11-16T15:40:00+03:00";
+let directSet: MDirect[] = DIRECT === "empty" ? [] : DIRECT === "one"
+  ? [{ sid: "n-nl-ams1", mode: "auto", ok: true, ms: 44, checked: T0 }, { sid: "n-kz-ala", mode: "manual", ok: false, ms: null, checked: T0 }]
+  : [
+    { sid: "n-nl-ams1", mode: "auto", ok: true, ms: 44, checked: T0 },
+    { sid: "n-de-fra", mode: "auto", ok: true, ms: 61, checked: T0 },
+    { sid: "n-kz-ala", mode: "manual", ok: null, ms: null, checked: null },
+  ];
+let directChecked: string | null = DIRECT === "empty" ? null : T0;
+let directProbing = false;
+function directOut(): DirectSet {
+  const nodes: DirectSetNode[] = directSet.map((d) => {
+    const n = NODES.find((x) => x.id === d.sid);
+    return { sid: d.sid, name: n?.name ?? d.sid, host: n?.host ?? "", port: 443, mode: d.mode, ok: d.ok, ms: d.ms, checked: d.checked };
+  });
+  const alive = nodes.filter((n) => n.ok === true).length;
+  const live = alive + nodes.filter((n) => n.ok === null).length;
+  return { nodes, probing: directProbing, checked: directChecked, alive, warning: nodes.length && live < 2 ? DIRECT_FEW : "", error: nodes.length ? "" : NO_DIRECT };
+}
+const directCands = () =>
+  NODES.filter((n) => n.proto === "vless" && !directSet.some((d) => d.sid === n.id)).map((n) => ({ sid: n.id, name: n.name, host: n.host ?? "", port: 443 }));
+function directProbe() {
+  if (directProbing) return;
+  directProbing = true;
+  setTimeout(() => {
+    const now = new Date().toISOString();
+    const vless = NODES.filter((n) => n.proto === "vless").map((n) => n.id);
+    directSet = directSet.filter((d) => vless.includes(d.sid) && (d.mode === "manual" || d.sid in DIRECT_ALIVE));
+    for (const sid of vless) if (sid in DIRECT_ALIVE && !directSet.some((d) => d.sid === sid)) directSet.push({ sid, mode: "auto", ok: true, ms: null, checked: now });
+    directSet = directSet.map((d) => ({ ...d, ok: d.sid in DIRECT_ALIVE, ms: DIRECT_ALIVE[d.sid] ?? null, checked: now }));
+    directChecked = now;
+    directProbing = false;
+  }, PROBE_MS);
+}
+
+function sysTunOut(): SystemTun {
+  const c = chains.find((x) => x.system_tun);
+  return {
+    ...sysTun, chain: c?.id ?? null, admin: true, state: c?.state ?? null, port_min: 1024, port_max: 55535,
+    direct_set: directOut(), direct_candidates: directCands(),
+    direct: [
+      ...(c ? [{ kind: "main", id: c.id, name: c.name, socket: sysTun.port, ips: [] as string[] }] : []),
+      ...chains.filter((x) => x.tun_bypass && !x.system_tun).map((x) => ({ kind: "chain", id: x.id, name: x.name, socket: x.local_socks, ips: [] as string[] })),
+      ...NODES.filter((n) => n.tun_bypass).map((n) => ({ kind: "node", id: n.id, name: n.name, socket: n.port ?? null, ips: [] as string[] })),
+    ],
+    current: c?.hops[0] ? { sid: c.hops[0].ref, name: c.hops[0].label } : null,
+  };
+}
+function sysTunPort(port: number) {
+  if (!Number.isInteger(port) || port < 1024 || port > 55535) throw new ApiError(422, "Служебный сокет главного узла: целое число 1024–55535");
+  if (port === sysTun.port) return;
+  const pair = [port, port + 10000];
+  if (pair.includes(9910)) throw new ApiError(409, "Порт 9910 занят Telegram-прокси");
+  const n = NODES.find((x) => x.port && (pair.includes(x.port) || pair.includes(x.port + 10000)));
+  if (n) throw new ApiError(409, `Порт ${port} занят узлом «${n.name}» (:${n.port})`);
+  const c = chains.find((x) => !x.system_tun && x.local_socks && (pair.includes(x.local_socks) || pair.includes(x.local_socks + 10000)));
+  if (c) throw new ApiError(409, `Порт ${port} занят цепочкой «${c.name}»`);
 }
 
 let chains: MChain[] = [];
@@ -232,20 +455,151 @@ function applyBridge(c: MChain) {
 }
 
 /** The public view of a chain: computed extras (nested, apps, can_add, bridge), runtime nulls in ?nullrt. */
+/** Chain.via_main as server.systun_via: the main node on (a non-empty direct set), the chain not "↗ мимо TUN" /
+ * "Прямой режим", its hop 1 node not a hop of the main node and without its own "tun_bypass"; a mere member of the
+ * direct set is NOT direct (17.11.2026: only the main node's own hops go out directly - On-Bridge chains on a direct
+ * set bridge go through the main node); a node riding another chain - that chain decides. */
+function viaMain(c: MChain, seen: string[] = []): Chain["via_main"] {
+  const m = chains.find((x) => x.system_tun);
+  if (!sysTun.enabled || !m || !directSet.length || c.system_tun || c.tun_bypass || seen.includes(c.id)) return null;
+  const sid = c.hops[0]?.ref;
+  const node = NODES.find((n) => n.id === sid);
+  if (!sid || !node) return null;
+  if (node.rides && node.rides !== c.id) {
+    const other = chains.find((x) => x.id === node.rides);
+    const v = other ? viaMain(other, [...seen, c.id]) : null;
+    return v ? { ...v, through: other!.id } : null;
+  }
+  if (node.tun_bypass || m.hops.some((h) => h.ref === sid)) return null;
+  const h = m.hops[0];
+  return {
+    chain: m.id, name: m.name, port: sysTun.port, state: m.state, exit_ip: m.exit_ip, exit_country: m.exit_country,
+    ping_ms: h?.ping_ms ?? null, error: null, tun: "running", current: h ? { sid: h.ref, name: h.label } : null,
+    entry: { sid, name: node.name }, through: null,
+  };
+}
+
+/** chains_model.parallel_main: any chain but the main node (18.11.2026); its own value wins, no value - settings
+ * "parallel_main_default" for a service On-Bridge chain, off for an ordinary one. */
+function parOf(c: MChain): boolean {
+  if (c.system_tun) return false;
+  if (typeof c.parallel_main === "boolean") return c.parallel_main;
+  return !!c.service && parDefault;
+}
+
+/** chains_model.exit_route: the exit is the socket of a node that is the node hop of another chain (its On-Bridge chain
+ * - the clone of a service chain, chain-29 "Discord · USA_SOCKS-1" live) - that chain carries the node */
+function routeOf(c: MChain): MChain | undefined {
+  const last = c.hops[c.hops.length - 1];
+  if (c.hops.length < 2 || !last?.socket || last.node_hop || c.system_tun) return undefined;
+  return chains
+    .filter((x) => x.id !== c.id && !x.system_tun && x.hops.some((h) => h.index >= 1 && h.node_hop && h.ref === last.ref))
+    .sort((a, b) => Number(!!b.service) - Number(!!a.service))[0];
+}
+
+/** Chain.par_route.bridge (server.route_json): the current bridge of the chain that carries the exit node. */
+function routeBridge(r: MChain): NonNullable<Chain["par_route"]>["bridge"] {
+  const h0 = r.hops[0];
+  if (!h0 || h0.kind !== "proxy") return null;
+  const unit = r.units.length > 1 ? (r.units.find((u) => u.active) ?? r.units.find((u) => u.main)) : undefined;
+  const h = unit && !unit.main ? unitHopOf(r, unit) : h0;
+  const n = NODES.find((x) => x.id === h.ref);
+  return {
+    sid: h.ref, label: n?.name ?? h.label, type: n?.proto ?? null, country: n?.country ?? null,
+    status: unit ? (unit.status === "ok" ? "ok" : unit.status === "kill" || unit.status === "down" ? "dead" : "unknown") : h0.status,
+    ping_ms: unit ? (unit.status === "ok" ? (unit.ping_ms ?? null) : null) : h0.ping_ms,
+    unit_id: unit?.id ?? null, units: r.units.length > 1 ? r.units.length : 0, parallel: (h.parallel ?? []).map((p) => p.label),
+  };
+}
+
+/** Chain.parallel_paths ("Главный ∥ мост"): main node -> exit node and bridge -> exit node, each alive or not. */
+function parallelPaths(c: MChain): Chain["parallel_paths"] {
+  const m = chains.find((x) => x.system_tun);
+  const h0 = c.hops[0];
+  const mainUp = !!m && m.state === "up" && PAR_DEAD !== "main";
+  const bridgeUp = c.state === "up" && h0?.status !== "dead" && PAR_DEAD !== "bridge";
+  const unit = c.units.find((u) => u.active) ?? c.units.find((u) => u.main);
+  return {
+    main: { alive: mainUp, ms: mainUp ? (m?.hops[0]?.ping_ms ?? null) : null },
+    bridge: { alive: bridgeUp, ms: bridgeUp ? (h0?.ping_ms ?? null) : null, ...(unit ? { unit_id: unit.id } : {}) },
+  };
+}
+
+/** Chain.dup_vps ("Дублирование через VPS"): the mock VPS settings + udp_dup stats while the chain is up. */
+function dupVps(c: MChain): Chain["dup_vps"] {
+  const on = !!c.dup_on && DUP_READY && !!c.service;
+  const up = on && c.state === "up";
+  const ms = c.hops[0]?.ping_ms ?? 50;
+  return {
+    enabled: on, ready: DUP_READY, problems: DUP_READY ? [] : [...DUP_PROBLEMS], running: on ? up : null, error: null,
+    stats: up ? {
+      listen: "127.0.0.1:51999", remote: "203.0.113.10:59401", uptime_s: 60, from_wg: 240, to_wg: 218, unique_replies: 218, dropped_no_path: 0, alive: 2,
+      paths: [{ name: "p1:127.0.0.1:1888", alive: true, rtt_ms: ms }, { name: "p2:127.0.0.1:2004", alive: true, rtt_ms: ms + 23 }],
+    } : null,
+  };
+}
+
+/** ?hold=<sid,...> - those nodes are on the Watcher's stop-list (node_backoff; server: Hop.watcher_hold) */
+const HOLD = new Set((params.get("hold") ?? "").split(",").filter(Boolean));
+const holdOf = (sid?: string | null) => (sid && HOLD.has(sid) ? "узел в стоп-листе Watcher" : null);
+
 function out(c: MChain): Chain {
+  const plevels = defaultLevels(c);
+  const rst = rsvStatus(c);
+  const rc = rsvChain();
   const o = clone(c) as Chain;
   o.hops.forEach((h) => {
+    h.watcher_hold = h.kind === "proxy" ? holdOf(h.ref) : null;
     const node = NODES.find((n) => n.id === h.ref);
     const other = node?.rides && node.rides !== c.id ? chains.find((x) => x.id === node.rides) : undefined;
     h.nested = other ? { id: other.id, name: other.name, text: other.hops.map((x) => x.label).join(" → ") } : null;
     h.role = h.index === o.hops.length - 1 ? "выход" : `bridge${h.index + 1}`;
     if (c.units.length > 1 && h.index > 0) h.lock_reason = "звенья 2..N фиксированы при сабцепочках";
+    const base = parBase(c, h);
+    // "@reserve": the reserve chain's live state
+    const rsvLive = (p: ParallelNode): ParallelNode => (p.sid === RSV ? { ...p, ...rst, chain: rc?.id ?? null, port: rc?.local_socks ?? null, country: rc?.exit_country ?? null } : p);
+    h.parallel = (h.parallel ?? []).map((p) => rsvLive({ ...p, active: !base, watcher_hold: p.sid === RSV ? null : holdOf(p.sid) }));
+    if (!h.parallel.length && plevels.has(h.index)) h.parallel = [rsvLive({ ...parNode(RSV), pool: true, active: !base })];
+    h.parallel_problem = base || (h.parallel.length >= MAX_PARALLEL ? PAR_FULL : null);
+    // priority failover (18.11.2026): the hop carries its level while it answers, else the first live reserve in order
+    const known = c.state === "up" && !base && h.parallel.length > 0;
+    const carrier = !known ? null : h.status !== "dead" ? 0 : h.parallel.findIndex((p) => p.status === "ok") + 1;
+    h.par_carrier = h.parallel.length ? carrier : null;
+    h.parallel.forEach((p, j) => { p.in_use = carrier == null ? null : carrier === j + 1; });
   });
+  o.par_reserve = o.hops.flatMap((h) => (h.parallel ?? []).filter((p) => p.in_use === true)
+    .map((p) => ({ index: h.index, sid: p.sid, label: p.label, country: p.country ?? null, flag: p.flag ?? null })));
+  const exitRsv = o.par_reserve.find((r) => r.index === o.hops.length - 1);
+  if (exitRsv?.country && o.exit_ip) o.exit_country = exitRsv.country;
   o.apps = clone(apps[c.id] ?? []);
+  const par = parOf(c);
+  o.via_main = par ? null : viaMain(c);
+  o.tun_bypass = !!c.tun_bypass || par;                   // chains_model.tun_bypass: the mode keeps the chain direct
+  o.parallel_main = par;
+  o.parallel_main_source = typeof c.parallel_main === "boolean" ? "chain" : "default";
+  const route = routeOf(c);
+  const routePar = !!route && parOf(route);
+  o.exit_node = c.hops.some((h) => h.node_hop) || !!route;
+  o.par_route = route ? { id: route.id, name: route.name, parallel: routePar, bridge: routeBridge(route) } : null;
+  // a socket exit riding its On-Bridge chain: the paths of THAT chain's front (server.route_paths_json)
+  o.parallel_paths = !o.parallel_main ? null : route ? (routePar ? parallelPaths(route) : null)
+    : c.hops.some((h) => h.node_hop) ? parallelPaths(c) : null;
+  o.dup_vps = dupVps(c);
+  o.has_subchains = c.units.length > 1;
+  delete (o as Partial<MChain>).dup_on;
   o.can_add_left = c.service ? "служебная цепочка On-Bridge: меняется из Обзора" : c.units.length > 1 ? "у цепочки есть сабцепочки" : c.hops.length >= 8 ? "В цепочке не больше 8 звеньев" : null;
   o.can_add_right = c.service ? "служебная цепочка On-Bridge: меняется из Обзора" : c.hops.length >= 8 ? "В цепочке не больше 8 звеньев" : null;
   o.bridge = bridgeInfo(c);
   o.units = c.units.length > 1 ? o.units : [];
+  // "Резервный узел" of hop 1 per unit (18.11.2026): the main unit - hop 1 of the chain, a sub - its own hop 1
+  o.units?.forEach((u) => {
+    const h = u.main ? o.hops[0] : unitHopOf(c, u);
+    const base = h ? parBase(c, h) : "";
+    u.parallel = clone(h?.parallel ?? []).map((p) => ({ ...p, active: !base, watcher_hold: p.sid === RSV ? null : holdOf(p.sid),
+      ...(p.sid === RSV ? { ...rst, chain: rc?.id ?? null, port: rc?.local_socks ?? null } : {}) }));
+    u.watcher_hold = holdOf(u.ref);
+    u.parallel_problem = base || ((u.parallel?.length ?? 0) >= MAX_PARALLEL ? PAR_FULL : null);
+  });
   if (NULL_RT || MOD_DOWN) {
     o.state = null; o.exit_ip = null;
     o.hops.forEach((h) => { h.status = null; h.ping_ms = null; });
@@ -256,9 +610,10 @@ function out(c: MChain): Chain {
 
 function emit(c: MChain) {
   if (NULL_RT || MOD_DOWN) return;
+  const o = out(c);
   const ev: StatusEvent = {
-    cid: c.id, state: c.state, exit_ip: c.exit_ip,
-    hops: c.hops.map((h) => ({ index: h.index, status: h.status, ping_ms: h.ping_ms })),
+    cid: c.id, state: c.state, exit_ip: c.exit_ip, exit_country: o.exit_country, par_reserve: o.par_reserve,
+    hops: c.hops.map((h) => ({ index: h.index, status: h.status, ping_ms: h.ping_ms, ...(h.parallel?.length ? { parallel: o.hops[h.index].parallel, par_carrier: o.hops[h.index].par_carrier } : {}) })),
     units: c.units.map((u) => ({ id: u.id, status: u.status, ping_ms: u.ping_ms, active: u.active })),
   };
   listeners.forEach((l) => l(ev));
@@ -267,11 +622,22 @@ function emit(c: MChain) {
 function probe(c: MChain) {
   for (const h of c.hops) {
     if (c.state !== "up") { h.status = "unknown"; h.ping_ms = null; continue; }
+    // ?rsvfail=<hop index>: that hop is reported dead (its level goes through a reserve - priority failover)
+    if (params.get("rsvfail") === String(h.index)) { h.status = "dead"; h.ping_ms = null; continue; }
     if (h.status === "dead" && Math.random() < 0.7) continue;
     const base = 40 + h.index * 55 + (h.type === "amneziawg" ? 120 : 0);
     const ms = Math.round(base + Math.random() * 90 + (Math.random() < 0.06 ? 350 : 0));
     h.ping_ms = ms;
     h.status = ms > 380 ? "slow" : "ok";
+  }
+  // the members of the parallel levels: their own probe (?rsvdead=<sid> - that one is reported dead)
+  const subHops = c.units.filter((u) => !u.main).map((u) => unitHops[`${c.id}/${u.id}`]).filter((h): h is Hop => !!h);
+  for (const h of [...c.hops, ...subHops]) for (const p of h.parallel ?? []) {
+    if (p.sid === RSV) continue;                       // its state is the reserve chain's (out)
+    if (c.state !== "up") { p.status = "unknown"; p.ping_ms = null; continue; }
+    if (params.get("rsvdead") === p.sid) { p.status = "dead"; p.ping_ms = null; continue; }
+    p.status = "ok";
+    p.ping_ms = Math.round(45 + h.index * 55 + Math.random() * 90);
   }
   const shared = c.hops.slice(1).reduce((s, h) => s + (h.ping_ms ?? 0), 0);
   c.units.forEach((u) => {
@@ -316,6 +682,18 @@ export function mockSubscribe(h: { status: (e: StatusEvent) => void; mod?: (e: M
 }
 
 function hopPatch(c: MChain, h: Hop, p: HopPatch) {
+  if (p.parallel) {                                     // the whole list of the hop's parallel reserve nodes
+    const want = [...new Set(p.parallel)];
+    if (want.length > MAX_PARALLEL) throw new ApiError(409, PAR_FULL);
+    const keep = h.parallel;
+    h.parallel = [];
+    for (const sid of want) {
+      const why = parCandidate(c, h, sid);
+      if (why) { h.parallel = keep; throw new ApiError(409, why); }
+      h.parallel.push(keep?.find((x) => x.sid === sid) ?? parNode(sid));
+    }
+    if (Object.keys(p).length === 1) return;
+  }
   if (c.service) throw new ApiError(409, "служебная цепочка On-Bridge: меняется из Обзора");
   if (p.socket && h.reserve) throw new ApiError(409, "Через сокет нельзя вместе с резервом: сначала снимите 🛡 резерв");
   if (p.reserve && h.socket) throw new ApiError(409, "Резерв нельзя вместе с \"через сокет\": сначала снимите 🔌");
@@ -328,8 +706,8 @@ function hopPatch(c: MChain, h: Hop, p: HopPatch) {
     Object.assign(h, { ref: n.id, kind: "proxy", label: n.name, country: n.country, type: n.proto, sets: [] });
     if (h.reserve && !["wireguard", "amneziawg"].includes(n.proto)) h.reserve = false;
   }
-  const { type: _t, ref: _r, ...flags } = p;
-  void _t; void _r;
+  const { type: _t, ref: _r, parallel: _p, ...flags } = p;
+  void _t; void _r; void _p;
   Object.assign(h, flags);
   if (p.socket !== undefined) h.port = p.socket ? (NODES.find((n) => n.id === h.ref)?.port ?? 1200) : null;
   if (p.reserve) reservePool(h).forEach((n) => (n.running = false));
@@ -374,15 +752,91 @@ function menuState(c: MChain, h: Hop): HopMenuState {
   };
 }
 
+// ── failover sub-chains: hop 1 of every sub (chains_failover "hop" of a sub; 17.11.2026 the chain page shows a sub) ──
+const unitHops: Record<string, Hop> = {};
+const UNIT_SHARED = "звенья 2..N общие для всех единиц: они меняются у основной";
+
+/** Hop 1 of sub `u` (made on first use: auto from the failover sets, ref - its bridge; follows u.ref). */
+function unitHopOf(c: MChain, u: Unit): Hop {
+  const k = `${c.id}/${u.id}`;
+  const h = (unitHops[k] ??= makeHop(0, { kind: "proxy", ref: u.ref ?? "" }, { auto: true, sets: [...failoverSets] }));
+  if (u.ref && h.ref !== u.ref) {
+    const n = NODES.find((x) => x.id === u.ref);
+    Object.assign(h, { ref: u.ref, label: n?.name ?? u.ref, country: n?.country ?? null, type: n?.proto ?? h.type });
+  }
+  return h;
+}
+
+/** The chain as unit `uid` sees it (GET /api/chains/{cid}/units/{uid}). */
+function unitOut(c: MChain, uid: string): Chain {
+  const u = c.units.find((x) => x.id === uid);
+  if (!u) throw new ApiError(404, `нет единицы ${uid}`);
+  const o = out(c);
+  o.unit = uid;
+  if (!u.main) {
+    const h = clone(unitHopOf(c, u));
+    o.hops[0] = { ...h, index: 0, role: o.hops[0]?.role, lock_reason: null, nested: null, watcher_hold: holdOf(h.ref),
+      parallel: (h.parallel ?? []).map((p) => ({ ...p, watcher_hold: holdOf(p.sid) })) };
+  }
+  return o;
+}
+
+/** Run `fn` with hop 1 of sub `su` standing in place of hop 1 of the chain (server.Ctx(unit)), then write it back.
+ * `fn` must not wait on timers (only microtasks): another request would see the swapped hop 1. */
+async function inUnit<R>(c: MChain, su: Unit, fn: () => Promise<R> | R): Promise<R> {
+  const main0 = c.hops[0];
+  c.hops[0] = unitHopOf(c, su);
+  try {
+    return await fn();
+  } finally {
+    const h = (unitHops[`${c.id}/${su.id}`] = c.hops[0]);
+    c.hops[0] = main0;
+    su.ref = h.ref;
+    su.bridge = h.label;
+    exitOf(c);
+  }
+}
+
+/** "★ сделать основной" (chains_failover.promote): hop 1 settings swap, the old main unit takes the sub's place. */
+function promoteUnit(c: MChain, uid: string) {
+  const k = c.units.findIndex((x) => x.id === uid);
+  const mi = c.units.findIndex((x) => x.main);
+  if (k < 0 || mi < 0) throw new ApiError(409, `нет сабцепочки ${uid}`);
+  const sub = c.units[k], main = c.units[mi];
+  if (sub.main) throw new ApiError(409, "эта единица уже основная");
+  const subHop = unitHopOf(c, sub), mainHop = c.hops[0];
+  c.hops[0] = { ...clone(subHop), id: mainHop.id, index: 0 };
+  unitHops[`${c.id}/${main.id}`] = { ...clone(mainHop), id: `hop-${++hopSeq}`, index: 0 };
+  delete unitHops[`${c.id}/${sub.id}`];
+  sub.main = true;
+  main.main = false;
+  c.units[mi] = sub;
+  c.units[k] = main;
+  Object.assign(main, { ref: mainHop.ref, bridge: mainHop.label });
+  Object.assign(sub, { ref: c.hops[0].ref, bridge: c.hops[0].label });
+  if (main.active) { main.active = false; sub.active = true; }
+  exitOf(c);
+}
+
 /** Dispatch one API request against the in-memory state. */
-export async function mockRequest(method: string, path: string, body?: unknown): Promise<unknown> {
-  await new Promise((r) => setTimeout(r, 120 + Math.random() * 160));
+/** candidates?mode=parallel: the first item - "‖ Резервный узел" (the reserve chain) */
+function rsvCand(c: MChain, h: Hop) {
+  const r = rsvChain();
+  return { sid: RSV, id: RSV, name: "Резервный узел", proto: "chain", country: r?.exit_country ?? null, host: "127.0.0.1", port: r?.local_socks ?? null,
+    running: r ? r.state === "up" : null, chain: r?.id ?? null, state: r?.state ?? null, problem: parCandidate(c, h, RSV) || null };
+}
+
+export async function mockRequest(method: string, path: string, body?: unknown, delay = true): Promise<unknown> {
+  // `delay` false: a nested call (inUnit) - no await while hop 1 of a sub stands in the chain
+  if (delay) await new Promise((r) => setTimeout(r, 120 + Math.random() * 160));
   const b = (body ?? {}) as Record<string, unknown>;
   const seg = path.replace(/^\/api\//, "").split("?")[0].split("/").map(decodeURIComponent);
   if (method === "GET" && seg[0] === "state") {
     const s: AppState = {
-      chains: chains.map(out), nodes: clone(NODES), sets: setsOut(), failover_sets: [...failoverSets],
-      meta: { sandbox: MODE === "sandbox", mock: true, mode: MODE, mod_up: !MOD_DOWN, max_hops: 8, max_subs: MAX_SUBS, hop_types: HOP_TYPES },
+      // "Резервный узел" off: its chain is stopped and hidden from the list (not deleted)
+      chains: [...chains.filter((c) => c.system_tun), ...chains.filter((c) => c.reserve_node && parNodes), ...chains.filter((c) => !c.system_tun && !c.reserve_node)].map(out),
+      nodes: clone(NODES), sets: setsOut(), failover_sets: [...failoverSets], system_tun: sysTunOut(), parallel_main_default: parDefault, parallel_nodes: parNodes, reserve_chain: rsvChain()?.id ?? null,
+      meta: { sandbox: MODE === "sandbox", mock: true, mode: MODE, mod_up: !MOD_DOWN, max_hops: 8, max_subs: STD_SUBS, max_parallel: MAX_PARALLEL, hop_types: HOP_TYPES },
     };
     return s;
   }
@@ -446,6 +900,101 @@ export async function mockRequest(method: string, path: string, body?: unknown):
       return { ok: true, unbound_hops: n };
     }
   }
+  if (seg[0] === "settings" && seg[1] === "system_tun" && seg[2] === "direct") {
+    if (method === "POST" && seg[3] === "refresh") directProbe();
+    else if (method === "POST") {
+      const sid = String(b.sid ?? "");
+      const n = NODES.find((x) => x.id === sid);
+      if (!n) throw new ApiError(400, sid ? `нет узла ${sid}` : "нужен sid узла");
+      if (n.proto !== "vless") throw new ApiError(400, "в набор прямых добавляются только узлы VLESS");
+      const cur = directSet.find((d) => d.sid === sid);
+      if (cur) cur.mode = "manual";
+      else directSet.push({ sid, mode: "manual", ok: null, ms: null, checked: null });
+    } else if (method === "DELETE") {
+      const sid = decodeURIComponent(seg[3] ?? "");
+      if (!directSet.some((d) => d.sid === sid)) throw new ApiError(404, "узла нет в наборе прямых");
+      directSet = directSet.filter((d) => d.sid !== sid);
+    }
+    return { direct_set: directOut(), direct_candidates: directCands() };
+  }
+  if (seg[0] === "settings" && seg[1] === "system_tun") {
+    if (method === "PUT") {
+      if (!("enabled" in b) && !("port" in b)) throw new ApiError(422, "нужно enabled и/или port");
+      if ("enabled" in b && typeof b.enabled !== "boolean") throw new ApiError(422, "enabled: true или false");
+      if ("port" in b) { const p = Number(b.port); sysTunPort(p); sysTun.port = p; }
+      if (typeof b.enabled === "boolean") sysTun.enabled = b.enabled;
+      const c = chains.find((x) => x.system_tun);
+      if (c) {
+        // the switch only puts the TUN on / off: the warm chain is never stopped / restarted (17.11.2026)
+        c.local_socks = sysTun.port;
+        c.enabled = sysTun.enabled;
+      }
+    }
+    return sysTunOut();
+  }
+  if (seg[0] === "settings" && seg[1] === "parallel_main_default") {
+    if (method === "PUT") {
+      if (typeof b.enabled !== "boolean") throw new ApiError(422, "enabled: true или false");
+      parDefault = b.enabled;
+    }
+    return { enabled: parDefault };
+  }
+  if (seg[0] === "reserve" && seg.length === 1) {
+    if (method === "PUT") {
+      if (typeof b.default_all !== "boolean") throw new ApiError(422, "default_all: true или false");
+      rsvDefault = b.default_all;
+      chains.filter((c) => c.state === "up").forEach((c) => emit(c));
+    }
+    return reserveOut();
+  }
+  if (seg[0] === "reserve" && seg[1] === "apply" && (method === "POST" || method === "DELETE")) {
+    const c = find(String(b.cid ?? ""));
+    const idx = b.hop;
+    const uid = typeof b.unit === "string" && b.unit ? b.unit : null;
+    if (idx != null && (typeof idx !== "number" || !c.hops[idx])) throw new ApiError(404, `нет звена ${String(idx)}`);
+    if (c.reserve_node) throw new ApiError(409, RSV_SELF);
+    if (method === "POST" && !parNodes) throw new ApiError(409, PAR_OFF);
+    if (method === "POST" && !rsvChain()) throw new ApiError(409, RSV_NONE);
+    const applied: number[] = [];
+    const skipped: { hop: number; reason: string }[] = [];
+    if (uid) {
+      const su = c.units.find((u) => u.id === uid && !u.main);
+      if (!su) throw new ApiError(404, `нет сабцепочки ${uid}`);
+      const uh = unitHopOf(c, su);
+      if (method === "POST") {
+        const why = (uh.parallel ?? []).length >= MAX_PARALLEL ? PAR_FULL : parCandidate(c, uh, RSV);
+        if (why) throw new ApiError(409, why);
+        uh.parallel = [...(uh.parallel ?? []), parNode(RSV)];
+      } else uh.parallel = (uh.parallel ?? []).filter((p) => p.sid !== RSV);
+      applied.push(0);
+    } else {
+      for (const h of idx != null ? [c.hops[idx as number]] : c.hops) {
+        if (method === "DELETE") {
+          if ((h.parallel ?? []).some((p) => p.sid === RSV)) { h.parallel = (h.parallel ?? []).filter((p) => p.sid !== RSV); applied.push(h.index); }
+          continue;
+        }
+        const why = (h.parallel ?? []).length >= MAX_PARALLEL ? PAR_FULL : parCandidate(c, h, RSV);
+        if (why) { skipped.push({ hop: h.index, reason: why }); continue; }
+        h.parallel = [...(h.parallel ?? []), parNode(RSV)];
+        applied.push(h.index);
+      }
+      if (idx != null && method === "POST" && skipped.length) throw new ApiError(409, skipped[0].reason);
+    }
+    if (c.state === "up") { probe(c); emit(c); }
+    return { ok: true, applied, skipped, reserve: reserveOut() };
+  }
+  if (seg[0] === "settings" && seg[1] === "parallel_nodes") {
+    if (method === "PUT") {
+      if (typeof b.enabled !== "boolean") throw new ApiError(422, "enabled: true или false");
+      parNodes = b.enabled;
+      // on: the reserve chain is created at the first enabling and started; off: stopped and hidden (kept)
+      let r = rsvChain();
+      if (parNodes && !r) { r = makeReserveChain(); r.state = "down"; chains.push(r); startChain(r); }
+      else if (parNodes && r && r.state !== "up" && r.state !== "starting") startChain(r);
+      else if (!parNodes && r) { r.state = "down"; r.hops.forEach((h) => { h.status = "unknown"; h.ping_ms = null; }); }
+    }
+    return { enabled: parNodes };
+  }
   if (seg[0] === "settings" && seg[1] === "failover") {
     if (method === "PUT") failoverSets = ((b.sets as string[]) ?? []).filter((x) => setById(x));
     return { sets: [...failoverSets] };
@@ -466,6 +1015,22 @@ export async function mockRequest(method: string, path: string, body?: unknown):
     const q = new URLSearchParams(path.split("?")[1] ?? "");
     const idx = Number(q.get("index") ?? 0);
     const cc = seg[1] === "new" ? null : find(seg[1]);
+    if (q.get("mode") === "parallel" && cc) {
+      // ?unit=<sub>: the reserve list of that unit's own hop 1 (its bridge and the other units' bridges are taken)
+      const su = q.get("unit") ? cc.units.find((x) => x.id === q.get("unit") && !x.main) : undefined;
+      if (su && idx === 0) {
+        const uh = unitHopOf(cc, su);
+        return [rsvCand(cc, uh), ...NODES.map((n) => {
+          let why = parCandidate(cc, uh, n.id);
+          if (!why && cc.units.some((u) => u.id !== su.id && u.ref === n.id)) why = cc.units.find((u) => u.ref === n.id)?.main ? "уже мост основной единицы этой цепочки" : "уже мост сабцепочки этой цепочки";
+          if (why === "уже мост сабцепочки этой цепочки" && n.id === su.ref) why = "это сам узел звена";
+          return { ...clone(n), problem: why || null };
+        })];
+      }
+      const ph = cc.hops[idx];
+      if (!ph) throw new ApiError(404, `нет звена ${idx}`);
+      return [rsvCand(cc, ph), ...NODES.map((n) => ({ ...clone(n), problem: parCandidate(cc, ph, n.id) || null }))];
+    }
     return NODES.map((n) => {
       let problem: string | null = null;
       if (cc?.hops.some((h, i) => h.ref === n.id && !(q.get("mode") === "replace" && i === idx))) problem = "уже есть в этой цепочке";
@@ -475,14 +1040,84 @@ export async function mockRequest(method: string, path: string, body?: unknown):
     });
   }
   const c = find(seg[1]);
-  if (seg.length === 2 && method === "DELETE") { chains = chains.filter((x) => x !== c); return { ok: true }; }
-  if (seg.length === 2 && method === "PATCH") { if (typeof b.enabled === "boolean") c.enabled = b.enabled; return out(c); }
+  if (seg.length === 2 && method === "DELETE") {
+    if (c.system_tun) throw new ApiError(409, SYSTUN_LOCKED);
+    if (c.reserve_node) throw new ApiError(409, "Резервный узел удалить нельзя - выключите его в настройках (⚙ «Резервный узел»)");
+    chains = chains.filter((x) => x !== c);
+    return { ok: true };
+  }
+  if (seg.length === 2 && method === "PATCH") {
+    if (typeof b.enabled === "boolean") {
+      c.enabled = b.enabled;
+      if (c.system_tun) sysTun.enabled = b.enabled;     // the main node: its switch IS the setting (server.patch_chain)
+    }
+    if ("parallel_main" in b) {                          // before tun_bypass (server.patch_chain): any chain but the main node
+      if (c.system_tun) throw new ApiError(409, "«Главный ∥ мост» - не для главного узла");
+      if (b.parallel_main === null) delete c.parallel_main;
+      else c.parallel_main = !!b.parallel_main;
+      const route = b.parallel_main === true ? routeOf(c) : undefined;
+      if (route && !parOf(route)) route.parallel_main = true;   // chains_model.set_parallel_main: the node's chain too
+    }
+    if ("tun_bypass" in b) {
+      if (c.system_tun) throw new ApiError(409, "главный узел и так идёт напрямую");
+      if (!b.tun_bypass && parOf(c)) throw new ApiError(409, "в режиме «Главный ∥ мост» цепочка всегда идёт напрямую - сначала выключите его");
+      c.tun_bypass = !!b.tun_bypass;
+    }
+    if ("dup_vps" in b) {                                 // server.set_dup_vps
+      if (b.dup_vps) {
+        if (!c.service || c.system_tun) throw new ApiError(409, "«Дублирование через VPS» - только для служебной цепочки On-Bridge");
+        if (c.units.length < 2) throw new ApiError(409, "«Дублирование через VPS» работает только у цепочки с сабцепочками");
+        if (!DUP_READY) throw new ApiError(409, `настройки VPS не готовы: ${DUP_PROBLEMS.join("; ")}`);
+      }
+      c.dup_on = !!b.dup_vps;
+    }
+    return out(c);
+  }
   const act = seg[2];
+  const unitQ = new URLSearchParams(path.split("?")[1] ?? "").get("unit");
+  if (unitQ && (act === "hops" || act === "bridge")) {          // ?unit=: hop 1 of that sub-chain (server.Ctx(unit))
+    const su = c.units.find((x) => x.id === unitQ);
+    if (!su) throw new ApiError(404, `нет единицы ${unitQ}`);
+    if (!su.main) {
+      if (act === "hops" && Number(seg[3]) !== 0) throw new ApiError(409, UNIT_SHARED);
+      const r = await inUnit(c, su, () => mockRequest(method, path.split("?")[0], body, false));
+      if (method === "GET" || seg[4] === "globe") return r;   // 🌐 of the sub-chain's hop 1: its node
+      return { ...unitOut(c, su.id), picked: (r as { picked?: string })?.picked };
+    }
+  }
+  if (act === "units") {
+    const u = c.units.find((x) => x.id === seg[3]);
+    if (seg[4] === "promote" && method === "POST") { promoteUnit(c, seg[3]); return out(c); }
+    if (!u) throw new ApiError(404, `нет единицы ${seg[3]}`);
+    if (method === "GET") return unitOut(c, u.id);
+    if (method === "PATCH") {
+      const apply = () => {
+        const h = c.hops[0];
+        if (b.ref) c.hops[0] = { ...makeHop(0, { kind: "proxy", ref: String(b.ref) }), id: h.id, lock: h.lock, fast: h.fast };
+        const p: HopPatch = {};
+        for (const key of ["type", "lock", "socket", "fast"] as const) if (key in b) (p as Record<string, unknown>)[key] = b[key];
+        hopPatch(c, c.hops[0], p);
+        if (Array.isArray(b.set_ids)) {
+          const ids = (b.set_ids as string[]).filter((x) => setById(x));
+          if (ids.length) bindHopSets(c.hops[0], ids);
+          else c.hops[0].sets = [];
+        }
+        if ("auto" in b) c.hops[0].auto = !!b.auto;
+      };
+      if (u.main) apply();
+      else await inUnit(c, u, apply);
+      return unitOut(c, u.id);
+    }
+  }
   if (act === "rename") { c.name = String(b.name ?? "").slice(0, 40) || c.name; return out(c); }
   if (act === "clone") {
     const n = ++chainSeq;
-    const cp: MChain = { ...clone(c), id: `chain-${n}`, name: `${c.name} (копия)`, state: "down", enabled: false, local_socks: null, local_http: null, exit_ip: null, owner: "", service: false, service_node: null, units: [], standard: false };
+    const cp: MChain = { ...clone(c), id: `chain-${n}`, name: `${c.name} (копия)`, state: "down", enabled: false, local_socks: null, local_http: null, exit_ip: null, owner: "", service: false, service_node: null, system_tun: false, tun_bypass: false, parallel_main: false, dup_on: false, units: [], standard: false, reserve_node: false };
     cp.hops.forEach((h) => { h.id = `hop-${++hopSeq}`; h.status = "unknown"; h.ping_ms = null; });
+    // chains_model.clone_chain: the node of a service chain becomes a hop through the node's own socket (it keeps
+    // riding its service chain), the bridge an auto hop of its own
+    if (c.service) cp.hops.forEach((h) => { if (h.node_hop) { h.node_hop = false; h.socket = true; } });
+    cp.clone_of = c.id;
     chains.push(cp);
     return out(cp);
   }
@@ -580,12 +1215,28 @@ export async function mockRequest(method: string, path: string, body?: unknown):
     }
     if (method === "PUT" && seg.length === 4) {
       const nh = makeHop(idx, { kind: String(b.kind), ref: String(b.ref) });
-      c.hops[idx] = { ...nh, id: h.id, lock: h.lock, fast: h.fast };
+      // the place keeps its parallel reserve nodes (minus the new proxy itself), as chains_model.replace_hop
+      c.hops[idx] = { ...nh, id: h.id, lock: h.lock, fast: h.fast, parallel: (h.parallel ?? []).filter((p) => p.sid !== nh.ref) };
       exitOf(c);
       if (c.state === "up") probe(c);
       return out(c);
     }
     if (method === "PATCH" && seg.length === 4) { hopPatch(c, h, b as HopPatch); return out(c); }
+    if (seg[4] === "parallel" && method === "POST") {
+      const sid = String(b.sid ?? "");
+      if ((h.parallel ?? []).length >= MAX_PARALLEL) throw new ApiError(409, PAR_FULL);
+      const why = parCandidate(c, h, sid);
+      if (why) throw new ApiError(409, why);
+      h.parallel = [...(h.parallel ?? []), parNode(sid)];
+      if (c.state === "up") probe(c);
+      return out(c);
+    }
+    if (seg[4] === "parallel" && method === "DELETE") {
+      const sid = decodeURIComponent(seg[5] ?? "");
+      if (!(h.parallel ?? []).some((p) => p.sid === sid)) throw new ApiError(404, `у звена ${idx + 1} нет резервного узла ${sid}`);
+      h.parallel = (h.parallel ?? []).filter((p) => p.sid !== sid);
+      return out(c);
+    }
     if (seg[4] === "menu") return menuState(c, h);
     if (seg[4] === "reserve_preview") {
       return { nodes_to_stop: reservePool(h).filter((n) => n.running).map((n) => ({ sid: n.id, name: n.name, port: n.port })), problem: menuState(c, h).reserve ?? null };
@@ -602,6 +1253,20 @@ export async function mockRequest(method: string, path: string, body?: unknown):
       reindex(c); exitOf(c); return out(c);
     }
     if (seg[4] === "auto") { h.auto = !!b.on; return out(c); }
+    if (seg[4] === "next" && method === "POST") {
+      // chains_model.next_set_node: the proxy after the current one in the hop's favorites (wraps, skips the current)
+      if (h.lock) throw new ApiError(409, "звено закреплено 🔒");
+      if (!h.sets?.length) throw new ApiError(409, "у звена нет наборов избранного");
+      const order = [...new Set(h.sets.flatMap(setProxies))].filter((s) => NODES.some((n) => n.id === s));
+      const start = order.indexOf(h.ref) + 1;
+      const sid = [...order.slice(start), ...order.slice(0, start)].find((s) => s !== h.ref);
+      if (!sid) throw new ApiError(409, "в наборах избранного нет другого подходящего прокси");
+      const node = NODES.find((n) => n.id === sid)!;
+      Object.assign(h, { ref: node.id, label: node.name, country: node.country, type: node.proto });
+      exitOf(c);
+      if (c.state === "up") probe(c);
+      return { ...out(c), picked: sid };
+    }
     if (seg[4] === "sets") {
       const ids = ((b.set_ids as string[]) ?? []).filter((x) => setById(x));
       if (ids.length) bindHopSets(h, ids);
@@ -620,10 +1285,7 @@ function freeBridge(c: MChain): string | null {
 }
 
 function addSub(c: MChain) {
-  if (c.service) throw new ApiError(409, "служебная цепочка On-Bridge: меняется из Обзора");
-  if (c.hops.length < 2) throw new ApiError(409, "нужно хотя бы 2 звена: мост и выход");
   if (!c.units.length) c.units = [{ id: "u-main", main: true, ref: c.hops[0].ref, bridge: c.hops[0].label, status: "wait", ping_ms: null, active: true }];
-  if (c.units.length > MAX_SUBS) throw new ApiError(409, `не больше ${MAX_SUBS} сабцепочек`);
   const ref = freeBridge(c);
   if (!ref) throw new ApiError(409, "нет свободного моста в наборах \"Bridge отказоустойчивости\"");
   c.units.push({ id: `u-${++unitSeq}`, main: false, ref, bridge: nodeName(ref), status: "wait", ping_ms: null, active: false });
@@ -632,6 +1294,6 @@ function addSub(c: MChain) {
 
 function applyStandard(c: MChain) {
   if (!failoverSets.length) throw new ApiError(409, "не выбраны наборы \"Bridge отказоустойчивости\" (⚙)");
-  while (c.units.length < MAX_SUBS + 1) addSub(c);
+  while (c.units.length < STD_SUBS + 1) addSub(c);
   c.standard = true;
 }

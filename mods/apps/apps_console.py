@@ -230,6 +230,8 @@ def tun_lines(snap: dict, watcher_on: bool) -> tuple[str, str, str]:
         reason = t("tun_watcher_off")
     elif snap.get("result") == "paused":
         reason = t("tun_paused")
+    elif snap.get("net_wait"):
+        reason = t("tun_net_wait", error=snap.get("error") or "")
     elif snap.get("error"):
         reason = t("tun_error", error=snap["error"], sec=snap.get("retry_in", 0))
     elif snap.get("result") == "host_down":
@@ -238,7 +240,7 @@ def tun_lines(snap: dict, watcher_on: bool) -> tuple[str, str, str]:
         reason = t("tun_no_rules")
     else:
         reason = snap.get("msg") or ""
-    return t("tun_stopped"), ("red" if snap.get("error") else "muted"), reason
+    return t("tun_stopped"), ("yellow" if snap.get("net_wait") else "red" if snap.get("error") else "muted"), reason
 
 
 # ── window ──
@@ -373,7 +375,20 @@ class AppsConsole:
         self._ui(self.update_header)
 
     def _start_workers(self) -> None:
+        lock = _INSTANCE                         # the control port is ours: the instance lock (main(); tests: None)
+        if lock is not None:
+            try:
+                lock.take()
+            except Exception as e:
+                log(f"instance lock: {type(e).__name__}: {e}")
+
         def start_up():
+            # 17.11.2026: the TUN / app watcher only after the previous copy is gone (after QUIT it frees the port
+            # at once and stops its TUN later) - two copies never drive the TUN at the same time
+            if lock is not None and lock.previous is not None:
+                lock.wait_previous()
+                if self._quitting:
+                    return
             state = self._check_task()
             tun = apps_watcher.make_tun(lambda: state)
             if self.watcher.tun is None:
@@ -836,7 +851,7 @@ class AppsConsole:
         snap = self.watcher.snapshot() if hasattr(self.watcher, "snapshot") else {}
         line, color, info = tun_lines(snap, on)
         self.lbl_tun.configure(text=line, fg=C[color])
-        self.lbl_tun_info.configure(text=info, fg=C["red"] if snap.get("error") and on else C["subtext"])
+        self.lbl_tun_info.configure(text=info, fg=C["red"] if snap.get("error") and on and not snap.get("net_wait") else C["subtext"])
         host_up = snap.get("host") if snap.get("host") is not None else (self.nodes is not None)
         self.lbl_link.configure(fg=C["green"] if host_up else C["muted"])
         text, tcolor = task_status_text(self.task)
@@ -2394,6 +2409,20 @@ class AppsConsole:
             return
         self.root.withdraw()
 
+    def show_default(self) -> None:
+        """SHOW / tray "Показать" (15.11.2026, SPEC main 15): with settings.json "webui_default" (no key = on)
+        the web view of the main window on "mods/apps", else - or when it cannot start - the Tk window.
+        The Tk window itself: SHOW_TK / tray "Старый вид (Tk)" / the web "Открыть окно мода (Tk)"."""
+        try:
+            from host_web import launch as web_launch
+            if web_launch.wants_web():
+                ok, _msg = web_launch.open_main_webui(None, web_launch.mod_route("apps"))
+                if ok:
+                    return
+        except Exception:                                # noqa: BLE001 - never lose the window over the web view
+            pass
+        self.show()
+
     def show(self) -> None:
         self.root.deiconify()
         self.root.state("normal")
@@ -2406,15 +2435,21 @@ class AppsConsole:
         self.root.after(150, lambda: self.root.attributes("-topmost", False))
         self.root.focus_force()
 
-    def quit(self) -> None:
+    def _begin_quit(self) -> None:
+        """_quitting first (PING -> QUITTING), then the control port closed at once - not after the watcher (the
+        TUN) stopped: a new host / ensure_running sees the mod as gone and starts a new copy instead of trusting
+        "OK" from this dying one (17.11.2026, the same race as chains). Idempotent."""
         self._quitting = True
-        try:
-            self.watcher.stop()
-        except Exception:
-            pass
         try:
             self._srv.close()
         except (AttributeError, OSError):
+            pass
+
+    def quit(self) -> None:
+        self._begin_quit()
+        try:
+            self.watcher.stop()
+        except Exception:
             pass
         try:
             if self._tray is not None:
@@ -2461,14 +2496,18 @@ class AppsConsole:
         """One line of the control port -> the answer; Tk work goes through _ui."""
         verb, _, rest = line.strip().partition(" ")
         verb = verb.upper()
-        if verb == "PING":
-            return "OK"
+        if verb == "PING":                           # a copy that is closing is not alive (17.11.2026)
+            return "QUITTING" if self._quitting else "OK"
         if verb == "VERSION":
             return CODE_STAMP
-        if verb == "SHOW":
+        if verb == "SHOW":                           # the default view: the web section or the Tk window
+            self._ui(self.show_default)
+            return "OK"
+        if verb == "SHOW_TK":                        # always the Tk window (the old view)
             self._ui(self.show)
             return "OK"
         if verb == "QUIT":
+            self._begin_quit()                       # the port is free now, before the Tk thread takes the job
             self._ui(self.quit)
             return "OK"
         if verb == "REFRESH":
@@ -2486,6 +2525,9 @@ class AppsConsole:
                 data = {}
             self.on_event(name, data if isinstance(data, dict) else {})
             return "OK"
+        if verb == "WEB":                             # the web view of the main window (apps_web.py)
+            import apps_web
+            return apps_web.reply(self, rest, LOG, stale=lambda: mod_update.is_stale(CODE_STAMP, code_stamp))
         return "UNKNOWN"
 
     def on_event(self, name: str, data: dict) -> None:
@@ -2509,7 +2551,8 @@ class AppsConsole:
             return lambda icon=None, item=None: self._ui(fn)
 
         menu = pystray.Menu(
-            pystray.MenuItem(t("tray_show"), later(self.show), default=True),
+            pystray.MenuItem(t("tray_show"), later(self.show_default), default=True),
+            pystray.MenuItem("🖥 Старый вид (Tk)", later(self.show)),
             pystray.MenuItem(t("tray_watcher"), later(lambda: self.toggle_watcher()),
                              checked=lambda item: bool(self.data.get("watcher"))),
             pystray.MenuItem(t("tray_main"), later(self.go_main)),
@@ -2569,11 +2612,19 @@ def _set_app_id() -> None:
         pass
 
 
+_INSTANCE = None        # mod_host.InstanceLock of this copy (main(); tests: None)
+
+
 def main(argv: Optional[list] = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     background = "--background" in args
     if send_console("PING" if background else "SHOW") == "OK":
         return 0
+    import atexit
+    import mod_host
+    global _INSTANCE
+    _INSTANCE = mod_host.InstanceLock(MOD_ID, log=log)   # taken once the control port is ours (_start_workers)
+    atexit.register(_INSTANCE.release)
     try:
         app = AppsConsole(background=background)
     except OSError:                                  # port taken by a window starting right now

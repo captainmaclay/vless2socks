@@ -1,0 +1,12 @@
+# Правила сабагентов фазы C (продолжение, 14.11.2026)
+- Проект C:\proj\vless2socks, веб-прото webui_proto. Прочитай docs\main\SPEC.md (обязательно), API_MAIN.md, свой req_*.md (по надобности), образец готовой вкладки: host_web\mods.py, main_ui\mods.py, sandbox\mods.py, src\main\mods\*, e2e\tests\main.mods.spec.ts, docs\main\api_mods.md.
+- Python бэкенда/e2e: webui_proto\.venv\Scripts\python.exe; Python проекта (unittest): C:\proj\vless2socks\.venv\Scripts\python.exe -X utf8.
+- Правишь ТОЛЬКО свои файлы (перечислены в задаче). Общие файлы каркаса (MainApp.tsx, src\main\api.ts, store.ts, tabs.tsx, main_ui\__init__.py, ctx.py, server.py, playwright.config.ts, gui.py, host_web\__init__.py) не трогать - если нужно, опиши в отчёте, правит основной агент.
+- api.ts уже: ApiError.code (код отказа хоста), SSE "navigate" {tab, sub} обрабатывает MainApp.
+- Своя сборка: в webui_proto\frontend `npx vite build --outDir %TEMP%\v2s_dist_<tab>` (для визуальной проверки); e2e - через `run_shards.mjs --only <tab> --ports <выданный диапазон>` (см. пункт "Тесты" ниже), не `run.mjs`. Только песочница.
+- Тесты (решение пользователя 15.11.2026): только шардированный раннер web-view `node run_shards.mjs` из webui_proto\e2e со своим пулом портов (`--only <свои шарды> --ports <выданный диапазон>`; свой новый `tests\test_host_web_*.py` раннер подхватывает сам как py-шард). Tk-набор (tools\test_shards.py, run_tests.py, `-m unittest tests.*`) устарел - не запускать. `--full` x2 гоняет основной агент.
+- GUI-проверки в фоне: только headless Chrome (--headless=new, свой --user-data-dir в %TEMP%, свой порт из выданного), скриншоты через CDP Page.captureScreenshot в %TEMP%\v2s_shots_<tab>; без окон, фокуса, SendKeys. Свои процессы (uvicorn, Chrome, vite) в конце закрыть по PID.
+- Не трогать: живой vless2socks/хост gui.py (не перезапускать), IPC 10199, живые settings.json/instances.json/.env, WSL, реестр, сеть. curl к локальным серверам с --noproxy '*'.
+- Не коммитить, не пушить, не делать git checkout/stash/reset.
+- Работай быстро: минимально достаточная, но полная по спеке реализация; tsc --noEmit чисто.
+- Отчёт (кратко): список изменённых/созданных файлов, результаты (tsc, run_shards: шарды OK / OK* / FAIL), что нужно от основного агента, ограничения.

@@ -11,6 +11,8 @@ It replaces the separate Zapret2 Watcher and the per-proxy "auto reconnect" swit
 * At program start only watched proxies are started (when the Watcher is on).
 * While the Watcher is on, a watched proxy that is down (and was not stopped by the
   user) is brought back up, with pauses between attempts from the reconnect intervals.
+* Stop-list and back-off pause (node_backoff.py, runtime/watcher_backoff.json): such a node is not watched at all
+  (not started, not revived) - a node that does not come up pauses for 10 min -> 30 min -> 2 h -> 6 h.
 * Status pills: TelegramProxy, SystemProxy, WorkProxy, Bridge and every selected group, as running/total.
 * Auto-Rotation (auto_rotation.py, setting ``auto_rotation_enabled``): the selection is set aside and, inside
   the scope, only the rotation set (N VLESS + M AmneziaWG, members and pending candidates) is watched; the
@@ -29,6 +31,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Optional, Sequence
 
 import auto_rotation
+import node_backoff
 import proxy_groups
 import settings_manager
 
@@ -199,7 +202,10 @@ def always_watched(inst: Any) -> bool:
 def is_watched(inst: Any, targets: Sequence[str], ws: Any = _UNSET, chain_sids: Optional[set] = None) -> bool:
     """Always-watched flags first; then the scope (a WorkSpace or all); inside it ``all`` or the selected
     flags / groups. Pass `ws` (scope_ws()) when checking many proxies - it reads the settings once; the same for
-    `chain_sids` (auto_rotation.chain_nodes of all proxies), used only while Auto-Rotation is on."""
+    `chain_sids` (auto_rotation.chain_nodes of all proxies), used only while Auto-Rotation is on.
+    A node on the stop-list or on a back-off pause (node_backoff) is never watched, whatever else applies."""
+    if node_backoff.blocked(inst):
+        return False
     if always_watched(inst):
         return True
     if ws is _UNSET:

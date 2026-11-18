@@ -196,6 +196,7 @@ commands stay as they are" are superseded by this addendum.
   "ipc_commands": ["GET_SYSTEM_PROFILES","SP_SET_EMAIL","SP_PIN","SP_UNPIN","SP_SET_NAME","SP_SET_ORDER","SP_CHECK_IP","SP_CHECK_IP_BRIDGE","SP_DELETE"] }
 ```
 - `service`: host starts the mod with `--background` at start (+1.5 s after the IPC server) when enabled and not running.
+  16.11.2026: an enabled service mod lives as long as the host, whatever its autostart setting: `mod_host.ServiceWatch` PINGs it every 15 s, starts it again (`--background`) after 2 missed rounds (a failed start backs off 30/60/120/300 s), and the host QUITs it on exit (the chains / apps TUN ride on the host's nodes, which go down with it).
 - `carries_traffic` (optional, default false; 13.11.2026): the mod holds live connections (chains, the TUN of
   applications). Newer code on disk is never applied by itself: open_mod only shows it; the mod compares its loaded
   code stamp with the disk every ~10 s (mod_update.is_stale) and shows a line "code updated, working connections kept"
@@ -222,6 +223,18 @@ def runtime_dir(mod_id) -> Path                     # APP_DIR/runtime/mods/<id>
 - `EVENT <name> <json>` -> `OK` (`backup_restored`, `services_restarted`; unknown names ignored, still OK).
 - `REFRESH`, `ACTION <json>`, `PING`, `SHOW`, `VERSION`, `QUIT` unchanged. ACTION JSON = `{"card": key|null, "id": action_id, "args": [...]}`.
 - start flag `--background`: no window, tray only; a second `--background` start while running does nothing.
+- 17.11.2026: QUIT - the mod sets "quitting" first (`_begin_quit`): `PING` answers `QUITTING` while it exits, and
+  the control port is closed at once (not after its chains / TUN stopped). Every client treats a reply other than
+  `OK` as not alive; `ensure_running` waits for a `QUITTING` copy to free the port (<= `QUIT_WAIT_S` 10 s), then starts.
+- 17.11.2026: instance lock (`mod_host.InstanceLock`). Every copy of a mod, once it bound its control port, writes
+  `runtime/mods/<id>/instance.lock` = `{"pid", "created", "name"}`. It starts its traffic work (Watcher:
+  `kill_orphans`, the chains, the TUN) only after the copy named in the lock before it is gone. "The same process" is
+  checked by pid, creation time and exe name (a reused pid is never touched). It waits at most `PREVIOUS_WAIT_S` =
+  30 s, then kills only that process. The control port answers meanwhile (the wait runs in a thread). The lock is
+  removed at exit (atexit; the chains mod also right before its forced exit in `_exit_soon`), only while it still
+  names this copy. `mod_host.restart_cli` before QUIT writes the pid listening on the control port into the lock when
+  the running copy has none (older code; `adopt_running`). The profiles mod takes the lock but waits for nothing (no
+  traffic).
 
 ## Host IPC (10199) additions
 One-line JSON replies; node commands run on the GUI thread via after(0)+Event.wait(15) -> `{"ok":false,"error":"gui busy"}`.
@@ -620,6 +633,14 @@ on `EVENT backup_restored`.
   the first live one (`via`). When it dies the next live one is taken and the chain is restarted with the new port.
 - `probe(port, timeout=8) -> (ok, ping_ms)` - GET `http://www.gstatic.com/generate_204` through SOCKS5;
   `exit_ip(port)` - `geo_ip.fetch_geo_via_socks` (ip, country, flag).
+- Split-tunnel exit (17.11.2026, chain-24 / chain-25 WorkProxy): when the way behind the probed port (the chain port
+  or `probe-N`) ends at a node via its own socket whose xray config has a WireGuard outbound with AllowedIPs that do
+  NOT contain `0.0.0.0/0` / `::/0` (split routing), `probe` does not ask the internet targets (they leave such a node
+  by its fallback, not by the chain) but `probe_split`: the private IPv4 addresses of those AllowedIPs (a /32 as it
+  is, a subnet by its first address, at most `SPLIT_MAX_HOSTS` 16; read from the node's config, nothing hard-coded)
+  x `SPLIT_PORTS` (443, 80, 22), up to `SPLIT_PARALLEL` 12 at once; ok as soon as one sends back at least one byte;
+  the address that answered is asked first next time. `build_chain_config` notes the exit node of the ports
+  (`exit_node_port`).
 
 ## Watcher (mods/chains/chains_watcher.py)
 Every 20 s and at once on `wake()`: load "chains" + "apps" -> the chains to keep up = `auto` ones + those in a
@@ -628,6 +649,18 @@ nothing) -> stopped hop-1 nodes are started with `NODE_START` (once per 60 s per
 restart the chain when it is not running or `signature` (hops, via, port, URLs hash) changed -> probe hops and the
 whole chain, write state.json. A failure backs off 30, 60, 120, 300 s. Chains not to be kept up and started by hand
 in the window stay up until stopped by hand or the mod exits.
+17.11.2026: a step (the parallel chains, `_run_parallel`) waits for a slow chain at most `STEP_WAIT_S` = 60 s; that
+chain goes on in its own thread, and while it is still being handled the next steps skip it (and never stop it) - one
+chain is never handled twice at once (`_busy`).
+
+### Lean startup: on-demand start of pool candidates (16.11.2026)
+With the host setting `lean_startup` (default on, `chains_model.lean_reserve`; SYSTEM_PROFILE_SPEC.md 27.7) the host
+Watcher keeps up of the chain pools only the refs / prefs of the hops and units plus `chains_bridge_reserve` spares
+per chain. The mod therefore starts more itself: a unit in killswitch whose running pool is empty (`pool_empty`) or
+silent (`pool_silent`) - `Units._start_more`; a plain chain whose auto hop 1 has no working running candidate -
+`Watcher._start_on_demand`: the next stopped candidates of the pool (never tried first, not refused lately),
+`chains_model.ON_DEMAND_START` (2) per round through `NODE_START`, no more while one is not shown running
+(`ON_DEMAND_GAP_S` 60 s). Logged `<chain>: ... starting on demand: <sids>; reason=pool_empty`. Lean off - nothing.
 
 ## Mod control protocol (port 10196)
 PING, SHOW, VERSION, QUIT, REFRESH, `EVENT <name> <json>` as in stages 1-4, plus
@@ -1546,6 +1579,12 @@ killswitch; ado + bo to the new tag, rmo, a held connection that survives them, 
   from Russia / Belarus), `free_bridge` / `add_sub` (new sub: `new_unit_hop` - auto from the failover sets, a free
   bridge (B6 over every chain and unit), ValueError and nothing changed when none), `swap` moves hop 1 with the
   unit (hops[0] keeps its hop service id), `set_ref` writes the sub's `hop.ref` too.
+  17.11.2026 (decision of the user): a new unit inherits the favorites sets of hop 1 of its chain
+  (`chains_failover.unit_sets`): those first (only when hop 1 is a favorites hop - `chains_model.favorites_bridge`;
+  known sets only), then the failover sets ("Bridge отказоустойчивости") as an addition, no repeats. A service chain
+  (`chains_model.is_service`, e.g. On-Bridge) adds the failover sets whole; an ordinary chain adds only the failover
+  sets of the types its own sets already have (a plain hop 1 never mixes types). Hop 1 without favorites sets - the
+  failover sets only (as before). `new_unit_hop` builds the unit's auto hop 1 from that list.
 - Failover sets ("Bridge отказоустойчивости"): data `"failover": {"sets": [...]}` beside "chains" / "sets";
   `chains_model.failover_sets(data)` (default `FAILOVER_DEFAULT_SETS` = `["all:amneziawg"]`), `set_failover_sets(data,
   ids)` (ValueError: empty, unknown set); unknown ids dropped by `normalize`, a removed set leaves them (none left -
@@ -1616,3 +1655,165 @@ killswitch; ado + bo to the new tag, rmo, a held connection that survives them, 
   (`fmt_downtime`), monotonic clock. Accuracy: the start is when the failed probe ENDED (up to PROBE_S 6 s after
   the traffic really stopped) on a tick grid of TICK_S 2 s, so the real outage is longer by up to ~PROBE_S +
   TICK_S; the `ok` downtime follows the state updates (the Watcher step, 20 s) - a rough figure.
+
+## System TUN / главный узел (decision of the user 16.11.2026; build/system_tun_brief.md)
+- Setting: settings.json `"system_tun": {"enabled": false, "port": 1888, "tun_name": "v2s-system"}`
+  (`settings_manager.get_system_tun` / `normalize_system_tun` / `set_system_tun`; off by default). `port` 1024–55535
+  (the front also serves HTTP on port + 10000); `tun_name` - latin, digits, `-_.`, up to 32.
+- Port reserve: `settings_manager.reserved_service_ports()` = {port, port + 10000} - whether the option is on or off.
+  Skipped by `subscriptions.allocate_ports` (new proxies), `gui.find_free_port`, `chains_model.allocate_port` /
+  `allocate_bridge_port` (`chains_model.reserved_ports`), `chains_failover.allocate_unit_ports`. A new port is checked
+  by `settings_manager.system_tun_port_problem(port, node_ports=, chains=, is_free=, current=)`: the range,
+  TelegramProxy, System / Work Proxy, every proxy (SOCKS and +10000), every chain front / bridge port, free now.
+- The main node = the chain `"service": "system_tun"` in settings "chains" (`chains_model.is_system_tun`,
+  `system_tun_chain`). Exactly one; `normalize` keeps the first one, puts it FIRST in "chains" (the Tk window and the
+  web UI list it first) and keeps its port (any 1..55535, not CHAIN_PORTS; another chain on that port loses its
+  port). Made by the host (`ensure_system_tun_chain(data, nodes, port, enabled, create)`) once the direct set (below)
+  has a proxy: name "Главный узел", hop 1 = a member of the set (a running one first) with `"auto": true` and
+  `"sets": [<the direct set id>]` - the DEFAULT (a hop 1 with no sets is bound to it; while on it a current proxy
+  that is not a member is replaced, 🔒 does not hold it). Favorites sets the USER chose for hop 1 (any set, also
+  `all:vless`; `chains_model.main_hop1_user_sets(data, chain)`) are kept - never rebound to the direct set on a
+  refresh / restart / migration (decision of the user 17.11.2026); the auto-pick, the failover and the "⏭ next from
+  the favorites" button walk them. Refined 17.11.2026 (decision of the user): "never rebound" is about the stored
+  hop; when EVERY proxy of the user's sets is dead, the Watcher rides a member of the direct set meanwhile
+  (`chains_watcher._fallback_via`: the current fallback first, the running members probed in parallel - lowest ping,
+  the stopped ones started on demand; members of the hop's own pool skipped). The fallback lives in memory only -
+  the ref in settings.json stays the user's, the chain state `via` = the fallback port, its `error` says
+  `main_fallback` (chains_texts, ru / en, with `"ok": true`); the user's sets are tried again every
+  `FALLBACK_RECHECK_S` (120 s) and taken back on the first live answer; a fallback the check finds dead (bridge1)
+  is marked bad for `BAD_BRIDGE_S` and the next one is taken at once (`_force`). With user sets
+  `system_tun_direct_sids` adds the members of the direct set too (the fallback also goes out directly). Never removed
+  (`remove_chain` -> False; the window says `SYSTEM_TUN_LOCKED`), switched off -> kept, not run. Otherwise an
+  ordinary chain: hops 2..N may be added, 🔒 / fast work as everywhere (it is NOT `is_service`).
+- The direct set "Главный узел - прямые" (16.11.2026; the first scheme "hop 1 = Все VLESS" is gone: with it every
+  VLESS proxy went out directly and the ones the provider cuts never came up). A favorites set of settings "chains"
+  "sets" with `"service": "system_tun_direct"` (`chains_model.SERVICE_DIRECT_SET`), type VLESS, plus `"auto":
+  [sid, ...]` - the members the probe added; a member that is not in "auto" is MANUAL (added by hand - in the
+  favorites window, the web UI, `direct_set_add`). Exactly one (`normalize` keeps "service" / "auto" of the first),
+  never removed (`remove_set` -> ValueError `DIRECT_SET_LOCKED`), its type cannot be changed. API:
+  `direct_set(data)`, `ensure_direct_set(data) -> (set, made)` (17.11.2026: a VLESS set named
+  `DIRECT_SET_NAME` that lost its service mark gets it back with `"auto": []` - no twin "... 2"; made = True then),
+  `direct_set_sids(data, nodes=())`,
+  `direct_set_mode(data, sid) -> "auto" | "manual" | ""`, `direct_set_add(data, sid, nodes=())`,
+  `direct_set_remove(data, sid) -> bool`, `direct_probe_candidates(nodes)` (every VLESS proxy),
+  `apply_direct_probe(data, {sid: bool}, nodes) -> {"added", "removed", "alive", "outage", "changed"}` (alive -> joins
+  as auto; a failed AUTO member leaves; a manual member stays whatever the result; a member that is no longer a VLESS
+  proxy leaves; NOT ONE proxy alive = no network: nothing is removed), `system_tun_problem(data, nodes) -> ""` |
+  `NO_DIRECT` "нет узлов, работающих напрямую" | "главный узел ещё не создан" (the set has a proxy, the chain is not
+  made yet), `direct_set_view(data, nodes, servers, probe)` (the rows with
+  mode / the last probe + "alive", "problem", "warning" `DIRECT_FEW` when fewer than 2 are alive).
+- The probe (`vless2socks/direct_probe.py`): `probe_nodes(nodes=[{"sid", "url"}], prober=, timeout=8) -> {sid: {"ok",
+  "ms", "error"}}`; the default prober `XrayDirectProber` starts temporary `bin\xray-direct.exe` processes (32
+  proxies each, up to 4 at once; one local SOCKS inbound per proxy on a free port, the outbound with sendThrough =
+  the physical IP, the environment without *_PROXY, the config file with the keys is deleted) and asks
+  `https://www.google.com/generate_204` through every inbound in plain Python (SOCKS5 + TLS, no curl), 8 s per
+  proxy; a prober is replaceable (the tests run no xray). `Controller` (one per host: `direct_probe.controller()`):
+  `due()` -> "first" (never probed) | "period" (every 30 min; every 5 min while nothing was alive) | "network"
+  (another physical IP or default gateway - `network_signature()`, looked at in a background thread every 30 s) |
+  "manual" (`ask()` in the host, `request_refresh()` from any process = the flag file
+  `runtime/system_tun_direct.request`) | ""; `start(nodes, reason, done)` - one run at a time in a background
+  thread; the last result - `runtime/system_tun_direct.json` (`load_state`: "at", "reason", "net", "results": {sid:
+  {"ok", "ms", "error", "at"}}, "asked", "alive", "error"; no secrets).
+- Kept up exactly while `system_tun.enabled` AND the direct set has a proxy (`chains_model.needed` ignores its
+  "auto"; with hop 1 on the user's sets - while hop 1 has a proxy). The Watcher syncs its port and hop 1 with the
+  setting / the set every step
+  (`ensure_system_tun_chain(..., create=False)`; never makes the chain or the set - one writer); hop 1 is
+  auto-picked as any auto hop (from its sets), and a hop-1 proxy that answers locally but not further is
+  replaced at once (`_rotate_bridge`, marked bad BAD_BRIDGE_S).
+- Bindings (`vless2socks/xray/config_builder.apply_system_tun` / `system_tun_mode`, applied by
+  `gui.ProxyInstance._runtime_cfg`): option on - every node gets `sendThrough: "none"` (its traffic goes into the
+  system TUN -> the main node) except the direct ones: hop 1 of the main node (`chains_model.system_tun_direct_sids`:
+  hop 1 ref + its pool - on the direct set only its members; on the user's sets EVERY candidate, since hop 1 of the
+  main node through the TUN would loop into the main node itself; hop 1 of failover subs, socket hops), the nodes / chains with `tun_bypass` - `"auto"` = the physical IP, never into their own TUN - and the
+  nodes with an explicit sendThrough (never touched). A VLESS proxy that is NOT in the set is an ordinary node:
+  `bin\xray.exe`, no binding, through the TUN. AmneziaWG / OpenVPN / On-Bridge nodes are not rebound.
+  `chain_runtime` needs no change: the chain xray dials only 127.0.0.1 or through dialerProxy.
+- An EMPTY direct set (no probe yet, nothing works directly, the user emptied it): no chain is made / it is not
+  kept up, the TUN is NOT started (a running one is stopped), every node keeps the binding of the option OFF,
+  runtime/system_tun.json says `"enabled": false`; the status is `NO_DIRECT` (host log, `settings.system_tun_get`
+  "problem"). Fewer than 2 alive members - the warning `DIRECT_FEW`.
+- Host (`gui.VlessApp._system_tun_tick`, every 4 s): makes the direct set and the chain, starts the direct probe
+  when `Controller.due()` says so (`_system_tun_probe_tick` - never blocks the UI thread; the result is applied on
+  the GUI thread by `_system_tun_probe_done`: `apply_direct_probe` + `ensure_system_tun_chain` + REFRESH to the
+  mods; `system_tun_reprobe()` - "probe now"), restarts every running node whose binding
+  changed (at most once per 60 s per node), starts / stops / restarts the TUN (`vless2socks.system_tun`: spec with
+  `direct_programs=[]` - bin\xray.exe / bin\mihomo.exe run every node - and `direct_domains` = the hosts of the pool;
+  restart on a new port / adapter name, again after 60 s when it went down), writes `runtime/system_tun.json`
+  (`chains_model.leakguard_state` -> `system_tun.write_leakguard_state`: on a change of hop 1 / pool / setting and
+  every 300 s), stops the TUN on exit. While on, the app-TUN (v2s-apps) leaves through `tun_name`: `get_setting(
+  "app_tun_vpn_clients")` adds the client "vless2socks System TUN" (priority 1).
+- The TUN supervisor of the host (`_system_tun_supervise`, 16.11.2026):
+  - Start limit. A start = a UAC prompt, so after `start()` == True the host waits for the adapter
+    (`system_tun.wait_started()`, in the background thread). A failure = `start()` returned False or the final state
+    is "stopped". `SYSTEM_TUN_START_TRIES` = 2 failures in a row (the second one after `SYSTEM_TUN_RETRY_S` = 60 s):
+    `app._system_tun_start_blocked` = the error text, ONE log line, no more starts (the status is still looked at
+    every 60 s). The count and the block are dropped by: a change of what the user set (the option - `enabled` or
+    `wanted`, `port`, `tun_name`), `gui.VlessApp.system_tun_retry()` (public, GUI thread; the next tick starts the
+    TUN; True - the option is on), the state "running". `_system_tun_epoch` - a start that was still running when
+    the block was dropped is not counted.
+  - Addresses. `_system_tun_state` takes name -> [IPv4] of every server from the state it writes to
+    runtime/system_tun.json (pool / direct / probe / current: `_system_tun_take_ips` -> `app._system_tun_ips`, a new
+    dict every time; a name with no address in a new answer keeps the addresses known before; a name that is an IP
+    is left out). `_system_tun_spec` passes the names of the direct nodes as `direct_domains` and those with known
+    addresses as `direct_hosts` -> the top-level `hosts` of the mihomo config: under the strict firewall of
+    LeakGuard (StrictFirewall) mihomo.exe has no rule for DoH directly, so the server names of the direct nodes
+    are answered from `hosts` with no network; DoH directly (`nameserver-policy`) stays only for the names without
+    an address. An old module without the field `direct_hosts` gets the spec without it.
+  - First start: not before the address of the hop 1 server of the main node is known, but the wait is at most
+    `SYSTEM_TUN_IPS_WAIT_S` = 20 s (then the TUN starts without it, one log line); waiting is not an attempt.
+  - Reload. The TUN runs and the names / addresses changed: `system_tun.reload(spec)` in a background thread - the
+    config goes to the running mihomo over its external-controller (127.0.0.1, a random port and secret chosen
+    by `start()`, kept in runtime/system-tun/spec.json; the secret is never logged), the adapter is not re-created,
+    no UAC. At most once per `SYSTEM_TUN_RELOAD_GAP_S` = 30 s; False (another socks_port / tun_name / egress, the
+    controller refused, a TUN started without the controller) is NEVER a reason to stop or start the TUN: one log
+    line, the next try not before `SYSTEM_TUN_RELOAD_RETRY_S` = 300 s.
+  - The address of the TUN adapter comes from `dns.fake-ip-range` of the config (`system_tun.TUN_FAKE_RANGE` =
+    198.19.0.1/16; mihomo 1.19.33 does not read the key `tun.inet4-address`; the default 198.18.0.1/30 belongs to
+    the app-TUN v2s-apps). DNS mode is redir-host - the range is not used for fake-ip.
+- Window: the card of the main node carries «Главный узел · TUN · :<port>» (`chains_texts` `system_tun*`); VIEW / VIEWS
+  give `"system_tun": true, "system_tun_label"`. Its bar has "⟳ прямые" (`ChainsConsole.refresh_direct` ->
+  `direct_probe.request_refresh()`: the host probes at its next tick and REFRESH brings the new set; the tooltip
+  `direct_tip` - the size of the set, manual ones, the last probe); the set itself is edited in "★ Управление
+  избранным" like any set (a proxy put in there is a manual member).
+- Web (host_web/settings.py, the ops of the WEB command): `settings.system_tun_get` -> {enabled, port, tun_name,
+  port_min, port_max, chain, current: {sid, name, running} | null, state: off | on | problem | probing, problem,
+  warning, direct_set: the facade view `system_tun_direct.view` (below): {nodes: [{sid, name, host, port, mode, ok,
+  ms, checked}], probing, checked, alive, warning, error}, candidates: [{sid, name, host, port}] (the VLESS proxies
+  outside the set)}; every op has the signature (app, args); `settings.system_tun_set`
+  {values: {enabled?, port?, tun_name?}} (the port - `system_tun_port_problem` + free now: code "conflict"; a bad
+  value: "bad_args"; then `ensure_system_tun_chain` and a host tick); `settings.system_tun_direct_refresh` (the
+  probe starts now, also while the option is off; reply + "started"); `settings.system_tun_direct_add` /
+  `settings.system_tun_direct_remove` {sid} (add: the proxy becomes a MANUAL member, an auto one too; remove: takes ANY member out - a
+  manual or an auto one; "not_found" when the proxy does not exist / is not a member); `settings.system_tun_bypass`
+  {chain, on} (`set_tun_bypass`). Every reply is the snapshot of `settings.system_tun_get`; `settings.get` has
+  "system_tun": {enabled, port, tun_name}. No links or keys in any of them.
+- The facade of the direct set for host_web / Tk: the module `system_tun_direct.py` (project root; called on the Tk
+  thread, nothing blocks - the probe runs in the background; `app` = gui.VlessApp or a fake with `instances`):
+  `view(app)` -> {"nodes": [{"sid", "name", "host", "port", "mode": "auto" | "manual", "ok": true | false | null,
+  "ms": int | null, "checked": ISO 8601 | null}] (the set in its order; null - the proxy was not probed yet),
+  "probing": bool, "checked": ISO 8601 | null (the last finished probe), "alive": int (members that passed the last
+  probe), "warning": "" | `DIRECT_FEW` (the set is not empty and fewer than 2 are alive; not probed yet counts as
+  alive), "error": "" | `NO_DIRECT` (an empty set) | the error of the last probe}; `refresh(app)` (starts the probe,
+  also while the option is off; a running one is not doubled; the view with "probing": true), `add(app, sid)`
+  (manual; ValueError - no such proxy / not VLESS; saves, REFRESH to the mods, a host tick), `remove(app, sid)`
+  (a manual or an auto member; KeyError - not a member; a removed auto member comes back with the next probe when
+  alive), `candidates(app)` -> [{"sid", "name", "host", "port", ...}] (the VLESS proxies outside the set).
+- REST of the web UI (webui_proto): `GET /api/settings/system_tun` (carries `direct_set` - the facade view - and
+  `direct_candidates`), `POST /api/settings/system_tun/direct/refresh`, `POST /api/settings/system_tun/direct`
+  {sid}, `DELETE /api/settings/system_tun/direct/{sid}`; each returns the same snapshot.
+- «Напрямую, мимо TUN» (addendum 16.11.2026): a node flag instances.json `"tun_bypass": true` (Overview context menu
+  «↗ Напрямую, мимо TUN», badge ↗; `ProxyInstance.set_tun_bypass`) and a chain flag settings "chains" `"tun_bypass":
+  true` (`chains_model.tun_bypass` / `set_tun_bypass`; the window: «↗ мимо TUN» in the card bar; VIEW `tun_bypass`;
+  the main node - always). `chains_model.tun_direct_plan(data, nodes, node_flags)` -> {sid: [(main|node|chain, id)]}
+  - the hops of the main node, the flagged nodes, every proxy hop / pool / hop-1 bridge of a flagged chain. While the
+  option is on such nodes run `bin\xray-direct.exe` (`config_builder.ensure_direct_xray`: a copy of the xray found,
+  size + SHA256, re-checked whenever either file changed - after tools/get_xray / the updater too; `apply_system_tun`
+  puts it into `xrayPath` unless the node has its own) with sendThrough auto (the physical IP); all others -
+  `bin\xray.exe` with no binding; off - the flags are ignored. A change of a flag / the option restarts the affected
+  running nodes (the mode compare in `_system_tun_tick`, `effective_send_through`: none / direct / auto / explicit).
+  runtime/system_tun.json gets `"direct_xray"` and `"direct": [{"kind", "id", "name", "socket", "sid", "host", "port",
+  "ips"}]` (one row per proxy and reason; `socket` - the node port, of a chain - its front); "pool" and
+  `direct[kind=main]` = the members of the direct set (not every VLESS). It also gets `"probe": [{"sid", "host",
+  "port", "ips": [...]}]` - every candidate of the direct probe (all VLESS proxies, `direct_probe_candidates`):
+  LeakGuard allows `xray-direct.exe` the addresses of direct[] + pool / current + probe[] (otherwise under
+  StrictFirewall the probe cannot find new direct proxies); `bin\xray.exe` still gets no direct rule.

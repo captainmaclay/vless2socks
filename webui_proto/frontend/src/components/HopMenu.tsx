@@ -1,7 +1,8 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   ArrowLeft, ArrowRight, Cable, CircleDot, Copy, Globe, Link2, Loader2, Lock, LockOpen, Plus, Power, RefreshCw, Replace, Shield,
-  Star, Trash2, Zap,
+  SkipForward, Star, Trash2, Zap,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Switch } from "@/components/ui/switch";
@@ -10,6 +11,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { ContextMenuCheckboxItem, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator } from "@/components/ui/context-menu";
 import { cn } from "@/lib/utils";
 import { api, useAct, useAppState } from "@/hooks";
+import { scoped } from "@/api";
 import { useUi } from "@/store";
 import { HOP_TYPES, protoTitle, roleOf, T } from "@/texts";
 import type { Chain, Hop, HopFlag, HopMenuState } from "@/types";
@@ -20,8 +22,8 @@ import { useGlobe } from "./globe";
 
 function useHopMenu(chain: Chain, hop: Hop) {
   return useQuery<HopMenuState>({
-    queryKey: ["hopmenu", chain.id, hop.index, hop.ref, hop.socket, hop.reserve, hop.fast, hop.lock, (hop.sets ?? []).join(",")],
-    queryFn: () => api.hopMenu(chain.id, hop.index),
+    queryKey: ["hopmenu", scoped(chain, hop.index), hop.index, hop.ref, hop.socket, hop.reserve, hop.fast, hop.lock, (hop.sets ?? []).join(",")],
+    queryFn: () => api.hopMenu(scoped(chain, hop.index), hop.index),
     staleTime: 5_000,
     retry: false,
   });
@@ -36,16 +38,21 @@ export function useHopActions(chain: Chain, hop: Hop) {
   const role = roleOf(hop.index, n);
   const globe = useGlobe(chain, hop.index, role);
   const locked = chain.service ? T.service_locked : null;
+  // a sub-chain view (Chain.unit): hop 1 is that unit's own (?unit=), its place does not move / go away
+  const cid = scoped(chain, hop.index);
+  const unitHop = !!chain.unit && hop.index === 0;
+  const unitN = chain.unit ? (chain.units ?? []).filter((u) => !u.main).findIndex((u) => u.id === chain.unit) + 1 : 0;
   const toggle = (flag: HopFlag, v: boolean) => {
     if (locked) return toast.error(locked);
     if (flag === "reserve" && v) return ui.askReserve({ cid: chain.id, index: hop.index });
-    if (flag === "reserve") return act(() => api.patchHop(chain.id, hop.index, { reserve: false }), T.reserve_off(hop.index + 1));
+    if (flag === "reserve") return act(() => api.patchHop(cid, hop.index, { reserve: false }), T.reserve_off(hop.index + 1));
     const what = { socket: "🔌 через сокет", fast: "⚡ самый быстрый", reserve: "🛡 резерв", lock: "🔒 закреплено" }[flag];
-    return act(() => api.patchHop(chain.id, hop.index, { [flag]: v }), `Звено ${hop.index + 1}: ${what} ${v ? "вкл" : "выкл"}`);
+    return act(() => api.patchHop(cid, hop.index, { [flag]: v }), `Звено ${hop.index + 1}: ${what} ${v ? "вкл" : "выкл"}`);
   };
   const move = (d: -1 | 1) => act(() => api.moveHop(chain.id, hop.index, d));
   const remove = () => {
     if (locked) return toast.error(locked);
+    if (unitHop) return toast.error(T.unit_hop1_locked);
     if (n <= 1) return toast.error(T.last_hop);
     ui.ask({
       title: T.ask_remove_hop(role, hop.label, chain.name),
@@ -67,18 +74,21 @@ export function useHopActions(chain: Chain, hop: Hop) {
     globe,
     nested,
     jump: nested ? () => ui.select(nested.id) : undefined,
-    setType: (type: string) => act(() => api.patchHop(chain.id, hop.index, { type }), `Тип звена: ${protoTitle(type)}`),
-    replace: () => (locked ? toast.error(locked) : ui.openPicker({ mode: "replace", cid: chain.id, index: hop.index })),
-    insertLeft: () => ui.openPicker({ mode: "insert", cid: chain.id, index: hop.index }),
-    insertRight: () => ui.openPicker({ mode: "insert", cid: chain.id, index: hop.index + 1 }),
-    moveLeft: hop.index > 0 && !locked ? () => move(-1) : undefined,
-    moveRight: hop.index < n - 1 && !locked ? () => move(1) : undefined,
+    unitHop,
+    setType: (type: string) => act(() => api.patchHop(cid, hop.index, { type }), `Тип звена: ${protoTitle(type)}`),
+    replace: () => (locked ? toast.error(locked)
+      : unitHop ? ui.openPicker({ mode: "unit", cid: chain.id, uid: chain.unit!, n: unitN })
+        : ui.openPicker({ mode: "replace", cid: chain.id, index: hop.index })),
+    insertLeft: () => (chain.unit ? toast.error(T.unit_hops_shared) : ui.openPicker({ mode: "insert", cid: chain.id, index: hop.index })),
+    insertRight: () => (chain.unit ? toast.error(T.unit_hops_shared) : ui.openPicker({ mode: "insert", cid: chain.id, index: hop.index + 1 })),
+    moveLeft: hop.index > 0 && !locked && !chain.unit ? () => move(-1) : undefined,
+    moveRight: hop.index < n - 1 && !locked && !chain.unit ? () => move(1) : undefined,
     remove,
     copyId,
-    auto: () => act(() => api.setAuto(chain.id, hop.index, !hop.auto), hop.auto ? "Автоподбор выключен" : "Автоподбор включён"),
+    auto: () => act(() => api.setAuto(cid, hop.index, !hop.auto), hop.auto ? "Автоподбор выключен" : "Автоподбор включён"),
     manageSets: () => ui.openSets(true),
     setsCaption: hop.sets?.length ? T.menu_sets_caption(setNames(hop.sets), hop.sets.length) : null,
-    modeProxy: () => act(() => api.bindSets(chain.id, hop.index, []), T.sets_unbound(hop.index + 1)),
+    modeProxy: () => act(() => api.bindSets(cid, hop.index, []), T.sets_unbound(hop.index + 1)),
     modeSets: (allowed?: string[]) =>
       ui.pickSets({
         title: T.sets_pick_title(role),
@@ -88,13 +98,50 @@ export function useHopActions(chain: Chain, hop: Hop) {
         why: "не подходит на это место",
         min: 1,
         ok: "Поставить",
-        onOk: (ids) => act(() => api.bindSets(chain.id, hop.index, ids), T.sets_bound(hop.index + 1, setNames(ids), ids.length)),
+        onOk: (ids) => act(() => api.bindSets(cid, hop.index, ids), T.sets_bound(hop.index + 1, setNames(ids), ids.length)),
       }),
     stopNode: (port: number) => act(() => api.stopNode(port), T.node_stopped(port)),
   };
 }
 
-const FLAG_ROWS: { flag: HopFlag; icon: React.ReactNode; label: string; tip: string; reason: keyof HopMenuState }[] = [
+/** "→" next to the rotation icon of a hop bound to favorites: the next proxy of its sets takes the place
+ * (POST .../hops/{i}/next - the same manual replace as the picker; the mod restarts the chain with it). */
+export function NextSetNodeButton({ chain, hop, testid = "hop-next", size = "size-3.5" }: { chain: Chain; hop: Hop; testid?: string; size?: string }) {
+  const act = useAct();
+  const [busy, setBusy] = useState(false);
+  if (!(hop.next_sets ?? hop.sets)?.length) return null;
+  const why = hop.lock ? `🔒 ${T.lock_tip}` : null;
+  const run = async () => {
+    if (busy || why) return;
+    setBusy(true);
+    try {
+      await act(() => api.nextSetNode(scoped(chain, hop.index), hop.index), (r) => {
+        const c = r as Chain & { picked?: string };
+        const name = c.hops?.[hop.index]?.label ?? c.picked ?? "";
+        return T.next_done(hop.index + 1, name);
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Tip text={why ?? T.next_tip}>
+      <button
+        type="button"
+        data-testid={testid}
+        aria-label={T.next_tip}
+        disabled={!!why}
+        onClick={(e) => { e.stopPropagation(); void run(); }}
+        onPointerDown={(e) => e.stopPropagation()}
+        className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-ok hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        {busy ? <Loader2 className={cn(size, "animate-spin")} /> : <SkipForward className={size} />}
+      </button>
+    </Tip>
+  );
+}
+
+const FLAG_ROWS:{ flag: HopFlag; icon: React.ReactNode; label: string; tip: string; reason: keyof HopMenuState }[] = [
   { flag: "socket", icon: <Cable className="text-primary" />, label: T.menu_socket, tip: T.socket_tip, reason: "socket" },
   { flag: "fast", icon: <Zap className="text-slow" />, label: T.menu_fast, tip: T.fast_tip, reason: "fast" },
   { flag: "reserve", icon: <Shield className="text-purple" />, label: T.menu_reserve, tip: T.reserve_tip, reason: "reserve" },
@@ -213,8 +260,8 @@ function HopPanelBody({ chain, hop, onDone }: { chain: Chain; hop: Hop; onDone?:
         <div className="grid grid-cols-2 gap-1.5">
           <Button size="xs" variant="secondary" data-testid="btn-hop-replace" onClick={run(a.replace)}><Replace />{T.menu_replace}</Button>
           <Button size="xs" variant="secondary" disabled={!!m?.auto && !hop.auto} title={m?.auto ?? undefined} onClick={run(a.auto)}><RefreshCw />{hop.auto ? "Автоподбор (вкл)" : "Автоподбор…"}</Button>
-          <Button size="xs" variant="secondary" disabled={!!chain.can_add_left && hop.index === 0} onClick={run(a.insertLeft)}><Plus />Звено слева</Button>
-          <Button size="xs" variant="secondary" onClick={run(a.insertRight)}><Plus />Звено справа</Button>
+          <Button size="xs" variant="secondary" disabled={(!!chain.can_add_left && hop.index === 0) || !!chain.unit} onClick={run(a.insertLeft)}><Plus />Звено слева</Button>
+          <Button size="xs" variant="secondary" disabled={!!chain.unit} onClick={run(a.insertRight)}><Plus />Звено справа</Button>
           <Button size="xs" variant="secondary" disabled={!a.moveLeft} onClick={run(a.moveLeft)}><ArrowLeft />Влево</Button>
           <Button size="xs" variant="secondary" disabled={!a.moveRight} onClick={run(a.moveRight)}>Вправо<ArrowRight /></Button>
         </div>
@@ -223,7 +270,7 @@ function HopPanelBody({ chain, hop, onDone }: { chain: Chain; hop: Hop; onDone?:
         <button onClick={a.copyId} className="flex min-w-0 cursor-pointer items-center gap-1 font-mono text-[11px] text-muted-foreground hover:text-foreground" title={T.menu_copy_id}>
           <Copy className="size-3 shrink-0" /><span className="truncate">{hop.id}</span>
         </button>
-        <Button size="xs" variant="destructive" data-testid="btn-hop-delete" disabled={!!a.locked} onClick={run(a.remove)}><Trash2 />{T.menu_remove}</Button>
+        <Button size="xs" variant="destructive" data-testid="btn-hop-delete" disabled={!!a.locked || a.unitHop} title={a.unitHop ? T.unit_hop1_locked : undefined} onClick={run(a.remove)}><Trash2 />{T.menu_remove}</Button>
       </div>
     </div>
   );
@@ -232,7 +279,7 @@ function HopPanelBody({ chain, hop, onDone }: { chain: Chain; hop: Hop; onDone?:
 /** Right-click menu: the same items as the Tk menu. */
 export function HopContextMenu({ chain, hop }: { chain: Chain; hop: Hop }) {
   return (
-    <ContextMenuContent className="max-h-[var(--radix-context-menu-content-available-height)] w-80 overflow-y-auto">
+    <ContextMenuContent className="w-80">
       {chain.service && hop.index === 0 ? (
         <div className="p-2"><ErrorBoundary scope="panel" resetKey={chain.id}><BridgePanel chain={chain} hop={hop} /></ErrorBoundary></div>
       ) : (
@@ -255,8 +302,8 @@ function HopContextItems({ chain, hop }: { chain: Chain; hop: Hop }) {
       {a.nested && <ContextMenuItem onSelect={a.jump}><Link2 />⛓ {a.nested.name}</ContextMenuItem>}
       <ContextMenuSeparator />
       <ContextMenuItem disabled={!!a.locked} onSelect={a.replace}><Replace />{T.menu_replace}</ContextMenuItem>
-      <ContextMenuItem disabled={!!a.locked} onSelect={a.insertLeft}><Plus />{T.menu_insert_left}</ContextMenuItem>
-      <ContextMenuItem disabled={!!a.locked} onSelect={a.insertRight}><Plus />{T.menu_insert_right}</ContextMenuItem>
+      <ContextMenuItem disabled={!!a.locked || !!chain.unit} onSelect={a.insertLeft}><Plus />{T.menu_insert_left}</ContextMenuItem>
+      <ContextMenuItem disabled={!!a.locked || !!chain.unit} onSelect={a.insertRight}><Plus />{T.menu_insert_right}</ContextMenuItem>
       <ContextMenuItem disabled={!a.moveLeft} onSelect={a.moveLeft}><ArrowLeft />Влево</ContextMenuItem>
       <ContextMenuItem disabled={!a.moveRight} onSelect={a.moveRight}><ArrowRight />Вправо</ContextMenuItem>
       <ContextMenuSeparator />
@@ -275,7 +322,7 @@ function HopContextItems({ chain, hop }: { chain: Chain; hop: Hop }) {
         <ContextMenuItem key={c.port} onSelect={() => a.stopNode(c.port!)}><Power className="text-slow" />{T.stop_node(c.port!)}</ContextMenuItem>
       ))}
       <ContextMenuSeparator />
-      <ContextMenuItem variant="destructive" disabled={!!a.locked} onSelect={a.remove}><Trash2 />{T.menu_remove}</ContextMenuItem>
+      <ContextMenuItem variant="destructive" disabled={!!a.locked || a.unitHop} onSelect={a.remove}><Trash2 />{T.menu_remove}</ContextMenuItem>
     </>
   );
 }

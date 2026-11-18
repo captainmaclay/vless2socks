@@ -149,6 +149,43 @@ def reaches_server(bridge_port: int, host: str, port: int, sni: str = "", tls: b
     return measure_server(bridge_port, host, port, sni, tls, timeout, bridge_host, socks) is not None
 
 
+_PROBE_SSL_CTX = None
+
+
+def _probe_ssl_context():
+    """One shared client context for the handshake probes (no verification, so no CA store).
+
+    18.11.2026: ssl.create_default_context() per probe re-read the whole Windows certificate store each time -
+    py-spy on the chains mod: ~80% of its CPU in SSLContext._load_windows_store_certs, the mod pinned at one core
+    (GIL), its probes took 8 s instead of 0.5 s, every unit of "Главный узел" failed its 6 s timeout, the front went
+    to block and the system TUN (all traffic of Chrome) went dead. An SSLContext is safe to share between threads."""
+    global _PROBE_SSL_CTX
+    ctx = _PROBE_SSL_CTX
+    if ctx is None:
+        import ssl
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        _PROBE_SSL_CTX = ctx
+    return ctx
+
+
+def _no_time_wait(sock) -> None:
+    """SO_LINGER {on, 0}: close() of a probe socket resets the connection instead of leaving it in TIME_WAIT.
+
+    18.11.2026: the probes of the chains mod (every failover unit every 2 s, 6+ connections each) kept ~1.5-3k of the
+    12k TIME_WAIT sockets on the loopback against the 16k ephemeral ports (netstat) - every bind / connect of every
+    process (the 113 xray too) gets slower near that edge, and an exhausted range fails probes for nothing. A probe
+    socket is closed only when its answer is already read (or the probe is given up), so nothing is lost by it."""
+    import os
+    import socket
+    import struct
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH" if os.name == "nt" else "ii", 1, 0))
+    except (OSError, AttributeError, ValueError):
+        pass
+
+
 def measure_server(bridge_port: int, host: str, port: int, sni: str = "", tls: bool = True,
                    timeout: float = 4.0, bridge_host: str = "127.0.0.1", socks: bool = False) -> Optional[float]:
     """reaches_server with the time it took (seconds), None when the bridge does not reach the server."""
@@ -162,6 +199,7 @@ def measure_server(bridge_port: int, host: str, port: int, sni: str = "", tls: b
     except OSError:
         return None
     try:
+        _no_time_wait(s)
         s.settimeout(timeout)
         s.sendall(b"\x05\x01\x00")
         if s.recv(2) != b"\x05\x00":
@@ -179,9 +217,7 @@ def measure_server(bridge_port: int, host: str, port: int, sni: str = "", tls: b
             return time.monotonic() - started
         if not tls:
             return time.monotonic() - started
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+        ctx = _probe_ssl_context()
         with ctx.wrap_socket(s, server_hostname=sni or host, do_handshake_on_connect=False) as t:
             t.do_handshake()
         return time.monotonic() - started

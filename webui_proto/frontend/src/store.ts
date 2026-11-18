@@ -4,6 +4,8 @@ export type PickerMode =
   | { mode: "new" }
   | { mode: "insert"; cid: string; index: number }
   | { mode: "replace"; cid: string; index: number }
+  /** "＋ параллельно": a parallel reserve node of hop `index` ("Резервный узел") */
+  | { mode: "parallel"; cid: string; index: number }
   /** hop 1 of a failover sub-chain */
   | { mode: "unit"; cid: string; uid: string; n: number };
 
@@ -46,6 +48,10 @@ interface UiState {
   setsPick: SetsPick | null;
   reserveAsk: { cid: string; index: number } | null;
   appsPage: string | null;
+  /** the failover sub-chain shown on the chain page for its hop 1 setup ("сабцепочка N · настройка"); null - the main */
+  unitView: { cid: string; uid: string } | null;
+  /** "Резервный узел" add mode of a chain (the header switch / button): every "＋" of the scheme is highlighted */
+  rsvPick: string | null;
   select: (id: string | null) => void;
   toggleTheme: () => void;
   openPicker: (p: PickerMode | null) => void;
@@ -62,6 +68,8 @@ interface UiState {
   pickSets: (v: SetsPick | null) => void;
   askReserve: (v: { cid: string; index: number } | null) => void;
   openApps: (cid: string | null) => void;
+  viewUnit: (v: { cid: string; uid: string } | null) => void;
+  setRsvPick: (cid: string | null) => void;
 }
 
 const savedTheme = (() => {
@@ -84,7 +92,9 @@ export const useUi = create<UiState>((set, get) => ({
   setsPick: null,
   reserveAsk: null,
   appsPage: null,
-  select: (id) => set({ selectedId: id }),
+  unitView: null,
+  rsvPick: null,
+  select: (id) => set({ selectedId: id, ...(id !== get().rsvPick ? { rsvPick: null } : {}) }),
   toggleTheme: () => {
     const theme = get().theme === "dark" ? "light" : "dark";
     try { localStorage.setItem("v2s-theme", theme); } catch { /* private mode */ }
@@ -106,4 +116,6 @@ export const useUi = create<UiState>((set, get) => ({
   pickSets: (setsPick) => set({ setsPick }),
   askReserve: (reserveAsk) => set({ reserveAsk }),
   openApps: (appsPage) => set({ appsPage }),
+  viewUnit: (unitView) => set({ unitView }),
+  setRsvPick: (rsvPick) => set({ rsvPick }),
 }));

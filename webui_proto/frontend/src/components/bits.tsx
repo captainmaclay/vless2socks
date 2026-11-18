@@ -3,7 +3,7 @@ import { Badge } from "@/components/ui/badge";
 import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { COUNTRY_NAMES, T } from "@/texts";
-import type { ChainState, Hop, HopStatus, NestedRef, Unit } from "@/types";
+import type { Chain, ChainState, Hop, HopStatus, NestedRef, Unit } from "@/types";
 
 const STATE_TEXT_MAP: Record<ChainState, string> = { up: T.running, down: T.stopped, starting: T.starting, error: T.error, unknown: "—" };
 /** null / unknown state (live mode, mod down) -> "—" */
@@ -12,6 +12,9 @@ const STATE_COLOR: Record<ChainState, string> = { up: "bg-ok", down: "bg-unknown
 
 export const st = (s: ChainState | null | undefined): ChainState => s ?? "unknown";
 export const hs = (s: HopStatus | null | undefined): HopStatus => s ?? "unknown";
+/** "Главный ∥ мост" has an exit node to lead both paths to: Chain.exit_node (its own node hop, or the exit is the socket
+ * of a node riding its On-Bridge chain - chain-29 "Discord · USA_SOCKS-1"); an older backend - a node hop */
+export const hasExitNode = (c: Chain): boolean => c.exit_node ?? c.hops.some((h) => h.node_hop);
 
 export function StateDot({ state: raw, className }: { state: ChainState | null; className?: string }) {
   const state = st(raw);

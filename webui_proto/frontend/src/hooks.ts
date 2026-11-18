@@ -6,6 +6,10 @@ import { useUi } from "./store";
 import type { AppState, Chain, StatusEvent } from "./types";
 
 export const STATE_KEY = ["state"] as const;
+/** the sub-chain views (GET /api/chains/{cid}/units/{uid}): ["unit", cid, uid, ...] */
+export const UNIT_KEY = ["unit"] as const;
+/** GET /api/reserve - the page of the card "Резервный узел" */
+export const RESERVE_KEY = ["reserve"] as const;
 
 export function useAppState() {
   return useQuery({ queryKey: STATE_KEY, queryFn: fetchState, refetchOnWindowFocus: false, staleTime: 10_000 });
@@ -46,7 +50,7 @@ export function useLiveStatus() {
       off = subscribeStatus({
         status: (ev) => qc.setQueryData<AppState>(STATE_KEY, (old) => (old ? applyStatus(old, ev) : old)),
         mod: (ev) => setModUp(ev?.up !== false),
-        changed: () => void qc.invalidateQueries({ queryKey: STATE_KEY }),
+        changed: () => { void qc.invalidateQueries({ queryKey: STATE_KEY }); void qc.invalidateQueries({ queryKey: UNIT_KEY }); },
         check: (ev) => window.dispatchEvent(new CustomEvent("v2s-check", { detail: ev })),
         chrome: (ev) => (ev?.ok ? toast.success(`◎ Chrome открыт (${ev.cid})`) : toast.error(`Chrome не открыт: ${ev?.error ?? "ошибка"}`)),
       });
@@ -64,7 +68,8 @@ export function useAct() {
     mutationFn: async ({ fn }: { fn: () => Promise<unknown>; ok?: string | ((r: unknown) => string) }) => fn(),
     onSuccess: (res, vars) => {
       const ch = res as Chain | undefined;
-      if (ch && typeof ch === "object" && "id" in ch && "hops" in ch) {
+      // a sub-chain view (Chain.unit) is not the chain: it never replaces the chain in the list
+      if (ch && typeof ch === "object" && "id" in ch && "hops" in ch && !ch.unit) {
         qc.setQueryData<AppState>(STATE_KEY, (old) => {
           if (!old) return old;
           const has = old.chains.some((c) => c.id === ch.id);
@@ -72,6 +77,8 @@ export function useAct() {
         });
       }
       void qc.invalidateQueries({ queryKey: STATE_KEY });
+      void qc.invalidateQueries({ queryKey: UNIT_KEY });
+      void qc.invalidateQueries({ queryKey: RESERVE_KEY });
       const ok = typeof vars.ok === "function" ? vars.ok(res) : vars.ok;
       if (ok) toast.success(ok);
     },

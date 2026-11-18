@@ -488,10 +488,15 @@ class OpenModTest(_TempMods):
     def test_restart_cli_restarts_with_background(self):
         m = self.traffic_mod()
         self.version = "1"
-        with mock.patch.object(mod_host, "discover", return_value=[m]):
+        adopted = []
+        with mock.patch.object(mod_host, "discover", return_value=[m]), \
+                mock.patch.object(mod_host, "adopt_running",
+                                  side_effect=lambda mm: adopted.append(list(self.sent))):
             self.assertEqual(mod_host.restart_cli(["--mod-restart", "trafficmod", "--background"],
                                                   popen=self.popen, wait=lambda s: None), 0)
         self.assertIn("QUIT", self.sent)
+        self.assertEqual(len(adopted), 1)                            # the lock names the old copy before QUIT
+        self.assertNotIn("QUIT", adopted[0])
         args, _kw = self.popen.call_args
         self.assertEqual(args[0], mod_host.launch_command(m, extra=["--background"]))
 
@@ -554,6 +559,145 @@ class RunInProcessTest(_TempMods):
         sys.argv = ["v.exe", "--mod", "argvmod", "--background", "x"]
         self.assertEqual(mod_host.run_mod_in_process("argvmod", mods_dir=self.mods), 0)
         self.assertEqual(json.loads(marker.read_text(encoding="utf-8")), ["--background", "x"])
+
+
+class ServiceWatchTest(unittest.TestCase):
+    """mod_host.ServiceWatch (16.11.2026): enabled service mods are kept up while the host runs and QUIT on
+    its exit; PING / QUIT / starts are recorders, no socket and no process."""
+
+    def setUp(self):
+        mk = lambda mod_id, **kw: mod_host.ModManifest(
+            id=mod_id, api=2, version="1", name={"en": mod_id}, description={}, icon="", entry="main.py",
+            control_port=kw.pop("port", 40990), autostart_setting=kw.pop("auto", None), dir=Path("."), **kw)
+        self.svc = mk("svc", service=True, auto="svc_auto")         # autostart setting does not matter
+        self.off = mk("off", service=True)
+        self.plain = mk("plain")                                    # not a service: no --background start
+        self.noport = mk("noport", service=True, port=None)
+        self.alive = {}
+        self.sent, self.started = [], []
+        self.now = [0.0]
+        self.ok_start = True
+        settings = self.settings = {mod_host.DISABLED_KEY: ["off"]}
+        self.watch = mod_host.ServiceWatch(
+            [self.svc, self.off, self.plain, self.noport], ensure=self.ensure, send=self.send,
+            settings_get=lambda k, d=None: settings.get(k, d), clock=lambda: self.now[0])
+
+    def send(self, m, cmd, timeout=1.0):
+        self.sent.append((m.id, cmd))
+        return "OK" if self.alive.get(m.id) else None
+
+    def ensure(self, m):
+        self.started.append(m.id)
+        self.alive[m.id] = self.ok_start
+        return self.ok_start
+
+    def test_kept_are_enabled_services_with_a_port(self):
+        self.assertEqual([m.id for m in mod_host.kept_services(self.watch.mods, self.watch.settings_get)], ["svc"])
+
+    def test_alive_mod_is_left_alone(self):
+        self.alive["svc"] = True
+        self.assertEqual(self.watch.check(), [])
+        self.assertEqual(self.sent, [("svc", "PING")])
+
+    def test_started_after_the_misses_in_a_row(self):
+        for _ in range(mod_host.WATCH_MISSES - 1):
+            self.assertEqual(self.watch.check(), [])
+        self.assertEqual(self.watch.check(), ["svc"])
+        self.assertEqual(self.started, ["svc"])
+
+    def test_a_failed_start_backs_off(self):
+        self.ok_start = False
+        for _ in range(mod_host.WATCH_MISSES):
+            self.watch.check()
+        self.assertEqual(self.started, ["svc"])
+        for _ in range(5):                                  # inside the back-off: no new start
+            self.watch.check()
+        self.assertEqual(self.started, ["svc"])
+        self.now[0] = mod_host.WATCH_BACKOFF_S[0] + 1
+        self.watch.check()
+        self.assertEqual(self.started, ["svc", "svc"])
+        self.now[0] += mod_host.WATCH_BACKOFF_S[0] + 1      # the second back-off is longer
+        self.watch.check()
+        self.assertEqual(len(self.started), 2)
+
+    def test_answer_resets_the_misses(self):
+        self.watch.check()
+        self.alive["svc"] = True
+        self.watch.check()
+        self.alive["svc"] = False
+        self.watch.check()
+        self.assertEqual(self.started, [])
+
+    def test_stop_all_quits_and_ends_the_watch(self):
+        self.alive["svc"] = True
+        self.assertEqual(self.watch.stop_all(), ["svc"])
+        self.assertEqual(self.sent, [("svc", "QUIT")])
+        self.alive["svc"] = False
+        for _ in range(mod_host.WATCH_MISSES + 1):
+            self.watch.check()
+        self.assertEqual(self.started, [])
+
+    # settings mods_watchdog (Моды -> ⚙ "Автозапуск остановленных модов (watcher)", 16.11.2026)
+    def test_watchdog_on_by_default(self):
+        self.assertTrue(mod_host.watchdog_on(lambda k, d=None: d))
+        self.assertTrue(mod_host.watchdog_on(lambda k, d=None: None))       # junk -> on
+        self.assertFalse(mod_host.watchdog_on(lambda k, d=None: False))
+
+        def boom(k, d=None):
+            raise OSError("settings.json")
+        self.assertTrue(mod_host.watchdog_on(boom))
+
+    def test_watchdog_off_no_ping_no_start(self):
+        self.settings[mod_host.WATCHDOG_KEY] = False
+        for _ in range(mod_host.WATCH_MISSES + 3):
+            self.assertEqual(self.watch.check(), [])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.started, [])
+
+    def test_watchdog_read_live_each_round(self):
+        self.watch.check()                                  # one miss while on
+        self.settings[mod_host.WATCHDOG_KEY] = False
+        self.watch.check()
+        self.assertEqual(self.started, [])
+        self.settings[mod_host.WATCHDOG_KEY] = True         # back on: the first round starts at once
+        self.assertEqual(self.watch.check(), ["svc"])
+        self.assertEqual(self.started, ["svc"])
+
+    def test_watchdog_back_on_ignores_the_backoff(self):
+        self.ok_start = False
+        for _ in range(mod_host.WATCH_MISSES):
+            self.watch.check()
+        self.assertEqual(self.started, ["svc"])             # failed: backing off now
+        self.settings[mod_host.WATCHDOG_KEY] = False
+        self.watch.check()
+        self.settings[mod_host.WATCHDOG_KEY] = True
+        self.watch.check()
+        self.assertEqual(self.started, ["svc", "svc"])
+
+    def test_watchdog_back_on_leaves_alive_mods_alone(self):
+        self.alive["svc"] = True
+        self.settings[mod_host.WATCHDOG_KEY] = False
+        self.watch.check()
+        self.settings[mod_host.WATCHDOG_KEY] = True
+        self.assertEqual(self.watch.check(), [])
+        self.assertEqual(self.started, [])
+
+    def test_kick_starts_now_and_only_when_on(self):
+        self.assertEqual(self.watch.kick(), ["svc"])        # no WATCH_MISSES wait
+        self.alive["svc"] = False
+        self.settings[mod_host.WATCHDOG_KEY] = False
+        self.assertEqual(self.watch.kick(), [])
+        self.settings[mod_host.WATCHDOG_KEY] = True
+        self.watch.stop_all()
+        self.assertEqual(self.watch.kick(), [])             # host exiting: no starts
+        self.assertEqual(self.started, ["svc"])
+
+    def test_run_stops_on_the_event(self):
+        stop = threading.Event()
+        calls = []
+        self.watch.check = lambda: (calls.append(1), stop.set())
+        self.watch.run(stop, interval=0.01)
+        self.assertEqual(calls, [1])
 
 
 if __name__ == "__main__":

@@ -16,6 +16,9 @@ profiles console starts it in a new console window.
 4. agy runs only through 127.0.0.1:P (HTTP(S)_PROXY / ALL_PROXY), USERPROFILE = %USERPROFILE%\\.agy-N (its own
    ~/.gemini), in C:\\Vendor-C-Profiles\\Agy-Profile-N. The first sign-in uses the copy-the-link flow: open the
    link in "◎ Chrome" of the profile (same IP), paste the code back.
+5. agy fell (exit code != 0, not closed by another agy launch) -> restarted after 5 s with the same conversation
+   (--conversation <id> of the main session, else --continue), at most 3 times in 10 min (18.11.2026). Every exit
+   goes to .agy-N\\vless2socks-launcher.log. The button runs this launcher in a herdr pane (agy_herdr.py).
 """
 
 from __future__ import annotations
@@ -23,11 +26,12 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 MOD_DIR = Path(__file__).resolve().parent
 APP_DIR = MOD_DIR.parent.parent
@@ -36,13 +40,22 @@ for _p in (str(APP_DIR), str(MOD_DIR)):
         sys.path.insert(0, _p)
 
 import system_profiles as sp  # noqa: E402
+import agy_herdr  # noqa: E402
 
 CRED_TARGET = "gemini:antigravity"
 AGY_EXE = Path(os.environ.get("LOCALAPPDATA") or (sp.USER_HOME / "AppData" / "Local")) / "agy" / "bin" / "agy.exe"
 STATE_DIR = sp.USER_HOME / ".agy-profiles"          # desktop.bin (the desktop app's sign-in), state.json
 SLOT_NAME = "vless2socks-signin.bin"                 # in .agy-N: profile N's sign-in, DPAPI
 VERIFY = APP_DIR / "new_claude" / "verify_and_notify.py"
+SKILLS_REPO = Path(r"C:\myFiles\mainSkill-claude")   # Gemini skills + hooks.json auto-deploy (SPEC 18.3)
+BYPASS = "--dangerously-skip-permissions"            # bypass-permissions always on (SPEC 18.3, 12.11.2026)
+EFFORT = ("--effort", "high")                        # reasoning effort high by default (SPEC 18.3, 12.11.2026)
 OTHERS = ("agy.exe", "antigravity.exe")              # anything that reads / writes the shared credential
+RESTART_MAX = 3                                      # restarts of a fallen agy within RESTART_WINDOW_S
+RESTART_WINDOW_S = 600
+RESTART_PAUSE_S = 5
+LOG_NAME = "vless2socks-launcher.log"                # in .agy-N: start / exit / restart of every session
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
 # ── Windows: Credential Manager and DPAPI (ctypes; tests replace Cred / protect / unprotect) ──
@@ -282,10 +295,186 @@ def agy_env(pid: int, port: int, base: Optional[dict[str, str]] = None) -> dict[
     env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1"
     home = str(sp.agy_home(pid))
     env["USERPROFILE"] = env["HOME"] = home
+    env.setdefault("KEYBRIDGE_HOME", str(sp.USER_HOME / "AppData" / "Roaming" / "keyBridge"))
     env["ANTIGRAVITY_REMOTE_OOB_AUTH"] = "1"
     for k in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"):
         env.pop(k, None)
     return env
+
+
+def ensure_skills(pid: int, run=subprocess.run) -> bool:
+    """Ensure Gemini skills and lifecycle hooks (.gemini/config/hooks.json) are installed in .agy-N before agy starts,
+    so a brand-new Gemini profile (or one missing newly added Gemini skills) works from the very first chat."""
+    deploy = SKILLS_REPO / "tools" / "deploy.py"
+    if not deploy.is_file():
+        return False
+    home = sp.agy_home(pid)
+    home.mkdir(parents=True, exist_ok=True)
+    hooks = home / ".gemini" / "config" / "hooks.json"
+    sdir = home / ".gemini" / "config" / "skills"
+    missing: list[str] = []
+    if hooks.is_file():
+        try:
+            man = json.loads((SKILLS_REPO / "manifest.json").read_text(encoding="utf-8"))
+            missing = [m["name"] for m in man.get("skills", [])
+                       if m.get("scope") == "gemini" and not (sdir / m["name"]).is_dir()]
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        if not missing:
+            return True
+    cmd = [sys.executable, str(deploy), "--scope", "gemini", "--homes", str(home)]
+    if hooks.is_file() and missing:
+        cmd += ["--only", ",".join(missing)]
+    env = {**os.environ, "USERPROFILE": str(sp.USER_HOME), "HOME": str(sp.USER_HOME)}
+    try:
+        return run(cmd, cwd=str(SKILLS_REPO), env=env, capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def agy_args(extra: list[str]) -> list[str]:
+    """agy always in bypass-permissions mode with effort high (decisions 12.11.2026); a flag given by hand is not
+    repeated (--effort max / --effort=max wins over high); a subcommand (agy update, mcp ...) as is."""
+    extra = list(extra)
+    if extra and not extra[0].startswith("-"):
+        return extra
+    own = [] if BYPASS in extra else [BYPASS]
+    if not any(a == EFFORT[0] or a.startswith(EFFORT[0] + "=") for a in extra):
+        own += list(EFFORT)
+    return [*own, *extra]
+
+
+# ── markers, the exit log, restart of a fallen agy (18.11.2026) ──
+
+def _read_json(path: Path) -> Optional[dict[str, Any]]:
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        return rec if isinstance(rec, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def launcher_marker(pid: int) -> Path:
+    return STATE_DIR / f"launcher_{int(pid)}.json"
+
+
+def launcher_running(pid: int, alive: Callable[[Optional[dict]], bool] = agy_herdr.marker_alive) -> bool:
+    """A launcher of profile N is running now (its marker names a live process)."""
+    return alive(_read_json(launcher_marker(pid)))
+
+
+def mark_takeover(pid: int, now: Callable[[], float] = time.time) -> None:
+    """Written right before other agy are killed: their launchers must not restart them."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    (STATE_DIR / "takeover.json").write_text(json.dumps({"by": int(pid), "at": now()}), encoding="utf-8")
+
+
+def taken_over(since: float) -> bool:
+    rec = _read_json(STATE_DIR / "takeover.json")
+    return bool(rec) and float(rec.get("at") or 0) >= since
+
+
+def log_event(pid: int, text: str) -> None:
+    try:
+        with open(sp.agy_home(pid) / LOG_NAME, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} launcher {os.getpid()}: {text}\n")
+    except OSError:
+        pass
+
+
+def session_of(pid: int, agy_pid: int, workdir: Path) -> Optional[str]:
+    """The main conversation of the agy that ran as agy_pid: the usage-guard hook's titlebar_<pid>.pid, else its
+    sessions.json by_cwd (the latest main session in the work folder). None - unknown (then --continue)."""
+    guard = sp.agy_home(pid) / ".gemini" / "config" / "usage-guard"
+    found = (_read_json(guard / f"titlebar_{int(agy_pid)}.pid") or {}).get("session")
+    if not found:
+        by_cwd = (_read_json(guard / "sessions.json") or {}).get("by_cwd") or {}
+        key = str(workdir).lower()
+        for k in (key, key.replace("\\", "/")):
+            found = (by_cwd.get(k) or {}).get("session_id")
+            if found:
+                break
+    return str(found) if found and _UUID.match(str(found)) else None
+
+
+def interactive(extra: list[str]) -> bool:
+    """A chat session (restartable), not a subcommand (agy update, mcp ...) or a print run (-p)."""
+    if extra and not extra[0].startswith("-"):
+        return False
+    return not any(a in ("-p", "--print", "--prompt") or a.startswith(("--print=", "--prompt=")) for a in extra)
+
+
+def resume_args(extra: list[str], conversation: Optional[str]) -> list[str]:
+    """extra without an earlier --continue / -c / --conversation X, plus the resume of this conversation."""
+    out: list[str] = []
+    skip = False
+    for a in extra:
+        if skip:
+            skip = False
+            continue
+        if a in ("--continue", "-c") or a.startswith("--conversation="):
+            continue
+        if a == "--conversation":
+            skip = True
+            continue
+        out.append(a)
+    return out + (["--conversation", conversation] if conversation else ["--continue"])
+
+
+def restart_verdict(rc: int, started: float, history: list[float], now: float,
+                    taken: Callable[[float], bool] = taken_over) -> tuple[bool, str]:
+    """(restart?, why not). Not after a normal exit, not when another launch closed agy, not more than RESTART_MAX
+    times in RESTART_WINDOW_S."""
+    if rc == 0:
+        return False, "agy завершился штатно"
+    if taken(started):
+        return False, "agy закрыт другим запуском agy (общий вход Google) - не перезапускаю"
+    recent = [t for t in history if now - t < RESTART_WINDOW_S]
+    if len(recent) >= RESTART_MAX:
+        return False, f"agy падал {len(recent)} раза за {RESTART_WINDOW_S // 60} мин - больше не перезапускаю"
+    return True, ""
+
+
+def run_agy(pid: int, port: int, extra: list[str], workdir: Path, popen=subprocess.Popen, sleep=time.sleep,
+            now: Callable[[], float] = time.time, taken: Callable[[float], bool] = taken_over,
+            log: Callable[[int, str], None] = log_event) -> int:
+    """agy until it ends normally; a fallen agy comes back with its conversation (see restart_verdict)."""
+    args = list(extra)
+    history: list[float] = []
+    conv: Optional[str] = None
+    while True:
+        started = now()
+        proc = popen([str(AGY_EXE), *agy_args(args)], cwd=str(workdir), env=agy_env(pid, port))
+        log(pid, f"agy {proc.pid} started, args: {' '.join(args) or '-'}")
+        try:
+            rc = proc.wait()
+        except KeyboardInterrupt:                        # Ctrl+C reached the launcher: agy decides itself
+            rc = proc.wait()
+            log(pid, f"agy {proc.pid} exited rc={rc} after Ctrl+C - no restart")
+            return rc
+        conv = session_of(pid, proc.pid, workdir) or conv
+        log(pid, f"agy {proc.pid} exited rc={rc} conversation={conv or '?'}")
+        if not interactive(args):
+            return rc
+        ok, why = restart_verdict(rc, started, history, now(), taken)
+        if not ok:
+            if rc != 0:
+                print(f"\n[agy] код выхода {rc}: {why}")
+                log(pid, why)
+            return rc
+        history.append(now())
+        print(f"\n[agy] agy упал (код {rc}). Через {RESTART_PAUSE_S} с перезапуск с тем же разговором "
+              f"({conv or 'последний'}); Ctrl+C - не перезапускать.")
+        try:
+            sleep(RESTART_PAUSE_S)
+        except KeyboardInterrupt:
+            log(pid, "restart cancelled by Ctrl+C")
+            return rc
+        if taken(started):
+            log(pid, "taken over during the pause - no restart")
+            return rc
+        args = resume_args(args, conv)
+        log(pid, f"restart {len(history)}/{RESTART_MAX} with {' '.join(args[-2:])}")
 
 
 def verify_ip(pid: int, port: int, run=subprocess.call) -> int:
@@ -308,6 +497,24 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
     pid, extra = int(argv[1]), argv[2:]
     os.system(f"title Antigravity CLI - Profile-{pid}")
+    marker = launcher_marker(pid)
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps(agy_herdr.process_marker(os.getpid())), encoding="utf-8")
+    except OSError:
+        pass
+    log_event(pid, "launcher started" + (" in herdr" if os.environ.get("HERDR_ENV") == "1" else ""))
+    try:
+        return _main(pid, extra)
+    finally:
+        try:
+            if (_read_json(marker) or {}).get("pid") == os.getpid():
+                marker.unlink()
+        except OSError:
+            pass
+
+
+def _main(pid: int, extra: list[str]) -> int:
     try:
         port = sp.port_of_profile(pid)
     except Exception as e:
@@ -324,6 +531,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             wait_key_or_timeout(5)
         except KeyboardInterrupt:
             return blocked("отменено - другие agy не тронуты")
+        mark_takeover(pid)                               # their launchers must not restart them
+        log_event(pid, "killing other agy: " + ", ".join(others))
         left = kill_others(others)
         if left:
             return blocked("не удалось завершить: " + ", ".join(left))
@@ -332,6 +541,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     workdir = sp.agy_workdir(pid)
     workdir.mkdir(parents=True, exist_ok=True)
     sp.agy_home(pid).mkdir(parents=True, exist_ok=True)
+    ensure_skills(pid)
     cred = Cred()
     signed_in = begin(pid, cred)
     try:
@@ -339,7 +549,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"Первый вход agy для Profile-{pid}: откройте ссылку, которую покажет agy, в «◎ Chrome» этого "
                   f"профиля (IP узла :{port}), войдите почтой профиля и вставьте код сюда.\n"
                   "Если вдруг откроется обычный браузер Windows - закройте его, не входите.")
-        rc = subprocess.call([str(AGY_EXE), *extra], cwd=str(workdir), env=agy_env(pid, port))
+        rc = run_agy(pid, port, extra, workdir)
     finally:
         for _ in range(10):                              # agy's children may hold the credential a moment
             if not running_others():

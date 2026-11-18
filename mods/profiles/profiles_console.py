@@ -522,8 +522,27 @@ def open_component(row: dict, kind: str) -> str:
     name = system_profiles.shortcut_name(kind, row["logical"])
     if lnk is None:
         raise FileNotFoundError(f"Ярлык {name} не найден (Рабочий стол, C:\\MyFiles\\Proxy\\ink, proxys\\ink)")
+    if kind.lower() == "cli" and open_cli_in_herdr(int(row.get("id") or row["logical"]), lnk):
+        return name
     os.startfile(str(lnk))
     return name
+
+
+def open_cli_in_herdr(pid: int, lnk, herdr=None) -> bool:
+    """Claude Code CLI of the profile in the herdr session of agy (workspace "claude-pN"; a second press while
+    Claude runs -> a new tab = a new chat of the same profile). False -> the caller starts the shortcut itself."""
+    if herdr is None:
+        import agy_herdr as herdr
+    if not herdr.available():
+        return False
+    import agy_launch
+    import claude_herdr
+    try:
+        claude_herdr.open_cli(int(pid), Path(lnk), agy_launch.STATE_DIR)
+        return True
+    except Exception as e:                           # herdr broken -> the plain shortcut, never no CLI at all
+        agy_launch.log_event(int(pid), f"claude herdr failed ({e}) - plain shortcut")
+        return False
 
 
 def console_python() -> str:
@@ -535,10 +554,22 @@ def console_python() -> str:
     return exe[:-len("pythonw.exe")] + "python.exe" if exe.lower().endswith("pythonw.exe") else exe
 
 
-def open_agy(pid: int, popen=subprocess.Popen) -> None:
-    """agy of the profile in a new console: agy_launch.py does the IP check, the sign-in swap and agy (SPEC 18.3)."""
-    popen([console_python(), str(MOD_DIR / "agy_launch.py"), "--profile", str(int(pid))], cwd=str(HERE),
-          creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0), close_fds=True)
+def open_agy(pid: int, popen=subprocess.Popen, herdr=None) -> None:
+    """agy of the profile: agy_launch.py does the IP check, the sign-in swap and agy (SPEC 18.3). With herdr
+    installed it runs in the herdr pane "agy-pN" (a closed window / dead Windows Terminal does not kill it; a
+    second press shows the running session instead of a second launch), else in a new console as before."""
+    cmd = [console_python(), str(MOD_DIR / "agy_launch.py"), "--profile", str(int(pid))]
+    if herdr is None:
+        import agy_herdr as herdr
+    if herdr.available():
+        import agy_launch
+        try:
+            herdr.open_profile(int(pid), cmd, str(HERE), agy_launch.STATE_DIR,
+                               launcher_running=agy_launch.launcher_running(int(pid)))
+            return
+        except Exception as e:                       # herdr broken -> the plain console, never no agy at all
+            agy_launch.log_event(int(pid), f"herdr failed ({e}) - plain console")
+    popen(cmd, cwd=str(HERE), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0), close_fds=True)
 
 
 def open_chrome(pid: int) -> str:
@@ -1532,6 +1563,21 @@ class ProfilesConsole:
             return
         self.root.withdraw()
 
+    def show_default(self) -> None:
+        """SHOW / tray "Показать пульт" (15.11.2026, SPEC main 15): with settings.json "webui_default" (no key = on)
+        the Пульт профилей in its OWN web window (app_window --app profiles, "/profiles"; not the main shell),
+        else - or when it cannot start - the Tk window.
+        The Tk window itself: SHOW_TK / tray "Старый вид (Tk)" / the web "Открыть окно мода (Tk)"."""
+        try:
+            from host_web import launch as web_launch
+            if web_launch.wants_web():
+                ok, _msg = web_launch.open_profiles_webui(None)
+                if ok:
+                    return
+        except Exception:                                # noqa: BLE001 - never lose the window over the web view
+            pass
+        self.show()
+
     def show(self) -> None:
         self.root.deiconify()
         self.root.state("normal")
@@ -1546,14 +1592,19 @@ class ProfilesConsole:
         self._sig = None
         self.render()
 
-    def quit(self) -> None:
+    def _begin_quit(self) -> None:
+        """_quitting first (PING -> QUITTING), then the control port closed at once (open_mod / ensure_running
+        start a new copy instead of trusting "OK" from this dying one, 17.11.2026). Idempotent."""
         self._quitting = True
-        for p in self.pushers:
-            p.stop()
         try:
-            self._srv.close()                         # the port is free at once (open_mod starts a new one)
+            self._srv.close()
         except (AttributeError, OSError):
             pass
+
+    def quit(self) -> None:
+        self._begin_quit()
+        for p in self.pushers:
+            p.stop()
         try:
             if self._tray is not None:
                 self._tray.stop()
@@ -1605,12 +1656,16 @@ class ProfilesConsole:
         verb = verb.upper()
         if verb == "VERSION":                            # code stamp this console runs (stale check)
             return CODE_STAMP
-        if verb == "PING":
+        if verb == "PING":                               # a copy that is closing is not alive (17.11.2026)
+            return "QUITTING" if self._quitting else "OK"
+        if verb == "SHOW":                               # the default view: the web section or the Tk window
+            self._ui(self.show_default)
             return "OK"
-        if verb == "SHOW":
+        if verb == "SHOW_TK":                            # always the Tk window (the old view)
             self._ui(self.show)
             return "OK"
         if verb == "QUIT":
+            self._begin_quit()                           # the port is free now, before the Tk thread takes the job
             self._ui(self.quit)
             return "OK"
         if verb == "REFRESH":                            # the host changed data we show: fetch + push now
@@ -1628,6 +1683,9 @@ class ProfilesConsole:
             return "OK"
         if verb == "IPC":                                # a script's line relayed by the host
             return self.store.handle_ipc(rest)
+        if verb == "WEB":                                # the main window's web section (web_api.py)
+            import web_api
+            return web_api.handle(self, rest)
         if verb == "EVENT":
             name, _, body = rest.strip().partition(" ")
             try:
@@ -1675,7 +1733,8 @@ class ProfilesConsole:
             return items
 
         menu = pystray.Menu(
-            pystray.MenuItem("Показать пульт", later(self.show), default=True),
+            pystray.MenuItem("Показать пульт", later(self.show_default), default=True),
+            pystray.MenuItem("🖥 Старый вид (Tk)", later(self.show)),
             pystray.MenuItem("⌂ Открыть vless2socks", later(self.go_main)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Профили", pystray.Menu(lambda: profile_menus())),
@@ -1755,6 +1814,16 @@ def main(argv: Optional[list] = None) -> int:
         if not background:
             send_console("SHOW")
         return 0
+    # the instance lock (mod_host.InstanceLock, 17.11.2026): written once the control port is ours, removed at exit.
+    # No traffic here - nothing to wait for; the lock keeps "which copy is this mod" for --mod-restart (adopt_running)
+    try:
+        import atexit
+        import mod_host
+        lock = mod_host.InstanceLock(MOD_ID, log=log)
+        lock.take()
+        atexit.register(lock.release)
+    except Exception as e:
+        log(f"instance lock: {type(e).__name__}: {e}")
     app.root.mainloop()
     return 0
 

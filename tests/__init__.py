@@ -155,6 +155,15 @@ def _isolate_data_files() -> None:
         settings_manager.DEFAULT_SETTINGS["backup_dir"] = str(tmp / "backups")
     except Exception:
         pass
+    try:                                  # SPEC main 15: settings "webui_default" (real default True) opens the web
+        from host_web import launch as _web_launch      # view; GUI tests keep the Tk paths - a test of the web branch
+        _web_launch._real_wants_web = _web_launch.wants_web     # patches launch.wants_web, its own test uses
+        _web_launch.wants_web = (lambda get=None:                # _real_wants_web. And no test ever starts a real
+                                 False if get is None else _web_launch._real_wants_web(get))   # web window:
+        _web_launch.POPEN = lambda *a, **kw: None
+        _web_launch.SIGNAL = lambda name: False          # ... and never quits one (gui._exit -> quit_webui)
+    except Exception:
+        pass
     import backup_manager
     backup_manager.ROOT_DIR = tmp
     backup_manager.ENV_FILE = tmp / ".env"
@@ -216,7 +225,7 @@ def _isolate_data_files() -> None:
         return call
 
     class _ModHostNoLaunch:
-        open_mod = staticmethod(lambda m, popen=None, wait=None: "test")
+        open_mod = staticmethod(lambda m, popen=None, wait=None, show="SHOW": "test")
         ensure_running = staticmethod(lambda m, popen=None, wait=None, timeout=8.0: False)
         send_control = staticmethod(_no_real_port("send_control"))
         request_control = staticmethod(_no_real_port("request_control"))

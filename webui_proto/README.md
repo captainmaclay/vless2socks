@@ -56,6 +56,8 @@ If `/api/state` fails, the frontend falls back to mock automatically and shows a
 
 ## Tests
 
+> Agents (user decision 15.11.2026): the only test command is the sharded runner `node e2e/run_shards.mjs` (`--affected` after a change, `--full` twice to ALL GREEN before a report / commit; `npx tsc --noEmit` in `frontend` for frontend changes), see `../TESTING.md` and `docs/main/WORKFLOW.md`. The commands below are its building blocks for manual debugging. The old Tk unittest suite (`tools/test_shards.py`, `run_tests.py`) is obsolete and is not run.
+
 | Suite | Command | Notes |
 |---|---|---|
 | Backend API (pytest) | `.venv\Scripts\python -m pytest backend\test_api.py -q` | temp sandbox via `PROTO_DATA_DIR` |

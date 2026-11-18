@@ -22,6 +22,9 @@ rest of the WorkSpace pool of the same type: an economical background TCP check 
 candidates (PROBE_FACTOR per missing place), then the best ones are started as *pending* and become members once
 they run healthy (PENDING_TIMEOUT_S, else they are dropped and the next one is tried).
 
+Stop-list / back-off pause (node_backoff.py): a stop-listed node is neither picked nor stopped (pinned in the
+snapshot); a paused one is not a candidate until its pause is over (a member that pauses leaves the set).
+
 This module has no Tk code. The planner (``compute_plan``) is pure; the GUI snapshots the proxies
 (``snapshot``), runs ``RotationEngine.plan`` in a background thread and applies the plan on the GUI thread.
 Spec: SYSTEM_PROFILE_SPEC.md, section "Auto-Rotation".
@@ -37,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence
 
+import node_backoff
 import settings_manager
 
 ENABLED_KEY = "auto_rotation_enabled"
@@ -103,6 +107,25 @@ def limits() -> dict[str, int]:
     return {k: get_count(k) for k in KINDS}
 
 
+#: Extra startup reserve (16.11.2026, SYSTEM_PROFILE_SPEC.md 27.7): at program start the Watcher starts this many
+#: proxies of the scope in addition to the model (N VLESS + M AmneziaWG) - the next best candidates by the same
+#: ranking (rank_key), not members: never revived and never stopped by the rotation; a member that fails is replaced
+#: by an up and healthy one first, so they are a warm standby. 0 - none (the default).
+EXTRA_KEY = "startup_extra_reserve"
+DEFAULT_EXTRA = 0
+MAX_EXTRA = 50
+
+
+def get_extra(get: Optional[Callable[..., Any]] = None) -> int:
+    get = get or settings_manager.get_setting
+    try:
+        raw = get(EXTRA_KEY, DEFAULT_EXTRA)
+        n = DEFAULT_EXTRA if isinstance(raw, bool) else int(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_EXTRA
+    return max(0, min(MAX_EXTRA, n))
+
+
 # ── classification ──
 def kind_of_cfg(cfg: Any) -> str:
     """"vless" / "awg" (AmneziaWG: amneziawg:// or awg://, or a raw .conf with the AWG fields); "" for the rest
@@ -130,7 +153,9 @@ def member_id(inst_or_cfg: Any) -> str:
 
 def chain_nodes(instances: Iterable[Any]) -> set:
     """sids of the nodes the chains kept up need (chains_model.needed_nodes: hops, pools, sets, bridges of
-    service chains, exits riding a chain); an empty set when the chains cannot be read."""
+    service chains, exits riding a chain); an empty set when the chains cannot be read. Lean startup (setting
+    "lean_startup", on by default, 16.11.2026): of the pools / sets only the refs / prefs of the hops and units plus
+    "chains_bridge_reserve" spare candidates per chain - the rest of a pool is started by the chains mod on demand."""
     try:
         import chains_model
         return chains_model.needed_nodes(instances)
@@ -298,6 +323,9 @@ def snapshot(instances: Iterable[Any], scope: str, scope_ws: Any, health: Health
         running = bool(getattr(inst, "running", False))
         if running:
             snap.running.add(sid)
+        if node_backoff.is_stoplisted(inst):
+            snap.pinned.add(sid)            # stop-list: never picked, never stopped by the rotation
+            continue
         if is_pinned(inst, chain_sids):
             snap.pinned.add(sid)
             continue
@@ -306,7 +334,7 @@ def snapshot(instances: Iterable[Any], scope: str, scope_ws: Any, health: Health
         if not kind or (scope_ws is not None and not workspaces.contains(scope_ws, cfg)):
             continue
         try:
-            if exclude(inst):
+            if exclude(inst) or node_backoff.is_paused(inst):     # back-off pause: not picked meanwhile
                 continue
         except Exception:
             continue
@@ -691,6 +719,32 @@ def prime(instances: Iterable[Any], scope: str, scope_ws: Any, health: Optional[
         apply_plan(st, snap.scope, plan, now)
         save_state()
     return plan
+
+
+def extra_reserve(snap: Snapshot, scope_state: dict, n: int, health: Health) -> list:
+    """The extra startup reserve (pure): `n` sids of the scope beyond the rotation set - not members / pending, not
+    running, eligible - best first by rank_key over both kinds (the order the rotation fills its places in)."""
+    if n <= 0:
+        return []
+    taken = {s for k in KINDS for s in (scope_state.get("members") or {}).get(k, [])}
+    taken |= set(scope_state.get("pending") or {})
+    stats = {c.sid: health.stats(c.key) for c in snap.cands}
+    pool = [c for c in snap.cands if c.sid not in taken and not c.running and eligible(c, stats[c.sid])]
+    pool.sort(key=lambda c: rank_key(c, stats[c.sid], health.score(c.key)))
+    return [c.sid for c in pool[:n]]
+
+
+def startup_extras(instances: Iterable[Any], scope: str, scope_ws: Any, health: Optional[Health] = None,
+                   exclude: Callable[[Any], bool] = lambda i: False, n: Optional[int] = None) -> list:
+    """Program start (after prime): the extra startup reserve of the scope (get_extra() when `n` is None)."""
+    n = get_extra() if n is None else n
+    if n <= 0:
+        return []
+    health = health or Health()
+    snap = snapshot(instances, scope, scope_ws, health, exclude=exclude)
+    with _LOCK:
+        sc = json.loads(json.dumps(state().scope(snap.scope)))
+    return extra_reserve(snap, sc, n, health)
 
 
 def outside_pool(instances: Iterable[Any], scope: Optional[str] = None, scope_ws: Any = None) -> list:

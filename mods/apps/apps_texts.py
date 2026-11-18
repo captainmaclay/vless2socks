@@ -29,6 +29,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "tun_host_down": "vless2socks не отвечает - список прокси недоступен",
         "tun_paused": "на время установки задачи TUN выключен, затем поднимется сам",
         "tun_error": "Ошибка: {error} (повтор через {sec} с)",
+        "tun_net_wait": "Нет сети (сон / переподключение) - TUN поднимется сам, как только сеть вернётся ({error})",
         "rights": "Права:",
         "task_ok": "задача планировщика установлена - TUN поднимается без окон UAC",
         "task_mihomo_old": "задача работает без UAC на прежнем mihomo. Есть новый: нажмите \"Переустановить\" "
@@ -214,6 +215,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "tun_host_down": "vless2socks does not answer - no proxy list",
         "tun_paused": "the TUN is off while the task is being installed, then it comes up by itself",
         "tun_error": "Error: {error} (retry in {sec} s)",
+        "tun_net_wait": "No network (sleep / reconnect) - the TUN comes back by itself once the network does ({error})",
         "rights": "Rights:",
         "task_ok": "the scheduler task is installed - the TUN starts without UAC prompts",
         "task_mihomo_old": "the task works without UAC on the previous mihomo. A newer one is here: press \"Reinstall\" "

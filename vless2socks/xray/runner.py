@@ -62,6 +62,7 @@ def write_config(
     path = target_dir / filename
 
     data = build_xray_config(config, legacy_vnext=legacy_vnext)
+    data = _apply_dup_vps(config, data)
     path.write_text(
         json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
@@ -69,6 +70,23 @@ def write_config(
         with contextlib.suppress(OSError):
             path.chmod(0o600)
     return path
+
+
+def _apply_dup_vps(config: AppConfig, data: dict[str, Any]) -> dict[str, Any]:
+    """Дублирование пакетов через VPS (dup_vps.json): конечный узел цепочки с включённым режимом ходит к серверу
+    не через bridge-hop, а через WireGuard dup-wg -> udp_dup. Только узел с bridgeVia; иначе конфиг как есть."""
+    via = getattr(config, "bridge_via", "") or ""
+    if not via:
+        return data
+    try:
+        from .. import dup_vps_model
+        res = dup_vps_model.apply_to_xray(data, via)
+    except Exception as exc:  # noqa: BLE001 - режим дублирования не должен ломать обычный запуск
+        log.warning("dup_vps: конфиг не изменён: %s", exc)
+        return data
+    if res is not data:
+        log.info("dup_vps: узел идёт к серверу через %s (дублирование через VPS)", dup_vps_model.WG_TAG)
+    return res
 
 
 class XrayProcess:
@@ -277,7 +295,7 @@ class XrayProcess:
                         ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        creationflags=0x08000000,
+                        **no_window_kwargs(),
                     )
                 except Exception:
                     pass

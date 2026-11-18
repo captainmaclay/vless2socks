@@ -35,7 +35,7 @@ def chains_with_subs(n_subs=2):
     return chains_model.normalize(d)
 
 
-def fake_apply(data, chain, nodes=(), apps=None):
+def fake_apply(data, chain, nodes=(), apps=None, busy=()):
     """apply_standard as the model does it: the flag and STANDARD_UNITS units (bridges Proxy-2, Proxy-3)."""
     chain["failover"] = "standard"
     chain["unit"] = {"id": "unit-1", "port": 0, "bridge_port": 0}
@@ -378,7 +378,7 @@ class SelectModeTest(_Console):
         app.select_chain(self.cid, True)
         app.select_chain(self.cid2, True)
 
-        def apply(data, chain, nodes=(), apps=None):
+        def apply(data, chain, nodes=(), apps=None, busy=()):
             if chain["id"] == self.cid:
                 raise ValueError("нет мостов")
             return fake_apply(data, chain)

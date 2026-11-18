@@ -20,6 +20,21 @@ neither ado nor rmo breaks the connections that run (rmo of a missing tag answer
 The public bridge-in keeps the lock of 15.7: only the node's server, else blackhole (chain_runtime._bridge_rules
 with the balancer instead of an outbound), no sniffing.
 
+"Главный ∥ мост" (parallel_main of a service On-Bridge chain, active-active, 17.11.2026; `parallel` of
+build_front_config): the node's bridge traffic goes to BOTH the main node and the current bridge at once, never
+switched between them:
+
+    node -> bridge-in -> bal-bridge (roundRobin over "via-main" + "par-*", fallbackTag block)
+            via-main      -> socks 127.0.0.1:<system_tun_port> (the main node's socket)
+            par-<unit id> -> socks 127.0.0.1:<that unit's bridge port> (the current bridge = the active unit)
+
+A burstObservatory (PAR_PROBE_INTERVAL, sampling 2, timeout 5 s, PROBE_URL) keeps a dead participant out of the
+round robin; none alive - block. `api bo` of bal-bridge is NEVER sent in this mode (an override fixes one
+outbound, the round robin is gone) - switch(parallel=True) moves only bal-chain; the bridge participant is replaced
+through the API (set_par_bridge: `ado` of the new one first, then `rmo` of the old one), the main one is taken out /
+put back by set_via_main (its health, mods/chains/chains_units). Checked on xray 26.10.21. The probe of par-*
+crosses the unit's bridge-in (15.7 lock): the unit's bridge_dests carry www.gstatic.com:80 in this mode.
+
 A unit config is chain_runtime.build_chain_config of the unit's copy of the chain, post-processed (unit_config):
 - killswitch: chain-in, chain-http and every bridge-in* -> block (the first rule);
 - node mode: an extra inbound `probe-node` (socks, no sniffing) with the 15.7 lock, routed like bridge-in (to the
@@ -42,10 +57,18 @@ from .noconsole import no_window_kwargs
 
 __all__ = ["BAL_CHAIN", "BAL_BRIDGE", "API_TAG", "PROBE_NODE", "API_SERVICES", "unit_tag", "unit_outbounds",
            "build_front_config", "front_units", "unit_config", "api_bo_args", "api_ado_args", "api_rmo_args",
-           "switch", "add_unit", "remove_unit", "front_signature", "front_dir", "unit_dir", "last_error"]
+           "switch", "add_unit", "remove_unit", "front_signature", "front_dir", "unit_dir", "last_error",
+           "VIA_MAIN", "PAR_PREFIX", "PAR_PROBE_DEST", "par_tag", "par_outbound", "via_main_outbound",
+           "set_par_bridge", "set_via_main", "parallel_of"]
 
 BAL_CHAIN = "bal-chain"
 BAL_BRIDGE = "bal-bridge"
+VIA_MAIN = "via-main"                                  # parallel mode: the main node's socket
+PAR_PREFIX = "par-"                                    # parallel mode: the current bridge (par-<unit id>)
+PAR_PROBE_INTERVAL = "10s"                             # burstObservatory: 10 s is the least that works (26.10.21)
+PAR_PROBE_SAMPLING = 2
+PAR_PROBE_TIMEOUT = "5s"
+PAR_PROBE_DEST = (chain_runtime.PROBE_HOST, 80)        # what the probe of par-* dials through the unit's bridge-in
 API_TAG = "api"
 PROBE_NODE = "probe-node"
 API_TIMEOUT_S = 5.0
@@ -82,6 +105,41 @@ def unit_outbounds(uid: str, port: Any, bridge_port: Any = 0, node_mode: bool = 
     return out
 
 
+def par_tag(uid: str) -> str:
+    """Parallel mode: the front's outbound of the bridge participant (unit `uid`'s bridge port)."""
+    return f"{PAR_PREFIX}{uid}"
+
+
+def par_outbound(uid: str, bridge_port: Any) -> dict:
+    """Parallel mode: `par-<uid>` - socks to 127.0.0.1:<unit uid's bridge port> (the current bridge)."""
+    return {"tag": par_tag(uid), "protocol": "socks", "settings": {
+        "servers": [{"address": "127.0.0.1", "port": _port(bridge_port, f"{uid}: мост")}]}}
+
+
+def via_main_outbound(main_port: Any) -> dict:
+    """Parallel mode: `via-main` - socks to 127.0.0.1:<system_tun_port> (the main node's socket)."""
+    return {"tag": VIA_MAIN, "protocol": "socks", "settings": {
+        "servers": [{"address": "127.0.0.1", "port": _port(main_port, "главный узел")}]}}
+
+
+def parallel_of(parallel: Any) -> Optional[dict]:
+    """The normalized `parallel` of build_front_config / front_signature: None - off; else {"main_port": int (0 - no
+    via-main: the main node is off or rides this chain's node - a loop), "main": include via-main now (its health),
+    "bridge": the unit of the bridge participant (None - the active one)}."""
+    if not parallel:
+        return None
+    p = parallel if isinstance(parallel, dict) else {}
+    try:
+        mp = int(p.get("main_port") or 0)
+    except (TypeError, ValueError):
+        mp = 0
+    if not 1 <= mp <= 65535:
+        mp = 0
+    bridge = p.get("bridge")
+    return {"main_port": mp, "main": bool(p.get("main", True)) and bool(mp),
+            "bridge": str(bridge) if bridge else None}
+
+
 def _port(value: Any, what: str) -> int:
     try:
         port = int(value)
@@ -93,11 +151,14 @@ def _port(value: Any, what: str) -> int:
 
 
 def build_front_config(port: int, units: list, active: Optional[str], api_port: int,
-                       bridge_port: Optional[int] = None, bridge_dests: Optional[list] = None) -> dict:
+                       bridge_port: Optional[int] = None, bridge_dests: Optional[list] = None,
+                       parallel: Optional[dict] = None) -> dict:
     """The front xray: `port` - the public chain port (SOCKS5; HTTP on port + HTTP_OFFSET), `units` -
     [{"id", "port", "bridge_port"}] (their internal ports), `active` - the unit the balancers select (None - block),
     `api_port` - the API (API_SERVICES) on 127.0.0.1. Node mode: `bridge_port` - the public bridge port (the node's
-    bridgeVia), `bridge_dests` - [(host, port)] of the node's server (15.7; none - ChainError, fail closed)."""
+    bridgeVia), `bridge_dests` - [(host, port)] of the node's server (15.7; none - ChainError, fail closed).
+    `parallel` (node mode only; parallel_of) - "Главный ∥ мост": bal-bridge is a roundRobin over via-main (when
+    "main") and par-<bridge unit> with fallbackTag block and a burstObservatory over both."""
     port = _port(port, "цепочка")
     if port > 65535 - HTTP_OFFSET:
         raise ChainError("фронт цепочки: нет порта (цепочка)")
@@ -120,6 +181,7 @@ def build_front_config(port: int, units: list, active: Optional[str], api_port: 
     inbounds = [_socks_in("chain-in", port, True, sniff=False), http_in]
     rules: list[dict] = [{"type": "field", "inboundTag": ["chain-in", "chain-http"], "balancerTag": BAL_CHAIN}]
     balancers = [{"tag": BAL_CHAIN, "selector": [_target(active, "c")]}]
+    observatory: Optional[dict] = None
     if node_mode:
         bport = _port(bridge_port, "мост")
         dests = chain_runtime._bridge_dests_of({1: list(bridge_dests or [])}, 1)
@@ -129,14 +191,31 @@ def build_front_config(port: int, units: list, active: Optional[str], api_port: 
                 del rule["outboundTag"]
                 rule["balancerTag"] = BAL_BRIDGE
             rules.append(rule)
-        balancers.append({"tag": BAL_BRIDGE, "selector": [_target(active, "b")]})
-    return {
+        par = parallel_of(parallel)
+        if par is None:
+            balancers.append({"tag": BAL_BRIDGE, "selector": [_target(active, "b")]})
+        else:
+            if par["main"]:
+                outbounds.append(via_main_outbound(par["main_port"]))
+            puid = par["bridge"] if par["bridge"] in ids else active
+            if puid:
+                bp = next(u.get("bridge_port") for u in units if str(u.get("id") or "") == puid)
+                outbounds.append(par_outbound(puid, bp))
+            balancers.append({"tag": BAL_BRIDGE, "selector": [VIA_MAIN, PAR_PREFIX],
+                              "strategy": {"type": "roundRobin"}, "fallbackTag": BLOCK_TAG})
+            observatory = {"subjectSelector": [VIA_MAIN, PAR_PREFIX], "pingConfig": {
+                "destination": chain_runtime.PROBE_URL, "interval": PAR_PROBE_INTERVAL,
+                "sampling": PAR_PROBE_SAMPLING, "timeout": PAR_PROBE_TIMEOUT}}
+    out = {
         "log": {"loglevel": "warning", "access": "none"},
         "api": {"tag": API_TAG, "listen": f"127.0.0.1:{api_port}", "services": list(API_SERVICES)},
         "inbounds": inbounds,
         "outbounds": outbounds,
         "routing": {"domainStrategy": "AsIs", "rules": rules, "balancers": balancers},
     }
+    if observatory is not None:
+        out["burstObservatory"] = observatory
+    return out
 
 
 def front_units(config: dict) -> dict:
@@ -156,10 +235,17 @@ def front_units(config: dict) -> dict:
     return {k: (v[0], v[1]) for k, v in out.items()}
 
 
-def front_signature(port: int, bridge_port: Optional[int], bridge_dests: Optional[list]) -> str:
-    """What makes two fronts equal apart from their units (public ports, the node's server): restart when changed."""
-    body = json.dumps({"port": int(port or 0), "bridge": int(bridge_port or 0),
-                       "dests": sorted(f"{h}:{p}" for h, p in (bridge_dests or []))}, sort_keys=True)
+def front_signature(port: int, bridge_port: Optional[int], bridge_dests: Optional[list],
+                    parallel: Optional[dict] = None) -> str:
+    """What makes two fronts equal apart from their units (public ports, the node's server, the parallel mode and
+    the main node's port in it): restart when changed. The participants of the parallel mode (the bridge unit, the
+    main one in / out by its health) are not in it: they change through the API."""
+    obj: dict = {"port": int(port or 0), "bridge": int(bridge_port or 0),
+                 "dests": sorted(f"{h}:{p}" for h, p in (bridge_dests or []))}
+    par = parallel_of(parallel) if bridge_port else None
+    if par is not None:                               # the old signature stays the same while the mode is off
+        obj["parallel"] = {"main_port": par["main_port"]}
+    body = json.dumps(obj, sort_keys=True)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()[:32]
 
 
@@ -272,10 +358,52 @@ def remove_unit(xray: Any, api_port: int, uid: str, bridge: bool = False,
     return _call(run, api_rmo_args(xray, api_port, tags))
 
 
+def set_par_bridge(xray: Any, api_port: int, new_uid: Optional[str], new_bridge_port: Any = 0,
+                   old_uid: Optional[str] = None, run: Callable[..., Any] = subprocess.run) -> bool:
+    """Parallel mode: the bridge participant of the running front becomes unit `new_uid` (its bridge port): `ado`
+    of par-<new> FIRST, then `rmo` of par-<old> (the round robin never runs without a bridge while one is there);
+    `new_uid` None - only the old one is removed. The same unit - its outbound replaced (a changed port). True when
+    xray answered 0 every time. Never raises."""
+    errs = []
+    if new_uid:
+        try:
+            ob = par_outbound(new_uid, new_bridge_port)
+        except ChainError:
+            _last.err = f"{par_tag(new_uid)}: нет порта моста"
+            return False
+        if old_uid == new_uid:                       # the same unit, its port changed: replace
+            if not _call(run, api_rmo_args(xray, api_port, [par_tag(old_uid)])):
+                return False
+            old_uid = None
+        if not _call(run, api_ado_args(xray, api_port), json.dumps({"outbounds": [ob]}).encode("utf-8")):
+            return False
+    if old_uid and old_uid != new_uid:
+        if not _call(run, api_rmo_args(xray, api_port, [par_tag(old_uid)])):
+            errs.append(last_error())
+    _last.err = "; ".join(errs)
+    return not errs
+
+
+def set_via_main(xray: Any, api_port: int, main_port: Optional[int],
+                 run: Callable[..., Any] = subprocess.run) -> bool:
+    """Parallel mode: via-main into the running front (`main_port` - the main node's socket; `ado`) or out of it
+    (None / 0 - `rmo`: the main node failed its probes). True when xray answered 0. Never raises."""
+    if not main_port:
+        return _call(run, api_rmo_args(xray, api_port, [VIA_MAIN]))
+    try:
+        ob = via_main_outbound(main_port)
+    except ChainError:
+        _last.err = f"{VIA_MAIN}: нет порта главного узла"
+        return False
+    return _call(run, api_ado_args(xray, api_port), json.dumps({"outbounds": [ob]}).encode("utf-8"))
+
+
 def switch(xray: Any, api_port: int, active: Optional[str], bridge: bool,
-           run: Callable[..., Any] = subprocess.run) -> bool:
+           run: Callable[..., Any] = subprocess.run, parallel: bool = False) -> bool:
     """Point the balancers of the running front at unit `active` (None - block): True when every override
-    answered 0. Never raises."""
+    answered 0. Never raises. `parallel` ("Главный ∥ мост") - only bal-chain: an override of bal-bridge would fix
+    one outbound and end the round robin (its bridge participant changes by set_par_bridge)."""
+    bridge = bool(bridge) and not parallel
     pairs = [(BAL_CHAIN, _target(active, "c"))] + ([(BAL_BRIDGE, _target(active, "b"))] if bridge else [])
     ok = True
     errs = []
