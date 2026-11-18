@@ -39,6 +39,9 @@ PAR_OWN = "par_own"
 _UNIT_RE = re.compile(r"^unit-(\d+)$")
 FAILS_TO_SWITCH = 3                       # the active unit fails this many probes in a row -> switch at once
                                           # (2 switched chain-14 58 times / h on slow answers, 11.11.2026)
+FAIL_SPAN_S = 20.0                        # ...AND the first of those failures is at least this old (18.11.2026:
+                                          # 3 fails in 6 s of 2 s ticks put chain-22 units in killswitch every
+                                          # 30-60 s on a path that was only slow); 0 - the count alone
 
 
 def _cm():
@@ -679,6 +682,7 @@ class UnitHealth:
         self.ms: Optional[int] = None
         self.kill = False
         self.error = ""
+        self.fail_since: Optional[float] = None   # clock of the first failure of the current run of failures
 
     def eligible(self) -> bool:
         return not self.kill and self.ok is True
@@ -688,25 +692,31 @@ class UnitHealth:
                 "error": self.error}
 
 
-def record(h: UnitHealth, ok: bool, ms: Optional[int]) -> bool:
-    """One end-to-end probe of a unit (not in killswitch). True - it has just failed FAILS_TO_SWITCH in a row:
-    the killswitch goes on (the caller restarts it closed and re-picks its bridge)."""
+def record(h: UnitHealth, ok: bool, ms: Optional[int], now: Optional[float] = None,
+           span: float = FAIL_SPAN_S) -> bool:
+    """One end-to-end probe of a unit (not in killswitch). True - it has just failed FAILS_TO_SWITCH in a row and
+    (with `now`) the first of them is at least `span` s old: the killswitch goes on (the caller restarts it closed
+    and re-picks its bridge). Without `now` the count alone decides."""
     if h.kill:
         return False
     if ok:
-        h.fails, h.ok, h.ms, h.error = 0, True, ms, ""
+        h.fails, h.ok, h.ms, h.error, h.fail_since = 0, True, ms, "", None
         return False
     h.fails += 1
-    if h.fails >= FAILS_TO_SWITCH:
+    if h.fail_since is None and now is not None:
+        h.fail_since = now
+    if h.fails >= FAILS_TO_SWITCH and (now is None or span <= 0 or h.fail_since is None
+                                       or now - h.fail_since >= span):
         h.ok, h.ms, h.kill = False, None, True
         h.error = "не отвечает - killswitch, подбирает мост"
+        h.fail_since = None
         return True
     return False
 
 
 def lift(h: UnitHealth, ms: Optional[int]) -> None:
     """A working bridge was found and the end-to-end probe passed: the killswitch goes off, the unit is eligible."""
-    h.kill, h.fails, h.ok, h.ms, h.error = False, 0, True, ms, ""
+    h.kill, h.fails, h.ok, h.ms, h.error, h.fail_since = False, 0, True, ms, "", None
 
 
 def choose_active(active: Optional[str], health: dict) -> Optional[str]:
@@ -726,7 +736,7 @@ def deep(x: Any) -> Any:
     return copy.deepcopy(x)
 
 
-__all__ = ["FAILS_TO_SWITCH", "has_subs", "units", "solo_front", "runs_front", "front_units", "unit_of", "unit_ports", "sub_problem",
+__all__ = ["FAILS_TO_SWITCH", "FAIL_SPAN_S", "has_subs", "units", "solo_front", "runs_front", "front_units", "unit_of", "unit_ports", "sub_problem",
            "has_openvpn", "OPENVPN_NO_SUBS", "bridge_pool", "free_bridge", "add_sub", "remove_sub", "swap", "set_ref",
            "allocate_unit_ports", "clean", "main_id", "unit_hop", "unit_chain", "set_unit_hop", "new_unit_hop", "unit_sets",
            "STANDARD", "STANDARD_UNITS", "is_standard", "standard_problem", "apply_standard", "clear_standard",

@@ -1058,7 +1058,10 @@ class ChainsConsole:
         never takes one (17.11.2026). The chain's own units are excluded by free_bridge itself."""
         claims = getattr(self.watcher, "bridges", None)
         try:
-            return {s for s, (c, _u) in claims.snapshot().items() if c != cid} if claims is not None else set()
+            if claims is None:
+                return set()
+            resv = claims.reservations() if hasattr(claims, "reservations") else {}
+            return {s for s, (c, _u) in list(claims.snapshot().items()) + list(resv.items()) if c != cid}
         except Exception:
             return set()
 
@@ -3007,6 +3010,16 @@ class ChainsConsole:
             return "OK"
         if verb == "STATE":
             return json.dumps(self.state(), ensure_ascii=False)
+        if verb == "CLAIMS":                         # exclusive bridges over every chain (check of the rule)
+            b = getattr(self.watcher, "bridges", None)
+            if b is None:
+                return json.dumps({"ok": False})
+            runs = {}
+            for cid, run in list(getattr(getattr(self.watcher, "units", None), "runs", {}).items()):
+                runs[cid] = {u.uid: {"ref": u.ref, "via": u.via} for u in list(run.units.values())}
+            return json.dumps({"ok": True, "held": {s: list(v) for s, v in b.snapshot().items()},
+                               "reserved": {s: list(v) for s, v in b.reservations().items()}, "units": runs},
+                              ensure_ascii=False)
         if verb == "LOG":                            # LOG [n]: the last n lines (default 50) of the mod's log
             try:
                 n = max(1, min(200, int(rest or 50)))

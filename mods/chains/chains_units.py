@@ -100,6 +100,11 @@ POOL_WORKERS = 40                                # re-pick: the whole pool at on
 # in killswitch each swept 39 bridges x 40 workers every REPICK_S - ~270 probes of 6 connections at once, every
 # probe ran past PROBE_S, even the bridges answering in 0.6 s alone failed: "pool silent" forever)
 POOL_SWEEPS = 2
+# a re-pick sweep reserves the free bridges it probes (decision of the user 18.11.2026: units of "Главный узел",
+# "Резервный узел" and WorkProxy swept one pool at once, picked the same best bridge and lost it to each other -
+# 912 "taken meanwhile" a day, each loser stayed in killswitch longer): reserved ones are busy for every other pick
+# until the sweep ends (released at once) or this long (a sweep that died)
+RESERVE_S = 60.0
 _POOL_SWEEP = threading.BoundedSemaphore(POOL_SWEEPS)
 SOCKET_SCHEME = "socket:"
 ON_DEMAND_GAP_S = 60.0                           # lean startup: a bridge started on demand is not started again
@@ -110,8 +115,20 @@ API_RETRY_S = (0.5, 1.5)                         # pauses before the 2nd / 3rd t
                                                  # restarted every front and every exit node)
 UDP_NODES = ("wireguard", "amneziawg")           # node protocols whose session dies with the front (NODE_RESTART)
 BLOCK_ERROR = "все единицы лежат - killswitch цепочки, узел ждёт"
-MAIN_FAILS_OUT = 3                               # parallel mode: failed probes of the main node in a row -> via-main
-                                                 # leaves the front (rmo); the first passed one puts it back (ado)
+MAIN_FAILS_OUT = 3                               # parallel mode: failed probes of the main node in a row (and the
+                                                 # first of them FAIL_SPAN_S old) -> via-main leaves the front (rmo)
+# probe cadence and hysteresis (18.11.2026: chain-22 "Главный узел" units went killswitch / repick every 30-60 s and
+# via-main of 7 parallel chains flapped out / in every few seconds - every unit and the main node were probed every
+# 2 s tick, 7 chains probed :1888 each on their own, the first passed probe put via-main back; the probes themselves
+# loaded the node: answers of 5-6 s against the 6 s timeout)
+PROBE_EVERY_S = 10.0                             # a unit / the main node whose last probe passed: probed this often;
+                                                 # after a failure - every tick until it is decided
+FAIL_SPAN_S = chains_failover.FAIL_SPAN_S        # killswitch / via-main out: N fails in a row spanning at least this
+MAIN_OKS_IN = 3                                  # via-main back in the front: passed probes in a row...
+MAIN_HOLD_S = 30.0                               # ...and at least this long out of the front; doubled on every
+MAIN_HOLD_MAX_S = 300.0                          # new exit within MAIN_FLAP_S of the last one (up to MAIN_HOLD_MAX_S)
+MAIN_FLAP_S = 600.0
+SHARED_TTL_S = 5.0                               # one probe of the same socket + target serves every chain this long
 DUP_BACKOFF_MIN_S = 2.0                          # udp_dup exited: restarted after 2, 4, 8 ... s
 DUP_BACKOFF_MAX_S = 60.0
 DUP_STABLE_S = 60.0                              # a udp_dup that ran this long resets the backoff
@@ -152,6 +169,43 @@ class BridgeClaims:
         self.clock = clock
         self._lock = threading.RLock()
         self._by_sid: dict[str, _Claim] = {}
+        self._resv: dict[str, _Claim] = {}          # sid -> the sweep that probes it now (`since` - its deadline)
+
+    def _resv_of(self, sid: str) -> Optional[_Claim]:
+        r = self._resv.get(sid)
+        if r is not None and self.clock() >= r.since:
+            del self._resv[sid]
+            return None
+        return r
+
+    def reserve(self, sids: list, cid: str, uid: str = "", who: str = "", ttl: float = RESERVE_S) -> list:
+        """A re-pick sweep of (cid, uid) takes the bridges of `sids` that nobody else holds or reserves - for the
+        probes of its sweep (no other pick may take them meanwhile). Returns those it reserved (order kept)."""
+        out = []
+        with self._lock:
+            until = self.clock() + float(ttl)
+            for sid in sids:
+                sid = str(sid or "")
+                if not sid:
+                    continue
+                cur = self._by_sid.get(sid)
+                if cur is not None and (cur.cid, cur.uid) != (cid, uid):
+                    continue
+                r = self._resv_of(sid)
+                if r is not None and (r.cid, r.uid) != (cid, uid):
+                    continue
+                self._resv[sid] = _Claim(cid, uid, who or f"{cid}/{uid or 'hop 1'}", (), until)
+                out.append(sid)
+        return out
+
+    def unreserve(self, cid: str, uid: str = "") -> None:
+        with self._lock:
+            for s in [s for s, r in self._resv.items() if (r.cid, r.uid) == (cid, uid)]:
+                del self._resv[s]
+
+    def reserved_by_others(self, cid: str, uid: str = "") -> set:
+        with self._lock:
+            return {s for s in list(self._resv) if (r := self._resv_of(s)) is not None and (r.cid, r.uid) != (cid, uid)}
 
     def holder(self, sid: str) -> Optional[_Claim]:
         with self._lock:
@@ -166,13 +220,18 @@ class BridgeClaims:
         """Why (cid, uid) may not take `sid` ("" - free or its own): "мост занят: <who>"."""
         c = self.holder(sid)
         if c is None or (c.cid, c.uid) == (cid, uid):
+            with self._lock:
+                r = self._resv_of(str(sid or ""))
+            if r is not None and (r.cid, r.uid) != (cid, uid) and c is None:
+                return f"мост проверяет: {r.who}"
             return ""
         return f"мост занят: {c.who}"
 
     def busy_set(self, cid: str, uid: str = "") -> set:
-        """Every bridge held by another owner than (cid, uid)."""
+        """Every bridge held by another owner than (cid, uid), or reserved by another owner's re-pick sweep."""
         with self._lock:
-            return {s for s, c in self._by_sid.items() if (c.cid, c.uid) != (cid, uid)}
+            return ({s for s, c in self._by_sid.items() if (c.cid, c.uid) != (cid, uid)}
+                    | self.reserved_by_others(cid, uid))
 
     def claim(self, sid: str, cid: str, uid: str = "", who: str = "", rank: tuple = (), steal: bool = True) -> tuple:
         """(cid, uid) takes `sid` (its old bridge is released): (True, None) - it was free / its own; (True, the
@@ -186,6 +245,9 @@ class BridgeClaims:
             cur = self._by_sid.get(sid)
             if cur is not None and (cur.cid, cur.uid) != (cid, uid) and (not steal or not tuple(rank) < tuple(cur.rank)):
                 return False, cur
+            r = self._resv_of(sid)
+            if cur is None and r is not None and (r.cid, r.uid) != (cid, uid) and not steal:
+                return False, r                          # another sweep probes it now: a new pick never takes it
             for s in [s for s, c in self._by_sid.items() if (c.cid, c.uid) == (cid, uid) and s != sid]:
                 del self._by_sid[s]
             mine = cur is not None and (cur.cid, cur.uid) == (cid, uid)
@@ -202,6 +264,10 @@ class BridgeClaims:
     def snapshot(self) -> dict:
         with self._lock:
             return {s: (c.cid, c.uid) for s, c in self._by_sid.items()}
+
+    def reservations(self) -> dict:
+        with self._lock:
+            return {s: (r.cid, r.uid) for s in list(self._resv) if (r := self._resv_of(s)) is not None}
 
 
 def claim_rank(chain: Optional[dict], hop: Optional[dict], active: bool) -> tuple:
@@ -319,6 +385,7 @@ class _Unit:
         self.last_ok: Optional[float] = None        # wall clock of its last passed end-to-end probe
         self.exit_logged = False                    # its xray exited: logged once
         self.par_ports: dict = {}                   # "Резервный узел": {hop index: [(sid, probe port), ...]}
+        self.probed_at: Optional[float] = None      # Watcher clock of its last end-to-end probe (PROBE_EVERY_S)
 
 
 class _Run:
@@ -374,6 +441,11 @@ class _Run:
         self.par_bridge: Optional[tuple] = None
         self.main_in_front = False
         self.main_fails = 0
+        self.main_oks = 0                         # passed probes in a row while via-main is out (MAIN_OKS_IN)
+        self.main_fail_since: Optional[float] = None
+        self.main_out_at: Optional[float] = None  # when via-main last left the front
+        self.main_hold = MAIN_HOLD_S              # how long it stays out at least (grows on flapping)
+        self.main_probed_at: Optional[float] = None
         self.main_ok: Optional[bool] = None
         self.main_ms: Optional[int] = None
         # "Дублирование через VPS": the wanted udp_dup args (None - the mode is off), its process, the backoff, the
@@ -465,8 +537,18 @@ class Units:
                  warmup_s: Optional[float] = None, profiles: Optional[Callable[[int], list]] = None,
                  port_open: Optional[Callable[[int], bool]] = None,
                  main_port: Optional[Callable[[dict, dict], Any]] = None,
-                 dup_popen: Optional[Callable[..., Any]] = None, dup_cfg: Optional[Callable[[], dict]] = None) -> None:
+                 dup_popen: Optional[Callable[..., Any]] = None, dup_cfg: Optional[Callable[[], dict]] = None,
+                 probe_every_s: float = PROBE_EVERY_S, fail_span_s: float = FAIL_SPAN_S,
+                 main_oks_in: int = MAIN_OKS_IN, main_hold_s: float = MAIN_HOLD_S,
+                 shared_ttl_s: float = SHARED_TTL_S) -> None:
         self.w = watcher
+        self.probe_every_s = float(probe_every_s)
+        self.fail_span_s = float(fail_span_s)
+        self.main_oks_in = max(1, int(main_oks_in))
+        self.main_hold_s = float(main_hold_s)
+        self.shared_ttl_s = float(shared_ttl_s)
+        self._shared: dict = {}                           # (port, target) -> [clock, result, lock]
+        self._shared_lock = threading.Lock()
         # "Дублирование через VPS": (cmd, log_path, cwd) -> a Popen-like (poll / terminate / wait / kill / pid);
         # () -> dup_vps.json settings (default dup_vps_model.load)
         self._dup_popen = dup_popen or _spawn_dup
@@ -802,6 +884,7 @@ class Units:
             elif run.parallel:
                 self.log(f"{cid}: parallel mode off")
             run.main_fails, run.main_ok, run.main_ms = 0, None, None
+            run.main_oks, run.main_fail_since, run.main_probed_at = 0, None, None
             run.main_in_front = bool(mport)
         run.parallel, run.par_main_port, run.par_main_why = par, int(mport or 0), mwhy
         if ni:                                   # more servers of the node (its duplicate VPS, dup_vps_model)
@@ -952,6 +1035,10 @@ class Units:
             return
         if getattr(run, "par_probing", False):
             return
+        now = self.w.clock()                       # every PROBE_EVERY_S, not every keep (18.11.2026)
+        if not self._is_due(getattr(run, "par_probed_at", None), now):
+            return
+        run.par_probed_at = now
         run.par_probing = True
 
         def work():
@@ -1327,24 +1414,41 @@ class Units:
         return True
 
     def _main_health(self, run: _Run, ok: bool, ms: Optional[int]) -> None:
-        """Parallel mode: one probe of the main node through its socket. MAIN_FAILS_OUT failures in a row -
-        via-main out of the running front; the first success - back in."""
+        """Parallel mode: one probe of the main node through its socket. Out of the running front: MAIN_FAILS_OUT
+        failures in a row, the first of them FAIL_SPAN_S old. Back in: MAIN_OKS_IN passed in a row and at least
+        main_hold s out (the hold doubles on every new exit within MAIN_FLAP_S, up to MAIN_HOLD_MAX_S)."""
+        now = self.w.clock()
         if ok:
-            run.main_fails, run.main_ok, run.main_ms = 0, True, ms
-            if not run.main_in_front and self._set_main(run, run.par_main_port):
-                run.main_in_front = True
-                self.log(f"{run.cid}: parallel: the main node answers again ({ms} ms) - via-main back in the front")
+            run.main_fails, run.main_fail_since, run.main_ok, run.main_ms = 0, None, True, ms
+            if run.main_in_front:
+                run.main_oks = 0
+                return
+            run.main_oks += 1
+            held = run.main_out_at is None or now - run.main_out_at >= run.main_hold
+            if run.main_oks < self.main_oks_in or not held:
+                return
+            if self._set_main(run, run.par_main_port):
+                run.main_in_front, run.main_oks = True, 0
+                self.log(f"{run.cid}: parallel: the main node answers again ({ms} ms, {self.main_oks_in} probes in a"
+                         f" row) - via-main back in the front")
             return
+        run.main_oks = 0
         run.main_fails += 1
         run.main_ms = None
-        if run.main_fails < MAIN_FAILS_OUT:
+        if run.main_fail_since is None:
+            run.main_fail_since = now
+        if run.main_fails < MAIN_FAILS_OUT or (self.fail_span_s > 0 and now - run.main_fail_since < self.fail_span_s):
             return
         run.main_ok = False
         if run.main_in_front and self._set_main(run, 0):
             run.main_in_front = False
+            flap = run.main_out_at is not None and now - run.main_out_at < MAIN_FLAP_S
+            run.main_hold = min(MAIN_HOLD_MAX_S, run.main_hold * 2) if flap else self.main_hold_s
+            run.main_out_at = now
             code, text = self._probe_fail(run.par_main_port)
             self.log(f"{run.cid}: parallel: the main node :{run.par_main_port} failed {run.main_fails} probes -"
-                     f" via-main out of the front (the bridge carries alone); reason={code}: {text}")
+                     f" via-main out of the front for at least {int(run.main_hold)} s (the bridge carries alone);"
+                     f" reason={code}: {text}")
 
     def _set_main(self, run: _Run, port: int) -> bool:
         """via-main into (`port`) / out of (0) the running front. False - the API failed (tried again next tick)."""
@@ -1447,14 +1551,23 @@ class Units:
                     self.log(f"{cid}: {ur.uid} xray process exited (code {code})"
                              + (" - the ACTIVE unit" if ur.uid == run.active else "")
                              + f" - restarted by the next keep; reason={R_PROC_EXIT}")
+            now = self.w.clock()
             todo = [(ur.uid, self._probe_port(run, ur)) for ur in run.units.values()
-                    if _alive(ur.proc) and not run.health.get(ur.uid, chains_failover.UnitHealth("")).kill]
+                    if _alive(ur.proc) and not run.health.get(ur.uid, chains_failover.UnitHealth("")).kill
+                    and self._due(ur.probed_at, run.health.get(ur.uid), now)]
             target = run.target
             # "Главный ∥ мост": the main node is probed through its socket with the same target (its path to the
-            # node's server)
+            # node's server); one probe serves every chain that asks within SHARED_TTL_S
             mport = int(run.par_main_port or 0) if run.parallel and _alive(run.front) else 0
-        todo = [(uid, p) for uid, p in todo if p]
-        res = self._many([p for _u, p in todo] + ([mport] if mport else []), target)
+            if mport and run.main_fails == 0 and run.main_in_front and not self._is_due(run.main_probed_at, now):
+                mport = 0
+            if mport:
+                run.main_probed_at = now
+            todo = [(uid, p) for uid, p in todo if p]
+            for uid, _p in todo:
+                run.units[uid].probed_at = now
+        res = self._many([p for _u, p in todo] + ([mport] if mport else []), target,
+                         shared=(mport,) if mport else ())
         warming = self._warming(run, [uid for uid, p in todo if not res.get(p, (False, None))[0]])
         with run.lock:
             if run.stop.is_set():
@@ -1482,7 +1595,7 @@ class Units:
                         self.log(f"{cid}: {uid} bridge :{ur.via} not up yet (warm-up) - probe not counted;"
                                  f" reason={R_WARMUP}")
                     continue
-                if chains_failover.record(h, ok, ms):
+                if chains_failover.record(h, ok, ms, now=self.w.clock(), span=self.fail_span_s):
                     dead.append((ur, h, port))
             if dead:
                 # why each one died: its own bridge (hop 1) probed in parallel - dead bridge vs. the path past it
@@ -1522,14 +1635,44 @@ class Units:
         res = self._many(list(via.values()), ("probe", 0))
         return {uid for uid, p in via.items() if not res.get(int(p), (False, None))[0]}
 
-    def _many(self, ports: list, target, workers: int = WORKERS) -> dict:
+    def _is_due(self, at: Optional[float], now: float) -> bool:
+        return at is None or self.probe_every_s <= 0 or now - at >= self.probe_every_s
+
+    def _due(self, at: Optional[float], h, now: float) -> bool:
+        """A unit is probed: its last probe failed / it has no verdict yet (every tick until decided) or its last
+        passed probe is PROBE_EVERY_S old."""
+        if h is None or h.fails or h.ok is not True:
+            return True
+        return self._is_due(at, now)
+
+    def _shared_measure(self, port: int, target) -> tuple:
+        """One probe of `port` + `target` for every chain asking within SHARED_TTL_S (the main node :1888 is probed
+        by every parallel chain): the first asks, the others wait for it and take its result."""
+        if self.shared_ttl_s <= 0:
+            return self.measure(port, target)
+        key = (int(port), repr(target))
+        with self._shared_lock:
+            ent = self._shared.setdefault(key, [None, None, threading.Lock()])
+        with ent[2]:
+            now = self.w.clock()
+            if ent[0] is not None and ent[1] is not None and now - ent[0] < self.shared_ttl_s:
+                return ent[1]
+            res = self.measure(port, target)
+            ent[0], ent[1] = self.w.clock(), res
+            return res
+
+    def _many(self, ports: list, target, workers: int = WORKERS, shared: tuple = ()) -> dict:
         ports = [int(p) for p in dict.fromkeys(ports) if p]
         if not ports:
             return {}
+        shared = {int(p) for p in shared if p}
+
+        def one(p):
+            return self._shared_measure(p, target) if p in shared else self.measure(p, target)
         if len(ports) == 1 or not self.threads:
-            return {p: self.measure(p, target) for p in ports}
+            return {p: one(p) for p in ports}
         with ThreadPoolExecutor(max_workers=min(workers, len(ports))) as ex:
-            return dict(zip(ports, ex.map(lambda p: self.measure(p, target), ports)))
+            return dict(zip(ports, ex.map(one, ports)))
 
     def _killswitch(self, run: _Run, ur: _Unit, h, why: str, diag: Optional[tuple] = None) -> None:
         """The unit is closed at once (its ports -> blackhole), the front leaves it, its bridge is re-picked.
@@ -1553,7 +1696,7 @@ class Units:
             if spare is None:
                 # no other unit to take the traffic: blocking would only cut the live connections - it stays
                 # active, the front is not touched (no `api bo` to block and back)
-                h.kill, h.fails, h.error, h.ok = False, 0, "", True     # eligible again (choose_active keeps it)
+                h.kill, h.fails, h.error, h.ok, h.fail_since = False, 0, "", True, None     # eligible again (choose_active keeps it)
                 self.log(f"{run.cid}: {ur.uid} kept active (no other unit, its bridge answers) - killswitch not"
                          f" applied; reason={code}")
                 self._publish(run, store=True)
@@ -1616,7 +1759,7 @@ class Units:
             h = run.health.get(ur.uid) if ur is not None else None
             if ur is not None and h is not None:
                 ur.drain_until = None
-                h.kill, h.fails, h.error, h.ok = False, 0, "", True
+                h.kill, h.fails, h.error, h.ok, h.fail_since = False, 0, "", True, None
                 self.log(f"{run.cid}: {ur.uid} back from drain (no other unit)")
                 new = ur.uid
                 why = (R_DRAIN, f"{ur.uid} back from drain: no other unit works")
@@ -1785,7 +1928,14 @@ class Units:
 
     def repick(self, cid: str, uid: str) -> bool:
         """One try for a unit in killswitch: True - a working bridge was found and the end-to-end probe passed (the
-        killswitch is off), or the unit is gone / not in killswitch."""
+        killswitch is off), or the unit is gone / not in killswitch. The bridges its sweep reserved are released
+        when it ends (the one it took stays claimed)."""
+        try:
+            return self._repick(cid, uid)
+        finally:
+            self.claims.unreserve(cid, uid)
+
+    def _repick(self, cid: str, uid: str) -> bool:
         run = self.runs.get(cid)
         if run is None:
             return True
@@ -1840,6 +1990,18 @@ class Units:
             if ok:
                 good = [(ms, own)]
         if not good:
+            # the free bridges are reserved for this sweep: no other unit / chain probes or takes them meanwhile
+            if _claims_on(chain):
+                mine_now = set(self.claims.reserve([c["sid"] for c in pool], cid, uid, self._who(run, uid)))
+                others = len(pool) - len(mine_now)
+                pool = [c for c in pool if c["sid"] in mine_now]
+                if not pool:
+                    with run.lock:
+                        h.error = f"killswitch: все {others} свободных мостов пула сейчас проверяют другие узлы - ждёт"
+                        self._say(run, uid, f"{R_POOL_EMPTY}:resv",
+                                  f"{cid}: {uid} repick: all {others} free bridges of its pool are being probed by other"
+                                  f" units now - waits for them (no competition); reason={R_POOL_EMPTY}")
+                    return False
             with _POOL_SWEEP:               # never many sweeps at once: they starve each other past PROBE_S
                 res = self._many([int(c["port"]) for c in pool], cand_target, workers=POOL_WORKERS)
             good = [(res.get(int(c["port"]), (False, None))[1], c) for c in pool
