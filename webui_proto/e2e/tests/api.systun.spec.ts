@@ -96,7 +96,10 @@ test("PATCH tun_bypass of a chain: stored, in the whitelist; the main node -> 40
   await request.put("/api/settings/parallel_main_default", { data: { enabled: false } });
   const s = await (await request.get("/api/settings/system_tun")).json();
   const st = await (await request.get("/api/state")).json();
-  const ch = st.chains.find((c: { system_tun: boolean }) => !c.system_tun);
+  // an ordinary chain: not a reserve node (the sandbox copies the live settings - a main node holding "@reserve"
+  // refuses its reserve node "Прямой режим" off, 409) and not in its own "Главный ∥ мост" (always direct)
+  const ch = st.chains.find((c: { system_tun: boolean; reserve_node?: boolean; parallel_main?: boolean }) =>
+    !c.system_tun && !c.reserve_node && !c.parallel_main);
   test.skip(!ch, "no ordinary chain in the sandbox");
   const r = await request.patch(`/api/chains/${encodeURIComponent(ch.id)}`, { data: { tun_bypass: true } });
   expect(r.status()).toBe(200);

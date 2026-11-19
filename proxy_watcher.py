@@ -98,9 +98,24 @@ def scope_ws():
     return workspaces.get(ws_id)
 
 
+_known_ws_cache: tuple = (None, -1, frozenset(), None)
+
+
 def _known_workspaces() -> set:
-    raw = settings_manager.get_setting("workspaces", []) or []
-    return {str(w.get("id")) for w in raw if isinstance(w, dict) and w.get("id")}
+    """Ids of the WorkSpaces. 19.11.2026 (CPU): remembered per stamp of settings.json (and this process' saves) -
+    get_scope runs per card of the Overview, and get_setting deep-copied all the WorkSpaces each time."""
+    global _known_ws_cache
+    stamp = settings_manager.file_stamp()
+    gen = getattr(settings_manager, "_save_gen", None)
+    getter = settings_manager.get_setting                 # a patched getter (tests) is never answered from the memo
+    if (stamp is not None and gen is not None and _known_ws_cache[0] == stamp and _known_ws_cache[1] == gen
+            and _known_ws_cache[3] is getter):
+        return set(_known_ws_cache[2])
+    raw = getter("workspaces", []) or []
+    out = {str(w.get("id")) for w in raw if isinstance(w, dict) and w.get("id")}
+    if stamp is not None and gen is not None:
+        _known_ws_cache = (stamp, gen, frozenset(out), getter)
+    return out
 
 
 # ── settings ──

@@ -662,6 +662,38 @@ silent (`pool_silent`) - `Units._start_more`; a plain chain whose auto hop 1 has
 `chains_model.ON_DEMAND_START` (2) per round through `NODE_START`, no more while one is not shown running
 (`ON_DEMAND_GAP_S` 60 s). Logged `<chain>: ... starting on demand: <sids>; reason=pool_empty`. Lean off - nothing.
 
+### The Watcher's stop-list / pauses vs. the auto-pick (18-19.11.2026)
+A node the host Watcher paused (it did not come up several times) or the user put on its stop-list
+(`node_backoff`, runtime/watcher_backoff.json, read-only by `chains_model.watcher_hold`: "узел в стоп-листе Watcher" /
+"узел на паузе Watcher до HH:MM") is out of the auto-pick pool of the chains for the time of the hold (18.11.2026:
+`pool_candidates` "why", the lean start's spares, `donor_problem` -> `watcher_hold`). 19.11.2026 (`chains_model.picked_hold`,
+bug: a sub of "Резервный узел" stayed on a paused node, the mod kept starting it): a hop / unit that picks its node
+itself (auto, a dynamic bridge pool, not 🔒) also LEAVES its current held node - it is never started for it
+(`chains_units._unit_hold`, `Watcher._hop1_hold`), hop 1 / the unit re-picks another live node of its pool; none -
+it waits dead: a unit in killswitch (a unit the donor of hop 1 opened stays open - `Units._donor_open`), the main
+node / Р1 / Р2 get the donor (below), a plain chain with an auto hop 1 is stopped (log `reason=watcher_hold`). Its
+stored ref is only the last pick; after the hold the node is in the pool again (nobody is moved back). A hop the user
+set (fixed / 🔒, a manual unit bridge) keeps its node - the web scheme marks it "⛔ Watcher" (`texts.ts` `hold_tip`).
+Known gap: an auto hop 2..N leaves a live held node only when it fails (no proactive re-pick there). Tests:
+webui_proto/backend/test_watcher_hold_pool.py.
+
+### Reserve node 2 and the out-of-queue donor (18.11.2026)
+The full contract: webui_proto/docs/RESERVE2_DONOR_CONTRACT.md (Р1 - webui_proto/docs/RESERVE_CHAIN_CONTRACT.md).
+- "Резервный узел 2": the second service reserve chain (slot 2, member id `"@reserve2"`, chain flag `reserve_node: 2`,
+  settings `reserve2 {enabled, default_all}`, both false; the final switch = `parallel_nodes` AND `reserve2.enabled`).
+  `Watcher.reserve_rcs = {1: rc|False, 2: rc|False}` (`reserve_rc` = slot 1); `parallel_members` turns either id into
+  `socket:<port of that slot>` and skips it while that reserve chain has no port or `reserve_member_problem` says so.
+  One hop may hold both "@reserve" and "@reserve2" (decision of the user 18.11.2026); never the same id twice, never
+  itself, never a cycle (`reserve_loop`).
+- "Донор прокси вне очереди": settings `donor_nodes` (bool, no key - true; independent of `parallel_nodes`). Only the
+  main node and the running Р1 / Р2 (`donor_recipient`). A level dead as a whole (its own proxy and every reserve)
+  for `DONOR_HOLD_S` 6 s, after the re-pick / the main node's fallback found nothing -> a live working proxy of
+  ANOTHER chain (a proxy, never a chain port) as the LAST member of the ladder (`member`; hop 1 of a plain chain with
+  no live bridge - `via`, as `_fallback_via`). Memory only (`Watcher._donors`): no settings write, no ref change, no
+  BridgeClaims claim, not counted in `MAX_PARALLEL`. Released when an own member is ok for `DONOR_RELEASE_S` 60 s
+  (`reason=donor_release`); a dead donor is bad for `DONOR_BAD_S` 120 s and the next one is taken (`donor_rotate`);
+  dropped at once on `donor_problem`, a change of the recipient's hops or the setting off.
+
 ## Mod control protocol (port 10196)
 PING, SHOW, VERSION, QUIT, REFRESH, `EVENT <name> <json>` as in stages 1-4, plus
 - `FOCUS <chain id>` -> `OK`: show the window, scroll to / highlight that chain (from the apps mod "Расширенно…").
@@ -747,6 +779,12 @@ PING, SHOW, VERSION, QUIT, REFRESH, `EVENT <name> <json>` as in stages 1-4, plus
 - `Расширенно…` in the mini editor: `mod_host.open_mod(chains)` + `FOCUS <chain id>` - the same chain in the mod
   Цепочки (all settings). The chain is the same object - a change in either mod is seen by the other (REFRESH).
 - The apps Watcher does not run chains: it only puts their ports into the rules; the chains mod keeps them up.
+- 19.11.2026 (web section of the mod only, `webui_proto/backend/main_ui/mod_apps.py`): settings `apps_chain_clone`
+  (bool, no key - false). Off - choosing an ordinary chain connects the app to that chain itself, no copy (as above);
+  on - the app gets its own copy (`clone_chain`, owner = the app sys, its own port; `clone_of` finds it again, so a
+  second choice takes the same copy). Service On-Bridge chains are always copied. The web ⚙ of the section shows it
+  inverted ("Подключать к цепочке без дубля"); the Tk window (`apps_console.use_chain`) does not read it.
+  webui_proto/docs/main/api_mod_apps.md.
 
 ## Host
 - IPC `NODE_CONF <sid>` -> `{"ok": true, "sid", "name", "proto", "url"}` / "no such node": the proxy URL for a hop

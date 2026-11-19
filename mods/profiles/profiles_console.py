@@ -68,10 +68,15 @@ CONTROL_MAX = 64 * 1024                         # longest control line read (ACT
 CONTROL_READ_S = 2.0                            # a client has this long to send its line
 CONTROL_SEND_S = 35.0                           # a relayed IPC reply may be big; the host waits up to 30 s
 UI_TICK_MS = 50                                 # how often the Tk thread takes work from the other threads
+UI_IDLE_AFTER = 20                              # empty ticks in a row before the slow tick
+UI_IDLE_TICK_MS = 200                           # the Tk thread looks for work this often when idle
 LINK_TRIES = 30                                 # start-up: wait for the host this many times (WATCH_S apart)
 SIZE_KEY = "profiles_console_size"              # settings.json, travels in .hbak backups like every setting
 GEOMETRY_KEY = "profiles_console_geometry"
 REFRESH_MS = 3000
+#: the window is hidden (tray / web view): the same 3 s - the MOD_CARDS of the host's Overview (the web view) follow
+#: the node states from here (19.11.2026: was 60 s for a few hours, back to REFRESH_MS)
+REFRESH_HIDDEN_MS = REFRESH_MS
 DEFAULT_WH = (410, 768)      # logical px: size M at the "working proportion" (user's screenshot, 02.11.2026)
 
 # Compact vertical layouts (user's choice "several sizes"); each is a width and what a card shows
@@ -213,7 +218,7 @@ def sorted_rows(rows: list, default: bool) -> list:
 # ── MOD_CARDS (MODS_CONTRACT.md Stage 3): the Overview cards of the SystemProfile section, drawn by the host ──
 MOD_ID = "profiles"
 CARDS_HEARTBEAT = 15.0       # push at least this often (the host drops cards older than 45 s)
-CARDS_TICK = 1.0             # pusher thread wake-up (heartbeat check)
+CARDS_TICK = 1.0             # pusher thread wake-up (heartbeat check); a feed / force wakes it at once besides
 CARDS_RETRY = 5.0            # after a failed push (host not running / refused) try again this much later
 LOG: list = []               # last lines of the console's own log (no log file of its own)
 
@@ -747,8 +752,17 @@ class ProfilesConsole:
     def _take_jobs(self) -> None:
         """Tk thread: hand the queued work to Tk, one event each - a job that opens a modal dialog must not hold
         up the next ones, nor this loop (scheduled first for the same reason)."""
+        # CPU (19.11.2026): 20 wake-ups a second only while work comes; idle for a second -> 5 a second
         try:
-            self._jobs_after = self.root.after(UI_TICK_MS, self._take_jobs)
+            first = self._jobs.get_nowait()
+        except queue.Empty:
+            first = None
+        self._idle_ticks = 0 if first is not None else getattr(self, "_idle_ticks", 0) + 1
+        delay = UI_TICK_MS if self._idle_ticks < UI_IDLE_AFTER else UI_IDLE_TICK_MS
+        try:
+            self._jobs_after = self.root.after(delay, self._take_jobs)
+            if first is not None:
+                self.root.after(0, self._job(first))
             while True:
                 self.root.after(0, self._job(self._jobs.get_nowait()))
         except queue.Empty:
@@ -1042,7 +1056,11 @@ class ProfilesConsole:
     # data
     def refresh(self) -> None:
         threading.Thread(target=self._fetch, daemon=True, name="console-refresh").start()
-        self.root.after(REFRESH_MS, self.refresh)
+        try:
+            hidden = self.root.state() == "withdrawn"
+        except Exception:
+            hidden = False
+        self.root.after(REFRESH_HIDDEN_MS if hidden else REFRESH_MS, self.refresh)
 
     def _fetch(self) -> None:
         """Background thread: read the store, feed both pushers, ask NODE_LIST; the window follows on the Tk thread."""
@@ -1579,8 +1597,11 @@ class ProfilesConsole:
         self.show()
 
     def show(self) -> None:
+        hidden = self.root.state() == "withdrawn"
         self.root.deiconify()
         self.root.state("normal")
+        if hidden:
+            self.refresh_once()                  # hidden, the 3 s refresh ran once a minute: fresh rows now
         if self._big_icons:
             self.root.update_idletasks()
             set_window_icons(self.root, self._big_icons)

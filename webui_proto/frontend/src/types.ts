@@ -54,6 +54,9 @@ export interface Hop {
   par_carrier?: number | null;
   /** the node of the hop is on the Watcher's stop-list / paused (node_backoff): "узел в стоп-листе Watcher" ... */
   watcher_hold?: string | null;
+  /** "Донор прокси вне очереди" (RESERVE2_DONOR_CONTRACT.md §2.4): a live proxy of another chain borrowed for this dead
+   * level - the last member of the ladder (after the hop and its reserves); null - none */
+  donor?: DonorRow | null;
 }
 
 /** "Резервный узел" in parallel with a hop (Hop.parallel, 18.11.2026): a proxy that runs at the same time as the hop
@@ -79,6 +82,49 @@ export interface ParallelNode {
   chain?: string | null;
   /** the Watcher's stop-list / pause of this node (null - not held) */
   watcher_hold?: string | null;
+  /** "@reserve" / "@reserve2": the slot of the reserve chain (1 - "Резервный узел", 2 - "Резервный узел 2") */
+  slot?: 1 | 2 | null;
+  reserve?: boolean;
+  /** a borrowed donor proxy at the end of the level (Chain.par_reserve may carry it too) */
+  donor?: boolean;
+}
+
+/** "Донор прокси вне очереди" (§2.4 DonorRow): a proxy of another chain lent to a dead level of the main node /
+ * a reserve chain; not stored anywhere, the last of the ladder. */
+export interface DonorRow {
+  key: string;
+  hop: number;
+  unit: string | null;
+  sid: string;
+  label: string;
+  type?: string | null;
+  country?: string | null;
+  flag?: string | null;
+  from_chain: string;
+  from_name: string;
+  from_hop: number;
+  mode: "member" | "via";
+  since?: string | null;
+  status: "ok" | "dead" | "unknown";
+  ping_ms: number | null;
+  in_use: boolean | null;
+}
+/** Chain.lent: where a proxy of this chain is lent as a donor */
+export interface LentRow {
+  hop: number;
+  sid: string;
+  to_chain: string;
+  to_name: string;
+  to_hop: number;
+  to_unit?: string | null;
+  in_use?: boolean | null;
+}
+/** GET /api/donors */
+export interface DonorsInfo {
+  enabled: boolean;
+  hold_s: number;
+  release_s: number;
+  rows: (DonorRow & { cid: string; name: string })[];
 }
 
 /** A failover unit (main chain or a sub-chain) - chains_failover.units + the runner state. */
@@ -105,6 +151,7 @@ export interface Unit {
   parallel_problem?: string | null;
   /** the unit's bridge is on the Watcher's stop-list / paused */
   watcher_hold?: string | null;
+  donor?: DonorRow | null;
 }
 
 /** Hop 1 of a service On-Bridge chain: where the bridges come from (API.md "Chain.bridge", server.bridge_json). */
@@ -171,6 +218,10 @@ export interface ParallelPath { alive: boolean; ms: number | null }
 /** The id of "Резервный узел" in Hop.parallel / Unit.parallel / candidates?mode=parallel (RESERVE_CHAIN_CONTRACT.md,
  * 18.11.2026): the level's reserve goes through the local SOCKS of the reserve service chain. */
 export const RESERVE_SID = "@reserve";
+/** "Резервный узел 2" (RESERVE2_DONOR_CONTRACT.md §1): the second reserve service chain, the same as the first */
+export const RESERVE2_SID = "@reserve2";
+export const RESERVE_SIDS = [RESERVE_SID, RESERVE2_SID] as const;
+export type ReserveSlot = 1 | 2;
 
 /** GET /api/reserve: "Резервный узел" - the reserve service chain (Chain.reserve_node) and where "@reserve" stands. */
 export interface ReserveApplied {
@@ -191,6 +242,11 @@ export interface ReserveInfo {
   enabled: boolean;
   default_all: boolean;
   applied: ReserveApplied[];
+  /** the slot (GET /api/reserve?n=) and its sid "@reserve" / "@reserve2" */
+  n?: ReserveSlot;
+  sid?: string;
+  /** donors this reserve chain borrowed now (§2.4) */
+  donors?: DonorRow[];
 }
 export interface ReserveApplyReply {
   ok?: boolean;
@@ -207,6 +263,8 @@ export interface ParReserve {
   label: string;
   country?: string | null;
   flag?: string | null;
+  /** the level is carried by a borrowed donor proxy */
+  donor?: boolean;
 }
 
 /** Chain.par_route: the chain that carries the exit node (the node rides it) */
@@ -286,6 +344,12 @@ export interface Chain {
   /** "Резервный узел": the reserve service chain (one per system, RESERVE_CHAIN_CONTRACT.md) - pinned right after the
    * main node, cannot be deleted (off in ⚙ hides it); "@reserve" at a level goes through its local SOCKS */
   reserve_node?: boolean;
+  /** 1 - "Резервный узел", 2 - "Резервный узел 2" (both have reserve_node: true); null - an ordinary chain */
+  reserve_slot?: ReserveSlot | null;
+  /** donors this chain (the main node / a reserve chain) borrowed now */
+  donors?: DonorRow[];
+  /** proxies of this chain lent as donors */
+  lent?: LentRow[];
   /** the main node: the service chain "system_tun" (build/system_tun_brief.md) - always first, cannot be deleted */
   system_tun?: boolean;
   /** "Напрямую, мимо TUN": the hops and hop 1 bridges go out directly while the System TUN is on (main node - always) */
@@ -335,8 +399,10 @@ export interface Chain {
 }
 
 export interface NodeInfo {
-  /** candidates?mode=parallel: the first item {"sid": "@reserve"} - "Резервный узел" (the reserve chain) */
+  /** candidates?mode=parallel: the first items {"sid": "@reserve"} / {"sid": "@reserve2"} - the reserve chains */
   sid?: string;
+  slot?: ReserveSlot | null;
+  reserve?: boolean;
   /** "@reserve": the cid and state of the reserve chain */
   chain?: string | null;
   state?: ChainState | null;
@@ -467,6 +533,12 @@ export interface AppState {
   parallel_nodes?: boolean;
   /** "Резервный узел": cid of the reserve service chain (Chain.reserve_node), null - not created yet */
   reserve_chain?: string | null;
+  /** "Резервный узел 2": its cid (null - off in total: parallel_nodes AND reserve2.enabled) */
+  reserve_chain2?: string | null;
+  /** settings "reserve2" (stored) */
+  reserve2?: { enabled: boolean; default_all: boolean };
+  /** settings "donor_nodes" ("Донор прокси вне очереди", no key - on) */
+  donor_nodes?: boolean;
   meta: Meta;
   system_tun?: SystemTun;
 }
@@ -533,4 +605,41 @@ export interface GlobeResult {
   started?: boolean;
   ok?: boolean;
   chain?: Chain;
+}
+
+/** ⚙ "Скорость обновлений" (API.md "Speed presets"): one preset of GET /api/settings/chains_speed. */
+export type SpeedPresetId = "max" | "fast" | "eco" | "min";
+export interface SpeedSummary {
+  detect_silent_s: number;
+  detect_silent_min_s: number;
+  reserve_stale_s: number;
+  observatory_exclusion_s: number;
+  front_exclusion_s: number;
+  watcher_s: number;
+  cpu_text: string;
+  instant: string[];
+}
+export interface SpeedPreset {
+  id: SpeedPresetId;
+  label: string;
+  probe_every_s: number;
+  reserve_every_s: number;
+  observatory_s: number;
+  observatory: string;
+  front_observatory_s: number;
+  front_observatory: string;
+  watcher_s: number;
+  cpu_pct: [number, number];
+  summary: SpeedSummary;
+}
+export interface ChainsSpeed {
+  preset: SpeedPresetId;
+  default: SpeedPresetId;
+  /** slider order max -> min */
+  presets: SpeedPreset[];
+  pending_restart: boolean;
+  /** running chains whose xray still carries another preset's observatory interval */
+  stale: string[];
+  /** POST .../apply only */
+  restarted?: string[];
 }

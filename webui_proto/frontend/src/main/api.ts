@@ -2,6 +2,7 @@
  * runs against the sandbox backend. */
 import { useEffect, useRef } from "react";
 import { ApiError as BaseApiError } from "@/mock";
+import { onHiddenPause } from "@/lib/visibility";
 
 /** ApiError with the host's refusal code (pinned / no_url / locked / not_found / ...), when the backend sent one. */
 export class ApiError extends BaseApiError {
@@ -43,20 +44,53 @@ export const mdel = <T = unknown>(p: string) => mreq<T>("DELETE", p);
 type Handler = (data: any) => void; // eslint-disable-line @typescript-eslint/no-explicit-any
 const handlers = new Map<string, Set<Handler>>();
 let es: EventSource | null = null;
+let paused = false;
+const resumers = new Set<() => void>();
 
-function ensure() {
-  if (es) return;
-  es = new EventSource("/api/main/events");
-  es.onerror = () => { /* EventSource reconnects by itself */ };
-}
-
-function attach(name: string) {
-  ensure();
-  es!.addEventListener(name, (ev) => {
+function listen(src: EventSource, name: string) {
+  src.addEventListener(name, (ev) => {
     let data: unknown = null;
     try { data = JSON.parse((ev as MessageEvent).data); } catch { /* keep null */ }
     handlers.get(name)?.forEach((h) => h(data));
   });
+}
+
+function ensure() {
+  if (es || paused) return;
+  es = new EventSource("/api/main/events");
+  es.onerror = () => { /* EventSource reconnects by itself */ };
+  for (const name of handlers.keys()) listen(es, name);
+  if (!stopVis) stopVis = onHiddenPause(pauseStream, resumeStream);
+}
+
+function attach(name: string) {
+  if (es) listen(es, name);
+  else ensure();                                 // a new stream listens to every name in `handlers` (this one too)
+}
+
+/** 19.11.2026 (CPU): the page stayed hidden - close the stream: with no stream open the backend stops its pollers
+ * (IPC to the host every second). Visible again: reopen (every event name re-attached) and run the resumers. */
+let stopVis: (() => void) | null = null;
+function pauseStream() {
+  paused = true;
+  es?.close();
+  es = null;
+}
+function resumeStream() {
+  paused = false;
+  ensure();
+  resumers.forEach((fn) => { try { fn(); } catch { /* one bad resumer */ } });
+}
+
+/** Run `fn` each time the shared stream reopens after a hidden pause (re-read what its events would have said). */
+export function useMainResume(fn: () => void) {
+  const ref = useRef(fn);
+  ref.current = fn;
+  useEffect(() => {
+    const h = () => ref.current();
+    resumers.add(h);
+    return () => { resumers.delete(h); };
+  }, []);
 }
 
 /** Subscribe to one SSE event of /api/main/events (shared EventSource). */

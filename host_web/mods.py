@@ -92,7 +92,25 @@ def saved_order(mods: list) -> list:
     return out + [i for i in sorted(ids) if i not in out]
 
 
-def probe(m) -> dict:
+#: 19.11.2026 (CPU): mods.state (the web view polls it every 3 s) walks every *.py of every mod for code_stamp; the
+#: stamp is remembered per mod folder this long there (mods.list / explicit calls always walk the folder)
+CODE_STAMP_TTL_S = 15.0
+_stamp_cache: dict = {}
+
+
+def _code_stamp(m, cached: bool) -> str:
+    import time
+    key = str(getattr(m, "dir", "") or "")
+    now = time.monotonic()
+    got = _stamp_cache.get(key) if cached else None
+    if got is not None and now - got[0] < CODE_STAMP_TTL_S:
+        return got[1]
+    stamp = mod_host.code_stamp(m)
+    _stamp_cache[key] = (now, stamp)
+    return stamp
+
+
+def probe(m, cached: bool = False) -> dict:
     """{running, version_stamp, code_stamp, code_stale}: PING / VERSION on the mod's port. No port -> None values.
     Blocks up to ~2 * PING_TIMEOUT_S: never on the Tk thread."""
     if not m.control_port:
@@ -101,16 +119,16 @@ def probe(m) -> dict:
     if not up:
         return {"running": False, "version_stamp": None, "code_stamp": None, "code_stale": False}
     ver = mod_host.send_control(m, "VERSION", timeout=PING_TIMEOUT_S)
-    stamp = mod_host.code_stamp(m)
+    stamp = _code_stamp(m, cached)
     stale = (not mod_host._inside_bundle(m)) and ver is not None and ver != stamp
     return {"running": True, "version_stamp": ver, "code_stamp": stamp, "code_stale": bool(stale)}
 
 
-def _probe_all(mods: list) -> dict:
+def _probe_all(mods: list, cached: bool = False) -> dict:
     if not mods:
         return {}
     with _cf.ThreadPoolExecutor(max_workers=min(8, len(mods)), thread_name_prefix="web-mods-ping") as ex:
-        futs = {m.id: ex.submit(probe, m) for m in mods}
+        futs = {m.id: ex.submit(probe, m, cached) for m in mods}
         out = {}
         for mid, f in futs.items():
             try:
@@ -201,7 +219,7 @@ def mods_state(app, args: dict) -> dict:
     mods = installed(app)
     ids = args.get("ids")
     pick = [m for m in mods if not ids or m.id in ids]
-    st = _probe_all(pick)
+    st = _probe_all(pick, cached=True)
     out = []
     for m in pick:
         s = st.get(m.id) or {}

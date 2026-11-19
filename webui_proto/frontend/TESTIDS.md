@@ -74,3 +74,61 @@ popover with `btn-unit-hop-replace` -> `dlg-picker` in unit mode), `unit-hop` (s
 | `dlg-settings` | ⚙: `fo-sets-now`, `btn-fo-choose`, `btn-awg-dedupe` (-> `dlg-confirm-awg`) |
 | `dlg-reserve` | 🛡 confirm: `reserve-nodes` (nodes that will stop), `btn-reserve-ok` |
 | confirm dialogs | every confirm has `data-dialog="confirm"` and a testid: `dlg-confirm-chain-delete`, `dlg-confirm-hop-delete`, `dlg-confirm-set-delete`, `dlg-confirm-sub-delete`, `dlg-confirm-std-off`, `dlg-confirm-bridge-drop`, `dlg-confirm-app-detach`, `dlg-confirm-awg`; buttons `btn-confirm-ok`, `btn-confirm-cancel` |
+
+## Reserve nodes 1 and 2 (`docs/RESERVE2_DONOR_CONTRACT.md` §1.4)
+The components of "Резервный узел" (Р1, `"@reserve"`, chain-90) take a prop `slot`; "Резервный узел 2" (Р2, `"@reserve2"`,
+chain-91) reuses the same testids plus `data-slot="2"` / `data-reserve-chain="2"`. For slot 1 nothing changed.
+Mock switches: `?rsv2=1` (settings "reserve2" on, Р2 with one hop), `?rsv2at=<cid>:<hop>` (where `"@reserve2"` stands at start;
+absent - nowhere), `?rsv2default=1` (its default_all on), `?rsv2chain=down` (Р2 stopped - its `"@reserve2"` levels dead);
+with `?rsvoff=1` both reserve chains are hidden (Р2 works only under "parallel_nodes").
+
+| testid | what |
+|---|---|
+| `chain-row` | `data-reserve="1"` - Р1, `data-reserve="2"` - Р2 right after Р1 (hidden while Р2 is off) |
+| `rsvchain-plaque` | plaque of a reserve chain (list card, detail header): `data-slot="1"\|"2"`, `data-enabled`; inside `rsvchain-onoff`, `rsvchain-current` (both `data-slot`) |
+| `rsv-plaque` | "‖ Резервный узел" next to the main node: `data-on`, `data-chain` |
+| `rsv2-plaque` | "‖ Резерв 2 · вкл/выкл" next to the main node, only while settings "reserve2" is on: `data-on`, `data-chain` (click - Р2 / ⚙ when off) |
+| `rsvchain-block` | block of the reserve chain detail: `data-slot`, `data-on`; `rsvchain-enabled` (`data-slot`, `data-on`) with `rsvchain-enabled-switch` (slot 2 -> `PUT /api/settings/reserve2`, disabled while "parallel_nodes" is off), `rsvchain-need-main` ("Сначала включите «Резервный узел» - общий выключатель резервов"), `rsvchain-empty`, `rsvchain-off`, `rsvchain-mode`, `rsvchain-default` (default_all of that slot), `rsvchain-where` (`data-chain`, `data-hop`, `data-unit`, `data-via`, `data-state`) with `rsvchain-where-state` / `rsvchain-where-remove`, `rsvchain-where-none`, `rsvchain-where-own`, `rsvchain-apply-row` (`data-chain`; the other reserve chain is listed too) with `rsvchain-apply-all`, `rsvchain-apply-one` -> `rsvchain-apply-menu` > `rsvchain-apply-hop` (`data-hop`), `rsvchain-apply-scheme` |
+| `rsvchain-strip` | compact strip on top of the reserve chain detail: `data-slot`, `data-applied`, `data-active` |
+| `rsv-node` | a reserve member card under a hop: `data-hop`, `data-sid`, `data-status`, `data-active`, `data-in-use`, `data-pool` (by default_all); a reserve chain member has `data-reserve-chain="1"\|"2"` (click - that chain), inside `rsv-in-use`, `rsv-remove`, `rsv-goto`; a proxy member - `rsv-hold` |
+| `chain-graph` | `data-rsv` - the deepest ladder under a hop (reserves + donor), e.g. `2` with `"@reserve"` and `"@reserve2"` at one hop |
+| `btn-add-par` | "＋ резерв" under a hop (`data-hop`, `data-why` when refused) -> `dlg-picker` in parallel mode |
+| `picker-rsv-group` | group of reserve chains at the top of the parallel picker: `picker-node[data-reserve-chain="1"]` first, `picker-node[data-reserve-chain="2"]` second (only while settings "reserve2" is on); `data-why` / `aria-disabled="true"` when refused |
+| `unit-rsv` | reserve list of a sub-chain's bridge (`data-unit`, `data-n`): `unit-rsv-chip` (`data-sid`, `data-reserve-chain`, `data-status`, `data-in-use`) with `unit-rsv-goto`, `unit-rsv-hold`, `unit-rsv-in-use`, `unit-rsv-remove`; `btn-unit-rsv-add` (-> `dlg-picker`) |
+| `rsv2-section` | ⚙ of the chains, right after `rsvnodes-section`: `data-on` (stored "reserve2"), `data-main`; `rsv2-switch` (disabled while "parallel_nodes" is off), `rsv2-hint` (then the text `rc2_need_main`) |
+| `mods-rsv2-row` | ⚙ of the mods (main window): `data-on`; `mods-rsv2` (switch, disabled while `mods-rsv` is off), `mods-rsv2-open` (opens Р2), `mods-rsv2-hint` |
+
+Two reserve chains at one hop: through "＋ резерв" a hop (and a sub-chain's list) takes up to two - `"@reserve"` and
+`"@reserve2"`; after one of them the picker still offers the other, both `rsv-node` stand in the ladder (stored order).
+Refused (`data-why`, 409 on the API): the same id twice ("уже резерв этого звена" / "Резервный узел 2 уже стоит резервом
+этого звена"), a reserve chain on itself ("…не может резервировать сам себя" / "Резервный узел 2 не может быть резервом
+самого себя"), a cycle - `цикл резервов: <path> - такой резерв никогда не поднимется`: Р1 and Р2 may reserve each other
+only one way (Р2 holds `"@reserve"` -> `"@reserve2"` refused at Р1 and vice versa); "Применить ко всем" with such a hop
+shows the refusal as an error toast. Mock: the same checks (graph of explicit lists, hops + sub-chains, edge Rk -> main
+node while Rk rides it; `PATCH {tun_bypass:false}` / `{parallel_main:true}` of Rk - 409 while the main node reaches it).
+
+## Donor out of turn (`docs/RESERVE2_DONOR_CONTRACT.md` §2.5)
+Mock switches: `?donor=<cid>:<hop>[:<sid>[:<from>]]` (any other value - `chain-0:0`, the proxy `n-lv-rix` of chain-2; that
+level is dead and the donor carries it), `?donorvia=1` (mode "via"), `?donoroff=1` (settings "donor_nodes" off at start).
+`POST /api/sandbox/donor {cid, hop, unit?, dead}` marks a level dead / alive.
+
+| testid | what |
+|---|---|
+| `donor-node` | the last card of the recipient's ladder (main node / Р1 / Р2): `data-hop`, `data-unit`, `data-sid`, `data-from`, `data-mode="member"\|"via"`, `data-status`, `data-in-use`; text "донор: <прокси> из <цепочки>", click - the donor chain; inside `donor-in-use` |
+| `donor-lent` | on a hop of the donor chain: "отдан донором: <получатель>" (`data-to`, `data-sid`, `data-in-use`; click - the recipient) |
+| `chain-donor` | chip on the recipient's card in the list (`data-count`) |
+| `chain-lent` | chip on the donor chain's card in the list (`data-count`) |
+| `rsvchain-donors` | in `rsvchain-block` of Р1 / Р2: the donors it borrowed now, rows `rsvchain-donor` (`data-hop`, `data-unit`, `data-sid`, `data-from`, `data-mode`, `data-status`) |
+| `donor-section` | ⚙ of the chains: `data-on`; `donor-switch`, `donor-hint`, `donor-count` (donors now) |
+| `speed-section` | ⚙ of the chains, "Скорость обновлений" (API.md "Speed presets"): `data-preset` (stored), `data-preview` (shown on the slider), `data-pending`; `speed-slider` (range 0..3, max -> min; native `change` = release -> PUT), `speed-label` ×4 (`data-id`, `data-on`; click -> PUT), `speed-current`, `speed-preview-note`, `speed-summary` (`data-id`) with `speed-sum-{probe,reserve,observatory,front,watcher,detect,stale,excl,cpu}`, `speed-instant`, `speed-pending` / `speed-pending-text` / `btn-speed-apply` -> confirm `dlg-confirm-speed-apply` |
+| `mods-donor-row` | ⚙ of the mods (main window): `data-on`; `mods-donor` (switch), `mods-donor-hint` |
+
+## Mod «Приложения» (#/mods/apps): ⚙ -> «Подключать к цепочке без дубля» (`docs/main/api_mod_apps.md`, 19.11.2026)
+| testid | what |
+|---|---|
+| `apps-gear` | ⚙ in the section header (next to «Старый вид») -> the modal `apps-settings-dlg` «Настройки мода «Приложения»» |
+| `apps-settings-noclone-row` | the row of the switch, `data-on` "1"/"0" (1 - without a duplicate) |
+| `apps-settings-noclone` | the switch «Подключать к цепочке без дубля» (`data-state` checked/unchecked) = NOT settings `apps_chain_clone`; on by default |
+| `apps-settings-noclone-hint` | its hint (on / off, On-Bridge are always copied) |
+| `apps-settings-close` | «Закрыть» of the dialog |
+| `apps-chooser-copy-<cid>` | «⧉ дубль» on a card of the chain chooser: choosing this ordinary chain gives the app a copy; `data-clone` - the name of the copy the app already has (none - a new one is made) |

@@ -333,9 +333,14 @@ export function infoLine(it: ChooserItem): string {
   parts.push(it.users.length ? `используют: ${it.users.join(", ")}` : "пока никто не использует");
   let text = parts.join(" · ");
   if (it.service) text = (it.clone ? `служебная On-Bridge · у приложения уже есть копия ${it.clone} - будет выбрана она` : "служебная On-Bridge · будет создана копия для приложения") + " · " + text;
+  else if (it.copy) text = copyLine(it) + " · " + text;
   if (it.problem) text += ` · нельзя: ${it.problem}`;
   return text;
 }
+
+/** ⚙ «Создавать дубль цепочки»: what choosing an ordinary chain gives the app (its copy - the existing one or a new one). */
+export const copyLine = (it: ChooserItem) =>
+  it.clone ? `у приложения уже есть дубль ${it.clone} - будет выбран он` : "будет создан дубль цепочки для приложения (свой порт)";
 
 function Chooser({ spec, done }: { spec: Extract<Spec, { kind: "chooser" }>; done: (v: unknown) => void }) {
   const [query, setQuery] = useState("");
@@ -358,6 +363,7 @@ function Chooser({ spec, done }: { spec: Extract<Spec, { kind: "chooser" }>; don
             <MiniChain view={it.view} readOnly />
             <div className="mt-1 flex flex-wrap items-baseline gap-x-2 text-[11px]">
               {it.id === spec.current && <span className="font-semibold text-peach">✓ сейчас у приложения</span>}
+              {it.copy && !it.service && <span className="font-semibold text-primary" data-testid={`apps-chooser-copy-${it.id}`} data-clone={it.clone || undefined}>⧉ дубль</span>}
               <span className={cn("min-w-0", it.problem ? "text-slow" : "text-muted-foreground")}>{infoLine(it)}</span>
             </div>
           </div>

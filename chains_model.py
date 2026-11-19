@@ -234,6 +234,10 @@ def normalize(raw: Any) -> dict:
         # On-Bridge service chain); it may have no hops yet
         rsv_raw = next((c for c in items if c.get(RESERVE_NODE_KEY) is True and c is not main
                         and c.get("service") != SERVICE_ONBRIDGE), None)
+        # "Резервный узел 2" (18.11.2026): the first chain with "reserve_node": 2 (an int), not the main node / an
+        # On-Bridge chain / the reserve node 1
+        rsv2_raw = next((c for c in items if type(c.get(RESERVE_NODE_KEY)) is int and c.get(RESERVE_NODE_KEY) == 2
+                         and c is not main and c is not rsv_raw and c.get("service") != SERVICE_ONBRIDGE), None)
         counter = max(_int(raw.get("counter")), 0)
         for c in items:
             m = _ID_RE.match(str(c.get("id") or ""))
@@ -286,13 +290,9 @@ def normalize(raw: Any) -> dict:
                 chain["service"], chain["node"] = SERVICE_ONBRIDGE, c["node"].strip()
             elif system_tun:
                 chain["service"] = SERVICE_SYSTEM_TUN
-            if c is rsv_raw and not service:
-                chain[RESERVE_NODE_KEY] = True
-                for h in hops:                    # never a reserve of itself
-                    if RESERVE_ID in (h.get(PARALLEL_KEY) or []):
-                        h[PARALLEL_KEY] = [x for x in h[PARALLEL_KEY] if x != RESERVE_ID]
-                        if not h[PARALLEL_KEY]:
-                            del h[PARALLEL_KEY]
+            if (c is rsv_raw or c is rsv2_raw) and not service:
+                chain[RESERVE_NODE_KEY] = True if c is rsv_raw else 2
+                _drop_own_reserve(hops, chain)    # never a reserve of itself (the other slot stays)
             if c.get("tun_bypass") is True and not system_tun:     # "Напрямую, мимо TUN" (16.11.2026)
                 chain["tun_bypass"] = True
             # "Главный ∥ мост" (17.11.2026): any chain but the main node (18.11.2026, decision of the user: any chain
@@ -312,12 +312,7 @@ def normalize(raw: Any) -> dict:
                 chain.pop("subs", None)
                 chain.pop("unit", None)
             if chain.get(RESERVE_NODE_KEY):   # its sub-chains: never a reserve of itself either
-                for s in chain.get("subs") or []:
-                    h = s.get("hop") if isinstance(s, dict) else None
-                    if isinstance(h, dict) and RESERVE_ID in (h.get(PARALLEL_KEY) or []):
-                        h[PARALLEL_KEY] = [x for x in h[PARALLEL_KEY] if x != RESERVE_ID]
-                        if not h[PARALLEL_KEY]:
-                            del h[PARALLEL_KEY]
+                _drop_own_reserve(_sub_hops(chain), chain)
         out["counter"] = counter
         _normalize_hop_ids(out, raw)
         _normalize_sets(out, raw)
@@ -325,6 +320,20 @@ def normalize(raw: Any) -> dict:
     except Exception:                       # never raise: a hand edit must not break the mods
         return empty()
     return out
+
+
+def _drop_own_reserve(hops: Iterable[dict], chain: dict) -> None:
+    """Drop the reserve chain's OWN member id ("@reserve" of slot 1, "@reserve2" of slot 2) from its hop lists; the
+    other slot's id stays."""
+    k = reserve_slot(chain)
+    if not k:
+        return
+    own = reserve_id(k)
+    for h in hops:
+        if isinstance(h, dict) and own in (h.get(PARALLEL_KEY) or []):
+            h[PARALLEL_KEY] = [x for x in h[PARALLEL_KEY] if x != own]
+            if not h[PARALLEL_KEY]:
+                del h[PARALLEL_KEY]
 
 
 def _normalize_hop_ids(out: dict, raw: dict) -> None:
@@ -536,7 +545,37 @@ def save(data: dict, set_: Optional[Callable[[str, Any], None]] = None) -> dict:
         set_ = settings_manager.set_setting
     data = normalize(data)
     set_(SETTINGS_KEY, copy.deepcopy(data))
+    global _SAVES
+    _SAVES += 1
     return data
+
+
+# ── cheap "changed?" check (19.11.2026, CPU): a poller (gui.py's System TUN check) skips its deepcopy + normalize
+# while nothing was stored. The token = (saves through save() in this process, settings.json mtime_ns, size): any
+# writer - this process or another one - changes it. Usage: tok = chains_model.data_version(); if tok != last: ...
+_SAVES = 0
+
+
+def data_version() -> tuple:
+    """A token that changes whenever the stored chains may have changed (never raises)."""
+    try:
+        import settings_manager
+        st = os.stat(settings_manager.SETTINGS_FILE)
+        return (_SAVES, st.st_mtime_ns, st.st_size)
+    except Exception:                                  # noqa: BLE001 - no file / no settings module
+        return (_SAVES, None, None)
+
+
+_LOAD_CACHE: dict = {"ver": None, "data": None}
+
+
+def load_cached() -> dict:
+    """load() re-read only when data_version() changed; returns a deep copy (the caller may change it). Only for
+    the default settings source."""
+    ver = data_version()
+    if ver[1] is None or _LOAD_CACHE["ver"] != ver or _LOAD_CACHE["data"] is None:
+        _LOAD_CACHE.update(ver=ver, data=load())
+    return copy.deepcopy(_LOAD_CACHE["data"])
 
 
 # ── chains ──
@@ -991,9 +1030,10 @@ def hop_parallel(hop_: Optional[dict]) -> list[str]:
 
 
 def hop_parallel_nodes(hop_: Optional[dict]) -> list[str]:
-    """hop_parallel without the special member RESERVE_ID ("@reserve" - the chain "Резервный узел", not a proxy):
-    the proxies a hop holds as reserves (node starts, ref counts, bridge claims, the direct plan of the TUN)."""
-    return [s for s in hop_parallel(hop_) if s != RESERVE_ID]
+    """hop_parallel without the special members RESERVE_IDS ("@reserve" / "@reserve2" - the chains "Резервный узел"
+    / "Резервный узел 2", not proxies): the proxies a hop holds as reserves (node starts, ref counts, bridge claims,
+    the direct plan of the TUN)."""
+    return [s for s in hop_parallel(hop_) if s not in RESERVE_IDS]
 
 
 def _runs_front(chain: dict) -> bool:
@@ -1045,10 +1085,13 @@ def _unit_bridges(chain: dict) -> list[str]:
 
 def parallel_candidate_problem(chain: dict, index: int, sid: str, nodes=(), apps_data=None,
                                front: Optional[bool] = None, enabled: Optional[bool] = None,
-                               rsv: Any = None) -> str:
+                               rsv: Any = None, rsvs: Optional[dict] = None, data: Optional[dict] = None) -> str:
     """Why proxy `sid` cannot be a parallel reserve node of hop `index` ("" - it can). `sid` RESERVE_ID ("@reserve")
-    - the chain "Резервный узел" (reserve_member_problem; `rsv` - that chain / RSV_NONE when there is none / None -
-    not checked). "@reserve" may stand at several levels of one chain (each level dials the reserve chain's port)."""
+    / RESERVE2_ID ("@reserve2") - the chain "Резервный узел" / "Резервный узел 2" (reserve_member_problem of that
+    slot; `rsvs` {slot: chain / False - none / RSV_OFF - switched off / None - not checked}, without it {1: `rsv`};
+    `data` - the missing slots from it + the cycle graph reserve_loop). "@reserve" and "@reserve2" may stand at
+    several levels of one chain and TOGETHER at one level (only the same id twice is refused; both count in
+    MAX_PARALLEL)."""
     why = parallel_problem(chain, index, front, enabled)
     if why:
         return why
@@ -1057,10 +1100,11 @@ def parallel_candidate_problem(chain: dict, index: int, sid: str, nodes=(), apps
     sid = str(sid or "").strip()
     if not sid:
         return "не выбран прокси"
-    if sid == RESERVE_ID:
-        if RESERVE_ID in hop_parallel(h):
-            return RESERVE_TWICE
-        return reserve_member_problem(chain, rsv)
+    if sid in RESERVE_IDS:
+        slot = slot_of_id(sid)
+        if sid in hop_parallel(h):
+            return reserve_text(slot, "twice")
+        return reserve_member_problem(chain, _rsv_for(slot, rsv, rsvs, data), slot, data)
     if h.get("kind") == "proxy" and sid == str(h.get("ref") or ""):
         return "это сам узел звена"
     if sid in hop_parallel(h):
@@ -1101,13 +1145,14 @@ def parallel_candidate_problem(chain: dict, index: int, sid: str, nodes=(), apps
 
 
 def add_parallel(chain: dict, index: int, sid: str, nodes=(), apps_data=None, front: Optional[bool] = None,
-                 enabled: Optional[bool] = None, rsv: Any = None) -> dict:
+                 enabled: Optional[bool] = None, rsv: Any = None, rsvs: Optional[dict] = None,
+                 data: Optional[dict] = None) -> dict:
     """"＋ параллельно": proxy `sid` (or RESERVE_ID - the chain "Резервный узел") becomes a parallel reserve node of
     hop `index`. ValueError - the reason. `rsv` - as parallel_candidate_problem."""
     hops = (chain or {}).get("hops") or []
     if 0 <= index < len(hops) and len(hop_parallel(hops[index])) >= MAX_PARALLEL:
         raise ValueError(PAR_FULL)
-    why = parallel_candidate_problem(chain, index, sid, nodes, apps_data, front, enabled, rsv)
+    why = parallel_candidate_problem(chain, index, sid, nodes, apps_data, front, enabled, rsv, rsvs, data)
     if why:
         raise ValueError(why)
     h = hops[index]
@@ -1133,7 +1178,8 @@ def remove_parallel(chain: dict, index: int, sid: str) -> bool:
 
 
 def set_parallel(chain: dict, index: int, sids: Iterable[str], nodes=(), apps_data=None,
-                 front: Optional[bool] = None, enabled: Optional[bool] = None, rsv: Any = None) -> dict:
+                 front: Optional[bool] = None, enabled: Optional[bool] = None, rsv: Any = None,
+                 rsvs: Optional[dict] = None, data: Optional[dict] = None) -> dict:
     """The whole list of parallel reserve nodes of hop `index` (PATCH {parallel: [...]}): [] - none. Every new one is
     checked as add_parallel; nothing changes on a ValueError."""
     hops = (chain or {}).get("hops") or []
@@ -1147,7 +1193,7 @@ def set_parallel(chain: dict, index: int, sids: Iterable[str], nodes=(), apps_da
     h.pop(PARALLEL_KEY, None)
     try:
         for sid in want:
-            add_parallel(chain, index, sid, nodes, apps_data, front, enabled, rsv)
+            add_parallel(chain, index, sid, nodes, apps_data, front, enabled, rsv, rsvs, data)
     except ValueError:
         h.clear()
         h.update(keep)
@@ -1220,27 +1266,49 @@ def pool_fit(chain: dict, index: int, nodes=(), apps_data=None, pool: Optional[d
 
 
 def pool_levels(chain: Optional[dict], nodes=(), apps_data=None, pool: Optional[dict] = None,
-                enabled: Optional[bool] = None, rsv: Any = None) -> dict[int, list[str]]:
-    """{hop index: [RESERVE_ID]} - with settings "reserve_pool" "default_all" on, every level WITHOUT its own list
-    takes the chain "Резервный узел" ("@reserve") as its reserve (18.11.2026: the reserve node is a service chain,
-    no longer a pool of proxies). {} - off / "Резервный узел" off / the chain is the reserve chain itself / `rsv`
-    RSV_NONE (no reserve chain) / a cycle through the main node (reserve_member_problem). `rsv` - the reserve chain
-    (reserve_chain(data)); None - not checked (the runner leaves the member out while it has no port)."""
+                enabled: Optional[bool] = None, rsv: Any = None, rsvs: Optional[dict] = None,
+                data: Optional[dict] = None) -> dict[int, list[str]]:
+    """{hop index: ["@reserve", "@reserve2"]} - every level WITHOUT its own list takes the reserve chains whose
+    "default_all" is on, in slot order (18.11.2026: the reserve node is a service chain, no longer a pool of
+    proxies). Slot 1: settings "reserve_pool" "default_all" (`pool`); slot 2: `pool`["reserve2"] ({"enabled",
+    "default_all"}, reserve_settings(2)) - `pool` None reads both from the settings, a `pool` without "reserve2"
+    - slot 2 off (the old callers). {} - "parallel_nodes" off (`enabled`) / the chain is a reserve chain itself
+    (default_all never gives reserves to the reserve chains) / no slot fits. A slot is left out while
+    reserve_member_problem says so: its chain `rsvs`[k] (without `rsvs` - {1: `rsv`}, `data` fills the rest) is
+    False (none) / RSV_OFF / a cycle through the main node / reserve_loop (with `data`); None - not checked (the
+    runner leaves the member out while it has no port)."""
+    read = pool is None
     pool = reserve_pool_settings() if pool is None else pool
-    if not pool.get("default_all"):
-        return {}
     if not (parallel_nodes_enabled() if enabled is None else enabled):
         return {}
     hops = (chain or {}).get("hops") or []
-    if not hops or reserve_member_problem(chain or {}, rsv):
+    if not hops or is_reserve_chain(chain):
         return {}
-    return {i: [RESERVE_ID] for i, h in enumerate(hops) if h.get("kind") in HOP_KINDS and not hop_parallel(h)}
+    p2 = pool.get(RESERVE2_KEY) if isinstance(pool, dict) else None
+    if not isinstance(p2, dict):
+        p2 = reserve_settings(2) if read else {"enabled": False, "default_all": False}
+    on = {1: bool(pool.get("default_all")),
+          2: bool(p2.get("default_all")) and p2.get("enabled", True) is not False}
+    ids: list[str] = []
+    for k in RESERVE_SLOTS:
+        if not on[k]:
+            continue
+        r = _rsv_for(k, rsv, rsvs, data)
+        if k != 1 and r is None and rsvs is None and data is None:
+            continue                            # slot 2 is never given without knowing its chain
+        if reserve_member_problem(chain or {}, r, k, data):
+            continue
+        ids.append(reserve_id(k))
+    if not ids:
+        return {}
+    return {i: list(ids) for i, h in enumerate(hops) if h.get("kind") in HOP_KINDS and not hop_parallel(h)}
 
 
 def level_parallel(chain: Optional[dict], index: int, nodes=(), apps_data=None, pool: Optional[dict] = None,
-                   levels: Optional[dict] = None, rsv: Any = None) -> tuple[list[str], bool]:
-    """(the reserves hop `index` runs, True - they come from "reserve_pool" "default_all" = the chain "Резервный
-    узел"): its own list, else pool_levels (`levels` - computed once by the caller)."""
+                   levels: Optional[dict] = None, rsv: Any = None, rsvs: Optional[dict] = None,
+                   data: Optional[dict] = None) -> tuple[list[str], bool]:
+    """(the reserves hop `index` runs, True - they come from "default_all" = the chains "Резервный узел" /
+    "Резервный узел 2"): its own list, else pool_levels (`levels` - computed once by the caller)."""
     hops = (chain or {}).get("hops") or []
     if not 0 <= index < len(hops):
         return [], False
@@ -1248,7 +1316,7 @@ def level_parallel(chain: Optional[dict], index: int, nodes=(), apps_data=None, 
     if own:
         return own, False
     if levels is None:
-        levels = pool_levels(chain, nodes, apps_data, pool, rsv=rsv)
+        levels = pool_levels(chain, nodes, apps_data, pool, rsv=rsv, rsvs=rsvs, data=data)
     got = list(levels.get(index) or [])
     return got, bool(got)
 
@@ -1287,44 +1355,262 @@ RESERVE_CYCLE = ("цикл: Резервный узел идёт через Гл
 RESERVE_CYCLE_OFF = ("Главный узел берёт Резервный узел резервом: Резервному узлу нельзя идти через Главный узел "
                      "(«Главный ∥ мост» / выключить «Прямой режим») - сначала снимите «@reserve» у Главного узла")
 
+# ── "Резервный узел 2" (decision of the user 18.11.2026, webui_proto/docs/RESERVE2_DONOR_CONTRACT.md §1.1) ──
+# The second reserve chain: the same service chain as "Резервный узел" in slot 2 - flag "reserve_node": 2 (an int:
+# the old code's `is True` sees an ordinary chain - a safe rollback), member id "@reserve2", settings "reserve2"
+# {"enabled": false, "default_all": false}; it runs while "parallel_nodes" (the common switch of the reserves) AND
+# "reserve2" "enabled" are on. No migration: a new one has no hops. "@reserve" and "@reserve2" may stand at one
+# level together (both count in MAX_PARALLEL); a reserve chain may take the OTHER slot explicitly (never itself,
+# never in a cycle - reserve_loop); "default_all" never gives reserves to the reserve chains.
+RESERVE2_ID = "@reserve2"
+RESERVE_IDS = (RESERVE_ID, RESERVE2_ID)
+RESERVE_SLOTS = (1, 2)
+RESERVE2_KEY = "reserve2"
+RESERVE2_CHAIN_NAME = "Резервный узел 2"
+RESERVE2_LOCKED = "Резервный узел 2 нельзя удалить - выключите «Резервный узел 2» в настройках (⚙)"
+RESERVE2_SELF = "Резервный узел 2 не может быть резервом самого себя"
+RESERVE2_NONE = "Резервный узел 2 ещё не создан - включите «Резервный узел 2» (⚙)"
+RESERVE2_OFF = "«Резервный узел 2» выключен - включите его (⚙)"
+RESERVE2_TWICE = "Резервный узел 2 уже стоит резервом этого звена"
+RESERVE2_CYCLE = ("цикл: Резервный узел 2 идёт через Главный узел («Главный ∥ мост» или без «Прямого режима») - "
+                  "Главному узлу его резервом не взять")
+RESERVE2_CYCLE_OFF = ("Главный узел берёт Резервный узел 2 резервом: Резервному узлу 2 нельзя идти через Главный "
+                      "узел («Главный ∥ мост» / выключить «Прямой режим») - сначала снимите «@reserve2» у Главного "
+                      "узла")
+RESERVE_LOOP = "цикл резервов: {path} - такой резерв никогда не поднимется"
+#: an `rsvs` value: the reserve chain of the slot exists but the slot is switched off (reserve_text(slot, "off"))
+RSV_OFF = "off"
+
+_RESERVE_TEXTS = {
+    1: {"locked": RESERVE_LOCKED, "self": RESERVE_SELF, "none": RESERVE_NONE, "off": PAR_OFF,
+        "twice": RESERVE_TWICE, "cycle": RESERVE_CYCLE, "cycle_off": RESERVE_CYCLE_OFF,
+        "missing": "Резервного узла у звена нет", "name": RESERVE_CHAIN_NAME},
+    2: {"locked": RESERVE2_LOCKED, "self": RESERVE2_SELF, "none": RESERVE2_NONE, "off": RESERVE2_OFF,
+        "twice": RESERVE2_TWICE, "cycle": RESERVE2_CYCLE, "cycle_off": RESERVE2_CYCLE_OFF,
+        "missing": "Резервного узла 2 у звена нет", "name": RESERVE2_CHAIN_NAME},
+}
+
+
+def reserve_text(slot: int, kind: str) -> str:
+    """The text of the reserve chain of `slot` (1 / 2): kind locked, self, none, off (slot 1 - PAR_OFF: its switch is
+    "parallel_nodes"), twice, cycle, cycle_off (+ missing, name). KeyError - no such slot / kind."""
+    return _RESERVE_TEXTS[int(slot)][kind]
+
+
+def reserve_id(slot: int) -> str:
+    """The member id of the reserve chain of `slot`: 1 - "@reserve", 2 - "@reserve2". ValueError - no such slot."""
+    if slot not in RESERVE_SLOTS or isinstance(slot, bool):
+        raise ValueError(f"reserve slot: {slot!r}")
+    return RESERVE_IDS[slot - 1]
+
+
+def slot_of_id(sid: Any) -> int:
+    """The slot of a member id ("@reserve" - 1, "@reserve2" - 2), 0 - not a reserve chain."""
+    s = str(sid or "").strip()
+    return RESERVE_IDS.index(s) + 1 if s in RESERVE_IDS else 0
+
+
+def reserve_slot(chain: Optional[dict]) -> int:
+    """The slot of a reserve chain: "reserve_node" true - 1, 2 (an int, not a bool) - 2; 0 - not a reserve chain."""
+    v = (chain or {}).get(RESERVE_NODE_KEY)
+    if v is True:
+        return 1
+    if type(v) is int and v == 2:
+        return 2
+    return 0
+
 
 def is_reserve_chain(chain: Optional[dict]) -> bool:
-    """The service chain "Резервный узел" (flag "reserve_node": true; one per system, never the main node)."""
-    return bool((chain or {}).get(RESERVE_NODE_KEY) is True)
+    """A service chain "Резервный узел" / "Резервный узел 2" (any slot; one per slot, never the main node)."""
+    return bool(reserve_slot(chain))
 
 
-def reserve_chain(data: Optional[dict]) -> Optional[dict]:
-    return next((c for c in (data or {}).get("chains", []) if isinstance(c, dict) and is_reserve_chain(c)), None)
+def reserve_chain(data: Optional[dict], slot: int = 1) -> Optional[dict]:
+    """The reserve chain of `slot` in `data` (None - none)."""
+    return next((c for c in (data or {}).get("chains", []) if isinstance(c, dict) and reserve_slot(c) == slot), None)
+
+
+def rsvs_of(data: Optional[dict], on: Optional[dict] = None) -> dict:
+    """{1: the reserve chain or False, 2: ...} - the `rsvs` of the reserve checks. `on` {slot: bool} (optional) - a
+    slot switched off whose chain exists gets RSV_OFF (its member refused with reserve_text(slot, "off"))."""
+    out: dict = {}
+    for k in RESERVE_SLOTS:
+        rc = reserve_chain(data, k) or False
+        if rc and on is not None and on.get(k) is False:
+            rc = RSV_OFF
+        out[k] = rc
+    return out
+
+
+def reserve_settings(slot: int, get: Optional[Callable[..., Any]] = None) -> dict:
+    """{"enabled": the result, "stored": the stored switch, "default_all": bool} of the reserve chain of `slot`.
+    Slot 1: "parallel_nodes" (True by default) + "reserve_pool" "default_all"; slot 2: "reserve2" {"enabled",
+    "default_all"} (both False by default), enabled = "parallel_nodes" AND "reserve2" "enabled". `get` - the settings
+    reader (None - settings_manager; unreadable - the defaults)."""
+    if get is None:
+        try:
+            import settings_manager
+            get = settings_manager.get_setting
+        except Exception:
+            get = None
+    common = parallel_nodes_enabled(get) if get is not None else True
+    if slot == 1:
+        pool = reserve_pool_settings(get) if get is not None else {"default_all": False}
+        return {"enabled": common, "stored": common, "default_all": pool.get("default_all") is True}
+    if slot != 2:
+        raise ValueError(f"reserve slot: {slot!r}")
+    try:
+        raw = get(RESERVE2_KEY, None) if get is not None else None
+    except Exception:
+        raw = None
+    raw = raw if isinstance(raw, dict) else {}
+    stored = raw.get("enabled") is True
+    return {"enabled": bool(common and stored), "stored": stored, "default_all": raw.get("default_all") is True}
+
+
+def _rsv_for(slot: int, rsv: Any = None, rsvs: Optional[dict] = None, data: Optional[dict] = None) -> Any:
+    """The reserve chain argument of slot `slot`: `rsvs`[slot]; without it - `rsv` for slot 1 (the old callers);
+    else from `data` (False - none); None - not checked."""
+    if isinstance(rsvs, dict) and slot in rsvs:
+        return rsvs[slot]
+    if slot == 1 and rsv is not None:
+        return rsv
+    if data is not None:
+        return reserve_chain(data, slot) or False
+    return None
 
 
 def reserve_rides_main(rc: Optional[dict], default: Optional[bool] = None) -> bool:
     """The reserve chain reaches the net through the main node: "Главный ∥ мост" on or "Прямой режим" off."""
-    return bool(rc) and (parallel_main(rc, default) or not tun_bypass(rc, default))
+    return isinstance(rc, dict) and bool(rc) and (parallel_main(rc, default) or not tun_bypass(rc, default))
 
 
-def uses_reserve(chain: Optional[dict]) -> bool:
-    """A hop / a unit of the chain holds RESERVE_ID in its own list."""
-    return any(RESERVE_ID in hop_parallel(h) for h in list((chain or {}).get("hops") or []) + _sub_hops(chain or {}))
+def uses_reserve(chain: Optional[dict], slot: Optional[int] = None) -> bool:
+    """A hop / a unit of the chain holds the member of `slot` in its own list (None - any reserve chain)."""
+    ids = RESERVE_IDS if slot is None else (reserve_id(slot),)
+    return any(s in ids for h in list((chain or {}).get("hops") or []) + _sub_hops(chain or {})
+               for s in hop_parallel(h))
 
 
-def main_uses_reserve(data: Optional[dict]) -> bool:
-    return uses_reserve(system_tun_chain(data))
+def main_uses_reserve(data: Optional[dict], slot: Optional[int] = None) -> bool:
+    return uses_reserve(system_tun_chain(data), slot)
 
 
-def reserve_member_problem(chain: dict, rsv: Any = None) -> str:
-    """Why `chain` cannot take RESERVE_ID as a reserve ("" - it can): the reserve chain itself (no self reference);
-    `rsv` - the reserve chain (dict) / False - there is none / None - not checked; the main node while the reserve
-    chain rides the main node (a cycle: the main node dead -> its reserve -> through the main node)."""
-    if is_reserve_chain(chain):
-        return RESERVE_SELF
+def _chain_label(c: Optional[dict]) -> str:
+    if is_system_tun(c):
+        return SYSTEM_TUN_NAME
+    k = reserve_slot(c)
+    if k:
+        return reserve_text(k, "name")
+    return str((c or {}).get("name") or (c or {}).get("id") or "?")
+
+
+def _reserve_graph(data: Optional[dict]) -> dict[str, list[str]]:
+    """The reserve edges of `data` (explicit lists only): X -> Rk while X holds "@reserve_k" in a hop / unit list;
+    Rk -> the main node while Rk rides it (reserve_rides_main). default_all is soft: pool_levels never gives a slot
+    that would close a cycle on this graph."""
+    g: dict[str, list[str]] = {}
+    main = system_tun_chain(data)
+    rcs = {k: reserve_chain(data, k) for k in RESERVE_SLOTS}
+    for c in (data or {}).get("chains", []):
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id") or "")
+        out = g.setdefault(cid, [])
+        for k, rc in rcs.items():
+            if rc is not None and str(rc.get("id") or "") != cid and uses_reserve(c, k):
+                out.append(str(rc.get("id") or ""))
+        if reserve_slot(c) and main is not None and main is not c and reserve_rides_main(c):
+            out.append(str(main.get("id") or ""))
+    return g
+
+
+def _graph_path(g: dict, src: str, dst: str) -> list[str]:
+    """The shortest path src -> ... -> dst (ids, both ends included), [] - none."""
+    prev: dict[str, Optional[str]] = {src: None}
+    queue = [src]
+    while queue:
+        cur = queue.pop(0)
+        if cur == dst:
+            path = []
+            node: Optional[str] = cur
+            while node is not None:
+                path.append(node)
+                node = prev[node]
+            return path[::-1]
+        for nxt in g.get(cur, []):
+            if nxt not in prev:
+                prev[nxt] = cur
+                queue.append(nxt)
+    return []
+
+
+def _loop_text(data: Optional[dict], ids: list[str], first: Optional[dict] = None) -> str:
+    names = []
+    for i, cid in enumerate(ids):
+        c = first if (first is not None and i in (0, len(ids) - 1)) else find(data or {}, cid)
+        names.append(_chain_label(c))
+    return RESERVE_LOOP.format(path=" → ".join(names))
+
+
+def reserve_loop(data: Optional[dict], chain: Optional[dict], slot: int) -> str:
+    """"" - `chain` may take "@reserve_<slot>" without a cycle; else RESERVE_LOOP with the path ("Главный узел →
+    Резервный узел → Резервный узел 2 → Главный узел"): the edge chain -> R_slot is refused while `chain` is
+    reachable from R_slot (Р1 <-> Р2, Главный -> Р1 -> Р2 -> Главный, Rk through the main node). The reserve
+    chain itself / no such chain - "" (reserve_member_problem says that)."""
+    rc = reserve_chain(data, slot)
+    cid = str((chain or {}).get("id") or "")
+    if rc is None or not cid or str(rc.get("id") or "") == cid:
+        return ""
+    path = _graph_path(_reserve_graph(data), str(rc.get("id") or ""), cid)
+    if not path:
+        return ""
+    return _loop_text(data, [cid] + path, chain)
+
+
+def _main_reach_problem(data: Optional[dict], chain: Optional[dict]) -> str:
+    """Reserve chain `chain` is about to ride the main node ("Главный ∥ мост" on / "Прямой режим" off): refused while
+    the main node reaches it (directly - reserve_text(slot, "cycle_off"), through another reserve chain -
+    RESERVE_LOOP)."""
+    k = reserve_slot(chain)
+    main = system_tun_chain(data)
+    if not k or main is None:
+        return ""
+    path = _graph_path(_reserve_graph(data), str(main.get("id") or ""), str((chain or {}).get("id") or ""))
+    if not path:
+        return ""
+    if len(path) == 2:
+        return reserve_text(k, "cycle_off")
+    return _loop_text(data, path + [path[0]])
+
+
+def reserve_member_problem(chain: dict, rsv: Any = None, slot: int = 1, data: Optional[dict] = None) -> str:
+    """Why `chain` cannot take the member of `slot` ("@reserve" / "@reserve2") as a reserve ("" - it can): the
+    reserve chain of that slot itself (no self reference); `rsv` - that reserve chain (dict) / False - there is none
+    / RSV_OFF - switched off / None - not checked (with `data` - taken from it); the main node while the reserve
+    chain rides the main node (a cycle: the main node dead -> its reserve -> through the main node); the other
+    reserve chain holding this one (a cycle Р1 <-> Р2); with `data` - any cycle of reserve_loop."""
+    if reserve_slot(chain) == slot:
+        return reserve_text(slot, "self")
+    if rsv is None and data is not None:
+        rsv = reserve_chain(data, slot) or False
     if rsv is None:
         return ""
+    if rsv == RSV_OFF:
+        return reserve_text(slot, "off")
     if not isinstance(rsv, dict):
-        return RESERVE_NONE
+        return reserve_text(slot, "none")
     if str(rsv.get("id") or "") == str((chain or {}).get("id") or ""):
-        return RESERVE_SELF
+        return reserve_text(slot, "self")
     if is_system_tun(chain) and reserve_rides_main(rsv):
-        return RESERVE_CYCLE
+        return reserve_text(slot, "cycle")
+    own = reserve_slot(chain)
+    if own and uses_reserve(rsv, own):              # Rk holds this reserve chain: Rj -> Rk -> Rj
+        return _loop_text(data, [str(chain.get("id") or ""), str(rsv.get("id") or ""), str(chain.get("id") or "")],
+                          chain) if data is not None else RESERVE_LOOP.format(
+            path=" → ".join([_chain_label(chain), _chain_label(rsv), _chain_label(chain)]))
+    if data is not None:
+        return reserve_loop(data, chain, slot)
     return ""
 
 
@@ -1334,30 +1620,35 @@ def rsv_of(data: Optional[dict]) -> Any:
 
 
 def ensure_reserve_chain(data: dict, nodes=(), enabled: Optional[bool] = None, pool: Optional[dict] = None,
-                         create: bool = True) -> tuple[Optional[dict], bool]:
-    """The chain "Резервный узел": made on the first switch-on (`enabled` - settings "parallel_nodes", None - read;
-    `create`), once, never removed (hidden while off). A new chain takes over the old "reserve_pool" "nodes" (`pool`,
-    None - read; nodes NODE_LIST drops unknown ones when given): hop 1 - the first node (pool "auto" - an auto hop
-    over all of them), a failover sub-chain per next node in priority order; an empty pool - a chain without hops
-    (the user builds it). "Прямой режим" on (the reserve never rides the main node it may back up). Returns (the
+                         create: bool = True, slot: int = 1) -> tuple[Optional[dict], bool]:
+    """The chain "Резервный узел" (slot 1) / "Резервный узел 2" (slot 2): made on the first switch-on (`enabled` -
+    the result of its switch, None - reserve_settings(slot); `create`), once, never removed (hidden while off).
+    Slot 1: a new chain takes over the old "reserve_pool" "nodes" (`pool`, None - read; nodes NODE_LIST drops
+    unknown ones when given): hop 1 - the first node (pool "auto" - an auto hop over all of them), a failover
+    sub-chain per next node in priority order; an empty pool - a chain without hops (the user builds it). Slot 2:
+    no migration, no hops. "Прямой режим" on (the reserve never rides the main node it may back up). Returns (the
     chain or None, changed); the caller clears "reserve_pool" "nodes" after a migration (reserve_migrated)."""
+    reserve_id(slot)
     if enabled is None:
-        enabled = parallel_nodes_enabled()
-    chain = reserve_chain(data)
+        enabled = parallel_nodes_enabled() if slot == 1 else reserve_settings(slot)["enabled"]
+    chain = reserve_chain(data, slot)
     if chain is not None or not (enabled and create):
         return chain, False
-    pool = reserve_pool_settings() if pool is None else pool
-    sids = [s for s in pool.get("nodes") or [] if s != RESERVE_ID and (not nodes or _node(nodes, s) is not None)]
+    sids: list[str] = []
+    if slot == 1:
+        pool = reserve_pool_settings() if pool is None else pool
+        sids = [s for s in pool.get("nodes") or []
+                if s not in RESERVE_IDS and (not nodes or _node(nodes, s) is not None)]
     hops: list[dict] = []
     if sids:
         first: dict = {"kind": "proxy", "ref": sids[0]}
-        if pool.get("auto"):
+        if (pool or {}).get("auto"):
             first.update(auto=True, pool=list(sids))
         hops.append(first)
     taken = {c.get("name", "") for c in data.get("chains", [])}
-    chain = new_chain(data, hops=hops, name=_free_name(RESERVE_CHAIN_NAME, taken), auto=True)
+    chain = new_chain(data, hops=hops, name=_free_name(reserve_text(slot, "name"), taken), auto=True)
     chain.update(named=True, owner="", tun_bypass=True)
-    chain[RESERVE_NODE_KEY] = True
+    chain[RESERVE_NODE_KEY] = True if slot == 1 else slot
     if len(sids) > 1:
         chain["unit"] = {"id": "unit-1", "port": 0, "bridge_port": 0}
         chain["subs"] = [{"id": f"unit-{k}", "ref": s, "port": 0, "bridge_port": 0,
@@ -1374,12 +1665,15 @@ def reserve_migrated(pool: Optional[dict]) -> dict:
 
 def apply_reserve(chain: dict, hop: Optional[int] = None, unit: Optional[str] = None, add: bool = True,
                   rsv: Any = None, enabled: Optional[bool] = None,
-                  front: Optional[bool] = None) -> tuple[list[dict], list[dict]]:
-    """"Применить" / "снять" the reserve chain ("@reserve") as a reserve of chain `chain`: `unit` - hop 1 of that
-    failover unit (its own list; `hop` None / 0); `hop` - that level (0 with sub-chains - the main unit's hop 1);
-    neither - every level AND every unit's hop 1. Returns (done [{hop, unit}], skipped [{hop, unit, reason}]).
-    IndexError / KeyError - no such hop / unit."""
+                  front: Optional[bool] = None, slot: int = 1, rsvs: Optional[dict] = None,
+                  data: Optional[dict] = None) -> tuple[list[dict], list[dict]]:
+    """"Применить" / "снять" the reserve chain of `slot` ("@reserve" / "@reserve2") as a reserve of chain `chain`:
+    `unit` - hop 1 of that failover unit (its own list; `hop` None / 0); `hop` - that level (0 with sub-chains - the
+    main unit's hop 1); neither - every level AND every unit's hop 1. Returns (done [{hop, unit}], skipped [{hop,
+    unit, reason}]). IndexError / KeyError - no such hop / unit. `rsv` / `rsvs` / `data` - as
+    parallel_candidate_problem (the other slot's member stays where it is)."""
     import chains_failover
+    sid = reserve_id(slot)
     hops = chain.get("hops") or []
     targets: list[tuple[int, Optional[str]]] = []
     if unit:
@@ -1402,28 +1696,28 @@ def apply_reserve(chain: dict, hop: Optional[int] = None, unit: Optional[str] = 
         row = {"hop": i, "unit": uid}
         cur = hop_parallel(h)
         if not add:
-            if RESERVE_ID in cur:
-                left = [s for s in cur if s != RESERVE_ID]
+            if sid in cur:
+                left = [s for s in cur if s != sid]
                 if left:
                     h[PARALLEL_KEY] = left
                 else:
                     h.pop(PARALLEL_KEY, None)
                 done.append(row)
             else:
-                skipped.append(dict(row, reason="Резервного узла у звена нет"))
+                skipped.append(dict(row, reason=reserve_text(slot, "missing")))
             continue
-        if RESERVE_ID in cur:
-            skipped.append(dict(row, reason=RESERVE_TWICE))
+        if sid in cur:
+            skipped.append(dict(row, reason=reserve_text(slot, "twice")))
             continue
         if len(cur) >= MAX_PARALLEL:
             skipped.append(dict(row, reason=PAR_FULL))
             continue
         probe = chains_failover.unit_chain(chain, uid) if uid else chain
-        why = parallel_candidate_problem(probe, i, RESERVE_ID, (), None, front, enabled, rsv)
+        why = parallel_candidate_problem(probe, i, sid, (), None, front, enabled, rsv, rsvs, data)
         if why:
             skipped.append(dict(row, reason=why))
             continue
-        h[PARALLEL_KEY] = cur + [RESERVE_ID]
+        h[PARALLEL_KEY] = cur + [sid]
         done.append(row)
     return done, skipped
 
@@ -2404,6 +2698,7 @@ def pool_candidates(chain: dict, index: int, sids: Optional[Iterable[str]] = Non
     # 18.11.2026: the geo setting once per call, not per candidate (a stat of settings.json each time - py-spy on
     # the chains mod: the top stat caller, pool_candidates -> geo_problem -> geo_block_on)
     geo_on = geo_block_on()
+    holders: Optional[dict] = None
     for sid in sids:
         node = _node(nodes, str(sid))
         item = {"sid": str(sid), "name": hop_title(hop("proxy", str(sid)), nodes, apps_data),
@@ -2458,7 +2753,9 @@ def pool_candidates(chain: dict, index: int, sids: Optional[Iterable[str]] = Non
             if not why and index == 0 and not item["port"]:
                 why = "у узла нет порта"
             if not why and index == 0:      # a favorites bridge is never shared (decision of the user 10.11.2026)
-                why = bridge_taken(data, chain, str(sid), nodes)
+                if holders is None and data is not None:   # once per call, not per candidate (19.11.2026, CPU)
+                    holders = bridge_holders(data, chain)
+                why = bridge_taken(data, chain, str(sid), nodes, holders)
             if not why and item["proto"] in RESERVE_PROTOS:
                 owner = _reserved_by_other(str(sid), node, data, str((chain or {}).get("id") or ""))
                 if owner:
@@ -2550,6 +2847,17 @@ def _picks_itself(h: dict) -> bool:
     return bool((hop_auto(h) or h.get("pool_source")) and not h.get("lock"))
 
 
+def picked_hold(h: Optional[dict]) -> str:
+    """The Watcher holds ("" - not) the current node of a hop that takes its node by auto-pick (_picks_itself).
+    19.11.2026 (bug: chain-30, a sub on a paused warpgen-1014511): such a node is out of the pool for the time of
+    the hold - the chains mod never starts it for the hop and the hop leaves it (re-pick); no other node in the pool -
+    the hop waits dead (killswitch / the donor of the main node), its stored ref is only the last pick. A hop the
+    user set (fixed / 🔒) keeps its node - "" here."""
+    if not isinstance(h, dict) or h.get("kind") != "proxy" or not _picks_itself(h):
+        return ""
+    return watcher_hold(h.get("ref"))
+
+
 def remove_hop(chain: dict, index: int) -> bool:
     """False for a bad index and for the last hop (a chain keeps at least one)."""
     hops = chain.get("hops", [])
@@ -2572,7 +2880,26 @@ def move_hop(chain: dict, index: int, delta: int) -> bool:
     return True
 
 
+#: 19.11.2026 (CPU, py-spy on the chains mod: _node ~40% of the process): (the NODE_LIST list, its length,
+#: {sid: (position, node)}) of the last list looked up. The mod looks nodes up by sid per candidate of every pool
+#: (pool_candidates, bridge_taken, hop_title, ...) - a linear scan each made a re-pick quadratic in the nodes.
+_NODE_INDEX: tuple = (None, 0, {})
+
+
 def _node(nodes, sid: str) -> Optional[dict]:
+    global _NODE_INDEX
+    if isinstance(nodes, list) and len(nodes) > 8:
+        ref, n, idx = _NODE_INDEX
+        if ref is not nodes or n != len(nodes):
+            idx = {}
+            for pos, x in enumerate(nodes):
+                if isinstance(x, dict):
+                    idx.setdefault(str(x.get("sid") or ""), (pos, x))
+            _NODE_INDEX = (nodes, len(nodes), idx)
+        got = idx.get(sid)
+        # the same list changed in place (an item replaced, a sid edited): the hit is checked, a miss scanned
+        if got is not None and nodes[got[0]] is got[1] and str(got[1].get("sid") or "") == sid:
+            return got[1]
     return next((n for n in nodes or () if isinstance(n, dict) and str(n.get("sid") or "") == sid), None)
 
 
@@ -3062,7 +3389,8 @@ def _apply_bridges(data: dict, chain: dict, nodes=(), empty: str = LAST_SOURCE) 
         raise ValueError(empty)
     first["pool"] = pool
     if pool:
-        free = [s for s in pool if not bridge_taken(data, chain, s, nodes)]     # favorites bridges are never shared
+        held = bridge_holders(data, chain) if data is not None else None
+        free = [s for s in pool if not bridge_taken(data, chain, s, nodes, held)]     # favorites bridges are never shared
         first["ref"] = _bridge_ref(first, free or pool, nodes)
     return pool
 
@@ -3288,13 +3616,14 @@ def shares_bridges(chain: Optional[dict], nodes=()) -> bool:
     return bool((node or {}).get("work_proxy")) and str((node or {}).get("proto") or "") == "wireguard"
 
 
-def bridge_taken(data: Optional[dict], chain: Optional[dict], sid: str, nodes=()) -> str:
+def bridge_taken(data: Optional[dict], chain: Optional[dict], sid: str, nodes=(), holders: Optional[dict] = None) -> str:
     """Why the favorites hop 1 of `chain` cannot take bridge `sid` ("" - it can): another chain or unit holds it.
     A bridge the chain (hop 1 or one of its failover units) has now is refused only by a holder that outranks
-    the chain. A chain that shares bridges (shares_bridges: On-Bridge of a WireGuard node, `nodes` given) - never."""
+    the chain. A chain that shares bridges (shares_bridges: On-Bridge of a WireGuard node, `nodes` given) - never.
+    `holders` - bridge_holders(data, chain) computed once by a caller asking about many bridges (19.11.2026, CPU)."""
     if data is None or not favorites_bridge(chain) or shares_bridges(chain, nodes):
         return ""
-    got = bridge_holders(data, chain).get(str(sid or ""))
+    got = (holders if holders is not None else bridge_holders(data, chain)).get(str(sid or ""))
     if got is None:
         return ""
     if not got[1] and str(sid) in {s for _u, s in _unit_refs(chain or {})}:
@@ -3832,8 +4161,10 @@ def set_parallel_main(data: dict, cid: str, on: Optional[bool], default: Optiona
         raise KeyError(cid)
     if is_system_tun(chain):
         raise ValueError("«Главный ∥ мост» - не для главного узла")
-    if is_reserve_chain(chain) and on is True and main_uses_reserve(data):
-        raise ValueError(RESERVE_CYCLE_OFF)
+    if on is True:
+        why = _main_reach_problem(data, chain)     # a reserve chain the main node reaches (directly / through Rk)
+        if why:
+            raise ValueError(why)
     if on is None:
         chain.pop("parallel_main", None)
     else:
@@ -3856,8 +4187,10 @@ def set_tun_bypass(data: dict, cid: str, on: bool, default: Optional[bool] = Non
         raise ValueError("главный узел и так идёт напрямую")
     if not on and parallel_main(chain, default):
         raise ValueError("в режиме «Главный ∥ мост» цепочка всегда идёт напрямую - сначала выключите его")
-    if not on and is_reserve_chain(chain) and main_uses_reserve(data):
-        raise ValueError(RESERVE_CYCLE_OFF)
+    if not on:
+        why = _main_reach_problem(data, chain)
+        if why:
+            raise ValueError(why)
     if on:
         chain["tun_bypass"] = True
     else:
@@ -4082,10 +4415,12 @@ def needed(data: dict, apps_data) -> list[str]:
             if tun_on:
                 out.append(c["id"])
             continue
-        if is_reserve_chain(c):
-            # the reserve node (18.11.2026): kept up while settings "parallel_nodes" is on and it has a hop (other
-            # chains' levels dial its port); off - stopped and hidden, never removed
-            if c.get("hops") and parallel_nodes_enabled():
+        k = reserve_slot(c)
+        if k:
+            # the reserve nodes (18.11.2026): kept up while their switch is on ("parallel_nodes"; slot 2 - AND
+            # "reserve2" "enabled") and they have a hop (other chains' levels dial the port); off - stopped and
+            # hidden, never removed
+            if c.get("hops") and (parallel_nodes_enabled() if k == 1 else reserve_settings(k)["enabled"]):
                 out.append(c["id"])
             continue
         if c.get("auto") or c.get("id") in used:
@@ -4439,3 +4774,218 @@ def notify(source: str, send: Optional[Callable[[str, str], Optional[str]]] = No
             send(target, "REFRESH")
         except Exception:
             pass
+
+
+# ── "Донор прокси вне очереди" (decision of the user 18.11.2026, webui_proto/docs/RESERVE2_DONOR_CONTRACT.md §2) ──
+# A level of the main node / a reserve chain dead as a whole (its own proxy and every reserve, also "@reserve*" and
+# default_all) for DONOR_HOLD_S: the chains mod borrows a live working proxy of ANOTHER chain (a proxy, never a
+# chain port: no edges in the chain graph, no cycles) as the LAST member of that level - only in the Watcher's
+# memory, never stored, never counted in MAX_PARALLEL; released when the level's own member is up for
+# DONOR_RELEASE_S, rotated when the donor is dead (bad for DONOR_BAD_S). These are the pure functions of it.
+DONOR_KEY = "donor_nodes"
+DONOR_HOLD_S = 6.0
+DONOR_RELEASE_S = 60.0
+DONOR_BAD_S = 120.0
+DONOR_NOT_RECIPIENT = "донор - только для Главного и Резервных узлов"
+DONOR_RESERVED = "ключ зарезервирован цепочкой {name} (приватные копии) - донором не годится"
+DONOR_WG_URL = "WireGuard / AmneziaWG по ссылке: один ключ - один сеанс, донором не годится"
+DONOR_RIDES = "узел едет по цепочке {name} - донором не годится"
+DONOR_NOT_RUNNING = "донором звена 1 может быть только запущенный узел"
+DONOR_SPECIAL = "Резервный узел - цепочка, не прокси: донором не годится"
+#: the protocols a donor of hops 2..N never takes by URL (one key - one session; OpenVPN has no URL outbound)
+_DONOR_SOCKET_ONLY = ("wireguard", "amneziawg", "openvpn")
+
+
+def donor_enabled(get: Optional[Callable[..., Any]] = None) -> bool:
+    """settings.json "donor_nodes" ("Донор прокси вне очереди", ⚙): True by default and when the settings cannot be
+    read; only an explicit false turns it off. Independent of "parallel_nodes"."""
+    if get is None:
+        try:
+            import settings_manager
+            get = settings_manager.get_setting
+        except Exception:
+            return True
+    try:
+        return get(DONOR_KEY, True) is not False
+    except Exception:
+        return True
+
+
+def donor_recipient(chain: Optional[dict]) -> bool:
+    """Only the main node and the reserve chains (any slot) take a donor."""
+    return bool(chain) and (is_system_tun(chain) or is_reserve_chain(chain))
+
+
+def _node_country(nodes, sid: str) -> str:
+    node = _node(nodes, sid) or {}
+    return " ".join(str(node.get("country") or "").split()) or str(node.get("flag") or "")
+
+
+def _cand_ms(st: dict, j: int, sid: str) -> Optional[int]:
+    for r in ((st.get("cands") or {}).get(str(j)) or []):
+        if isinstance(r, dict) and str(r.get("sid") or "") == sid:
+            return _int(r.get("ms")) or None
+    return None
+
+
+def donor_sources(data: Optional[dict], states: Optional[dict], nodes=(), skip_cid: str = "") -> list[dict]:
+    """The working proxies of the chains (data order) that may be lent: [{sid, cid, name, hop, unit, ms, country,
+    mode_hint}]. A chain X gives what carries its level j now: the `par` row with active=true (not a donor itself),
+    else the hop's ref; only while X is running, ok, hops[j] true, the hop is a proxy (not a reserved hop), the sid is
+    not a reserve chain; a front chain (units) gives its level 0 as the refs of its units with ok. `states` -
+    {cid: {"ok", "running", "hops", "par": {"<i>": [rows]}, "units": [{"id","ok","ms","active"}], "cands",
+    "ping_ms"}}. mode_hint: "socket" - hop 1 / a unit / an own-process place (a running node's socket), else
+    "url"."""
+    import chains_failover
+    out: list[dict] = []
+    for c in (data or {}).get("chains", []):
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id") or "")
+        if not cid or cid == skip_cid:
+            continue
+        st = (states or {}).get(cid) or {}
+        if not st.get("running") or st.get("ok") is not True:
+            continue
+        hops = c.get("hops") or []
+        hs = list(st.get("hops") or [])
+        par = st.get("par") or {}
+        name = str(c.get("name") or cid)
+        st_units = [u for u in st.get("units") or [] if isinstance(u, dict)]
+        front = chains_failover.has_subs(c) or bool(st_units)
+        for j, h in enumerate(hops):
+            if j >= len(hs) or hs[j] is not True:
+                continue
+            if h.get("kind") != "proxy" or hop_reserve(h):
+                continue
+            if j == 0 and front:
+                refs = {u["id"]: u["ref"] for u in chains_failover.units(c)}
+                refs.setdefault(chains_failover.main_id(c), str(h.get("ref") or ""))
+                for u in st_units:
+                    uid = str(u.get("id") or "")
+                    sid = str(refs.get(uid) or "")
+                    if u.get("ok") is not True or not sid or sid in RESERVE_IDS:
+                        continue
+                    out.append({"sid": sid, "cid": cid, "name": name, "hop": 0, "unit": uid,
+                                "ms": _int(u.get("ms")) or None, "country": _node_country(nodes, sid),
+                                "mode_hint": "socket"})
+                continue
+            rows = [r for r in par.get(str(j)) or [] if isinstance(r, dict)]
+            act = next((r for r in rows if r.get("active")), None)
+            if act is not None:
+                if act.get("donor"):
+                    continue                    # a borrowed proxy is never lent on
+                sid = str(act.get("sid") or "")
+                ms = _int(act.get("ms")) or None
+            else:
+                sid = str(h.get("ref") or "")
+                ms = _cand_ms(st, j, sid)
+            if not sid or sid in RESERVE_IDS:
+                continue
+            out.append({"sid": sid, "cid": cid, "name": name, "hop": j, "unit": None, "ms": ms,
+                        "country": _node_country(nodes, sid),
+                        "mode_hint": "socket" if j == 0 or own_process_member(c, j) else "url"})
+    return out
+
+
+def donor_problem(chain: dict, index: int, sid: str, nodes=(), apps_data=None, data: Optional[dict] = None,
+                  unit: Optional[str] = None) -> str:
+    """Why proxy `sid` cannot be a donor of level `index` (`unit` - hop 1 of that failover unit) of `chain` ("" - it
+    can): not a recipient (DONOR_NOT_RECIPIENT); the checks of a reserve member (parallel_candidate_problem with the
+    reserves on - the donor bypasses PAR_OFF and MAX_PARALLEL); a key reserved by a chain (DONOR_RESERVED);
+    WireGuard / AmneziaWG / OpenVPN on hops 2..N except through a running node's socket at an own-process place
+    (DONOR_WG_URL); a node riding a chain (DONOR_RIDES); hop 1 - only a running node (DONOR_NOT_RUNNING); the
+    Watcher holds the node (watcher_hold)."""
+    import chains_failover
+    if not donor_recipient(chain):
+        return DONOR_NOT_RECIPIENT
+    sid = str(sid or "").strip()
+    if sid in RESERVE_IDS:
+        return DONOR_SPECIAL
+    if unit:
+        if index != 0:
+            return "нет такого звена"
+        why = chains_failover.unit_parallel_problem(chain, unit, sid, nodes, apps_data, enabled=True)
+        probe = (chains_failover.unit_chain(chain, unit)
+                 if unit != chains_failover.main_id(chain) and chains_failover.unit_of(chain, unit) else chain)
+    else:
+        why = parallel_candidate_problem(chain, index, sid, nodes, apps_data, enabled=True)
+        probe = chain
+    if why:
+        return why
+    node = _node(nodes, sid)
+    r = reserved_of(node)
+    owner = str((r or {}).get("name") or (r or {}).get("chain") or "")
+    if not owner and data is not None:
+        oc = reserve_owner(data, sid)
+        if oc:
+            owner = str((find(data, oc) or {}).get("name") or oc)
+    if owner:
+        return DONOR_RESERVED.format(name=owner)
+    if node is not None:
+        proto = str(node.get("proto") or "")
+        if index >= 1 and proto in _DONOR_SOCKET_ONLY and not (own_process_member(probe, index)
+                                                                and node.get("running")):
+            return DONOR_WG_URL
+        cb = chain_bridge_of(node)
+        if cb:
+            return DONOR_RIDES.format(name=cb.get("name") or cb.get("chain"))
+        if index == 0 and not node.get("running"):
+            return DONOR_NOT_RUNNING
+    return watcher_hold(sid)
+
+
+def donor_pick(data: Optional[dict], chain: dict, index: int, nodes=(), apps_data=None,
+               states: Optional[dict] = None, unit: Optional[str] = None, skip: Iterable[str] = (),
+               lent: Iterable[str] = ()) -> Optional[dict]:
+    """The donor for the dead level `index` (`unit` - hop 1 of that unit) of recipient `chain`: {sid, from_cid,
+    from_name, from_hop, from_unit, mode: "member" | "via", ms, country}; None - none fits. From donor_sources of
+    the other chains, never a sid of `skip` (bad / tried) or `lent` (already lent), donor_problem "". Ranked: the
+    same exit country as the dead proxy (the last hop only), a place of the same type (hop 1 from hop 1 / a unit,
+    2..N from 2..N), lower ms (unknown last), the chains' data order. mode "via" - hop 1 of a chain without a front
+    and without reserve members at level 0 in `states` (the hop goes through the donor's socket, as
+    _fallback_via), else "member" (the last member of the level's ladder)."""
+    import chains_failover
+    if not donor_recipient(chain):
+        return None
+    hops = (chain or {}).get("hops") or []
+    if not 0 <= index < len(hops) or (unit and index != 0):
+        return None
+    cid = str(chain.get("id") or "")
+    skip_s, lent_s = {str(s) for s in skip or ()}, {str(s) for s in lent or ()}
+    last = index == len(hops) - 1
+    if unit:
+        try:
+            dead_ref = str(chains_failover.unit_hop(chain, unit).get("ref") or "")
+        except KeyError:
+            return None
+    else:
+        dead_ref = str(hops[index].get("ref") or "") if hops[index].get("kind") == "proxy" else ""
+    dead_country = _node_country(nodes, dead_ref) if (last and dead_ref) else ""
+    best: Optional[tuple] = None
+    seen: set = set()
+    for order, s in enumerate(donor_sources(data, states, nodes, skip_cid=cid)):
+        sid = s["sid"]
+        if sid in skip_s or sid in lent_s or sid in seen:
+            continue
+        seen.add(sid)
+        try:
+            if donor_problem(chain, index, sid, nodes, apps_data, data, unit):
+                continue
+        except Exception:                      # noqa: BLE001 - a broken node never breaks the pick
+            continue
+        same_type = (s["hop"] == 0) == (index == 0)
+        key = (bool(dead_country) and s["country"] != dead_country, not same_type, s["ms"] is None,
+               s["ms"] or 0, order)
+        if best is None or key < best[0]:
+            best = (key, s)
+    if best is None:
+        return None
+    s = best[1]
+    mode = "member"
+    if index == 0 and not unit and not chains_failover.runs_front(chain):
+        rows = (((states or {}).get(cid) or {}).get("par") or {}).get("0") or []
+        if not any(isinstance(r, dict) and not r.get("donor") and not r.get("main") for r in rows):
+            mode = "via"
+    return {"sid": s["sid"], "from_cid": s["cid"], "from_name": s["name"], "from_hop": s["hop"],
+            "from_unit": s["unit"], "mode": mode, "ms": s["ms"], "country": s["country"]}

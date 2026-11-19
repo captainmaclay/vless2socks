@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { L, open, selectChain } from "./helpers";
 
 // "Резервный узел" in parallel with a hop over the SANDBOX backend: "＋" under the hop -> picker (GET .../candidates?
@@ -24,6 +24,22 @@ type N = { id: string; name: string; proto: string; problem?: string | null };
 // these tests pick proxies; api.reservechain.spec.ts covers "@reserve" itself
 const RSV = "@reserve";
 
+// The sandbox copies the live settings: the default chain (the first ordinary one) may have a taller scheme (an
+// On-Bridge "Главный ∥ мост" with "@reserve" in its stack); switching to the test chain shrinks the scheme, and the
+// fitView of the switch can run on the old height (React Flow learns the new one later) - the "＋" under the hops then
+// sit below the clipped scheme. Re-fit through the page's own window "resize" handler until every card is inside.
+async function showChain(page: Page, cid: string) {
+  await selectChain(page, cid);
+  await expect(async () => {
+    expect(await page.evaluate(() => {
+      window.dispatchEvent(new Event("resize"));
+      const g = document.querySelector('[data-testid="chain-graph"]')?.getBoundingClientRect();
+      return !!g && [...document.querySelectorAll('[data-testid="chain-graph"] .react-flow__node')]
+        .every((n) => { const b = n.getBoundingClientRect(); return b.top >= g.top - 1 && b.bottom <= g.bottom + 1; });
+    })).toBe(true);
+  }).toPass({ timeout: 5_000 });
+}
+
 test("reserve node in parallel: add from the scheme, persists after reload, × removes it (also after reload)", async ({ page, request }) => {
   const s = await (await request.get("/api/state")).json();
   expect(s.meta.max_parallel).toBe(3);
@@ -39,7 +55,7 @@ test("reserve node in parallel: add from the scheme, persists after reload, × r
     test.skip(!pick, "no VLESS node fits as a reserve node");
 
     await open(page, "");
-    await selectChain(page, ch.id);
+    await showChain(page, ch.id);
     const d = L(page).detail();
     await expect(d.getByTestId("btn-add-par")).toHaveCount(2);
     const [req] = await Promise.all([
@@ -61,7 +77,7 @@ test("reserve node in parallel: add from the scheme, persists after reload, × r
     const hop = st.chains.find((c: { id: string }) => c.id === ch.id).hops[1];
     expect(hop.parallel.map((p: { sid: string }) => p.sid)).toEqual([pick!.id]);
     await page.reload();
-    await selectChain(page, ch.id);
+    await showChain(page, ch.id);
     await expect(rsv).toBeVisible();
     await expect(d.getByTestId("chain-graph")).toHaveAttribute("data-rsv", "1");
 
@@ -73,7 +89,7 @@ test("reserve node in parallel: add from the scheme, persists after reload, × r
     expect(decodeURIComponent(del.url())).toContain(`/parallel/${pick!.id}`);
     await expect(d.getByTestId("rsv-node")).toHaveCount(0);
     await page.reload();
-    await selectChain(page, ch.id);
+    await showChain(page, ch.id);
     await expect(d.getByTestId("rsv-node")).toHaveCount(0);
     const st2 = await (await request.get("/api/state")).json();
     expect(st2.chains.find((c: { id: string }) => c.id === ch.id).hops[1].parallel).toEqual([]);

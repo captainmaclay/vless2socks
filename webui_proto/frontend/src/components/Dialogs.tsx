@@ -10,9 +10,9 @@ import { cn } from "@/lib/utils";
 import { api, useAct } from "@/hooks";
 import { useUi } from "@/store";
 import { HOP_TYPES, protoTitle, roleOf, T } from "@/texts";
-import { RESERVE_SID, type AppState, type Chain, type HopRef } from "@/types";
+import { type AppState, type Chain, type HopRef } from "@/types";
 import { CountryChip, STATE_TEXT } from "./bits";
-import { isRsvSid, reserveOf } from "./ReserveChain";
+import { isRsvSid, rcText, reserveOf, sidSlot } from "./ReserveChain";
 import { isBuiltin } from "./Sets";
 
 /** "Add hop / pick node": chains_picker - KindChooser (one proxy / favorites sets), search, type filter. */
@@ -50,9 +50,12 @@ export function NodePicker({ state }: { state: AppState }) {
     retry: false,
   });
   const problems = useMemo(() => new Map((cand.data ?? []).map((n) => [n.id ?? n.sid ?? "", n.problem])), [cand.data]);
-  // "＋ резерв": "‖ Резервный узел" (the reserve service chain) first - candidates?mode=parallel gives it as {sid: "@reserve"}
-  const rsvCand = picker?.mode === "parallel" ? (cand.data ?? []).find((n) => isRsvSid(n.sid ?? n.id)) : undefined;
-  const rsvChain = reserveOf(state).chain;
+  // "＋ резерв": "‖ Резервный узел" and "‖ Резервный узел 2" (the reserve service chains) first - candidates?mode=parallel
+  // gives them as {sid: "@reserve"} / {sid: "@reserve2"}; one of each slot per level (the one taken - with its problem)
+  const rsvCands = picker?.mode === "parallel"
+    ? (cand.data ?? []).filter((n) => isRsvSid(n.sid ?? n.id)).map((n) => ({ n, slot: (n.slot === 2 ? 2 : n.slot === 1 ? 1 : sidSlot(n.sid ?? n.id) || 1) as 1 | 2 }))
+      .sort((a, b) => a.slot - b.slot)
+    : [];
 
   const current = picker?.mode === "parallel" && parUnit ? parUnit.ref ?? undefined
     : picker?.mode === "replace" || picker?.mode === "parallel" ? chain?.hops[picker.index]?.ref : unit?.ref ?? undefined;
@@ -142,26 +145,34 @@ export function NodePicker({ state }: { state: AppState }) {
             <CommandInput placeholder={T.pick_search} autoFocus />
             <CommandList className="max-h-[min(360px,45vh)]">
               <CommandEmpty>{T.pick_none}</CommandEmpty>
-              {rsvCand && (
+              {rsvCands.length > 0 && (
                 <CommandGroup heading={T.rc_pick_group} data-testid="picker-rsv-group">
-                  <CommandItem
-                    key="@reserve"
-                    data-testid="picker-node"
-                    data-reserve-chain="1"
-                    value={`${T.rsv_mode} ${rsvCand.name ?? ""} @reserve`}
-                    disabled={!!rsvCand.problem}
-                    onSelect={() => !rsvCand.problem && chooseProxy(RESERVE_SID)}
-                    className={cn(rsvCand.problem && "opacity-45")}
-                  >
-                    <ShieldCheck className="text-primary" />
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate font-medium">{T.rc_card}</div>
-                      <div className="truncate text-[11px] text-muted-foreground">
-                        {rsvCand.problem ?? `${rsvChain?.name ?? rsvCand.name ?? T.rsv_mode} · ${T.rc_pick_sub}${rsvChain?.local_socks ? ` :${rsvChain.local_socks}` : ""}`}
-                      </div>
-                    </div>
-                    {rsvChain && <span className="w-[74px] text-right text-[11px] text-muted-foreground">{STATE_TEXT[rsvChain.state ?? "unknown"]}</span>}
-                  </CommandItem>
+                  {rsvCands.map(({ n: rc, slot }) => {
+                    const sid = rc.sid ?? rc.id;
+                    const rch = reserveOf(state, slot).chain;
+                    const tx = rcText(slot);
+                    return (
+                      <CommandItem
+                        key={sid}
+                        data-testid="picker-node"
+                        data-reserve-chain={slot}
+                        data-why={rc.problem ?? undefined}
+                        value={`${tx.name} ${rc.name ?? ""} ${sid}`}
+                        disabled={!!rc.problem}
+                        onSelect={() => !rc.problem && chooseProxy(sid)}
+                        className={cn(rc.problem && "opacity-45")}
+                      >
+                        <ShieldCheck className="text-primary" />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-medium">{tx.card}</div>
+                          <div className="truncate text-[11px] text-muted-foreground">
+                            {rc.problem ?? `${rch?.name ?? rc.name ?? tx.name} · ${tx.pickSub}${rch?.local_socks ? ` :${rch.local_socks}` : ""}`}
+                          </div>
+                        </div>
+                        {rch && <span className="w-[74px] text-right text-[11px] text-muted-foreground">{STATE_TEXT[rch.state ?? "unknown"]}</span>}
+                      </CommandItem>
+                    );
+                  })}
                 </CommandGroup>
               )}
               {nodes.length > 0 && (

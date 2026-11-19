@@ -395,6 +395,8 @@ def _hook(win, state) -> None:
         state["hwnd"] = int(win.native.Handle.ToInt64())     # GUI thread: the blank-surface check captures it
     except Exception:                                        # noqa: BLE001
         pass
+    if state.get("tray") and not win.native.Visible:   # recreated while hidden to tray: keep it idle (CPU)
+        web_visible(wv, False)
     core = wv.CoreWebView2
     core.ProcessFailed += lambda _s, a: _on_process_failed(win, state, a)
     core.AddScriptToExecuteOnDocumentCreatedAsync(_JS_DIAG)      # the next documents (reload, recreate)
@@ -421,9 +423,10 @@ AUTO_RELOADS = 3              # page reloads per window without a good page in b
 BLANK_RATIO = 0.99995         # share of the client area in the native background colour = nothing painted at all
 BLANK_TEXT = 20               # ... while the DOM has at least this much visible text ("Загрузка..." is not a page)
 SHOW_WAIT = 2.5               # s after `loaded` the hidden window waits for the page content before it is shown
-WATCH_INTERVAL = 2.0          # s between the liveness checks of the server an attached window uses
+WATCH_INTERVAL = 5.0          # 19.11.2026 (CPU): was 2 s. s between the liveness checks of the server an attached window uses
 RELOAD_BACKOFF_MAX = 60.0     # s: the longest pause between reloads once AUTO_RELOADS quick ones did not help
-SURFACE_INTERVAL = 3.0        # s between the blank-surface checks of a shown window (surface_watch)
+SURFACE_INTERVAL = 20.0       # s between the blank-surface checks of a shown window (surface_watch); 19.11.2026 (CPU):
+                              # was 3 s - a full-window capture + pixel count; restore / show kick it at once anyway
 SURFACE_AFTER_SHOW = 1.0      # s after restore / show from tray the surface is checked (not the next interval)
 
 
@@ -882,6 +885,10 @@ def open_window(port: int, on_closed=None) -> None:
             win.native.FormClosing += lambda _s, a: _on_form_closing(win, state, a)
         except Exception as e:                 # not WinForms: X closes as before
             log.info("close-to-tray unavailable: %r", e)
+        try:                                   # hidden to tray -> WebView2 controller IsVisible False (CPU)
+            win.native.VisibleChanged += lambda _s, _a: _on_visible_changed(win, state)
+        except Exception as e:                 # noqa: BLE001
+            log.info("WebView2 visibility hook unavailable: %r", e)
 
     win.events.before_show += on_before_show
 
@@ -1102,11 +1109,79 @@ def signal_event(name: str, k32=None, u32=None) -> bool:
         k32.CloseHandle(h)
 
 
+# ── 19.11.2026 (CPU): the main window hidden to tray took ~2.3% CPU + 6 MB/s I/O for good - Form.Hide() does not
+# reach the WebView2 controller (WinForms calls a child's OnVisibleChanged only when the child is still Visible, and a
+# child of a hidden form is not), so CoreWebView2Controller.IsVisible stayed True: the page never got
+# visibilityState 'hidden', its timers / rendering kept running (CalculateNativeWinOcclusion is off in browser_args,
+# occlusion does not save it either). Now the X hides the WebView2 control BEFORE the form (its OnVisibleChanged ->
+# controller IsVisible = False; set on a child of an already hidden form it is a no-op - the controller is then set
+# directly) and every show shows it again with the form (IsVisible = True in the same GUI message as Show(), before
+# the first paint: no white / stale frame). Minimized windows are not touched (the form stays Visible).
+def _controller(wv):
+    """The CoreWebView2Controller of a WinForms WebView2 (private field _coreWebView2Controller, SDK 1.0.3856);
+    None - not created yet / another SDK layout."""
+    try:
+        from System.Reflection import BindingFlags
+        f = wv.GetType().GetField("_coreWebView2Controller", BindingFlags.Instance | BindingFlags.NonPublic)
+        return f.GetValue(wv) if f is not None else None
+    except Exception:                                # noqa: BLE001
+        return None
+
+
+def web_visible(wv, visible: bool, controller=None) -> bool:
+    """GUI thread: the WebView2 control (`wv`) hidden / shown -> its CoreWebView2Controller.IsVisible follows
+    (Microsoft.Web.WebView2.WinForms WebView2.OnVisibleChanged: IsVisible = Visible). True - something was changed.
+    Hide BEFORE the form hides (on a hidden form the Visible set does not reach the controller - then it is set
+    directly). Show before the form is shown: the own Visible state is set, the controller follows on the form's
+    Show() (OnParentVisibleChanged); with the form shown the controller is made visible directly if it is not."""
+    if wv is None:
+        return False
+    controller = controller or _controller
+    changed = False
+    if visible:
+        if not wv.Visible:                           # reads False while the form is hidden: a harmless set then
+            wv.Visible = True
+            changed = True
+        parent = getattr(wv, "Parent", None)
+        if parent is None or parent.Visible:
+            c = controller(wv)
+            if c is not None and not c.IsVisible:
+                c.IsVisible = True
+                changed = True
+        return changed
+    if wv.Visible:
+        wv.Visible = False
+        changed = True
+    c = controller(wv)
+    if c is not None and c.IsVisible:
+        c.IsVisible = False
+        changed = True
+    return changed
+
+
+def _on_visible_changed(win, state) -> None:
+    """GUI thread, the form's VisibleChanged: every show path (_bring_up, pywebview show() - the first show and the
+    fallback of the show event, an outside ShowWindow) shows the WebView2 control hidden by the X to tray again.
+    Hiding is only _on_form_closing's: pywebview's hidden start (Show + Hide of the form before the page loads) must
+    not hide the control - the first load runs with the controller visible, as before."""
+    try:
+        if not win.native.Visible:
+            return
+        state["tray"] = False
+        if web_visible(getattr(win.native, "webview", None), True):
+            _logger().info("WebView2 shown again with the window")
+            if state.get("kick"):
+                state["kick"].set()                  # shown again: the surface watch looks right away
+    except Exception as e:                           # noqa: BLE001 - must never take the window down
+        _logger().warning("WebView2 visibility: %r", e)
+
+
 def _bring_up(win) -> None:
     """GUI thread: the hidden-to-tray (or minimized) form shown, restored and in front."""
     import ctypes
     from webview.platforms.winforms import WinForms
     f = win.native
+    web_visible(getattr(f, "webview", None), True)   # controller IsVisible True on this Show() (no white frame)
     f.Show()
     if f.WindowState == WinForms.FormWindowState.Minimized:
         f.WindowState = WinForms.FormWindowState.Normal
@@ -1123,6 +1198,8 @@ def _on_form_closing(win, state, args) -> None:
         _logger().info("window closing (%s)", getattr(args, "CloseReason", "?"))
         return
     args.Cancel = True
+    state["tray"] = True
+    web_visible(getattr(win.native, "webview", None), False)   # BEFORE Hide: controller IsVisible False, page idle
     win.native.Hide()
     _logger().info("window hidden to tray")
 
@@ -1152,7 +1229,7 @@ def _tray_events(win, state, stop) -> None:
 
     try:
         while not stop.is_set():
-            r = k32.WaitForMultipleObjects(2, arr, False, 500)
+            r = k32.WaitForMultipleObjects(2, arr, False, 2000)   # 19.11.2026: stop checked every 2 s (was 0.5)
             if r == 0:
                 if show_request_action(state) == "show":
                     _logger().info("window shown from tray (show event)")

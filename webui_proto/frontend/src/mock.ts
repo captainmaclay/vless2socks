@@ -6,7 +6,7 @@
  * direct probe runs, 1500). */
 import type {
   AppState, AwgPreview, BridgeInfo, Chain, ChainApp, Hop, HopMenuState, HopPatch, HopRef, ModEvent, NodeInfo, ParallelNode, SetInfo,
-  DirectSet, DirectSetNode, ReserveApplied, ReserveInfo, StatusEvent, SystemTun, Unit,
+  DirectSet, DirectSetNode, DonorRow, LentRow, ReserveApplied, ReserveInfo, StatusEvent, SystemTun, Unit,
 } from "./types";
 
 export class ApiError extends Error {
@@ -41,7 +41,42 @@ const RSV_CID = "chain-90";
 const RSV_AT = params.get("rsvat") ?? "chain-3:2";
 const RSV_SELF = "Резервный узел не может резервировать сам себя";
 const RSV_NONE = "«Резервный узел» ещё не создан - включите его в ⚙";
-const rsvChain = () => chains.find((c) => c.reserve_node);
+/** "Резервный узел 2" (RESERVE2_DONOR_CONTRACT.md §1.4): ?rsv2=1 - settings "reserve2" on at start (its chain chain-91,
+ * one hop); ?rsv2at=<cid>:<hop> - where "@reserve2" stands at start (absent - nowhere); ?rsv2default=1 - its default_all
+ * on; ?rsv2chain=down - the chain is stopped. Works only under "parallel_nodes" (?rsvoff=1 hides both). */
+let reserve2On = params.get("rsv2") === "1";
+let rsv2Default = params.get("rsv2default") === "1";
+const RSV2 = "@reserve2";
+const RSV2_CID = "chain-91";
+const RSV2_AT = params.get("rsv2at");
+const RSV2_SELF = "Резервный узел 2 не может быть резервом самого себя";
+const RSV2_NONE = "Резервный узел 2 ещё не создан - включите «Резервный узел 2» (⚙)";
+const RSV2_OFF = "«Резервный узел 2» выключен - включите его (⚙)";
+const RSV2_TWICE = "Резервный узел 2 уже стоит резервом этого звена";
+const RSV2_LOCKED = "Резервный узел 2 нельзя удалить - выключите «Резервный узел 2» в настройках (⚙)";
+const RESERVE_LOOP = (path: string) => `цикл резервов: ${path} - такой резерв никогда не поднимется`;
+const RSV_CYCLE = "цикл: Резервный узел идёт через Главный узел («Главный ∥ мост» или без «Прямого режима») - Главному узлу его резервом не взять";
+const RSV2_CYCLE = "цикл: Резервный узел 2 идёт через Главный узел («Главный ∥ мост» или без «Прямого режима») - Главному узлу его резервом не взять";
+const RSV_CYCLE_OFF = "Главный узел берёт Резервный узел резервом: Резервному узлу нельзя идти через Главный узел («Главный ∥ мост» / выключить «Прямой режим») - сначала снимите «@reserve» у Главного узла";
+const RSV2_CYCLE_OFF = "Главный узел берёт Резервный узел 2 резервом: Резервному узлу 2 нельзя идти через Главный узел («Главный ∥ мост» / выключить «Прямой режим») - сначала снимите «@reserve2» у Главного узла";
+type Slot = 1 | 2;
+const slotSidM = (k: Slot) => (k === 2 ? RSV2 : RSV);
+const sidSlotM = (sid?: string | null): 0 | Slot => (sid === RSV ? 1 : sid === RSV2 ? 2 : 0);
+const isRsvM = (sid?: string | null) => sidSlotM(sid) > 0;
+const slotOfM = (c?: Chain | null): 0 | Slot => (!c?.reserve_node ? 0 : c.reserve_slot === 2 ? 2 : 1);
+/** the slot is on in total: 1 - "parallel_nodes"; 2 - "parallel_nodes" AND "reserve2" */
+const slotOn = (k: Slot) => parNodes && (k === 1 || reserve2On);
+const rsvChain = (k: Slot = 1) => chains.find((c) => slotOfM(c) === k);
+
+/** "Донор прокси вне очереди" (§2.5): ?donor=<cid>:<hop>[:<sid>[:<from>]] (any other value - chain-0:0, the proxy n-lv-rix
+ * of chain-2) - a donor stands at start and that level is dead; ?donorvia=1 - mode "via"; ?donoroff=1 - settings
+ * "donor_nodes" off at start. POST /api/sandbox/donor {cid, hop, dead} marks a level dead / alive. */
+let donorNodes = params.get("donoroff") !== "1";
+type MDonor = { cid: string; hop: number; unit: string | null; sid: string; from: string; fromHop: number; mode: "member" | "via"; since: string };
+let donors: MDonor[] = [];
+/** the levels reported dead ("cid:hop") */
+const deadLevels = new Set<string>();
+const DONOR_NOT_RECIPIENT = "донор - только для Главного и Резервных узлов";
 /** "Дублирование через VPS" demo: ?dup=1 - the VPS settings (dup_vps.json) ready; ?dup=on - ready and chain-4 has the
  * mode on; absent - not ready (the checkbox is disabled with the problems). ?par / ?dup also give chain-4 a sub-chain
  * (both switches act only on a chain with sub-chains). */
@@ -151,11 +186,19 @@ function parBase(_c: MChain, _h: Hop): string {
 function parCandidate(c: MChain, h: Hop, sid: string): string {
   const why = parBase(c, h);
   if (why) return why;
-  if (sid === RSV) {                                    // "‖ Резервный узел": the reserve chain's local SOCKS
-    if (c.reserve_node) return RSV_SELF;
-    if (!rsvChain()) return RSV_NONE;
-    if ((h.parallel ?? []).some((p) => p.sid === RSV)) return "уже резерв этого звена";
-    return "";
+  const k = sidSlotM(sid);
+  if (k) {                                              // "‖ Резервный узел (2)": that reserve chain's local SOCKS
+    if (slotOfM(c) === k) return k === 2 ? RSV2_SELF : RSV_SELF;
+    const r = rsvChain(k);
+    if (!r) return k === 2 ? RSV2_NONE : RSV_NONE;
+    if (k === 2 && !reserve2On) return RSV2_OFF;
+    // one of each slot per level: "@reserve" and "@reserve2" may both stand at one hop
+    if ((h.parallel ?? []).some((p) => p.sid === sid)) return k === 2 ? RSV2_TWICE : "уже резерв этого звена";
+    // the main node cannot take a reserve chain that rides it (chains_model.reserve_member_problem "cycle")
+    if (c.system_tun && ridesMainM(r)) return k === 2 ? RSV2_CYCLE : RSV_CYCLE;
+    // Р1 <-> Р2 only one way, Главный -> Р1 -> Р2 -> Главный ... (chains_model.reserve_loop): refused while `c` is
+    // reachable from that reserve chain on the graph of the explicit lists (hops and sub-chains)
+    return rsvLoopM(c, k);
   }
   if (sid === h.ref) return "это сам узел звена";
   if ((h.parallel ?? []).some((p) => p.sid === sid)) return "уже резервный узел этого звена";
@@ -175,33 +218,102 @@ function parCandidate(c: MChain, h: Hop, sid: string): string {
   return "";
 }
 
-/** the levels without their own reserves take "@reserve" ("default_all" on) */
-function defaultLevels(c: MChain): Set<number> {
-  const m = new Set<number>();
-  if (!rsvDefault || !parNodes || !rsvChain() || c.reserve_node) return m;
-  for (const h of c.hops) if (!(h.parallel ?? []).length && !parCandidate(c, h, RSV)) m.add(h.index);
+/** chains_model.reserve_rides_main: the reserve chain reaches the net through the main node */
+const ridesMainM = (c: MChain) => parOf(c) || !c.tun_bypass;
+/** chains_model.uses_reserve: a hop / a sub-chain's own hop 1 of `c` holds the member of slot k in its own list */
+function usesRsvM(c: MChain, k: Slot): boolean {
+  const sid = slotSidM(k);
+  const subs = c.units.filter((u) => !u.main).map((u) => unitHops[`${c.id}/${u.id}`]).filter((h): h is Hop => !!h);
+  return [...c.hops, ...subs].some((h) => (h.parallel ?? []).some((p) => p.sid === sid));
+}
+/** chains_model._reserve_graph: X -> Rk (X holds "@reserve_k" explicitly), Rk -> the main node (Rk rides it) */
+function rsvGraphM(): Map<string, string[]> {
+  const g = new Map<string, string[]>();
+  const main = chains.find((x) => x.system_tun);
+  for (const c of chains) {
+    const out: string[] = [];
+    for (const k of [1, 2] as Slot[]) {
+      const r = rsvChain(k);
+      if (r && r.id !== c.id && usesRsvM(c, k)) out.push(r.id);
+    }
+    if (slotOfM(c) && main && main !== c && ridesMainM(c)) out.push(main.id);
+    g.set(c.id, out);
+  }
+  return g;
+}
+/** the shortest path src -> ... -> dst (both ends), [] - none */
+function graphPathM(g: Map<string, string[]>, src: string, dst: string): string[] {
+  const prev = new Map<string, string | null>([[src, null]]);
+  const queue = [src];
+  while (queue.length) {
+    const cur = queue.shift()!;
+    if (cur === dst) {
+      const path: string[] = [];
+      for (let n: string | null | undefined = cur; n != null; n = prev.get(n)) path.push(n);
+      return path.reverse();
+    }
+    for (const nx of g.get(cur) ?? []) if (!prev.has(nx)) { prev.set(nx, cur); queue.push(nx); }
+  }
+  return [];
+}
+/** chains_model._chain_label: the main node / the reserve chains by their fixed names */
+const labelM = (id: string) => {
+  const c = chains.find((x) => x.id === id);
+  const k = slotOfM(c);
+  return c?.system_tun ? "Главный узел" : k === 2 ? "Резервный узел 2" : k === 1 ? "Резервный узел" : c?.name ?? id;
+};
+/** chains_model.reserve_loop: "" - `c` may take "@reserve_k", else RESERVE_LOOP with the path */
+function rsvLoopM(c: MChain, k: Slot): string {
+  const r = rsvChain(k);
+  if (!r || r.id === c.id) return "";
+  const path = graphPathM(rsvGraphM(), r.id, c.id);
+  return path.length ? RESERVE_LOOP([c.id, ...path].map(labelM).join(" → ")) : "";
+}
+/** chains_model._main_reach_problem: reserve chain `c` is about to ride the main node - refused while the main node
+ * reaches it (directly - RESERVE(2)_CYCLE_OFF, through the other reserve chain - RESERVE_LOOP) */
+function mainReachM(c: MChain): string {
+  const k = slotOfM(c);
+  const main = chains.find((x) => x.system_tun);
+  if (!k || !main) return "";
+  const path = graphPathM(rsvGraphM(), main.id, c.id);
+  if (!path.length) return "";
+  if (path.length === 2) return k === 2 ? RSV2_CYCLE_OFF : RSV_CYCLE_OFF;
+  return RESERVE_LOOP([...path, path[0]].map(labelM).join(" → "));
+}
+
+/** the levels without their own reserves take "@reserve" / "@reserve2" (their "default_all" on), in slot order;
+ * never for a reserve chain itself */
+function defaultLevels(c: MChain): Map<number, string[]> {
+  const m = new Map<number, string[]>();
+  if (c.reserve_node) return m;
+  for (const k of [1, 2] as Slot[]) {
+    if (!(k === 1 ? rsvDefault : rsv2Default) || !slotOn(k) || !rsvChain(k)) continue;
+    const sid = slotSidM(k);
+    for (const h of c.hops) if (!(h.parallel ?? []).length && !parCandidate(c, h, sid)) m.set(h.index, [...(m.get(h.index) ?? []), sid]);
+  }
   return m;
 }
 
-/** the live state of "@reserve" at a level of chain `c` (its own state up): the reserve chain up - ok, else dead */
-function rsvStatus(c: MChain): { status: ParallelNode["status"]; ping_ms: number | null } {
-  const r = rsvChain();
-  if (c.state !== "up" || !r || !parNodes) return { status: "unknown", ping_ms: null };
+/** the live state of "@reserve" / "@reserve2" at a level of chain `c` (its own state up): that chain up - ok, else dead */
+function rsvStatus(c: MChain, k: Slot = 1): { status: ParallelNode["status"]; ping_ms: number | null } {
+  const r = rsvChain(k);
+  if (c.state !== "up" || !r || !slotOn(k)) return { status: "unknown", ping_ms: null };
   if (r.state !== "up") return { status: "dead", ping_ms: null };
   const ms = r.hops.reduce((t, h) => t + (h.ping_ms ?? 0), 0);
   return { status: "ok", ping_ms: ms || 120 };
 }
 
-function reserveOut(): ReserveInfo {
+function reserveOut(n: Slot = 1): ReserveInfo {
   const applied: ReserveApplied[] = [];
-  const r = rsvChain();
+  const r = rsvChain(n);
+  const RSV = slotSidM(n);                             // the sid of this slot (shadows "@reserve" here)
   for (const c of chains) {
-    if (c.reserve_node) continue;
+    if (slotOfM(c) === n) continue;
     const o = out(c);
     for (const h of o.hops) {
-      const list = h.parallel ?? [];
+      const list = (h.parallel ?? []).filter((x) => !x.donor);
       if (!list.length) continue;
-      // via as server.reserve_json: reserve - "@reserve" stored, pool - by default_all, own - only own proxies
+      // via as server.reserve_json: reserve - its sid stored, pool - by default_all, own - the rest (the other slot too)
       const p = list.find((x) => x.sid === RSV);
       const mine = p ? [p] : list;
       applied.push({ cid: c.id, name: c.name, hop: h.index, unit: null, via: !p ? "own" : p.pool ? "pool" : "reserve",
@@ -213,13 +325,20 @@ function reserveOut(): ReserveInfo {
       applied.push({ cid: c.id, name: c.name, hop: 0, unit: u.id, via: "reserve", state: p.status === "dead" ? "dead" : "standby" });
     }
   }
-  return { chain: r?.id ?? null, enabled: parNodes, default_all: rsvDefault, applied };
+  return { chain: r?.id ?? null, enabled: slotOn(n), default_all: n === 1 ? rsvDefault : rsv2Default, applied, n, sid: RSV,
+    donors: r ? out(r).donors ?? [] : [] };
 }
 
 /** the reserve service chain: created at the first enabling (settings "parallel_nodes"), never deleted */
-function makeReserveChain(): MChain {
+function makeReserveChain(slot: Slot = 1): MChain {
+  if (slot === 2) return {
+    id: RSV2_CID, name: "Резервный узел 2", owner: "", enabled: true, state: params.get("rsv2chain") === "down" ? "down" : "up", reserve_node: true,
+    reserve_slot: 2, tun_bypass: true, local_socks: 1991, local_http: 11991, exit_ip: "93.185.10.4", exit_country: "EE",
+    hops: [makeHop(0, { kind: "proxy", ref: "n-ee-tll" }, { status: "ok", ping_ms: 66, auto: true, sets: ["all:vless"] })],
+    units: [],
+  };
   return {
-    id: RSV_CID, name: "Резервный узел", owner: "", enabled: true, state: params.get("rsvchain") === "down" ? "down" : "up", reserve_node: true, tun_bypass: true,
+    id: RSV_CID, name: "Резервный узел", owner: "", enabled: true, state: params.get("rsvchain") === "down" ? "down" : "up", reserve_node: true, reserve_slot: 1, tun_bypass: true,
     local_socks: 1990, local_http: 11990, exit_ip: "116.203.44.9", exit_country: "DE",
     hops: [makeHop(0, { kind: "proxy", ref: "n-de-fra" }, { status: "ok", ping_ms: 58, auto: true, sets: ["all:vless"] })],
     units: [
@@ -231,10 +350,11 @@ function makeReserveChain(): MChain {
 }
 
 function parNode(sid: string): ParallelNode {
-  if (sid === RSV) {
-    const r = rsvChain();
-    return { sid, label: "Резервный узел", type: null, country: r?.exit_country ?? null, port: r?.local_socks ?? null, chain: r?.id ?? null,
-      running: r ? r.state === "up" : null, status: "unknown", ping_ms: null, active: true };
+  const k = sidSlotM(sid);
+  if (k) {
+    const r = rsvChain(k);
+    return { sid, label: k === 2 ? "Резервный узел 2" : "Резервный узел", type: null, country: r?.exit_country ?? null, port: r?.local_socks ?? null, chain: r?.id ?? null,
+      running: r ? r.state === "up" : null, status: "unknown", ping_ms: null, active: true, slot: k, reserve: true };
   }
   const n = NODES.find((x) => x.id === sid);
   return { sid, label: n?.name ?? sid, type: n?.proto ?? null, country: n?.country ?? null, port: n?.port ?? null,
@@ -322,7 +442,17 @@ function initial(): MChain[] {
     all.push(r);
     const [cid, hop] = RSV_AT.split(":");
     const h = all.find((c) => c.id === cid)?.hops[Number(hop)];
-    if (h) h.parallel = [...(h.parallel ?? []), { sid: RSV, label: "Резервный узел", type: null, country: r.exit_country, port: r.local_socks, chain: r.id, running: true, status: "unknown", ping_ms: null, active: true }];
+    if (h) h.parallel = [...(h.parallel ?? []), { sid: RSV, label: "Резервный узел", type: null, country: r.exit_country, port: r.local_socks, chain: r.id, running: true, status: "unknown", ping_ms: null, active: true, slot: 1, reserve: true }];
+  }
+  // "Резервный узел 2": created when settings "reserve2" is on (hidden while "parallel_nodes" is off)
+  if (reserve2On) {
+    const r2 = makeReserveChain(2);
+    all.push(r2);
+    if (RSV2_AT && RSV2_AT !== "none") {
+      const [cid, hop] = RSV2_AT.split(":");
+      const h = all.find((c) => c.id === cid)?.hops[Number(hop)];
+      if (h) h.parallel = [...(h.parallel ?? []), { sid: RSV2, label: "Резервный узел 2", type: null, country: r2.exit_country, port: r2.local_socks, chain: r2.id, running: true, status: "unknown", ping_ms: null, active: true, slot: 2, reserve: true }];
+    }
   }
   return all;
 }
@@ -396,6 +526,44 @@ function sysTunPort(port: number) {
 
 let chains: MChain[] = [];
 chains = initial();
+initDonors();
+
+/** ?donor=: the donor of the demo (the level is dead - its donor carries it) */
+function initDonors() {
+  const v = params.get("donor");
+  if (v === null) return;
+  const [cid, hop, sid, from] = v.includes(":") ? v.split(":") : ["chain-0", "0"];
+  const c = chains.find((x) => x.id === cid);
+  const hi = Number(hop) || 0;
+  if (!c?.hops[hi]) return;
+  const ps = sid || "n-lv-rix";
+  const f = (from ? chains.find((x) => x.id === from) : undefined)
+    ?? chains.find((x) => x.id !== cid && !x.system_tun && !x.reserve_node && x.hops.some((h) => h.ref === ps))
+    ?? chains.find((x) => x.id === "chain-2");
+  donors.push({ cid, hop: hi, unit: null, sid: ps, from: f?.id ?? "chain-2", fromHop: Math.max(0, f?.hops.findIndex((h) => h.ref === ps) ?? 0),
+    mode: params.get("donorvia") === "1" ? "via" : "member", since: "2026-11-18T12:00:00+03:00" });
+  deadLevels.add(`${cid}:${hi}`);
+  c.hops[hi].status = "dead";
+  c.hops[hi].ping_ms = null;
+}
+
+/** donors stand only at the main node and the reserve chains that are on, and only with settings "donor_nodes" on */
+const recipient = (c?: Chain | null) => !!c && (!!c.system_tun || !!c.reserve_node);
+function activeDonors(): MDonor[] {
+  if (!donorNodes) return [];
+  return donors.filter((d) => {
+    const c = chains.find((x) => x.id === d.cid);
+    const k = slotOfM(c);
+    return recipient(c) && (!k || slotOn(k));
+  });
+}
+function donorRow(d: MDonor, inUse: boolean | null): DonorRow {
+  const n = NODES.find((x) => x.id === d.sid);
+  const f = chains.find((x) => x.id === d.from);
+  return { key: d.unit ? `u:${d.unit}` : String(d.hop), hop: d.hop, unit: d.unit, sid: d.sid, label: n?.name ?? d.sid, type: n?.proto ?? null,
+    country: n?.country ?? null, flag: null, from_chain: d.from, from_name: f?.name ?? d.from, from_hop: d.fromHop, mode: d.mode, since: d.since,
+    status: "ok", ping_ms: 90, in_use: inUse };
+}
 const bridges: Record<string, { source: "group" | "sets"; sets: string[]; excluded: string[] }> = {
   "chain-4": { source: "group", sets: [], excluded: [] },
 };
@@ -545,8 +713,17 @@ const holdOf = (sid?: string | null) => (sid && HOLD.has(sid) ? "узел в с�
 
 function out(c: MChain): Chain {
   const plevels = defaultLevels(c);
-  const rst = rsvStatus(c);
-  const rc = rsvChain();
+  const rsts = { 1: rsvStatus(c, 1), 2: rsvStatus(c, 2) };
+  const rcs = { 1: rsvChain(1), 2: rsvChain(2) };
+  /** "@reserve" / "@reserve2": that reserve chain's live state (slot 2 off - stored, not active) */
+  const rsvLive = (p: ParallelNode): ParallelNode => {
+    const k = sidSlotM(p.sid);
+    if (!k) return p;
+    const rc = rcs[k];
+    return { ...p, ...rsts[k], slot: k, reserve: true, chain: rc?.id ?? null, port: rc?.local_socks ?? null, country: rc?.exit_country ?? null,
+      ...(k === 2 && !reserve2On ? { active: false } : {}) };
+  };
+  const myDonors = activeDonors().filter((d) => d.cid === c.id);
   const o = clone(c) as Chain;
   o.hops.forEach((h) => {
     h.watcher_hold = h.kind === "proxy" ? holdOf(h.ref) : null;
@@ -556,19 +733,34 @@ function out(c: MChain): Chain {
     h.role = h.index === o.hops.length - 1 ? "выход" : `bridge${h.index + 1}`;
     if (c.units.length > 1 && h.index > 0) h.lock_reason = "звенья 2..N фиксированы при сабцепочках";
     const base = parBase(c, h);
-    // "@reserve": the reserve chain's live state
-    const rsvLive = (p: ParallelNode): ParallelNode => (p.sid === RSV ? { ...p, ...rst, chain: rc?.id ?? null, port: rc?.local_socks ?? null, country: rc?.exit_country ?? null } : p);
-    h.parallel = (h.parallel ?? []).map((p) => rsvLive({ ...p, active: !base, watcher_hold: p.sid === RSV ? null : holdOf(p.sid) }));
-    if (!h.parallel.length && plevels.has(h.index)) h.parallel = [rsvLive({ ...parNode(RSV), pool: true, active: !base })];
+    h.parallel = (h.parallel ?? []).map((p) => rsvLive({ ...p, active: !base, watcher_hold: isRsvM(p.sid) ? null : holdOf(p.sid) }));
+    if (!h.parallel.length && plevels.has(h.index)) h.parallel = (plevels.get(h.index) ?? []).map((sid) => rsvLive({ ...parNode(sid), pool: true, active: !base }));
     h.parallel_problem = base || (h.parallel.length >= MAX_PARALLEL ? PAR_FULL : null);
     // priority failover (18.11.2026): the hop carries its level while it answers, else the first live reserve in order
     const known = c.state === "up" && !base && h.parallel.length > 0;
-    const carrier = !known ? null : h.status !== "dead" ? 0 : h.parallel.findIndex((p) => p.status === "ok") + 1;
-    h.par_carrier = h.parallel.length ? carrier : null;
+    let carrier = !known ? null : h.status !== "dead" ? 0 : h.parallel.findIndex((p) => p.active !== false && p.status === "ok") + 1;
+    // "Донор прокси вне очереди": the last of the ladder - carries the level only while the hop and every reserve are dead
+    const dn = myDonors.find((d) => d.hop === h.index && !d.unit);
+    if (dn) {
+      const dead = c.state === "up" && h.status === "dead" && !h.parallel.some((p) => p.active !== false && p.status === "ok");
+      h.donor = donorRow(dn, c.state === "up" ? dead : null);
+      if (dead) carrier = h.parallel.length + 1;
+    } else h.donor = null;
+    h.par_carrier = h.parallel.length || dn ? carrier : null;
     h.parallel.forEach((p, j) => { p.in_use = carrier == null ? null : carrier === j + 1; });
   });
-  o.par_reserve = o.hops.flatMap((h) => (h.parallel ?? []).filter((p) => p.in_use === true)
-    .map((p) => ({ index: h.index, sid: p.sid, label: p.label, country: p.country ?? null, flag: p.flag ?? null })));
+  o.par_reserve = o.hops.flatMap((h) => [
+    ...(h.parallel ?? []).filter((p) => p.in_use === true).map((p) => ({ index: h.index, sid: p.sid, label: p.label, country: p.country ?? null, flag: p.flag ?? null })),
+    ...(h.donor?.in_use ? [{ index: h.index, sid: h.donor.sid, label: h.donor.label, country: h.donor.country ?? null, flag: null, donor: true }] : []),
+  ]);
+  o.donors = o.hops.flatMap((h) => (h.donor ? [h.donor] : []));
+  o.lent = activeDonors().filter((d) => d.from === c.id).map((d): LentRow => {
+    const to = chains.find((x) => x.id === d.cid);
+    return { hop: d.fromHop, sid: d.sid, to_chain: d.cid, to_name: to?.name ?? d.cid, to_hop: d.hop, to_unit: d.unit,
+      in_use: to?.state === "up" ? to.hops[d.hop]?.status === "dead" : null };
+  });
+  o.reserve_slot = slotOfM(c) || null;
+  if (slotOfM(c) === 2) o.enabled = slotOn(2);
   const exitRsv = o.par_reserve.find((r) => r.index === o.hops.length - 1);
   if (exitRsv?.country && o.exit_ip) o.exit_country = exitRsv.country;
   o.apps = clone(apps[c.id] ?? []);
@@ -595,8 +787,7 @@ function out(c: MChain): Chain {
   o.units?.forEach((u) => {
     const h = u.main ? o.hops[0] : unitHopOf(c, u);
     const base = h ? parBase(c, h) : "";
-    u.parallel = clone(h?.parallel ?? []).map((p) => ({ ...p, active: !base, watcher_hold: p.sid === RSV ? null : holdOf(p.sid),
-      ...(p.sid === RSV ? { ...rst, chain: rc?.id ?? null, port: rc?.local_socks ?? null } : {}) }));
+    u.parallel = clone(h?.parallel ?? []).map((p) => rsvLive({ ...p, active: !base, watcher_hold: isRsvM(p.sid) ? null : holdOf(p.sid) }));
     u.watcher_hold = holdOf(u.ref);
     u.parallel_problem = base || ((u.parallel?.length ?? 0) >= MAX_PARALLEL ? PAR_FULL : null);
   });
@@ -612,8 +803,9 @@ function emit(c: MChain) {
   if (NULL_RT || MOD_DOWN) return;
   const o = out(c);
   const ev: StatusEvent = {
-    cid: c.id, state: c.state, exit_ip: c.exit_ip, exit_country: o.exit_country, par_reserve: o.par_reserve,
-    hops: c.hops.map((h) => ({ index: h.index, status: h.status, ping_ms: h.ping_ms, ...(h.parallel?.length ? { parallel: o.hops[h.index].parallel, par_carrier: o.hops[h.index].par_carrier } : {}) })),
+    cid: c.id, state: c.state, exit_ip: c.exit_ip, exit_country: o.exit_country, par_reserve: o.par_reserve, donors: o.donors, lent: o.lent,
+    hops: c.hops.map((h) => ({ index: h.index, status: h.status, ping_ms: h.ping_ms, donor: o.hops[h.index].donor ?? null,
+      ...(h.parallel?.length || o.hops[h.index].donor ? { parallel: o.hops[h.index].parallel, par_carrier: o.hops[h.index].par_carrier } : {}) })),
     units: c.units.map((u) => ({ id: u.id, status: u.status, ping_ms: u.ping_ms, active: u.active })),
   };
   listeners.forEach((l) => l(ev));
@@ -624,6 +816,8 @@ function probe(c: MChain) {
     if (c.state !== "up") { h.status = "unknown"; h.ping_ms = null; continue; }
     // ?rsvfail=<hop index>: that hop is reported dead (its level goes through a reserve - priority failover)
     if (params.get("rsvfail") === String(h.index)) { h.status = "dead"; h.ping_ms = null; continue; }
+    // a level marked dead (?donor= / POST /api/sandbox/donor)
+    if (deadLevels.has(`${c.id}:${h.index}`)) { h.status = "dead"; h.ping_ms = null; continue; }
     if (h.status === "dead" && Math.random() < 0.7) continue;
     const base = 40 + h.index * 55 + (h.type === "amneziawg" ? 120 : 0);
     const ms = Math.round(base + Math.random() * 90 + (Math.random() < 0.06 ? 350 : 0));
@@ -633,7 +827,7 @@ function probe(c: MChain) {
   // the members of the parallel levels: their own probe (?rsvdead=<sid> - that one is reported dead)
   const subHops = c.units.filter((u) => !u.main).map((u) => unitHops[`${c.id}/${u.id}`]).filter((h): h is Hop => !!h);
   for (const h of [...c.hops, ...subHops]) for (const p of h.parallel ?? []) {
-    if (p.sid === RSV) continue;                       // its state is the reserve chain's (out)
+    if (isRsvM(p.sid)) continue;                       // its state is the reserve chain's (out)
     if (c.state !== "up") { p.status = "unknown"; p.ping_ms = null; continue; }
     if (params.get("rsvdead") === p.sid) { p.status = "dead"; p.ping_ms = null; continue; }
     p.status = "ok";
@@ -820,11 +1014,35 @@ function promoteUnit(c: MChain, uid: string) {
 
 /** Dispatch one API request against the in-memory state. */
 /** candidates?mode=parallel: the first item - "‖ Резервный узел" (the reserve chain) */
-function rsvCand(c: MChain, h: Hop) {
-  const r = rsvChain();
-  return { sid: RSV, id: RSV, name: "Резервный узел", proto: "chain", country: r?.exit_country ?? null, host: "127.0.0.1", port: r?.local_socks ?? null,
-    running: r ? r.state === "up" : null, chain: r?.id ?? null, state: r?.state ?? null, problem: parCandidate(c, h, RSV) || null };
+function rsvCand(c: MChain, h: Hop, k: Slot = 1) {
+  const r = rsvChain(k);
+  const sid = slotSidM(k);
+  return { sid, id: sid, name: k === 2 ? "Резервный узел 2" : "Резервный узел", proto: "chain", country: r?.exit_country ?? null, host: "127.0.0.1", port: r?.local_socks ?? null,
+    running: r ? r.state === "up" : null, chain: r?.id ?? null, state: r?.state ?? null, slot: k, reserve: true, problem: parCandidate(c, h, sid) || null };
 }
+/** the reserve rows of candidates?mode=parallel: "@reserve", then "@reserve2" while settings "reserve2" is on */
+const rsvCands = (c: MChain, h: Hop) => [rsvCand(c, h, 1), ...(reserve2On ? [rsvCand(c, h, 2)] : [])];
+
+/** ⚙ "Скорость обновлений" (API.md "Speed presets", vless2socks/chain_speed.py): the presets, max -> min. */
+const SPEED_INSTANT = ["выход процесса xray / узла", "соединение отклонено (refused)", "смена сети / пробуждение"];
+const SPEED_PRESETS = ([
+  ["max", "Максимальная", 10, 10, 5, 10, 20, [5, 22], "5–22 %"],
+  ["fast", "Быстрая", 20, 30, 5, 10, 20, [4, 20], "4–20 %"],
+  ["eco", "Экономная", 30, 150, 10, 20, 30, [3, 18], "3–18 %"],
+  ["min", "Минимальная", 60, 600, 30, 30, 60, [2, 16], "2–16 %"],
+] as const).map(([id, label, probe, reserve, obs, front, watcher, cpu, cpuText]) => ({
+  id, label, probe_every_s: probe, reserve_every_s: reserve, observatory_s: obs, observatory: `${obs}s`,
+  front_observatory_s: front, front_observatory: `${front}s`, watcher_s: watcher, cpu_pct: [...cpu],
+  summary: { detect_silent_s: probe + 28, detect_silent_min_s: 26, reserve_stale_s: reserve, observatory_exclusion_s: obs + 5,
+    front_exclusion_s: front * 2 + 5, watcher_s: watcher, cpu_text: cpuText, instant: [...SPEED_INSTANT] },
+}));
+let speedPreset = "max";
+let speedRunning = "max";                 // the preset the mock xrays "run" with
+const speedStale = () => (speedPreset === speedRunning ? [] : chains.filter((c) => c.state === "up" || c.state === "starting").map((c) => c.id));
+const speedOut = () => {
+  const stale = speedStale();
+  return { preset: speedPreset, default: "max", presets: clone(SPEED_PRESETS), pending_restart: stale.length > 0, stale };
+};
 
 export async function mockRequest(method: string, path: string, body?: unknown, delay = true): Promise<unknown> {
   // `delay` false: a nested call (inUnit) - no await while hop 1 of a sub stands in the chain
@@ -834,8 +1052,11 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
   if (method === "GET" && seg[0] === "state") {
     const s: AppState = {
       // "Резервный узел" off: its chain is stopped and hidden from the list (not deleted)
-      chains: [...chains.filter((c) => c.system_tun), ...chains.filter((c) => c.reserve_node && parNodes), ...chains.filter((c) => !c.system_tun && !c.reserve_node)].map(out),
-      nodes: clone(NODES), sets: setsOut(), failover_sets: [...failoverSets], system_tun: sysTunOut(), parallel_main_default: parDefault, parallel_nodes: parNodes, reserve_chain: rsvChain()?.id ?? null,
+      // order: the main node, "Резервный узел", "Резервный узел 2" (each only while on), the rest
+      chains: [...chains.filter((c) => c.system_tun), ...chains.filter((c) => slotOfM(c) === 1 && slotOn(1)), ...chains.filter((c) => slotOfM(c) === 2 && slotOn(2)),
+        ...chains.filter((c) => !c.system_tun && !c.reserve_node)].map(out),
+      nodes: clone(NODES), sets: setsOut(), failover_sets: [...failoverSets], system_tun: sysTunOut(), parallel_main_default: parDefault, parallel_nodes: parNodes, reserve_chain: rsvChain(1)?.id ?? null,
+      reserve_chain2: slotOn(2) ? rsvChain(2)?.id ?? null : null, reserve2: { enabled: reserve2On, default_all: rsv2Default }, donor_nodes: donorNodes,
       meta: { sandbox: MODE === "sandbox", mock: true, mode: MODE, mod_up: !MOD_DOWN, max_hops: 8, max_subs: STD_SUBS, max_parallel: MAX_PARALLEL, hop_types: HOP_TYPES },
     };
     return s;
@@ -900,6 +1121,18 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
       return { ok: true, unbound_hops: n };
     }
   }
+  if (seg[0] === "settings" && seg[1] === "chains_speed") {
+    if (method === "PUT") {
+      const id = String(b.preset ?? "");
+      if (!SPEED_PRESETS.some((p) => p.id === id)) throw new ApiError(422, "preset: max / fast / eco / min");
+      speedPreset = id;
+    } else if (method === "POST" && seg[2] === "apply") {
+      const restarted = speedStale();
+      speedRunning = speedPreset;
+      return { ...speedOut(), restarted };
+    }
+    return speedOut();
+  }
   if (seg[0] === "settings" && seg[1] === "system_tun" && seg[2] === "direct") {
     if (method === "POST" && seg[3] === "refresh") directProbe();
     else if (method === "POST") {
@@ -939,22 +1172,34 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
     }
     return { enabled: parDefault };
   }
+  // /api/reserve?n=1|2 (no n - 1; the body "n" of apply when the query has none)
+  const slotQ = (): Slot => {
+    const raw = new URLSearchParams(path.split("?")[1] ?? "").get("n") ?? (b.n != null ? String(b.n) : "1");
+    if (raw !== "1" && raw !== "2") throw new ApiError(422, "n: 1 или 2");
+    return raw === "2" ? 2 : 1;
+  };
   if (seg[0] === "reserve" && seg.length === 1) {
+    const n = slotQ();
     if (method === "PUT") {
+      if ("nodes" in b || "auto" in b) throw new ApiError(422, "пул заменён цепочкой: только default_all");
       if (typeof b.default_all !== "boolean") throw new ApiError(422, "default_all: true или false");
-      rsvDefault = b.default_all;
+      if (n === 1) rsvDefault = b.default_all;
+      else rsv2Default = b.default_all;
       chains.filter((c) => c.state === "up").forEach((c) => emit(c));
     }
-    return reserveOut();
+    return reserveOut(n);
   }
   if (seg[0] === "reserve" && seg[1] === "apply" && (method === "POST" || method === "DELETE")) {
+    const n = slotQ();
+    const RSV = slotSidM(n);                           // the sid of this slot (shadows "@reserve" here)
     const c = find(String(b.cid ?? ""));
     const idx = b.hop;
     const uid = typeof b.unit === "string" && b.unit ? b.unit : null;
     if (idx != null && (typeof idx !== "number" || !c.hops[idx])) throw new ApiError(404, `нет звена ${String(idx)}`);
-    if (c.reserve_node) throw new ApiError(409, RSV_SELF);
+    if (slotOfM(c) === n) throw new ApiError(409, n === 2 ? RSV2_SELF : RSV_SELF);
     if (method === "POST" && !parNodes) throw new ApiError(409, PAR_OFF);
-    if (method === "POST" && !rsvChain()) throw new ApiError(409, RSV_NONE);
+    if (method === "POST" && !rsvChain(n)) throw new ApiError(409, n === 2 ? RSV2_NONE : RSV_NONE);
+    if (method === "POST" && n === 2 && !reserve2On) throw new ApiError(409, RSV2_OFF);
     const applied: number[] = [];
     const skipped: { hop: number; reason: string }[] = [];
     if (uid) {
@@ -981,7 +1226,7 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
       if (idx != null && method === "POST" && skipped.length) throw new ApiError(409, skipped[0].reason);
     }
     if (c.state === "up") { probe(c); emit(c); }
-    return { ok: true, applied, skipped, reserve: reserveOut() };
+    return { ok: true, applied, skipped, reserve: reserveOut(n) };
   }
   if (seg[0] === "settings" && seg[1] === "parallel_nodes") {
     if (method === "PUT") {
@@ -992,9 +1237,30 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
       if (parNodes && !r) { r = makeReserveChain(); r.state = "down"; chains.push(r); startChain(r); }
       else if (parNodes && r && r.state !== "up" && r.state !== "starting") startChain(r);
       else if (!parNodes && r) { r.state = "down"; r.hops.forEach((h) => { h.status = "unknown"; h.ping_ms = null; }); }
+      followReserve2();
     }
     return { enabled: parNodes };
   }
+  if (seg[0] === "settings" && seg[1] === "reserve2") {
+    if (method === "PUT") {
+      if (typeof b.enabled !== "boolean") throw new ApiError(422, "enabled: true или false");
+      setReserve2(b.enabled);
+    }
+    return { enabled: reserve2On };
+  }
+  if (seg[0] === "settings" && seg[1] === "donor_nodes") {
+    if (method === "PUT") {
+      if (typeof b.enabled !== "boolean") throw new ApiError(422, "enabled: true или false");
+      donorNodes = b.enabled;
+      chains.filter((c) => c.state === "up").forEach((c) => emit(c));
+    }
+    return { enabled: donorNodes };
+  }
+  if (seg[0] === "donors" && method === "GET") {
+    const rows = chains.flatMap((c) => (out(c).donors ?? []).map((d) => ({ ...d, cid: c.id, name: c.name })));
+    return { enabled: donorNodes, hold_s: 6, release_s: 60, rows };
+  }
+  if (seg[0] === "sandbox" && seg[1] === "donor" && method === "POST") return sandboxDonor(b);
   if (seg[0] === "settings" && seg[1] === "failover") {
     if (method === "PUT") failoverSets = ((b.sets as string[]) ?? []).filter((x) => setById(x));
     return { sets: [...failoverSets] };
@@ -1020,7 +1286,7 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
       const su = q.get("unit") ? cc.units.find((x) => x.id === q.get("unit") && !x.main) : undefined;
       if (su && idx === 0) {
         const uh = unitHopOf(cc, su);
-        return [rsvCand(cc, uh), ...NODES.map((n) => {
+        return [...rsvCands(cc, uh), ...NODES.map((n) => {
           let why = parCandidate(cc, uh, n.id);
           if (!why && cc.units.some((u) => u.id !== su.id && u.ref === n.id)) why = cc.units.find((u) => u.ref === n.id)?.main ? "уже мост основной единицы этой цепочки" : "уже мост сабцепочки этой цепочки";
           if (why === "уже мост сабцепочки этой цепочки" && n.id === su.ref) why = "это сам узел звена";
@@ -1029,7 +1295,7 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
       }
       const ph = cc.hops[idx];
       if (!ph) throw new ApiError(404, `нет звена ${idx}`);
-      return [rsvCand(cc, ph), ...NODES.map((n) => ({ ...clone(n), problem: parCandidate(cc, ph, n.id) || null }))];
+      return [...rsvCands(cc, ph), ...NODES.map((n) => ({ ...clone(n), problem: parCandidate(cc, ph, n.id) || null }))];
     }
     return NODES.map((n) => {
       let problem: string | null = null;
@@ -1042,14 +1308,21 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
   const c = find(seg[1]);
   if (seg.length === 2 && method === "DELETE") {
     if (c.system_tun) throw new ApiError(409, SYSTUN_LOCKED);
+    if (slotOfM(c) === 2) throw new ApiError(409, RSV2_LOCKED);
     if (c.reserve_node) throw new ApiError(409, "Резервный узел удалить нельзя - выключите его в настройках (⚙ «Резервный узел»)");
     chains = chains.filter((x) => x !== c);
     return { ok: true };
   }
   if (seg.length === 2 && method === "PATCH") {
-    if (typeof b.enabled === "boolean") {
+    if (typeof b.enabled === "boolean" && slotOfM(c) === 2) setReserve2(b.enabled);   // = PUT /api/settings/reserve2
+    else if (typeof b.enabled === "boolean") {
       c.enabled = b.enabled;
       if (c.system_tun) sysTun.enabled = b.enabled;     // the main node: its switch IS the setting (server.patch_chain)
+    }
+    // a reserve chain about to ride the main node while the main node reaches it: 409 (chains_model._main_reach_problem)
+    if (slotOfM(c) && (b.parallel_main === true || b.tun_bypass === false)) {
+      const why = mainReachM(c);
+      if (why) throw new ApiError(409, why);
     }
     if ("parallel_main" in b) {                          // before tun_bypass (server.patch_chain): any chain but the main node
       if (c.system_tun) throw new ApiError(409, "«Главный ∥ мост» - не для главного узла");
@@ -1112,7 +1385,7 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
   if (act === "rename") { c.name = String(b.name ?? "").slice(0, 40) || c.name; return out(c); }
   if (act === "clone") {
     const n = ++chainSeq;
-    const cp: MChain = { ...clone(c), id: `chain-${n}`, name: `${c.name} (копия)`, state: "down", enabled: false, local_socks: null, local_http: null, exit_ip: null, owner: "", service: false, service_node: null, system_tun: false, tun_bypass: false, parallel_main: false, dup_on: false, units: [], standard: false, reserve_node: false };
+    const cp: MChain = { ...clone(c), id: `chain-${n}`, name: `${c.name} (копия)`, state: "down", enabled: false, local_socks: null, local_http: null, exit_ip: null, owner: "", service: false, service_node: null, system_tun: false, tun_bypass: false, parallel_main: false, dup_on: false, units: [], standard: false, reserve_node: false, reserve_slot: null };
     cp.hops.forEach((h) => { h.id = `hop-${++hopSeq}`; h.status = "unknown"; h.ping_ms = null; });
     // chains_model.clone_chain: the node of a service chain becomes a hop through the node's own socket (it keeps
     // riding its service chain), the bridge an auto hop of its own
@@ -1297,3 +1570,56 @@ function applyStandard(c: MChain) {
   while (c.units.length < STD_SUBS + 1) addSub(c);
   c.standard = true;
 }
+
+/** "Резервный узел 2" follows its total switch ("parallel_nodes" AND "reserve2"): on - started, off - stopped (kept) */
+function followReserve2() {
+  const r = rsvChain(2);
+  if (!r) return;
+  if (slotOn(2) && r.state !== "up" && r.state !== "starting") startChain(r);
+  else if (!slotOn(2)) { r.state = "down"; r.hops.forEach((h) => { h.status = "unknown"; h.ping_ms = null; }); }
+}
+
+/** PUT /api/settings/reserve2 (and PATCH {enabled} of its chain): true - create it at the first enabling, start */
+function setReserve2(on: boolean) {
+  reserve2On = on;
+  if (on && !rsvChain(2)) { const r = makeReserveChain(2); r.state = "down"; chains.push(r); }
+  followReserve2();
+}
+
+/** POST /api/sandbox/donor {cid, hop, unit?, dead} - mark a level dead (a donor is picked: a live proxy of another
+ * ordinary chain at a hop of the same kind - 1 of 1, 2..N of 2..N) or alive again (the donor is dropped). */
+function sandboxDonor(b: Record<string, unknown>): { donor: DonorRow | null; problem: string | null } {
+  if (MODE === "live") throw new ApiError(409, "режим live: песочницы нет");
+  const c = find(String(b.cid ?? ""));
+  const hi = Number(b.hop ?? 0);
+  const unit = typeof b.unit === "string" && b.unit ? b.unit : null;
+  if (!c.hops[hi]) throw new ApiError(404, `нет звена ${hi}`);
+  const key = `${c.id}:${hi}`;
+  donors = donors.filter((d) => !(d.cid === c.id && d.hop === hi && d.unit === unit));
+  if (!b.dead) {
+    deadLevels.delete(key);
+    if (c.state === "up") probe(c);
+    chains.filter((x) => x.state === "up").forEach((x) => emit(x));
+    return { donor: null, problem: null };
+  }
+  if (!recipient(c)) return { donor: null, problem: DONOR_NOT_RECIPIENT };
+  deadLevels.add(key);
+  c.hops[hi].status = "dead";
+  c.hops[hi].ping_ms = null;
+  const last = hi === c.hops.length - 1;
+  const want = last ? c.hops[hi].country : null;
+  const cands = chains.filter((x) => x.id !== c.id && !recipient(x) && x.state === "up").flatMap((x) => x.hops
+    .filter((h) => h.kind === "proxy" && (hi === 0 ? h.index === 0 : h.index > 0) && h.status !== "dead" && h.status !== "unknown" && !isRsvM(h.ref))
+    .map((h) => ({ x, h })));
+  cands.sort((a, b2) => Number(b2.h.country === want) - Number(a.h.country === want) || (a.h.ping_ms ?? 1e9) - (b2.h.ping_ms ?? 1e9));
+  const pick = cands[0];
+  if (!pick) {
+    chains.filter((x) => x.state === "up").forEach((x) => emit(x));
+    return { donor: null, problem: "живого прокси для донора нет" };
+  }
+  donors.push({ cid: c.id, hop: hi, unit, sid: pick.h.ref, from: pick.x.id, fromHop: pick.h.index,
+    mode: hi === 0 && !c.system_tun && !c.reserve_node ? "via" : "member", since: new Date().toISOString() });
+  chains.filter((x) => x.state === "up").forEach((x) => emit(x));
+  return { donor: donorNotNull(out(c).hops[hi].donor), problem: donorNodes ? null : "«Донор прокси вне очереди» выключен (⚙)" };
+}
+const donorNotNull = (d: DonorRow | null | undefined) => d ?? null;

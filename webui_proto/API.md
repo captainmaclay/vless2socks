@@ -23,7 +23,7 @@ path that is not a program path of the chains' apps.
 
 | Method | Path | Body | Model call |
 |---|---|---|---|
-| GET | /api/state | | `{chains, nodes, sets, failover_sets, meta, system_tun, parallel_nodes, reserve_pool, reserve_chain}` (meta: see "Live mode"; the main node chain first, the reserve node chain second - see "Reserve node chain") |
+| GET | /api/state | | `{chains, nodes, sets, failover_sets, meta, system_tun, parallel_nodes, reserve_pool, reserve_chain, reserve_chain2, reserve2, donor_nodes}` (meta: see "Live mode"; the main node chain first, the reserve node chain second - see "Reserve node chain") |
 | POST | /api/chains | `{name?, hops?:[{kind,ref}]}` | new_chain (each hop checked with hop_problem) → Chain |
 | DELETE | /api/chains/{cid} | | remove_chain (409 for a service On-Bridge chain, the main node and the reserve node chain) → `{ok}` |
 | POST | /api/chains/{cid}/rename | `{name}` | rename → Chain |
@@ -207,6 +207,15 @@ settings.json `"system_tun": {"enabled": false, "port": 1888, "tun_name": "v2s-s
 - `check` `{cid, index, state:"running"|"ok"|"fail", error?}` — globe / check progress (index -1 = whole chain).
 - `chrome` `{cid, ok, error?}` — result of "◎ Chrome".
 - sandbox: the same events; `status` carries `mock:true`.
+- CPU (19.11.2026, no contract change): live, the snapshot behind `status`/`changed` is shared by all streams and rebuilt
+  only when the mod VIEWS/STATE, the node list, checks or settings.json / instances.json / dup_vps.json changed (else at most
+  every 1.5 s - some inputs, e.g. the system TUN status files, are not in the key). With a stream open the mod is polled every
+  1 s (as before); with no `/api/events` and no `/api/main/events` stream open - every 15 s (REST reads still get a ≤1 s fresh
+  answer, actions wake the poller). The web page closes both streams after 20 s hidden (minimized / tray) and reopens them
+  when visible (+ refetch). `/api/main/events` while open - the intervals as before 19.11: host ping and loop tick 0.25 s,
+  pollers app/log/overview/update 1 s, wsl 0.5 s, backup 3 s; a `navigate` emitted with no stream open is replayed to the
+  next stream (≤15 s). The page draws its animations (chain graph traffic, status dots) only while visible
+  (frontend lib/motion.ts).
 
 **How live writes merge.** Every request loads `chains` fresh (`chains_model.load()`), keeps a deep copy as `base`,
 applies the change to the loaded copy, runs `chains_model.refresh` (auto names, node mode) and stores with
@@ -233,7 +242,7 @@ The runtime record of a chain the mod has not seen yet (just created) is `state:
 | GET / PUT | /api/settings/parallel_nodes | `{enabled: bool}` | ⚙ / chain header / main node plaque "Резервный узел" (settings `parallel_nodes`, no key - true): off - the members stay stored, every hop's `parallel_problem` says so (`active:false`, no "＋"), POST …/parallel → 409, the mod runs no level (each such chain restarts once); 422 - not a bool. GET /api/state carries `parallel_nodes` too |
 | PATCH | /api/chains/{cid}/hops/{i} | `{parallel:[sid]}` | the whole list (each checked as POST; nothing changes on a 409) |
 | GET | /api/chains/{cid}/candidates?index=i&mode=parallel | | picker for "＋ параллельно": every node with `problem` |
-| (field) | Hop.watcher_hold, ParallelNode.watcher_hold, Unit.watcher_hold | | the Watcher's stop-list / pause of that node (`node_backoff`, runtime/watcher_backoff.json, read-only by `chains_model.watcher_hold`, re-read on change; 18.11.2026): `"узел в стоп-листе Watcher"` / `"узел на паузе Watcher до HH:MM"` / null. The chains' auto-pick never takes such a node (`pool_candidates` "why": hop pools, On-Bridge / unit bridges, re-picks; the lean start's spares skip it); a hop the user set (fixed / locked, a reserve node, a unit's bridge) keeps its node and is only marked - the scheme shows "⛔ Watcher" |
+| (field) | Hop.watcher_hold, ParallelNode.watcher_hold, Unit.watcher_hold | | the Watcher's stop-list / pause of that node (`node_backoff`, runtime/watcher_backoff.json, read-only by `chains_model.watcher_hold`, re-read on change; 18.11.2026): `"узел в стоп-листе Watcher"` / `"узел на паузе Watcher до HH:MM"` / null. The chains' auto-pick never takes such a node (`pool_candidates` "why": hop pools, On-Bridge / unit bridges, re-picks; the lean start's spares skip it); a hop the user set (fixed / locked, a reserve node, a manual unit bridge) keeps its node and is only marked - the scheme shows "⛔ Watcher". 19.11.2026 (`chains_model.picked_hold`): a hop / unit that picks its node itself (auto, a dynamic bridge pool, not 🔒) LEAVES a held node for the time of the hold - it is never started for it, hop 1 / the unit re-picks another live node of its pool; none - it waits dead (a unit in killswitch, the main node / Р1 / Р2 - the donor; a plain chain stops, `reason=watcher_hold`); after the hold the node is in the pool again. Known gap: an auto hop 2..N leaves a live held node only when it fails |
 | (field) | Chain.hops[i].parallel / parallel_problem | | `[{sid,label,type,country,flag,port,running,status,ping_ms,active}]` (status / ping - the member's own probe, STATE `par`; `active:false` - stored but the hop cannot run it now) / why "＋" is off; SSE `status` hops carry `parallel` too |
 | POST | /api/nodes/stop | `{port}` | "Остановить узел :port (тот же ключ WireGuard)": host NODE_STOP → `{ok, error?}` (sandbox: mock) |
 | GET | /api/dedupe_awg | | preview: `{plan:[{keep, keep_name, drop:[sid], drop_names}], text}` (no key hashes) |
@@ -273,6 +282,112 @@ reserve chain of the current step; left out while it has no port, for itself, in
 makes it a socks outbound to 127.0.0.1:<port> without dialerProxy (checked with `xray run -test`). STATE `par` rows carry
 `sid:"@reserve"`. `hop_parallel_nodes` (never "@reserve") feeds node starts / ref counts / bridge claims / the TUN
 direct plan.
+
+### Reserve node 2 ("Резервный узел 2", 18.11.2026, docs/RESERVE2_DONOR_CONTRACT.md §1.2)
+
+A second reserve chain, stored with `"reserve_node": 2` in settings `chains` (older code reads it as an ordinary chain).
+Its member id is `"@reserve2"`. Everything about "@reserve" above stays the same, byte for byte. Р2 is switched on by
+settings `reserve2: {enabled, default_all}` (no key - both false), and only while `parallel_nodes` (the general
+reserve switch) is on too. It is made with no hops and no migration, with Прямой режим on and a port in 1900-1999.
+When off it is stopped and hidden, never removed. One hop may hold both "@reserve" and "@reserve2" (user decision
+18.11.2026). Refused: the same id twice, a reserve on itself, a cycle.
+
+| Method | Path | Body | Semantics |
+|---|---|---|---|
+| (field) | Chain.reserve_node / Chain.reserve_slot | | `true` for Р1 and Р2 (both pinned, cannot be removed); `reserve_slot`: `1` / `2` / null |
+| (field) | Chain.enabled of Р2 | | the final switch: `parallel_nodes` AND `reserve2.enabled` |
+| (field) | state.reserve_chain2, state.reserve2, state.donor_nodes | | Р2's id while its final switch is on, else null; `reserve2` - the stored `{enabled, default_all}`; `donor_nodes` - see below |
+| (order) | state.chains | | the main node, Р1, Р2, then the rest; Р2 is hidden while off |
+| GET / PUT | /api/settings/reserve2 | `{enabled: bool}` | → `{enabled}` (stored). true - make Р2 (if there is none), allocate its port, start it (sandbox: mock); false - stop and hide it. 422 - not a bool |
+| PATCH | /api/chains/{r2} | `{enabled}` | = PUT /api/settings/reserve2 (never touches `parallel_nodes`) |
+| DELETE | /api/chains/{r2} | | 409 `RESERVE2_LOCKED` |
+| PATCH | /api/chains/{rk} | `{tun_bypass:false}` / `{parallel_main:true}` | 409 `RESERVE_CYCLE_OFF` / `RESERVE2_CYCLE_OFF` / `RESERVE_LOOP` while the main node reaches Rk, directly or through the other reserve (Главный → Р1 → Р2) |
+| POST | …/hops/{i}/parallel (`?unit=`), PATCH …/hops/{i} `{parallel}` | `{sid:"@reserve2"}` | like "@reserve"; 409: `RESERVE2_SELF`, `RESERVE2_TWICE`, `RESERVE2_NONE`, `RESERVE2_OFF`, `RESERVE2_CYCLE`, `RESERVE_LOOP` ("цикл резервов: {path} - …", e.g. Р2 → Р1 while Р1 holds "@reserve2"), `PAR_OFF`, `PAR_FULL` (both ids count toward the 3 per level) |
+| (field) | ParallelNode of "@reserve2" | | the same shape as "@reserve" with `chain: <r2>`, `reserve:true`; new field `slot: 1\|2` on both |
+| GET | …/candidates?mode=parallel | | row 0 `"@reserve"` (as before); row 1 `"@reserve2"` only while `reserve2.enabled` is stored true; both carry `slot` |
+| GET | /api/reserve?n=1\|2 | | no `n` = `n=1`; the same answer + `n`, `sid` ("@reserve" / "@reserve2"), `donors` (DonorRow[] that reserve chain holds). `applied` for slot n: `via:"reserve"` - its own id in the level's list, `"pool"` - by that slot's `default_all`, `"own"` - anything else (the other slot included); Rn itself is not listed |
+| PUT | /api/reserve?n=2 | `{default_all}` | → settings `reserve2.default_all` (never `reserve_pool`); `nodes` / `auto` → 422 |
+| POST / DELETE | /api/reserve/apply?n=2 | the same body (`n` may be in the body; the query wins) | 409: `PAR_OFF`, `RESERVE2_OFF`, `RESERVE2_SELF`, `RESERVE2_NONE`; `skipped` may carry `RESERVE2_TWICE` / `RESERVE_LOOP` |
+| (any) | `n` not 1 / 2 | | 422 `"n: 1 или 2"` |
+
+`default_all` never gives reserves to a reserve chain. Р1 ↔ Р2 only explicitly and in one direction. Mock:
+`MockRuntime.reserve_cids {1,2}` / `reserve_ons {1,2}` (`reserve_cid` / `reserve_on` = slot 1); "@reserve2" is alive
+only while Р2 is up. Chains mod: `Watcher.reserve_rcs {1,2}` (`reserve_rc` = slot 1), `parallel_members` →
+`socket:<port of the slot>`.
+
+### Out-of-queue donor ("Донор прокси вне очереди", 18.11.2026, docs/RESERVE2_DONOR_CONTRACT.md §2.4)
+
+When a level of the main node or of an enabled Р1/Р2 is fully dead (its own proxy and every reserve) for
+`DONOR_HOLD_S` = 6 s, the chains mod temporarily lends the working proxy of another chain. The donor is not written to
+settings and is not counted toward the 3 reserves. It is the LAST rung of the ladder. It is released once the level's
+own members have been ok for `DONOR_RELEASE_S` = 60 s. Settings `donor_nodes` (bool, no key - true) does not depend on
+`parallel_nodes`. Recipients only: the main node and the reserve chains.
+
+DonorRow: `{key ("<hop>" / "u:<uid>"), hop, unit: str|null, sid, label, type, country, flag, from_chain, from_name,
+from_hop, mode:"member"|"via", since, status:"ok"|"dead"|"unknown", ping_ms, in_use: bool|null}`.
+
+| Method | Path | Body | Semantics |
+|---|---|---|---|
+| (field) | Hop.donor / Unit.donor | | DonorRow \| null - the donor this level holds now |
+| (field) | Chain.donors | | DonorRow[] (recipients only; otherwise `[]`) |
+| (field) | Chain.lent | | `[{hop, sid, to_chain, to_name, to_hop, to_unit, in_use}]` - this chain's proxies lent out now |
+| (field) | Hop.par_carrier / Chain.par_reserve | | while the donor carries the level: `par_carrier = len(stored list) + 1`; `par_reserve` has its row with `donor:true`. The donor never appears in Hop.parallel or in the candidates |
+| (SSE) | status | | the same `donors` / `lent` / `hop.donor` |
+| GET / PUT | /api/settings/donor_nodes | `{enabled: bool}` | → `{enabled}`; off - the mod releases every donor (sandbox: the mock drops them); 422 - not a bool |
+| GET | /api/donors | | `{enabled, hold_s, release_s, rows: [DonorRow + {cid, name}]}` - every donor held now |
+| POST | /api/sandbox/donor | `{cid, hop, unit?, dead: bool}` | sandbox only (live → 409 "режим live: песочницы нет"). `dead:true` - the mock marks that level dead and calls `chains_model.donor_pick` over the mock states → `{donor: DonorRow\|null, problem: str\|null}` (problem: not a recipient, `donor_nodes` off, no live donor); `dead:false` - the level is alive again, its donor is released → `{donor:null, problem:null}`. 404 - no chain / hop / unit; 422 - a bad body. `/api/sandbox/reset` clears donors and dead levels |
+
+Mock: `MockRuntime.donors {cid: {key: {...}}}`, `dead_levels {cid: {key}}`. A proxy lent once is not lent again.
+
+### Speed presets ("Скорость проверок", ⚙ of "Моды → Цепочки", 19.11.2026)
+
+How often the chains mod checks health / fails over. One setting, `chains_speed_preset` in settings.json
+(`"max"` | `"fast"` | `"eco"` | `"min"`, no key or unknown value - `"max"`). The single source of truth is
+`vless2socks/chain_speed.py` (`PRESETS`, `summary()`). `"max"` matches the original constants except the observatory: 5s, not 2s (19.11.2026, CPU).
+
+| id | label | probe_every_s (active path / main node) | reserve_every_s (reserves / parallel members) | observatory (Резервный узел levels, chain_runtime) | front_observatory (burstObservatory, chain_front) | watcher_s (watcher step) | cpu_pct (v2s background, % of all cores) |
+|---|---|---|---|---|---|---|---|
+| max | Максимальная | 10 | 10 | 5s | 10s | 20 | 5–22 |
+| fast | Быстрая | 20 | 30 | 5s | 10s | 20 | 4–20 |
+| eco | Экономная | 30 | 150 | 10s | 20s | 30 | 3–18 |
+| min | Минимальная | 60 | 600 | 30s | 30s | 60 | 2–16 |
+
+When a change takes effect:
+- `probe_every_s`, `reserve_every_s` and `watcher_s` apply immediately. The mod re-reads the preset (cached for at
+  most 2 s, re-parsed only when settings.json changes), so it needs no restart.
+- `observatory` and `front_observatory` are written into the xray config. They take effect at the next start of
+  that chain's xray. `pending_restart` shows chain xrays still running with another preset's interval.
+  `POST .../apply` restarts them.
+- In every preset these are noticed at once: an xray / node process exiting (EXIT_HOOKS), a refused connection,
+  a network change or wake-up. The preset only changes how fast a SILENT death (no answer) is noticed.
+
+Preset object (`presets[]`): `{id, label, probe_every_s: float, reserve_every_s: float, observatory_s: int,
+observatory: "5s", front_observatory_s: int, front_observatory: "10s", watcher_s: float, cpu_pct: [lo, hi],
+summary}`.
+
+`summary` holds whole seconds. Computed by `chain_speed.summary`, with FAIL_SPAN_S = 20, probe timeout = 6, tick = 2,
+observatory timeout = 5:
+- `detect_silent_s` = probe_every_s + 20 + 6 + 2: worst case before a silent death of the active path / main node
+  moves the chain to its reserve (killswitch / via-main out). Values: max 38, fast 48, eco 58, min 88.
+- `detect_silent_min_s` = 26: the best case.
+- `reserve_stale_s` = reserve_every_s: how old a standby reserve's last verdict can be. Reserves are re-probed AT ONCE
+  when the active path fails.
+- `observatory_exclusion_s` = observatory_s + 5: a silent level member leaves the xray ladder within this. Values: max 10, fast 10, eco 15, min 35.
+- `front_exclusion_s` = front_observatory_s × 2 (sampling) + 5: the same for the front's via-main / par-*.
+- `watcher_s`: the watcher step.
+- `cpu_text`: `"5–22 %"`. cpu_pct are estimates by the measurement of 19.11.2026 (live system, ~20 units, window
+  minimised; lo - calm network, hi - unstable): they depend far more on the network than on the preset.
+- `instant`: `["выход процесса xray / узла", "соединение отклонено (refused)", "смена сети / пробуждение"]`.
+
+| Method | Path | Body | Semantics |
+|---|---|---|---|
+| GET | /api/settings/chains_speed | | `{preset: id, default: "max", presets: [Preset] (slider order max → min), pending_restart: bool, stale: [cid]}`. `stale` lists the running chains whose xray (plain / front / unit) still carries another preset's observatory interval. Only chains with "Резервный узел" levels or a front have one. Live: read from runtime/mods/chains/*/config.json + a live pid. Sandbox: every running mock chain while the preset differs from the one last applied (in memory) |
+| PUT | /api/settings/chains_speed | `{preset: id}` | Stores `chains_speed_preset` and sends REFRESH to the mod. Returns the GET shape, usually with `pending_restart: true` if chains run. 422 - unknown preset / missing |
+| POST | /api/settings/chains_speed/apply | | "Применить сейчас": the chains mod (`RESTART <cid>...` on its control port) restarts the xray of every `stale` chain on its next step: the plain chain, or the front and all its units. **Connections of those chains drop for a moment** (a few seconds while the xray restarts). Returns the GET shape + `restarted: [cid]`. The restart is asynchronous, so `pending_restart` may stay true for a few seconds (re-GET). Nothing stale → `restarted: []`, no restart. 503 - the chains mod is down; 409 - an older mod without RESTART ("перезапустите мод"). Sandbox: marks the preset applied, `restarted` = the stale mock chains |
+
+Mod control verb: `RESTART <cid> [<cid> ...]` → `{"ok": true, "queued": [cid], "unknown": [cid]}`
+(`Watcher.restart_chains`: on the step thread, the sig is dropped and the runner of sub-chains is stopped; log
+`reason=speed_preset`).
 
 ## Coverage (Tk widget → API)
 

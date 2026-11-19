@@ -28,6 +28,7 @@ whole file travels in the .hbak backups.
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import threading
@@ -45,6 +46,20 @@ DAY = 86400
 _lock = threading.Lock()
 _cache: Optional[dict] = None
 _cache_path: Optional[str] = None
+#: CPU (19.11.2026): a check no longer rewrites the ~1.5 MB file at once - the writes of SAVE_DELAY s are merged into
+#: one (flush(): at exit, before a backup). _disk_mtime: the file as we last read / wrote it (None - it was missing);
+#: reload() keeps pending records only when nobody else wrote the file since (a restore from a backup wins).
+SAVE_DELAY = 15.0
+_dirty = False
+_timer: Optional[threading.Timer] = None
+_disk_mtime: Optional[int] = None
+
+
+def _file_mtime() -> Optional[int]:
+    try:
+        return os.stat(STORE_FILE).st_mtime_ns
+    except OSError:
+        return None
 
 
 def empty() -> dict:
@@ -77,13 +92,66 @@ def load() -> dict:
             except (OSError, ValueError):
                 pass
             _cache, _cache_path = data, path
+            _note_read_locked()
         return _clone(_cache)
+
+
+def _note_read_locked() -> None:
+    global _disk_mtime, _dirty
+    _disk_mtime, _dirty = _file_mtime(), False
+    _cancel_timer_locked()
+
+
+def _cancel_timer_locked() -> None:
+    global _timer
+    if _timer is not None:
+        _timer.cancel()
+        _timer = None
+
+
+def _flush_locked() -> None:
+    if _dirty and _cache is not None and _cache_path == str(STORE_FILE):
+        try:
+            _save_locked(_cache)
+        except OSError:
+            pass                             # the next record schedules another write
+
+
+def _save_soon_locked() -> None:
+    """The cache changed: write it within SAVE_DELAY s (one write for all the checks of that time)."""
+    global _dirty, _timer
+    _dirty = True
+    if _timer is None:
+        _timer = threading.Timer(SAVE_DELAY, _on_timer)
+        _timer.daemon = True
+        _timer.start()
+
+
+def _on_timer() -> None:
+    global _timer
+    with _lock:
+        _timer = None
+        _flush_locked()
+
+
+def flush() -> None:
+    """Write pending records now (exit, backup)."""
+    with _lock:
+        _cancel_timer_locked()
+        _flush_locked()
+
+
+atexit.register(flush)
 
 
 def reload() -> None:
     """Forget the cached store (after a restore from a backup)."""
-    global _cache
+    global _cache, _dirty
     with _lock:
+        _cancel_timer_locked()
+        if _dirty and _file_mtime() == _disk_mtime:
+            _flush_locked()                  # the file is still ours: pending records are not lost
+        _dirty = False
         _cache = None
 
 
@@ -95,6 +163,8 @@ def _save_locked(data: dict) -> None:
         # (~45 ms, ~1.5 MB). Same data, any json loader (load() here, the .hbak backups) reads it as before.
         f.write(json.dumps(data, ensure_ascii=False))
     os.replace(tmp, STORE_FILE)
+    global _disk_mtime, _dirty
+    _disk_mtime, _dirty = _file_mtime(), False
 
 
 def _prune(entry: dict, now: float) -> None:
@@ -117,6 +187,7 @@ def _entry_locked(port: int, name: str = "") -> dict:
             _cache = raw if isinstance(raw, dict) and isinstance(raw.get("proxies"), dict) else empty()
         except (OSError, ValueError):
             _cache = empty()
+        _note_read_locked()
     entry = _cache["proxies"].setdefault(str(port), {"records": []})
     if name:
         entry["name"] = name
@@ -154,10 +225,7 @@ def record(port: int, ok: bool, ip: str = "", country: str = "", flag: str = "",
                 rec["error"] = (error or "no answer")[:200]
             records.append(rec)
         _prune(entry, now)
-        try:
-            _save_locked(_cache)
-        except OSError:
-            pass
+        _save_soon_locked()
         return _clone(entry)
 
 
@@ -232,10 +300,7 @@ def record_bridge(port: int, ok: bool, bridge_port: int, ip: str = "", country: 
                 rec["error"] = (error or "no answer")[:200]
             records.append(rec)
         _prune(entry, now)
-        try:
-            _save_locked(_cache)
-        except OSError:
-            pass
+        _save_soon_locked()
         return _clone(entry)
 
 
@@ -252,10 +317,7 @@ def record_bridge_event(port: int, event: str, bridge_port: Optional[int] = None
             ev["strict"] = True
         entry.setdefault("bridge_events", []).append(ev)
         _prune(entry, now)
-        try:
-            _save_locked(_cache)
-        except OSError:
-            pass
+        _save_soon_locked()
 
 
 def bridge_last(port: int) -> dict:

@@ -8,6 +8,7 @@ import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { useUi } from "./store";
 import "./index.css";
+import "./lib/motion";           // <html data-motion>: decorative animations only while the page is shown
 
 /** The main window shell: /main or ?app=main (the chains window stays at /). */
 const isMainShell = () => location.pathname.startsWith("/main") || new URLSearchParams(location.search).get("app") === "main";

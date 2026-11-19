@@ -1,19 +1,22 @@
-import { CopyPlus, Pencil, Play, Plus, Square, Trash2, Loader2, ShieldCheck, Layers, Globe2, Settings } from "lucide-react";
+import { CopyPlus, Pencil, Play, Plus, Square, Trash2, Loader2, ShieldCheck, Layers, Globe2, Settings, HeartHandshake } from "lucide-react";
+import { memo } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import { api, useAct, useAppState } from "@/hooks";
+import { useQueryClient } from "@tanstack/react-query";
+import { api, STATE_KEY, useAct, useAppState } from "@/hooks";
 import { useUi } from "@/store";
 import { T } from "@/texts";
-import type { Chain, SystemTun } from "@/types";
+import type { AppState, Chain, ReserveSlot, SystemTun } from "@/types";
 import { CountryChip, STATE_TEXT, StateDot } from "./bits";
-import { RsvChainPlaque, RSV_ID, useReserveChain } from "./ReserveChain";
+import { rcText, RsvChainPlaque, slotAlias, slotOf, useReserveChain } from "./ReserveChain";
 
 export function useChainActions() {
   const act = useAct();
-  const ui = useUi();
-  const nodes = useAppState().data?.nodes ?? [];
+  // 19.11.2026 (CPU): read the store and the state at call time - a subscription here re-rendered every chain row
+  // (memo) on each SSE "status"
+  const qc = useQueryClient();
   return {
     start: (c: Chain) => act(() => api.start(c.id)),
     stop: (c: Chain) => act(() => api.stop(c.id)),
@@ -21,15 +24,17 @@ export function useChainActions() {
     clone: (c: Chain) =>
       act(() => api.cloneChain(c.id), (r) => {
         const n = r as Chain;
-        if (n?.id) ui.select(n.id);
+        if (n?.id) useUi.getState().select(n.id);
         return T.copied(c.name, n?.name ?? "");
       }),
     remove: (c: Chain) => {
+      const data = qc.getQueryData<AppState>(STATE_KEY);
+      const nodes = data?.nodes ?? [];
       if (c.system_tun) { toast.error(T.systun_locked); return; }
-      if (c.reserve_node) { toast.error(T.rc_locked); return; }
+      if (c.reserve_node) { toast.error(rcText(slotOf(c, data) || 1).locked); return; }
       const users = c.users?.length ? c.users : (c.apps ?? []).map((a) => a.label || a.sys);
       const node = c.service_node ? nodes.find((n) => n.id === c.service_node)?.name ?? c.service_node : "";
-      ui.ask({
+      useUi.getState().ask({
         title: c.service ? T.ask_delete_service(c.name) : T.ask_delete(c.name),
         text: c.service ? T.ask_delete_service_text(node) : users.length ? "Её используют приложения - из их порядка резерва она пропадёт:" : c.owner ? `Её используют: ${c.owner}. Из их порядка резерва она пропадёт.` : undefined,
         lines: c.service ? undefined : users,
@@ -38,24 +43,26 @@ export function useChainActions() {
         onOk: () => act(() => api.deleteChain(c.id), `Цепочка "${c.name}" удалена`),
       });
     },
-    rename: (c: Chain) => ui.openRename(c.id),
+    rename: (c: Chain) => useUi.getState().openRename(c.id),
   };
 }
 
-/** The main node (System TUN) first, right after it "Резервный узел" (the reserve service chain), then the rest. */
-export const sysTunFirst = (chains: Chain[]) => [
+/** The main node (System TUN) first, right after it "Резервный узел", then "Резервный узел 2", then the rest. */
+export const sysTunFirst = (chains: Chain[], s?: AppState) => [
   ...chains.filter((c) => c.system_tun),
-  ...chains.filter((c) => c.reserve_node && !c.system_tun),
+  ...chains.filter((c) => !c.system_tun && slotOf(c, s) === 1),
+  ...chains.filter((c) => !c.system_tun && slotOf(c, s) === 2),
   ...chains.filter((c) => !c.system_tun && !c.reserve_node),
 ];
-/** a chain that cannot be deleted: the main node, "Резервный узел" */
-export const lockedOf = (c?: Chain | null) => (c?.system_tun ? T.systun_locked : c?.reserve_node ? T.rc_locked : "");
+/** a chain that cannot be deleted: the main node, "Резервный узел", "Резервный узел 2" */
+export const lockedOf = (c?: Chain | null, s?: AppState) => (c?.system_tun ? T.systun_locked : c?.reserve_node ? rcText(slotOf(c, s) || 1).locked : "");
 
 export function ChainList({ chains: raw }: { chains: Chain[] }) {
   const { selectedId, select, openPicker, selectMode } = useUi();
   const a = useChainActions();
-  const sysTun = useAppState().data?.system_tun;
-  const chains = sysTunFirst(raw);
+  const data = useAppState().data;
+  const sysTun = data?.system_tun;
+  const chains = sysTunFirst(raw, data);
   const sel = chains.find((c) => c.id === selectedId) ?? null;
   const running = sel && (sel.state === "up" || sel.state === "starting");
   return (
@@ -70,8 +77,8 @@ export function ChainList({ chains: raw }: { chains: Chain[] }) {
               {running ? <Square className="text-dead" /> : <Play className="text-ok" />}
             </Button>
           </Tip>
-          <Tip text={lockedOf(sel) || T.delete_tip}>
-            <span><Button size="icon-sm" variant="ghost" data-testid="btn-list-delete" disabled={!sel || !!lockedOf(sel)} onClick={() => sel && a.remove(sel)}><Trash2 className="text-destructive" /></Button></span>
+          <Tip text={lockedOf(sel, data) || T.delete_tip}>
+            <span><Button size="icon-sm" variant="ghost" data-testid="btn-list-delete" disabled={!sel || !!lockedOf(sel, data)} onClick={() => sel && a.remove(sel)}><Trash2 className="text-destructive" /></Button></span>
           </Tip>
         </div>
       </div>
@@ -82,7 +89,7 @@ export function ChainList({ chains: raw }: { chains: Chain[] }) {
         <ul className="flex flex-col gap-1">
           {chains.map((c) => (
             <li key={c.id}>
-              <ChainRow chain={c} active={c.id === selectedId} onClick={() => select(c.id)} sysTun={c.system_tun ? sysTun : undefined} />
+              <ChainRow chain={c} slot={slotOf(c, data)} active={c.id === selectedId} onSelect={select} sysTun={c.system_tun ? sysTun : undefined} />
             </li>
           ))}
         </ul>
@@ -137,6 +144,7 @@ export function SysTunPlaque({ st, chain, className }: { st?: SystemTun; chain?:
       </Tip>
       <span data-testid="systun-onoff" className={cn("rounded px-1 py-px font-medium", on ? "bg-ok/15 text-ok" : "bg-muted text-muted-foreground")}>{on ? T.systun_state_on : T.systun_state_off}</span>
       <RsvChip chain={chain} />
+      <Rsv2Chip />
       {cur && <span data-testid="systun-current" className="truncate text-muted-foreground">{T.systun_now(cur)}</span>}
     </div>
   );
@@ -151,11 +159,53 @@ function RsvChip({ chain }: { chain?: Chain }) {
   return (
     <Tip text={T.rsv_plaque_tip(on, n)}>
       <button data-testid="rsv-plaque" data-on={on ? "1" : "0"} data-chain={cid ?? undefined}
-        onClick={(e) => { e.stopPropagation(); if (on) ui.select(cid ?? RSV_ID); else ui.openSettings(true); }}
+        onClick={(e) => { e.stopPropagation(); if (on) ui.select(cid ?? slotAlias(1)); else ui.openSettings(true); }}
         className={cn("cursor-pointer rounded px-1 py-px font-medium", on ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground")}>
         {T.rsv_plaque(on)}{n ? ` · ${n}` : ""}
       </button>
     </Tip>
+  );
+}
+
+/** "‖ Резерв 2 · вкл/выкл" next to the main node - only while settings "reserve2" is on: a link to "Резервный узел 2". */
+function Rsv2Chip() {
+  const stored = !!useAppState().data?.reserve2?.enabled;
+  const { on, cid } = useReserveChain(2);
+  const ui = useUi();
+  if (!stored) return null;
+  return (
+    <Tip text={T.rsv2_plaque_tip(on)}>
+      <button data-testid="rsv2-plaque" data-on={on ? "1" : "0"} data-chain={cid ?? undefined}
+        onClick={(e) => { e.stopPropagation(); if (on) ui.select(cid ?? slotAlias(2)); else ui.openSettings(true); }}
+        className={cn("cursor-pointer rounded px-1 py-px font-medium", on ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground")}>
+        {T.rsv2_plaque} · {on ? T.systun_state_on : T.systun_state_off}
+      </button>
+    </Tip>
+  );
+}
+
+/** "донор" of a recipient (Chain.donors) / "отдан донором" of a chain whose proxy is lent (Chain.lent). */
+function DonorChips({ c }: { c: Chain }) {
+  const donors = c.donors ?? [];
+  const lent = c.lent ?? [];
+  if (!donors.length && !lent.length) return null;
+  return (
+    <>
+      {donors.length > 0 && (
+        <Tip text={T.chain_donor_tip(donors.map((d) => T.donor_badge(d.label, d.from_name)).join("; "))}>
+          <span data-testid="chain-donor" data-count={donors.length} className="inline-flex shrink-0 items-center gap-0.5 rounded bg-peach/15 px-1 text-[11px] font-semibold text-peach">
+            <HeartHandshake className="size-3" />{T.chain_donor(donors.length)}
+          </span>
+        </Tip>
+      )}
+      {lent.length > 0 && (
+        <Tip text={T.chain_lent_tip(lent.map((l) => l.to_name).join(", "))}>
+          <span data-testid="chain-lent" data-count={lent.length} className="inline-flex shrink-0 items-center gap-0.5 rounded bg-peach/10 px-1 text-[11px] text-peach">
+            <HeartHandshake className="size-3" />{T.chain_lent}
+          </span>
+        </Tip>
+      )}
+    </>
   );
 }
 
@@ -173,13 +223,18 @@ function SysTunPlaceholder({ st }: { st: SystemTun }) {
   );
 }
 
-function ChainRow({ chain: c, active, onClick, sysTun }: { chain: Chain; active: boolean; onClick: () => void; sysTun?: SystemTun }) {
+/** 19.11.2026 (CPU): memo - an SSE "status" of one chain re-renders only that row (the cache keeps the other chains'
+ * objects: structural sharing), not every row with its tooltips; the store is read by selectors for the same reason */
+const ChainRow = memo(function ChainRow({ chain: c, slot, active, onSelect, sysTun }: { chain: Chain; slot: 0 | ReserveSlot; active: boolean; onSelect: (id: string) => void; sysTun?: SystemTun }) {
   const a = useChainActions();
-  const { selectMode, checked, toggleChecked, openSettings } = useUi();
+  const selectMode = useUi((s) => s.selectMode);
+  const isChecked = useUi((s) => s.checked.includes(c.id));
+  const toggleChecked = useUi((s) => s.toggleChecked);
+  const openSettings = useUi((s) => s.openSettings);
+  const onClick = () => onSelect(c.id);
   const sysOff = !!c.system_tun && !sysTun?.enabled;
   const running = c.state === "up" || c.state === "starting";
   const subs = Math.max(0, (c.units?.length ?? 0) - 1);
-  const isChecked = checked.includes(c.id);
   return (
     <div
       role="button"
@@ -187,7 +242,7 @@ function ChainRow({ chain: c, active, onClick, sysTun }: { chain: Chain; active:
       data-testid="chain-row"
       data-chain={c.id}
       data-systun={c.system_tun ? (sysOff ? "off" : "on") : undefined}
-      data-reserve={c.reserve_node ? "1" : undefined}
+      data-reserve={slot ? String(slot) : undefined}
       data-state={c.state ?? "unknown"}
       onClick={onClick}
       onDoubleClick={() => a.rename(c)}
@@ -201,7 +256,7 @@ function ChainRow({ chain: c, active, onClick, sysTun }: { chain: Chain; active:
       )}
     >
       {c.system_tun && <SysTunPlaque st={sysTun} chain={c} />}
-      {c.reserve_node && !c.system_tun && <RsvChainPlaque chain={c} />}
+      {slot > 0 && !c.system_tun && <RsvChainPlaque chain={c} slot={slot || 1} />}
       <div className="flex items-start gap-2">
         {selectMode && (
           <Tip text={T.select_card_tip}>
@@ -243,13 +298,13 @@ function ChainRow({ chain: c, active, onClick, sysTun }: { chain: Chain; active:
             <span className={cn("inline-flex items-center gap-0.5", c.standard ? "text-ok" : "text-primary")}><Layers className="size-3" />+{subs}</span>
           </Tip>
         )}
-        <span className="ml-auto">{STATE_TEXT[c.state ?? "unknown"]}</span>
+        <span className="ml-auto flex items-center gap-1"><DonorChips c={c} />{STATE_TEXT[c.state ?? "unknown"]}</span>
       </div>
       <div className="flex h-[18px] items-center gap-1.5 pl-[18px] text-[12px]">
         <CountryChip cc={c.exit_country} />
         <span className={cn("truncate font-mono tabular", c.exit_ip ? "text-foreground/90" : "text-muted-foreground/60")}>{c.exit_ip ?? (c.state == null || c.state === "unknown" ? "—" : "выход не проверен")}</span>
         {c.reserve_node ? (
-          <span className="ml-auto truncate text-[11px] text-primary">служебная · резерв</span>
+          <span className="ml-auto truncate text-[11px] text-primary">{rcText(slot || 1).service}</span>
         ) : c.service ? (
           <span className="ml-auto truncate text-[11px] text-peach">служебная · On-Bridge</span>
         ) : c.owner ? (
@@ -265,4 +320,4 @@ function ChainRow({ chain: c, active, onClick, sysTun }: { chain: Chain; active:
       )}
     </div>
   );
-}
+});

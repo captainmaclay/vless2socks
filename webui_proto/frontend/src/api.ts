@@ -1,8 +1,8 @@
 import { ApiError, mockRequest, mockSubscribe } from "./mock";
 import type {
-  ReserveApplyReply, ReserveInfo,
+  DonorsInfo, ReserveApplyReply, ReserveInfo, ReserveSlot,
   AppState, AwgPreview, Chain, ChainApp, CheckEvent, GlobeResult, HopMenuState, HopPatch, HopRef, ModEvent, NodeInfo, ReservePreview, SetInfo,
-  DirectSetReply, StatusEvent, SystemTun,
+  DirectSetReply, StatusEvent, SystemTun, ChainsSpeed, SpeedPresetId,
 } from "./types";
 
 let mock = new URLSearchParams(location.search).has("mock");
@@ -62,6 +62,8 @@ const hp = (cid: string, i: number) => `${ch(cid)}/hops/${i}`;
 const uq = (cid: string, sep = "?") => { const u = sp(cid)[1]; return u ? `${sep}unit=${enc(u)}` : ""; };
 /** The id for the hop 1 endpoints of a chain view: a sub-chain view (Chain.unit) - "cid#uid", else the chain id. */
 export const scoped = (c: Pick<Chain, "id" | "unit">, index = 0) => (c.unit && index === 0 ? `${c.id}#${c.unit}` : c.id);
+/** ?n= of /api/reserve (slot 1 keeps the old path) */
+const rq = (n: ReserveSlot) => (n === 1 ? "" : `?n=${n}`);
 export const api = {
   showMain: () => request<{ ok: boolean }>("POST", "/api/main"),
   showTk: () => request<{ ok: boolean }>("POST", "/api/mod/show_tk"),
@@ -115,19 +117,31 @@ export const api = {
   createSet: (name: string, types: string[], proxies: string[]) => request<SetInfo>("POST", "/api/sets", { name, types, proxies }),
   updateSet: (id: string, p: { name?: string; proxies?: string[]; types?: string[] }) => request<SetInfo>("PUT", `/api/sets/${enc(id)}`, p),
   deleteSet: (id: string) => request<{ ok: boolean; unbound_hops?: number }>("DELETE", `/api/sets/${enc(id)}`),
+  /** ⚙ "Скорость обновлений": settings "chains_speed_preset" (API.md "Speed presets") */
+  getChainsSpeed: () => request<ChainsSpeed>("GET", "/api/settings/chains_speed"),
+  putChainsSpeed: (preset: SpeedPresetId) => request<ChainsSpeed>("PUT", "/api/settings/chains_speed", { preset }),
+  applyChainsSpeed: () => request<ChainsSpeed>("POST", "/api/settings/chains_speed/apply"),
   getParallelDefault: () => request<{ enabled: boolean }>("GET", "/api/settings/parallel_main_default"),
   putParallelDefault: (enabled: boolean) => request<{ enabled: boolean }>("PUT", "/api/settings/parallel_main_default", { enabled }),
   /** ⚙ / chain card "Резервный узел": settings "parallel_nodes" */
   getParallelNodes: () => request<{ enabled: boolean }>("GET", "/api/settings/parallel_nodes"),
   putParallelNodes: (enabled: boolean) => request<{ enabled: boolean }>("PUT", "/api/settings/parallel_nodes", { enabled }),
   /** "Резервный узел" (RESERVE_CHAIN_CONTRACT.md): the reserve service chain, default_all, where "@reserve" stands */
-  getReserve: () => request<ReserveInfo>("GET", "/api/reserve"),
-  putReserve: (p: { default_all: boolean }) => request<ReserveInfo>("PUT", "/api/reserve", p),
-  /** "@reserve" to every hop of the chain (no hop) / to hop `hop` / to hop 1 of sub-chain `unit` */
-  applyReserve: (cid: string, hop?: number | null, unit?: string | null) =>
-    request<ReserveApplyReply>("POST", "/api/reserve/apply", { cid, ...(hop != null ? { hop } : {}), ...(unit ? { unit } : {}) }),
-  unapplyReserve: (cid: string, hop?: number | null, unit?: string | null) =>
-    request<ReserveApplyReply>("DELETE", "/api/reserve/apply", { cid, ...(hop != null ? { hop } : {}), ...(unit ? { unit } : {}) }),
+  /** slot n: 1 - "Резервный узел" (the old path, no ?n), 2 - "Резервный узел 2" (?n=2) */
+  getReserve: (n: ReserveSlot = 1) => request<ReserveInfo>("GET", `/api/reserve${rq(n)}`),
+  putReserve: (p: { default_all: boolean }, n: ReserveSlot = 1) => request<ReserveInfo>("PUT", `/api/reserve${rq(n)}`, p),
+  /** "@reserve" / "@reserve2" to every hop of the chain (no hop) / to hop `hop` / to hop 1 of sub-chain `unit` */
+  applyReserve: (cid: string, hop?: number | null, unit?: string | null, n: ReserveSlot = 1) =>
+    request<ReserveApplyReply>("POST", `/api/reserve/apply${rq(n)}`, { cid, ...(hop != null ? { hop } : {}), ...(unit ? { unit } : {}), ...(n !== 1 ? { n } : {}) }),
+  unapplyReserve: (cid: string, hop?: number | null, unit?: string | null, n: ReserveSlot = 1) =>
+    request<ReserveApplyReply>("DELETE", `/api/reserve/apply${rq(n)}`, { cid, ...(hop != null ? { hop } : {}), ...(unit ? { unit } : {}), ...(n !== 1 ? { n } : {}) }),
+  /** ⚙ "Резервный узел 2": settings "reserve2" {enabled} (stored; works only with "parallel_nodes" on) */
+  getReserve2: () => request<{ enabled: boolean }>("GET", "/api/settings/reserve2"),
+  putReserve2: (enabled: boolean) => request<{ enabled: boolean }>("PUT", "/api/settings/reserve2", { enabled }),
+  /** ⚙ "Донор прокси вне очереди": settings "donor_nodes" */
+  getDonorNodes: () => request<{ enabled: boolean }>("GET", "/api/settings/donor_nodes"),
+  putDonorNodes: (enabled: boolean) => request<{ enabled: boolean }>("PUT", "/api/settings/donor_nodes", { enabled }),
+  getDonors: () => request<DonorsInfo>("GET", "/api/donors"),
   getFailover: () => request<{ sets: string[] }>("GET", "/api/settings/failover"),
   putFailover: (sets: string[]) => request<{ sets: string[] }>("PUT", "/api/settings/failover", { sets }),
   // ⚙ the main node (System TUN)

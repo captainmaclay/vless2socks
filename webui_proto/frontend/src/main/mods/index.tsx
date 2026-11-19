@@ -19,7 +19,7 @@ import { ModPage } from "./ModPage";
 import { getWatchdog, MODS_KEY, openChain, setOrder, setWatchdog, useMods, useModsEvents, type ModsData } from "./api";
 import { api as chainsApi, STATE_KEY as CHAINS_STATE_KEY } from "@/hooks";
 import { fetchState } from "@/api";
-import { reserveOf, RSV_ID } from "@/components/ReserveChain";
+import { reserveOf, RSV2_ID, RSV_ID } from "@/components/ReserveChain";
 import type { AppState } from "@/types";
 
 export default function ModsTab() {
@@ -144,6 +144,10 @@ function ModsMenu({ lang }: { lang?: string }) {
   // "parallel_nodes": its service chain right after the main node card, RESERVE_CHAIN_CONTRACT.md) - the same switches as ⚙ of the chains (18.11.2026)
   const [sys, setSys] = useState<boolean | null>(null);
   const [rsv, setRsv] = useState<boolean | null>(null);
+  // "Резервный узел 2" (settings "reserve2", under "parallel_nodes") and "Донор прокси вне очереди" ("donor_nodes"),
+  // RESERVE2_DONOR_CONTRACT.md - read each on its own: an older backend without them keeps the rest of the block
+  const [rsv2, setRsv2] = useState<boolean | null>(null);
+  const [donor, setDonor] = useState<boolean | null>(null);
   const load = async () => {
     try {
       setOn((await getWatchdog()).on);
@@ -158,14 +162,19 @@ function ModsMenu({ lang }: { lang?: string }) {
       setSys(null);
       setRsv(null);
     }
+    chainsApi.getReserve2().then((r) => setRsv2(!!r.enabled), () => setRsv2(null));
+    chainsApi.getDonorNodes().then((r) => setDonor(!!r.enabled), () => setDonor(null));
   };
-  const flipChains = async (what: "sys" | "rsv", v: boolean) => {
-    const set = what === "sys" ? setSys : setRsv;
+  const flipChains = async (what: "sys" | "rsv" | "rsv2" | "donor", v: boolean) => {
+    const set = { sys: setSys, rsv: setRsv, rsv2: setRsv2, donor: setDonor }[what];
     set(v);
     try {
       if (what === "sys") set(!!(await chainsApi.putSystemTun({ enabled: v })).enabled);
-      else set((await chainsApi.putParallelNodes(v)).enabled);
-      toast.success(what === "sys" ? (v ? tx.systun_on : tx.systun_off) : (v ? tx.rsv_on : tx.rsv_off));
+      else if (what === "rsv") set((await chainsApi.putParallelNodes(v)).enabled);
+      else if (what === "rsv2") set((await chainsApi.putReserve2(v)).enabled);
+      else set((await chainsApi.putDonorNodes(v)).enabled);
+      const msg = { sys: [tx.systun_on, tx.systun_off], rsv: [tx.rsv_on, tx.rsv_off], rsv2: [tx.rsv2_on, tx.rsv2_off], donor: [tx.donor_on, tx.donor_off] }[what];
+      toast.success(v ? msg[0] : msg[1]);
       void qc.invalidateQueries({ queryKey: CHAINS_STATE_KEY });
     } catch (e) {
       set(!v);
@@ -230,6 +239,31 @@ function ModsMenu({ lang }: { lang?: string }) {
               </span>
               <Switch data-testid="mods-rsv" checked={rsv} aria-label={tx.rsv} onCheckedChange={(v) => void flipChains("rsv", v)} />
             </label>
+            {rsv2 !== null && (
+              <label className={cn("flex items-start gap-2", rsv ? "cursor-pointer" : "cursor-not-allowed")} data-testid="mods-rsv2-row" data-on={rsv2 ? "1" : "0"}>
+                <span className="flex-1">
+                  <span className="block text-[13px]">∥ {tx.rsv2}
+                    {rsv && rsv2 && <button type="button" data-testid="mods-rsv2-open" className="ml-1.5 cursor-pointer text-xs text-primary hover:underline"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        void qc.fetchQuery({ queryKey: CHAINS_STATE_KEY, queryFn: fetchState, staleTime: 0 })
+                          .then((st) => openChain(reserveOf(st as AppState, 2).cid ?? RSV2_ID), () => openChain(RSV2_ID));
+                      }}>{tx.rsv_open}</button>}
+                  </span>
+                  <span className={cn("block text-xs", rsv ? "text-muted-foreground" : "text-slow")} data-testid="mods-rsv2-hint">{rsv ? tx.rsv2_hint : tx.rsv2_need_main}</span>
+                </span>
+                <Switch data-testid="mods-rsv2" checked={rsv2} disabled={!rsv} aria-label={tx.rsv2} onCheckedChange={(v) => void flipChains("rsv2", v)} />
+              </label>
+            )}
+            {donor !== null && (
+              <label className="flex cursor-pointer items-start gap-2" data-testid="mods-donor-row" data-on={donor ? "1" : "0"}>
+                <span className="flex-1">
+                  <span className="block text-[13px]">{tx.donor}</span>
+                  <span className="block text-xs text-muted-foreground" data-testid="mods-donor-hint">{tx.donor_hint}</span>
+                </span>
+                <Switch data-testid="mods-donor" checked={donor} aria-label={tx.donor} onCheckedChange={(v) => void flipChains("donor", v)} />
+              </label>
+            )}
           </div>
         )}
       </PopoverContent>

@@ -24,6 +24,9 @@ def client(tmp_path_factory):
     server.B.set_(server.PARALLEL_NODES_KEY, True)
     # the reserve node (18.11.2026): no reserve chain / pool from the live settings - the tests make their own
     server.B.set_(server.RESERVE_POOL_KEY, {"nodes": [], "auto": False, "default_all": False})
+    # "Резервный узел 2" off and "Донор прокси вне очереди" on (their defaults) whatever the live settings hold
+    server.B.set_(server.RESERVE2_KEY, {"enabled": False, "default_all": False})
+    server.B.set_(server.DONOR_KEY, True)
     _d = server.load_data()
     _d["chains"] = [ch for ch in _d["chains"] if not ch.get("reserve_node")]
     server.cm.save(_d, server.B.set_)
@@ -1144,7 +1147,10 @@ def test_watcher_stoplist_and_pauses_in_the_chains(par_client, tmp_path, monkeyp
     _par_subs(server, cid, [{"id": "unit-2", "ref": "PV-2", "par_own": True, "hop": {"kind": "proxy", "ref": "PV-2"}}])
     units = {u["id"]: u for u in next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)["units"]}
     assert units["unit-2"]["watcher_hold"] == cm.HOLD_STOP and units["unit-1"]["watcher_hold"] is None
-    # the file changes (the GUI took PV-2 off the list): re-read
+    # the file changes (the GUI took PV-2 off the list): re-read. chains_model._hold_state stats the file at most every
+    # HOLD_STAT_S (0.5 s, the CPU fix of 18.11.2026): the API calls above often take less, then the old cache answered
+    # and this check failed on a fast machine (a flake elsewhere) - the throttle is off for this re-read
+    monkeypatch.setattr(cm, "HOLD_STAT_S", 0.0)
     _t.sleep(0.05)
     state.write_text(json.dumps({"version": 1, "stoplist": {}, "nodes": {}}), encoding="utf-8")
     os.utime(state, (now + 5, now + 5))
@@ -1154,7 +1160,7 @@ def test_watcher_stoplist_and_pauses_in_the_chains(par_client, tmp_path, monkeyp
 def test_parallel_runtime_level_config():
     """chain_runtime: a hop with parallel members becomes a level - loopback hop<k> -> a PRIORITY ladder of one-member
     balancers (18.11.2026: the hop's own proxy first, reserves in order, the last falls back to the hop's own proxy),
-    one observatory every 2 s; hop 1 members are sockets of running nodes."""
+    one observatory every 5 s (preset "max", 19.11.2026); hop 1 members are sockets of running nodes."""
     root = str(Path(__file__).resolve().parents[2])
     if root not in sys.path:
         sys.path.insert(0, root)
@@ -1182,7 +1188,7 @@ def test_parallel_runtime_level_config():
     assert not any(b["strategy"]["type"] == "leastPing" for b in bal.values())     # never by speed
     assert tags["lvl-2-1"] == {"tag": "lvl-2-1", "protocol": "loopback", "settings": {"inboundTag": "lvl-2-1"}}
     assert cfg["observatory"]["subjectSelector"] == ["hop1p", "hop2p"]
-    assert cfg["observatory"]["probeInterval"] == "2s" and cfg["observatory"]["enableConcurrency"] is True
+    assert cfg["observatory"]["probeInterval"] == "5s" and cfg["observatory"]["enableConcurrency"] is True
     rules = cfg["routing"]["rules"]
     assert {"type": "field", "inboundTag": ["lvl-2"], "balancerTag": "lvl-2"} in rules
     assert {"type": "field", "inboundTag": ["lvl-2-2"], "balancerTag": "lvl-2-2"} in rules
@@ -1432,6 +1438,10 @@ def test_reserve_no_cycle_through_the_main_node(par_client):
             server.cm.save(data, server.B.set_)
             data = server.load_data()
             main = next(ch for ch in data["chains"] if ch.get("service") == "system_tun")
+        # the copied live main node may hold "@reserve" already: the test starts from a clean one
+        for h in list(main.get("hops") or []) + [s.get("hop") or {} for s in main.get("subs") or []]:
+            h.pop("parallel", None)
+        server.cm.save(data, server.B.set_)
         mid = main["id"]
         r = c.post(f"/api/chains/{mid}/hops/0/parallel", json={"sid": "@reserve"})
         assert r.status_code == 200, r.text
@@ -1511,3 +1521,492 @@ def test_reserve_model_and_runner():
     tags = {o["tag"]: o for o in cfg["outbounds"]}
     assert tags["hop2p1"]["protocol"] == "socks" and tags["hop2p1"]["settings"]["servers"][0]["port"] == 1955
     assert "streamSettings" not in tags["hop2p1"]
+
+
+# ── "Резервный узел 2" and "Донор прокси вне очереди" (docs/RESERVE2_DONOR_CONTRACT.md 1.2, 2.4) ──
+def _rsv2_reset(server):
+    """_rsv_reset + "Резервный узел 2" off (no chain stored) + "donor_nodes" on + no mock donors / dead levels."""
+    _rsv_reset(server)
+    server.B.set_(server.RESERVE2_KEY, {"enabled": False, "default_all": False})
+    server.B.set_(server.DONOR_KEY, True)
+    server.B.rt.donors.clear()
+    server.B.rt.dead_levels.clear()
+
+
+def _mock_up(server, cid, n_hops):
+    """The mock chain `cid` up now (no START_DELAY_S) with every hop "ok" (no random dead hop)."""
+    c = server.cm.find(server.load_data(), cid)
+    server.B.rt.start_chain(cid, c)
+    server.B.rt.m[cid].update(state="up", since=0.0, pings={i: ("ok", 50 + i) for i in range(n_hops)}, checked=1.0)
+
+
+def _main_clean(server):
+    """The main node of the sandbox (made when the copy has none) without any reserve -> (its id, the main chains to
+    put back after)."""
+    data = server.load_data()
+    keep = [ch for ch in data["chains"] if ch.get("service") == "system_tun"]
+    main = next((ch for ch in data["chains"] if ch.get("service") == "system_tun"), None)
+    if main is None:
+        main = server.cm.new_chain(data, hops=[{"kind": "proxy", "ref": "PV-1"}], name="Главный узел")
+        main["service"] = "system_tun"
+    for h in list(main.get("hops") or []) + [s.get("hop") or {} for s in main.get("subs") or []]:
+        h.pop("parallel", None)
+    server.cm.save(data, server.B.set_)
+    return main["id"], keep
+
+
+def _main_back(server, keep):
+    data = server.load_data()
+    data["chains"] = [ch for ch in data["chains"] if ch.get("service") != "system_tun"] + keep
+    server.cm.save(data, server.B.set_)
+
+
+def test_reserve2_switch_state_order_and_lock(par_client):
+    """⚙ "Резервный узел 2": GET / PUT /api/settings/reserve2 ({enabled}, 422 not a bool); on - the chain is made
+    ("reserve_node": 2 stored, reserve_node true / reserve_slot 2 in the view, Прямой режим, a port), third in
+    state.chains after the main node and Р1; state reserve_chain2 / reserve2; off - hidden, kept, reserve_chain2 null;
+    the final switch needs "parallel_nodes"; PATCH {enabled} of it = the setting; DELETE - 409 RESERVE2_LOCKED."""
+    c, server, made = par_client
+    _rsv2_reset(server)
+    try:
+        assert c.get("/api/settings/reserve2").json() == {"enabled": False}
+        s = _rsv_state(c)
+        assert s["reserve_chain2"] is None and s["reserve2"] == {"enabled": False, "default_all": False}
+        assert s["donor_nodes"] is True and s["reserve_chain"]
+        assert not any(ch.get("reserve_slot") == 2 for ch in s["chains"])
+        for bad in ({"enabled": "yes"}, {"enabled": 1}, {}):
+            assert c.put("/api/settings/reserve2", json=bad).status_code == 422
+        r = c.put("/api/settings/reserve2", json={"enabled": True})
+        assert r.status_code == 200 and r.json() == {"enabled": True}
+        assert c.get("/api/settings/reserve2").json() == {"enabled": True}
+        s = _rsv_state(c)
+        r1, r2 = s["reserve_chain"], s["reserve_chain2"]
+        assert r2 and r2 != r1 and s["reserve2"]["enabled"] is True
+        ids = [ch["id"] for ch in s["chains"]]
+        rest = [ch for ch in s["chains"] if not ch.get("system_tun")]
+        assert [ch["id"] for ch in rest[:2]] == [r1, r2] and ids.index(r2) == ids.index(r1) + 1
+        v1, v2 = rest[0], rest[1]
+        assert v1["reserve_node"] is True and v1["reserve_slot"] == 1
+        assert v2["reserve_node"] is True and v2["reserve_slot"] == 2 and v2["name"] == "Резервный узел 2"
+        assert v2["enabled"] is True and v2["tun_bypass"] is True and v2["local_socks"] in range(1900, 2000)
+        assert v2["donors"] == [] and v2["lent"] == []
+        assert all(ch["reserve_slot"] is None for ch in rest[2:])
+        stored = server.cm.find(server.load_data(), r2)
+        assert stored["reserve_node"] == 2 and stored["hops"] == []
+        assert sum(1 for ch in server.load_data()["chains"] if ch.get("reserve_node") == 2) == 1
+        _rsv_state(c)                                                          # made once
+        assert sum(1 for ch in server.load_data()["chains"] if ch.get("reserve_node") == 2) == 1
+        # DELETE - locked
+        r = c.delete(f"/api/chains/{r2}")
+        assert r.status_code == 409 and r.json()["detail"] == server.cm.RESERVE2_LOCKED
+        # PATCH {enabled} of Р2 = the setting "reserve2" (never "parallel_nodes")
+        r = c.patch(f"/api/chains/{r2}", json={"enabled": False})
+        assert r.status_code == 200 and r.json()["enabled"] is False
+        assert server.B.get(server.RESERVE2_KEY)["enabled"] is False
+        assert server.B.get(server.PARALLEL_NODES_KEY) is True
+        s = _rsv_state(c)
+        assert s["reserve_chain2"] is None and r2 not in [ch["id"] for ch in s["chains"]]
+        assert s["reserve_chain"] == r1
+        assert server.cm.find(server.load_data(), r2) is not None              # kept
+        assert r2 not in server.cm.needed(server.load_data(), None)
+        assert c.patch(f"/api/chains/{r2}", json={"enabled": True}).status_code == 200
+        assert _rsv_state(c)["reserve_chain2"] == r2
+        # the final switch: "parallel_nodes" off hides both (the stored "reserve2" stays on)
+        c.put("/api/settings/parallel_nodes", json={"enabled": False})
+        s = _rsv_state(c)
+        assert s["reserve_chain"] is None and s["reserve_chain2"] is None and s["reserve2"]["enabled"] is True
+        assert c.get("/api/settings/reserve2").json() == {"enabled": True}
+        c.put("/api/settings/parallel_nodes", json={"enabled": True})
+        assert _rsv_state(c)["reserve_chain2"] == r2
+    finally:
+        _rsv2_reset(server)
+
+
+def test_reserve2_member_candidates_two_reserves_and_refusals(par_client):
+    """"@reserve2": the candidates name it second (only while "reserve2" is stored on) with slot; one hop takes both
+    "@reserve" and "@reserve2" (decision 18.11.2026); the same id twice - 409 RESERVE2_TWICE, Р2 on itself - 409
+    RESERVE2_SELF; Р2 off - RESERVE2_OFF; ParallelNode "@reserve2" - reserve, chain, slot 2."""
+    c, server, made = par_client
+    _rsv2_reset(server)
+    try:
+        cid = _par_chain(c, made)["id"]
+        cands = c.get(f"/api/chains/{cid}/candidates?index=1&mode=parallel").json()
+        assert cands[0]["id"] == "@reserve" and cands[0]["slot"] == 1
+        assert all(x["id"] != "@reserve2" for x in cands)
+        assert c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "@reserve2"}).status_code == 409
+        c.put("/api/settings/reserve2", json={"enabled": True})
+        s = _rsv_state(c)
+        r1, r2 = s["reserve_chain"], s["reserve_chain2"]
+        cands = c.get(f"/api/chains/{cid}/candidates?index=1&mode=parallel").json()
+        assert [x["id"] for x in cands[:2]] == ["@reserve", "@reserve2"]
+        assert cands[1]["slot"] == 2 and cands[1]["chain"] == r2 and cands[1]["reserve"] is True
+        assert cands[1]["proto"] == "chain" and cands[1]["problem"] is None and cands[1]["name"] == "Резервный узел 2"
+        # two reserves on one hop
+        r = c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "@reserve"})
+        assert r.status_code == 200, r.text
+        r = c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "@reserve2"})
+        assert r.status_code == 200, r.text
+        rows = r.json()["hops"][1]["parallel"]
+        assert [p["sid"] for p in rows] == ["@reserve", "@reserve2"]
+        assert [p["slot"] for p in rows] == [1, 2] and [p["chain"] for p in rows] == [r1, r2]
+        assert all(p["reserve"] is True and p["type"] == "chain" for p in rows)
+        assert rows[1]["label"] == "Резервный узел 2"
+        assert server.cm.find(server.load_data(), cid)["hops"][1]["parallel"] == ["@reserve", "@reserve2"]
+        bad = c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "@reserve2"})
+        assert bad.status_code == 409 and bad.json()["detail"] == server.cm.RESERVE2_TWICE
+        # the third member still fits (<= 3 per level), the fourth - PAR_FULL
+        assert c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "PV-5"}).status_code == 200
+        bad = c.post(f"/api/chains/{cid}/hops/1/parallel", json={"sid": "PV-6"})
+        assert bad.status_code == 409 and bad.json()["detail"] == server.cm.PAR_FULL
+        # PATCH {parallel} with both
+        r = c.patch(f"/api/chains/{cid}/hops/2", json={"parallel": ["@reserve2", "@reserve"]})
+        assert r.status_code == 200, r.text
+        assert [p["sid"] for p in r.json()["hops"][2]["parallel"]] == ["@reserve2", "@reserve"]
+        # Р2 itself: never its own reserve
+        r = c.post(f"/api/chains/{r2}/hops", json={"index": 0, "kind": "proxy", "ref": "PV-7"})
+        assert r.status_code == 200, r.text
+        bad = c.post(f"/api/chains/{r2}/hops/0/parallel", json={"sid": "@reserve2"})
+        assert bad.status_code == 409 and bad.json()["detail"] == server.cm.RESERVE2_SELF
+        own = c.get(f"/api/chains/{r2}/candidates?index=0&mode=parallel").json()
+        assert next(x for x in own if x["id"] == "@reserve2")["problem"] == server.cm.RESERVE2_SELF
+        # Р2 off: "@reserve2" refused (RESERVE2_OFF), the stored one stays
+        c.put("/api/settings/reserve2", json={"enabled": False})
+        cid2 = _par_chain(c, made, ("PV-4", "PV-6"))["id"]
+        bad = c.post(f"/api/chains/{cid2}/hops/1/parallel", json={"sid": "@reserve2"})
+        assert bad.status_code == 409 and bad.json()["detail"] == server.cm.RESERVE2_OFF, bad.text
+        assert "@reserve2" in server.cm.find(server.load_data(), cid)["hops"][1]["parallel"]
+    finally:
+        _rsv2_reset(server)
+
+
+def test_reserve2_cycle_through_the_main_node_and_loop(par_client):
+    """The main node takes "@reserve2" only while Р2 goes past it; then Р2 cannot switch Прямой режим off / «Главный
+    ∥ мост» on (409 RESERVE2_CYCLE_OFF); Р1 <-> Р2 - only one way (RESERVE_LOOP); the transitive Главный -> Р1 -> Р2:
+    Р2 cannot ride the main node either (409)."""
+    c, server, made = par_client
+    _rsv2_reset(server)
+    mid, keep = _main_clean(server)
+    try:
+        c.put("/api/settings/reserve2", json={"enabled": True})
+        s = _rsv_state(c)
+        r1, r2 = s["reserve_chain"], s["reserve_chain2"]
+        assert r1 and r2
+        for rid, ref in ((r1, "PV-6"), (r2, "PV-7")):
+            assert c.post(f"/api/chains/{rid}/hops", json={"index": 0, "kind": "proxy", "ref": ref}).status_code == 200
+        # Главный -> Р2 directly
+        r = c.post(f"/api/chains/{mid}/hops/0/parallel", json={"sid": "@reserve2"})
+        assert r.status_code == 200, r.text
+        bad = c.patch(f"/api/chains/{r2}", json={"tun_bypass": False})
+        assert bad.status_code == 409 and bad.json()["detail"] == server.cm.RESERVE2_CYCLE_OFF
+        bad = c.patch(f"/api/chains/{r2}", json={"parallel_main": True})
+        assert bad.status_code == 409 and bad.json()["detail"] == server.cm.RESERVE2_CYCLE_OFF
+        assert c.delete(f"/api/chains/{mid}/hops/0/parallel/@reserve2").status_code == 200
+        # Р1 -> Р2 allowed, then Р2 -> Р1 is a loop
+        r = c.post(f"/api/chains/{r1}/hops/0/parallel", json={"sid": "@reserve2"})
+        assert r.status_code == 200, r.text
+        bad = c.post(f"/api/chains/{r2}/hops/0/parallel", json={"sid": "@reserve"})
+        assert bad.status_code == 409 and bad.json()["detail"].startswith("цикл резервов:"), bad.text
+        assert "Резервный узел 2" in bad.json()["detail"]
+        # Главный -> Р1 -> Р2: Р2 cannot go through the main node (transitive)
+        r = c.post(f"/api/chains/{mid}/hops/0/parallel", json={"sid": "@reserve"})
+        assert r.status_code == 200, r.text
+        bad = c.patch(f"/api/chains/{r2}", json={"tun_bypass": False})
+        assert bad.status_code == 409, bad.text
+        assert bad.json()["detail"] == server.cm.RESERVE2_CYCLE_OFF or bad.json()["detail"].startswith("цикл")
+        # nothing holds Р2 any more: it may ride the main node
+        assert c.delete(f"/api/chains/{r1}/hops/0/parallel/@reserve2").status_code == 200
+        assert c.patch(f"/api/chains/{r2}", json={"tun_bypass": False}).status_code == 200
+        bad = c.post(f"/api/chains/{mid}/hops/0/parallel", json={"sid": "@reserve2"})
+        assert bad.status_code == 409 and bad.json()["detail"] == server.cm.RESERVE2_CYCLE
+    finally:
+        _main_back(server, keep)
+        _rsv2_reset(server)
+
+
+def test_reserve2_card_api_n_and_apply(par_client):
+    """GET /api/reserve?n=2 (n, sid "@reserve2", donors; applied via reserve / pool / own of slot 2, Р2 itself not
+    listed); no n = n 1; n=3 / n=x - 422 "n: 1 или 2"; PUT ?n=2 {default_all} -> "reserve2" "default_all"
+    (nodes - 422); POST / DELETE /api/reserve/apply?n=2 (n in the body too); 409 RESERVE2_OFF / RESERVE2_SELF."""
+    c, server, made = par_client
+    _rsv2_reset(server)
+    try:
+        for q in ("?n=3", "?n=0", "?n=x"):
+            r = c.get("/api/reserve" + q)
+            assert r.status_code == 422 and r.json()["detail"] == "n: 1 или 2", q
+        assert c.put("/api/reserve?n=3", json={"default_all": True}).status_code == 422
+        assert c.post("/api/reserve/apply?n=3", json={"cid": "x"}).status_code == 422
+        g1 = c.get("/api/reserve").json()
+        assert g1["n"] == 1 and g1["sid"] == "@reserve" and g1["donors"] == []
+        assert c.get("/api/reserve?n=1").json()["n"] == 1
+        cid = _par_chain(c, made)["id"]
+        # Р2 off: apply - 409 RESERVE2_OFF
+        bad = c.post("/api/reserve/apply?n=2", json={"cid": cid})
+        assert bad.status_code == 409 and bad.json()["detail"] == server.cm.RESERVE2_OFF
+        g = c.get("/api/reserve?n=2").json()
+        assert g["n"] == 2 and g["sid"] == "@reserve2" and g["enabled"] is False and g["chain"] is None
+        c.put("/api/settings/reserve2", json={"enabled": True})
+        r2 = _rsv_state(c)["reserve_chain2"]
+        g = c.get("/api/reserve?n=2").json()
+        assert g["chain"] == r2 and g["enabled"] is True and g["name"] == "Резервный узел 2"
+        assert g["default_all"] is False and g["donors"] == []
+        # apply at hop 2 (?n=2), then at every hop (n in the body)
+        r = c.post("/api/reserve/apply?n=2", json={"cid": cid, "hop": 1})
+        assert r.status_code == 200, r.text
+        assert r.json()["applied"] == [{"hop": 1, "unit": None}] and r.json()["reserve"]["n"] == 2
+        assert server.cm.find(server.load_data(), cid)["hops"][1]["parallel"] == ["@reserve2"]
+        assert c.post(f"/api/chains/{cid}/hops/2/parallel", json={"sid": "@reserve"}).status_code == 200
+        r = c.post("/api/reserve/apply", json={"cid": cid, "n": 2})
+        assert r.status_code == 200, r.text
+        assert r.json()["applied"] == [{"hop": 0, "unit": None}, {"hop": 2, "unit": None}]
+        assert r.json()["skipped"] == [{"hop": 1, "unit": None, "reason": server.cm.RESERVE2_TWICE}]
+        assert server.cm.find(server.load_data(), cid)["hops"][2]["parallel"] == ["@reserve", "@reserve2"]
+        # the query wins over the body
+        r = c.request("DELETE", "/api/reserve/apply?n=2", json={"cid": cid, "hop": 2, "n": 1})
+        assert r.status_code == 200 and r.json()["applied"] == [{"hop": 2, "unit": None}]
+        assert server.cm.find(server.load_data(), cid)["hops"][2]["parallel"] == ["@reserve"]
+        # applied of slot 2: "reserve" where "@reserve2" stands, "own" - the hop with only "@reserve"
+        mine = {a["hop"]: a["via"] for a in c.get("/api/reserve?n=2").json()["applied"] if a["cid"] == cid}
+        assert mine == {0: "reserve", 1: "reserve", 2: "own"}
+        mine1 = {a["hop"]: a["via"] for a in c.get("/api/reserve").json()["applied"] if a["cid"] == cid}
+        assert mine1 == {0: "own", 1: "own", 2: "reserve"}
+        assert all(a["cid"] != r2 for a in c.get("/api/reserve?n=2").json()["applied"])
+        # Р2 itself
+        bad = c.post("/api/reserve/apply?n=2", json={"cid": r2})
+        assert bad.status_code == 409 and bad.json()["detail"] == server.cm.RESERVE2_SELF
+        r = c.request("DELETE", "/api/reserve/apply?n=2", json={"cid": cid})
+        assert [a["hop"] for a in r.json()["applied"]] == [0, 1]
+        # PUT ?n=2 {default_all}: "reserve2" "default_all", never "reserve_pool"
+        assert c.put("/api/reserve?n=2", json={"nodes": ["PV-1"]}).status_code == 422
+        assert c.put("/api/reserve?n=2", json={"auto": True}).status_code == 422
+        assert c.put("/api/reserve?n=2", json={"default_all": "yes"}).status_code == 422
+        g = c.put("/api/reserve?n=2", json={"default_all": True}).json()
+        assert g["n"] == 2 and g["default_all"] is True
+        assert server.B.get(server.RESERVE2_KEY) == {"enabled": True, "default_all": True}
+        assert server.B.get(server.RESERVE_POOL_KEY)["default_all"] is False
+        assert _rsv_state(c)["reserve2"] == {"enabled": True, "default_all": True}
+        ch = next(x for x in _rsv_state(c)["chains"] if x["id"] == cid)
+        assert [[p["sid"] for p in h["parallel"]] for h in ch["hops"]] == [["@reserve2"], ["@reserve2"], ["@reserve"]]
+        assert ch["hops"][0]["parallel"][0]["pool"] is True and ch["hops"][0]["parallel"][0]["slot"] == 2
+        vias = {a["hop"]: a["via"] for a in c.get("/api/reserve?n=2").json()["applied"] if a["cid"] == cid}
+        assert vias == {0: "pool", 1: "pool", 2: "own"}
+        for rid in (_rsv_state(c)["reserve_chain"], r2):                       # default_all never on a reserve node
+            rc = next(x for x in _rsv_state(c)["chains"] if x["id"] == rid)
+            assert all(not p.get("pool") for h in rc["hops"] for p in h["parallel"])
+    finally:
+        _rsv2_reset(server)
+
+
+def test_donor_settings_and_live_guard(par_client):
+    """⚙ "Донор прокси вне очереди": GET / PUT /api/settings/donor_nodes ({enabled}, no key - true, 422 not a bool),
+    state donor_nodes; GET /api/donors {enabled, hold_s, release_s, rows}; POST /api/sandbox/donor - 422 on a bad
+    body, 404 no chain / hop, a non-recipient -> problem DONOR_NOT_RECIPIENT; 409 in live."""
+    c, server, made = par_client
+    _rsv2_reset(server)
+    try:
+        assert c.get("/api/settings/donor_nodes").json() == {"enabled": True}
+        for bad in ({"enabled": "no"}, {"enabled": None}, {}):
+            assert c.put("/api/settings/donor_nodes", json=bad).status_code == 422
+        g = c.get("/api/donors").json()
+        assert g["enabled"] is True and g["hold_s"] == server.cm.DONOR_HOLD_S
+        assert g["release_s"] == server.cm.DONOR_RELEASE_S and g["rows"] == []
+        assert c.put("/api/settings/donor_nodes", json={"enabled": False}).json() == {"enabled": False}
+        assert server.B.get(server.DONOR_KEY) is False
+        assert _rsv_state(c)["donor_nodes"] is False and c.get("/api/donors").json()["enabled"] is False
+        assert c.put("/api/settings/donor_nodes", json={"enabled": True}).json() == {"enabled": True}
+        cid = _par_chain(c, made)["id"]
+        for bad in ({"cid": cid, "hop": 0}, {"cid": cid, "hop": "0", "dead": True}, {"hop": 0, "dead": True},
+                    {"cid": cid, "hop": 1, "unit": 5, "dead": True}):
+            assert c.post("/api/sandbox/donor", json=bad).status_code == 422, bad
+        assert c.post("/api/sandbox/donor", json={"cid": "chain-999999", "hop": 0, "dead": True}).status_code == 404
+        assert c.post("/api/sandbox/donor", json={"cid": cid, "hop": 9, "dead": True}).status_code == 404
+        r = c.post("/api/sandbox/donor", json={"cid": cid, "hop": 1, "dead": True}).json()
+        assert r == {"donor": None, "problem": server.cm.DONOR_NOT_RECIPIENT}
+        assert c.post("/api/sandbox/donor", json={"cid": cid, "hop": 1, "dead": False}).json() == \
+            {"donor": None, "problem": None}
+        # live: no sandbox
+        live = server.live
+        server.live = lambda: True
+        try:
+            r = c.post("/api/sandbox/donor", json={"cid": cid, "hop": 1, "dead": True})
+            assert r.status_code == 409 and "песочницы нет" in r.json()["detail"]
+        finally:
+            server.live = live
+    finally:
+        _rsv2_reset(server)
+
+
+def test_donor_sandbox_pick_views_and_release(par_client):
+    """POST /api/sandbox/donor {dead: true} on a level of Р1: chains_model.donor_pick over the mock states lends the
+    working proxy of another chain -> DonorRow; Hop.donor / Chain.donors of Р1 (in_use, the last ladder row),
+    par_carrier = len(stored) + 1, par_reserve with donor true, Chain.lent of the donor chain, GET /api/donors and
+    /api/reserve donors; donor_nodes off -> no donor (problem), the held ones dropped; dead false - released."""
+    c, server, made = par_client
+    _rsv2_reset(server)
+    try:
+        rid = _rsv_state(c)["reserve_chain"]
+        for i, ref in enumerate(("PV-6", "PV-7")):
+            assert c.post(f"/api/chains/{rid}/hops", json={"index": i, "kind": "proxy", "ref": ref}).status_code == 200
+        assert c.post(f"/api/chains/{rid}/hops/1/parallel", json={"sid": "PV-5"}).status_code == 200
+        src = _par_chain(c, made, ("PV-1", "PV-2", "PV-3"))["id"]
+        _mock_up(server, rid, 2)
+        _mock_up(server, src, 3)
+        r = c.post("/api/sandbox/donor", json={"cid": rid, "hop": 1, "dead": True})
+        assert r.status_code == 200, r.text
+        got = r.json()
+        assert got["problem"] is None, got
+        d = got["donor"]
+        assert d["key"] == "1" and d["hop"] == 1 and d["unit"] is None and d["from_chain"] == src
+        assert d["sid"] in ("PV-2", "PV-3") and d["from_hop"] in (1, 2) and d["mode"] == "member"
+        assert d["status"] == "ok" and d["label"] and d["type"] == "vless"
+        assert set(d) >= {"key", "hop", "unit", "sid", "label", "type", "country", "flag", "from_chain", "from_name",
+                          "from_hop", "mode", "since", "status", "ping_ms", "in_use"}
+        s = _rsv_state(c)
+        rc = next(x for x in s["chains"] if x["id"] == rid)
+        h = rc["hops"][1]
+        assert h["donor"]["sid"] == d["sid"] and h["donor"]["in_use"] is True
+        assert rc["hops"][0]["donor"] is None
+        assert [x["sid"] for x in rc["donors"]] == [d["sid"]]
+        assert h["par_carrier"] == len(h["parallel"]) + 1 == 2                 # the donor - after the stored list
+        assert all(p["sid"] != d["sid"] for p in h["parallel"])                # never shown as a stored reserve
+        assert any(x.get("donor") is True and x["index"] == 1 and x["sid"] == d["sid"] for x in rc["par_reserve"])
+        sc = next(x for x in s["chains"] if x["id"] == src)
+        assert sc["donors"] == []
+        assert sc["lent"] == [{"hop": d["from_hop"], "sid": d["sid"], "to_chain": rid, "to_name": rc["name"],
+                               "to_hop": 1, "to_unit": None, "in_use": True}]
+        rows = c.get("/api/donors").json()["rows"]
+        assert [(x["cid"], x["sid"]) for x in rows] == [(rid, d["sid"])] and rows[0]["name"] == rc["name"]
+        assert [x["sid"] for x in c.get("/api/reserve").json()["donors"]] == [d["sid"]]
+        # a second dead level never gets the same proxy (one sid is lent once)
+        r = c.post("/api/sandbox/donor", json={"cid": rid, "hop": 0, "dead": True}).json()
+        assert r["donor"] is None or r["donor"]["sid"] != d["sid"]
+        c.post("/api/sandbox/donor", json={"cid": rid, "hop": 0, "dead": False})
+        # dead false: released
+        assert c.post("/api/sandbox/donor", json={"cid": rid, "hop": 1, "dead": False}).json() == \
+            {"donor": None, "problem": None}
+        rc = next(x for x in _rsv_state(c)["chains"] if x["id"] == rid)
+        assert rc["donors"] == [] and rc["hops"][1]["donor"] is None
+        assert next(x for x in _rsv_state(c)["chains"] if x["id"] == src)["lent"] == []
+        # donor_nodes off: the held ones dropped, no donor (the reason)
+        assert c.post("/api/sandbox/donor", json={"cid": rid, "hop": 1, "dead": True}).json()["donor"]
+        c.put("/api/settings/donor_nodes", json={"enabled": False})
+        assert c.get("/api/donors").json()["rows"] == []
+        r = c.post("/api/sandbox/donor", json={"cid": rid, "hop": 1, "dead": True}).json()
+        assert r["donor"] is None and r["problem"]
+        c.put("/api/settings/donor_nodes", json={"enabled": True})
+        assert c.post("/api/sandbox/donor", json={"cid": rid, "hop": 1, "dead": True}).json()["donor"]
+    finally:
+        _rsv2_reset(server)
+
+
+# ── ⚙ "Скорость проверок" (speed presets, 19.11.2026) ──
+def _speed_paths():
+    root = Path(__file__).resolve().parents[2]
+    for p in (str(root), str(root / "mods" / "chains")):
+        if p not in sys.path:
+            sys.path.append(p)
+
+
+def test_chains_speed_presets_table():
+    """chain_speed: "max" = the original constants but the observatory 5s (19.11.2026); the summary is derived from
+    the table."""
+    _speed_paths()
+    from vless2socks import chain_speed as sp
+    import chains_failover
+    assert sp.ORDER == ("max", "fast", "eco", "min") and sp.DEFAULT == "max"
+    m = sp.PRESETS["max"]
+    assert (m["probe_every_s"], m["reserve_every_s"], m["observatory"], m["front_observatory"], m["watcher_s"]) ==         (10.0, 10.0, "5s", "10s", 20.0)
+    assert sp.summary(m)["observatory_exclusion_s"] == 5 + 5
+    assert sp.FAIL_SPAN_S == chains_failover.FAIL_SPAN_S
+    mn = sp.PRESETS["min"]
+    assert (mn["probe_every_s"], mn["reserve_every_s"], mn["observatory"], mn["front_observatory"],
+            mn["watcher_s"]) == (60.0, 600.0, "30s", "30s", 60.0)
+    rows = sp.presets_json()
+    det = [r["summary"]["detect_silent_s"] for r in rows]
+    assert det == sorted(det) and det[0] == 10 + 20 + 6 + 2
+    assert rows[0]["summary"]["cpu_text"] == "5–22 %" and rows[0]["summary"]["instant"]
+    assert sp.normalize("nope") == "max" and sp.normalize("eco") == "eco"
+    cfg = {"observatory": {"probeInterval": "5s"}, "burstObservatory": {"pingConfig": {"interval": "10s"}}}
+    assert not sp.config_stale(cfg, sp.PRESETS["max"]) and sp.config_stale(cfg, sp.PRESETS["eco"])
+    old = {"observatory": {"probeInterval": "2s"}}           # started before 19.11.2026 (max was 2s): stale now
+    assert sp.config_stale(old, sp.PRESETS["max"])
+    assert not sp.config_stale({"inbounds": []}, sp.PRESETS["min"])
+
+
+def test_chains_speed_live_readers(tmp_path):
+    """The mod reads the preset live: Units cadences, the watcher step, the observatory of a new config."""
+    _speed_paths()
+    from vless2socks import chain_speed as sp, chain_runtime, chain_front
+    import chains_units
+    import chains_watcher
+    box = {"v": "eco"}
+    sp.set_reader(lambda: box["v"])
+    try:
+        assert sp.current_id() == "eco"
+        assert chain_runtime._par_probe_interval() == "10s" and chain_front._front_probe_interval() == "20s"
+        assert chains_watcher.step_interval() == 30.0
+        u = chains_units.Units.__new__(chains_units.Units)
+        u._probe_fixed = u._reserve_fixed = None
+        assert (u.probe_every_s, u.reserve_every_s) == (30.0, 150.0)
+        box["v"] = "min"
+        sp.invalidate()
+        assert (u.probe_every_s, u.reserve_every_s) == (60.0, 600.0)
+        u._probe_fixed = 0.0                       # tests' fixed cadence wins
+        assert (u.probe_every_s, u.reserve_every_s) == (0.0, 0.0)
+        # a running xray (live pid = this process) with another preset's observatory is stale
+        d = tmp_path / "chain-7.unit-1"
+        d.mkdir()
+        (d / "config.json").write_text(json.dumps({"observatory": {"probeInterval": "5s"}}), encoding="utf-8")
+        (d / "pid").write_text(str(os.getpid()), encoding="utf-8")
+        (tmp_path / "chain-8").mkdir()               # stopped: no config
+        assert sp.stale_chains(tmp_path, sp.PRESETS["min"]) == ["chain-7"]
+        assert sp.stale_chains(tmp_path, sp.PRESETS["max"]) == []
+    finally:
+        sp.set_reader(None)
+
+
+def test_chains_speed_api(client):
+    """GET / PUT / POST apply of /api/settings/chains_speed (sandbox: in-memory "running" preset)."""
+    c, server = client
+    orig = server.speed_preset()
+    try:
+        c.put("/api/settings/chains_speed", json={"preset": "max"})
+        c.post("/api/settings/chains_speed/apply")
+        g = c.get("/api/settings/chains_speed").json()
+        assert g["preset"] == "max" and g["default"] == "max" and g["pending_restart"] is False
+        assert [p["id"] for p in g["presets"]] == ["max", "fast", "eco", "min"]
+        p0 = g["presets"][0]
+        assert {"label", "probe_every_s", "reserve_every_s", "observatory", "front_observatory", "watcher_s",
+                "cpu_pct", "summary"} <= set(p0)
+        assert {"detect_silent_s", "reserve_stale_s", "observatory_exclusion_s", "front_exclusion_s",
+                "cpu_text", "instant"} <= set(p0["summary"])
+        assert c.put("/api/settings/chains_speed", json={"preset": "turbo"}).status_code == 422
+        assert c.put("/api/settings/chains_speed", json={}).status_code == 422
+        # a running mock chain: pending after a change, cleared by apply
+        v = _vless(c)
+        cid = None
+        if v:
+            cid = c.post("/api/chains", json={"hops": [{"kind": "proxy", "ref": v[0]}]}).json()["id"]
+            c.post(f"/api/chains/{cid}/start")
+        r = c.put("/api/settings/chains_speed", json={"preset": "eco"}).json()
+        assert r["preset"] == "eco" and server.B.get(server.SPEED_KEY) == "eco"
+        if cid:
+            assert r["pending_restart"] is True and cid in r["stale"]
+        a = c.post("/api/settings/chains_speed/apply").json()
+        assert a["pending_restart"] is False and a["stale"] == []
+        if cid:
+            assert cid in a["restarted"]
+            c.delete(f"/api/chains/{cid}")
+    finally:
+        server.B.set_(server.SPEED_KEY, orig)
+        server._SPEED_RUNNING.clear()
+
+
+# the model (part A) and the watcher (part C) tests of RESERVE2_DONOR_CONTRACT.md ride in this run
+try:
+    from test_reserve2_donor_model import *  # noqa
+except Exception:
+    pass
+try:
+    from test_donor_watcher import *  # noqa
+except Exception:
+    pass

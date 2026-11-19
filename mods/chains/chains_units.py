@@ -121,8 +121,15 @@ MAIN_FAILS_OUT = 3                               # parallel mode: failed probes 
 # via-main of 7 parallel chains flapped out / in every few seconds - every unit and the main node were probed every
 # 2 s tick, 7 chains probed :1888 each on their own, the first passed probe put via-main back; the probes themselves
 # loaded the node: answers of 5-6 s against the 6 s timeout)
-PROBE_EVERY_S = 10.0                             # a unit / the main node whose last probe passed: probed this often;
-                                                 # after a failure - every tick until it is decided
+# A unit / the main node whose last probe passed: probed every PROBE_EVERY_S; after a failure - every tick until it
+# is decided. The reserve units and the parallel members every RESERVE_EVERY_S (= PROBE_EVERY_S) and AT ONCE when the
+# active unit / the main node fails. 19.11.2026: the rarer CPU cadence (30 / 150 / 15 s) was rolled back by the user
+# (failover over CPU); only the extra speed stays - an xray that exits wakes the runner at once (EXIT_HOOKS).
+PROBE_EVERY_S = 10.0                             # 19.11.2026: back to the original 10 s (user: failover over CPU)
+RESERVE_EVERY_S = 10.0                           # 19.11.2026: back to 10 s - the reserves as often as before
+# ^ preset "max" of vless2socks.chain_speed (19.11.2026): Units read the preset of ⚙ live (probe_every_s /
+#   reserve_every_s properties); these stay the fallback when it cannot be read
+IDLE_TICK_S = TICK_S                             # the tick while everything is up and decided (TICK_S as before)
 FAIL_SPAN_S = chains_failover.FAIL_SPAN_S        # killswitch / via-main out: N fails in a row spanning at least this
 MAIN_OKS_IN = 3                                  # via-main back in the front: passed probes in a row...
 MAIN_HOLD_S = 30.0                               # ...and at least this long out of the front; doubled on every
@@ -287,6 +294,15 @@ def _front():
     return chain_front
 
 
+def _speed(name: str, default: float) -> float:
+    """One cadence of the speed preset stored now (vless2socks.chain_speed); unreadable - `default` (= "max")."""
+    try:
+        from vless2socks import chain_speed
+        return float(getattr(chain_speed, name)())
+    except Exception:                                # noqa: BLE001 - never costs a probe
+        return float(default)
+
+
 def _bridge():
     from vless2socks import bridge
     return bridge
@@ -414,6 +430,9 @@ class _Run:
         self.bad: dict[str, dict[str, float]] = {}   # uid -> {bridge sid: clock}
         self.node_watch: Optional[float] = None
         self.stop = threading.Event()
+        self.kick = threading.Event()             # wakes the loop at once (an xray exited, a failure, stop)
+        self.probed_now = False                   # this tick probed something (_publish: a verdict)
+        self.par_probed_at: Optional[float] = None
         self.thread: Optional[threading.Thread] = None
         self.error = ""
         self.born: Optional[float] = None         # clock of the first keep(): the warm-up counts from it
@@ -538,11 +557,18 @@ class Units:
                  port_open: Optional[Callable[[int], bool]] = None,
                  main_port: Optional[Callable[[dict, dict], Any]] = None,
                  dup_popen: Optional[Callable[..., Any]] = None, dup_cfg: Optional[Callable[[], dict]] = None,
-                 probe_every_s: float = PROBE_EVERY_S, fail_span_s: float = FAIL_SPAN_S,
+                 probe_every_s: Optional[float] = None, fail_span_s: float = FAIL_SPAN_S,
                  main_oks_in: int = MAIN_OKS_IN, main_hold_s: float = MAIN_HOLD_S,
-                 shared_ttl_s: float = SHARED_TTL_S) -> None:
+                 shared_ttl_s: float = SHARED_TTL_S, reserve_every_s: Optional[float] = None,
+                 idle_tick_s: Optional[float] = None) -> None:
         self.w = watcher
-        self.probe_every_s = float(probe_every_s)
+        # the cadences (19.11.2026, speed presets of ⚙): given - fixed (tests); None - the preset stored now
+        # (vless2socks.chain_speed, re-read live: a new preset needs no restart of the mod)
+        self._probe_fixed = None if probe_every_s is None else float(probe_every_s)
+        self._reserve_fixed = None if reserve_every_s is None else float(reserve_every_s)
+        # the idle tick: IDLE_TICK_S for the real tick; a test tick (tick_s < TICK_S) keeps its own pace
+        self.idle_tick_s = (float(idle_tick_s) if idle_tick_s is not None else
+                            max(float(tick_s), IDLE_TICK_S) if tick_s >= TICK_S else float(tick_s))
         self.fail_span_s = float(fail_span_s)
         self.main_oks_in = max(1, int(main_oks_in))
         self.main_hold_s = float(main_hold_s)
@@ -569,13 +595,50 @@ class Units:
         self.runs: dict[str, _Run] = {}
         self._lock = threading.RLock()
         # exclusive bridges over every chain of the mod (the Watcher's one: its plain chains claim there too)
+        if threads:                                       # an xray of a front / unit exited: its runner now
+            try:
+                self.rt.on_exit(self._on_exit)
+            except Exception:                             # noqa: BLE001 - an injected runtime without hooks
+                pass
         claims = getattr(watcher, "bridges", None)
         self.claims: BridgeClaims = claims if isinstance(claims, BridgeClaims) else             BridgeClaims(getattr(watcher, "clock", None) or time.monotonic)
+
+    @property
+    def probe_every_s(self) -> float:
+        """The active path / the main node: a passed probe is repeated after this (the speed preset)."""
+        if self._probe_fixed is not None:
+            return self._probe_fixed
+        return _speed("probe_every_s", PROBE_EVERY_S)
+
+    @property
+    def reserve_every_s(self) -> float:
+        """The reserve units / the parallel members: never more often than the active path; probe_every_s <= 0
+        (tests) - every tick as before."""
+        probe = self.probe_every_s
+        if probe <= 0:
+            return probe
+        if self._reserve_fixed is not None:
+            return max(probe, self._reserve_fixed)
+        return max(probe, _speed("reserve_every_s", RESERVE_EVERY_S))
 
     # ── helpers ──
     @property
     def rt(self):
         return self.w.rt
+
+    def _on_exit(self, proc_id: str) -> None:
+        """chain_runtime.EXIT_HOOKS: "<chain id>.<unit id>" / "<chain id>.front" exited by itself - its runner
+        ticks now (the exit is logged, the front leaves the unit) and the Watcher keeps it up (restart)."""
+        hit = False
+        for cid, run in list(self.runs.items()):
+            if str(proc_id).startswith(f"{cid}."):
+                run.kick.set()
+                hit = True
+        if hit:
+            try:
+                self.w.wake()
+            except Exception:                             # noqa: BLE001
+                pass
 
     def log(self, msg: str) -> None:
         try:
@@ -753,6 +816,7 @@ class Units:
         if run is None:
             return
         run.stop.set()
+        run.kick.set()
         with run.lock:
             for u in list(run.units.values()):
                 self._stop_unit(run, u)
@@ -928,8 +992,10 @@ class Units:
         par1: dict = {}
         for u in chains_failover.front_units(chain):
             try:
+                # the donor "вне очереди" of hop 1 (RESERVE2_DONOR_CONTRACT.md §2.3 (г)): the LAST member of the main
+                # unit's own list (key "u:<unit id>"), while no unit of the front is eligible
                 got = w.parallel_members(chains_failover.unit_chain(chain, u["id"]), nodes, apps, ni, sockets,
-                                         hop1=True, first_only=True).get(0)
+                                         hop1=True, first_only=True, donor_key=f"u:{u['id']}").get(0)
             except Exception as e:               # noqa: BLE001 - never costs the chain
                 self.log(f"{cid}: {u['id']}: parallel reserve nodes of hop 1: {type(e).__name__}: {e}")
                 got = None
@@ -978,9 +1044,12 @@ class Units:
                 self.log(f"{cid}: {u['id']}: pool: {type(e).__name__}: {e}")
                 pools[u["id"]] = {}
         candidates = []
+        holds = {u["id"]: _unit_hold(chain, u["id"]) for u in units}
         for u in units:
             node = next((x for x in nodes if str(x.get("sid") or "") == u["ref"]), None)
-            if node is not None:
+            # a bridge the Watcher holds (stop-list / pause) is out of an auto unit's pool: never started for it
+            # (19.11.2026: the mod kept starting the paused ref - the unit stuck on it, the Watcher counted the starts)
+            if node is not None and not holds[u["id"]]:
                 candidates.append((u["ref"], chains_model._node_port(node), bool(node.get("running"))))
         w._start_stopped(chain, [c for c in candidates if c[1]], nodes, apps)
         for u in units:
@@ -1002,8 +1071,13 @@ class Units:
                 h.error = f"killswitch: {taken}"
                 self._killswitch(run, ur, h, taken, diag=(R_BRIDGE_TAKEN, taken, False))
                 continue
+            if not via and not h.kill and holds[uid] and self._donor_open(cid, uid):
+                # opened by the donor of hop 1 (no unit eligible) while its own bridge is held by the Watcher: the
+                # donor carries it - not closed again (19.11.2026: closed on every keep, each donor blamed in turn)
+                continue
             if not via and not h.kill:                           # its bridge left the pool / is not running
-                self._killswitch(run, ur, h, "мост не в пуле, занят или не запущен" if not cand
+                self._killswitch(run, ur, h, f"мост {u['ref']}: {holds[uid]} - вне пула, подбирает другой"
+                                 if holds[uid] else "мост не в пуле, занят или не запущен" if not cand
                                  else "мост не запущен")
                 continue
             if via:
@@ -1033,17 +1107,21 @@ class Units:
         if not ports:
             probe(run.cid, {})
             return
+        unit = run.active                          # hop 1 of these levels is the active unit's own list (donor key)
         if getattr(run, "par_probing", False):
             return
         now = self.w.clock()                       # every PROBE_EVERY_S, not every keep (18.11.2026)
-        if not self._is_due(getattr(run, "par_probed_at", None), now):
+        if not self._is_due(getattr(run, "par_probed_at", None), now, self.reserve_every_s):
             return
         run.par_probed_at = now
         run.par_probing = True
 
         def work():
             try:
-                probe(run.cid, ports)
+                try:
+                    probe(run.cid, ports, unit=unit)
+                except TypeError:                  # a watcher without donors
+                    probe(run.cid, ports)
             finally:
                 run.par_probing = False
         threading.Thread(target=work, daemon=True, name=f"par-probe-{run.cid}").start()
@@ -1554,7 +1632,8 @@ class Units:
             now = self.w.clock()
             todo = [(ur.uid, self._probe_port(run, ur)) for ur in run.units.values()
                     if _alive(ur.proc) and not run.health.get(ur.uid, chains_failover.UnitHealth("")).kill
-                    and self._due(ur.probed_at, run.health.get(ur.uid), now)]
+                    and self._due(ur.probed_at, run.health.get(ur.uid), now,
+                                  self.probe_every_s if ur.uid == run.active else self.reserve_every_s)]
             target = run.target
             # "Главный ∥ мост": the main node is probed through its socket with the same target (its path to the
             # node's server); one probe serves every chain that asks within SHARED_TTL_S
@@ -1566,6 +1645,7 @@ class Units:
             todo = [(uid, p) for uid, p in todo if p]
             for uid, _p in todo:
                 run.units[uid].probed_at = now
+            run.probed_now = bool(todo or mport)
         res = self._many([p for _u, p in todo] + ([mport] if mport else []), target,
                          shared=(mport,) if mport else ())
         warming = self._warming(run, [uid for uid, p in todo if not res.get(p, (False, None))[0]])
@@ -1581,6 +1661,8 @@ class Units:
                 ok, ms = res.get(port, (False, None))
                 if ok:
                     ur.last_ok = time.time()
+                if not ok and uid == run.active and uid not in warming:
+                    self._reserves_now(run, uid)            # the trigger: the reserves are needed - probed now
                 if uid == run.active and uid not in warming:
                     if not ok and run.down_since is None:
                         run.down_since, run.down_wall = self.w.clock(), time.time()
@@ -1615,12 +1697,51 @@ class Units:
                              f" reason={code}: {text}")
                     self._killswitch(run, ur, h, "", diag=(code, text, bool(b_ok)))
             if mport and run.parallel and mport == run.par_main_port:
-                self._main_health(run, *res.get(mport, (False, None)))
+                m_res = res.get(mport, (False, None))
+                if not m_res[0]:
+                    self._reserves_now(run, "")             # the main node fails: the bridge units are needed
+                self._main_health(run, *m_res)
             self._drained(run)
             self._choose(run)
+            self._donor_tick(run)
             self._node_watch(run)
             self._dup_watch(run)
             self._publish(run)
+
+    def _donor_tick(self, run: _Run) -> None:
+        """(г) the donor "вне очереди" (RESERVE2_DONOR_CONTRACT.md §2.3) of a front chain: hop 1 is dead when no unit
+        of the front is eligible; after DONOR_HOLD_S the watcher gives the main unit a donor (the last member of its
+        own hop-1 list, while its bridge runs) - the main unit is opened (killswitch off, probed as usual: eligible
+        when the path through the donor answers). Another unit eligible for DONOR_RELEASE_S - the donor goes; the main
+        unit in its killswitch again with the donor (no unit eligible DONOR_HOLD_S) - the next donor (rule 2)."""
+        fn = getattr(self.w, "_donor_units", None)
+        if fn is None or not run.order:
+            return
+        main = run.order[0]
+        h, ur = run.health.get(main), run.units.get(main)
+        dead = not any(x.eligible() for x in run.health.values())
+        other = any(x.eligible() for uid, x in run.health.items() if uid != main)
+        try:
+            try:
+                got = fn(run.cid, main, dead, other, bool(ur is not None and ur.via),
+                         main_kill=bool(h is not None and h.kill))
+            except TypeError:                    # a watcher without the rotation of a unit's donor
+                got = fn(run.cid, main, dead, other, bool(ur is not None and ur.via))
+        except Exception as e:                   # noqa: BLE001 - never costs the chain
+            self.log(f"{run.cid}: donor: {type(e).__name__}: {e}")
+            return
+        if got and h is not None and h.kill:
+            h.kill, h.fails, h.ok, h.error, h.fail_since = False, 0, None, "", None
+            self.log(f"{run.cid}: {main} opened with the donor {got.get('sid')} of hop 1 (no unit was eligible);"
+                     " reason=donor")
+
+    def _donor_open(self, cid: str, uid: str) -> bool:
+        """Unit `uid` has the donor of hop 1 now (Watcher._donor_of, key "u:<uid>")."""
+        fn = getattr(self.w, "_donor_of", None)
+        try:
+            return bool(fn is not None and fn(cid, f"u:{uid}") is not None)
+        except Exception:                                  # noqa: BLE001
+            return False
 
     def _warming(self, run: _Run, failed: list) -> set:
         """The units of `failed` whose failure is not counted: within warmup_s of the runner's start and their own
@@ -1635,15 +1756,51 @@ class Units:
         res = self._many(list(via.values()), ("probe", 0))
         return {uid for uid, p in via.items() if not res.get(int(p), (False, None))[0]}
 
-    def _is_due(self, at: Optional[float], now: float) -> bool:
-        return at is None or self.probe_every_s <= 0 or now - at >= self.probe_every_s
+    def _is_due(self, at: Optional[float], now: float, every: Optional[float] = None) -> bool:
+        every = self.probe_every_s if every is None else float(every)
+        return at is None or every <= 0 or now - at >= every
 
-    def _due(self, at: Optional[float], h, now: float) -> bool:
+    def _due(self, at: Optional[float], h, now: float, every: Optional[float] = None) -> bool:
         """A unit is probed: its last probe failed / it has no verdict yet (every tick until decided) or its last
-        passed probe is PROBE_EVERY_S old."""
+        passed probe is `every` old (the active one PROBE_EVERY_S, a reserve RESERVE_EVERY_S)."""
         if h is None or h.fails or h.ok is not True:
             return True
-        return self._is_due(at, now)
+        return self._is_due(at, now, every)
+
+    @staticmethod
+    def _reserves_now(run: _Run, failed: str) -> None:
+        """Trigger (19.11.2026): the active unit / the main node failed a probe - every other unit is probed on the
+        next tick (its verdict may be RESERVE_EVERY_S old) and so are the parallel members."""
+        for ur in run.units.values():
+            if ur.uid != failed:
+                ur.probed_at = None
+        run.par_probed_at = None
+        run.kick.set()
+
+    def _steady(self, run: _Run) -> bool:
+        """Nothing to decide: every running unit up and decided, the front routes to the active one, no node
+        watch, no re-pick, warm-up over, the main node (parallel) in the front and answering - the idle tick."""
+        try:
+            if run.stop.is_set() or not _alive(run.front) or not run.active or run.down_since is not None:
+                return False
+            if run.node_watch is not None or run.node_pending or run.repicking:
+                return False
+            if run.born is not None and self.warmup_s > 0 and self.w.clock() - run.born < self.warmup_s:
+                return False
+            if run.parallel and run.par_main_port and (not run.main_in_front or run.main_fails
+                                                       or run.main_ok is not True):
+                return False
+            if run.dup_argv is not None and run.dup_proc is None:
+                return False
+            for ur in run.units.values():
+                h = run.health.get(ur.uid)
+                if h is None or h.kill or h.fails or h.ok is not True or not _alive(ur.proc):
+                    return False
+                if ur.drain_until is not None:
+                    return False
+            return True
+        except Exception:                                  # noqa: BLE001 - when in doubt: the fast tick
+            return False
 
     def _shared_measure(self, port: int, target) -> tuple:
         """One probe of `port` + `target` for every chain asking within SHARED_TTL_S (the main node :1888 is probed
@@ -1950,6 +2107,7 @@ class Units:
             # (BridgeClaims, decision of the user 17.11.2026)
             busy = self.claims.busy_set(cid, uid) if _claims_on(chain) else set()
             mine = ur.ref if self._held(cid, uid, ur.ref)[0] else ""
+            hold = _unit_hold(chain, uid)            # its own bridge held by the Watcher: out of its pool (19.11.2026)
         held: list = []
         try:
             try:
@@ -1969,13 +2127,15 @@ class Units:
             self._start_more(run, uid, full, bad)
             with run.lock:
                 if held and not full:
-                    h.error = f"killswitch: {ALL_BUSY} ({len(held)}) - ждёт свободный"
+                    h.error = f"killswitch: {ALL_BUSY} ({len(held)}) - ждёт свободный" + (
+                        f"; {ur.ref}: {hold} - вне пула до снятия блока" if hold else "")
                     self._say(run, uid, f"{R_POOL_EMPTY}:busy",
                               f"{cid}: {uid} repick: all {len(held)} bridges of its pool are held by other chains /"
                               f" units - none taken, stays in killswitch; reason={R_POOL_EMPTY}")
                 else:
                     h.error = "killswitch: нет живого моста в пуле" + (
-                        f" ({len(held)} заняты другими цепочками - запускает свободные)" if held else "")
+                        f" ({len(held)} заняты другими цепочками - запускает свободные)" if held else "") + (
+                        f"; {ur.ref}: {hold} - вне пула до снятия блока" if hold else "")
                     self._say(run, uid, R_POOL_EMPTY, f"{cid}: {uid} repick: no running free bridge in its pool"
                                                       + (f" ({len(held)} held by other chains / units)" if held
                                                          else "") + f"; reason={R_POOL_EMPTY}")
@@ -2249,7 +2409,16 @@ class Units:
         elif ok is False:
             upd.update(ok=False, ping_ms=None, hops=[None] * n,
                        error=act.error if act is not None and act.error else "все единицы лежат - killswitch цепочки")
+        probed, run.probed_now = run.probed_now, False
         try:
+            if not store and not probed:
+                # 19.11.2026 (CPU): an idle tick with nothing new - no state write, no window refresh
+                try:
+                    cur = self.w.state_of(run.cid)
+                except Exception:                  # noqa: BLE001 - a watcher without state_of: as before
+                    cur = None
+                if cur is not None and all(cur.get(k) == v for k, v in upd.items() if k != "at"):
+                    return
             self.w._put(run.cid, **upd)
             if store:
                 self.w._store()
@@ -2279,14 +2448,21 @@ class Units:
 
     # ── the loop ──
     def _loop(self, run: _Run) -> None:
+        """tick_s while anything is undecided; idle_tick_s when steady (19.11.2026, CPU); run.kick (an xray exit,
+        a failure, stop) ends the wait at once."""
         while not run.stop.is_set():
             started = time.monotonic()
             try:
                 self.tick(run.cid)
             except Exception as e:
                 self.log(f"{run.cid}: tick: {type(e).__name__}: {e}")
-            if run.stop.wait(max(0.2, self.tick_s - (time.monotonic() - started))):
+            if run.stop.is_set():
                 return
+            pause = self.idle_tick_s if self._steady(run) else self.tick_s
+            if run.kick.wait(max(0.2, pause - (time.monotonic() - started))):
+                run.kick.clear()
+                if run.stop.is_set():
+                    return
 
 
 def _app_hosts(apps: Any, cid: str) -> tuple:
@@ -2311,6 +2487,16 @@ def _unit_hop(chain: Optional[dict], uid: str) -> dict:
         return chains_failover.unit_hop(chain or {}, uid)
     except (KeyError, IndexError, TypeError):
         return ((chain or {}).get("hops") or [{}])[0]
+
+
+def _unit_hold(chain: Optional[dict], uid: str) -> str:
+    """The Watcher holds the bridge of unit `uid` whose hop 1 picks itself (chains_model.picked_hold, 19.11.2026):
+    out of its pool for the time of the hold - never started for the unit, the unit re-picks."""
+    fn = getattr(chains_model, "picked_hold", None)
+    try:
+        return fn(_unit_hop(chain, uid)) if fn is not None else ""
+    except Exception:                                      # noqa: BLE001 - never costs the chain
+        return ""
 
 
 def _exclusive(chain: dict, uid: str) -> bool:

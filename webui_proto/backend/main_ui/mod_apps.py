@@ -47,6 +47,10 @@ except Exception:                                  # noqa: BLE001
 router = APIRouter()
 _lock = threading.RLock()
 LANG = "ru"
+# ⚙ of the section "Создавать дубль цепочки" (settings.json, bool, no key - off): choosing an ORDINARY chain for an
+# application gives the app its own copy of it (clone_chain, owner = the app, its own port; clone_of finds it again)
+# instead of sharing the chosen chain. Service On-Bridge chains are copied always, whatever the switch says.
+CLONE_KEY = "apps_chain_clone"
 
 
 def t(key: str, **kw) -> str:
@@ -238,6 +242,22 @@ class Data:
         return None if self.s.live else (lambda _p: True)
 
 
+def chain_clone_on(s) -> bool:
+    """The switch "Создавать дубль цепочки" (settings CLONE_KEY): only a real true turns it on."""
+    try:
+        return s.get(CLONE_KEY, False) is True
+    except Exception:                               # noqa: BLE001
+        return False
+
+
+def gives_copy(chain: dict, sys_name: str, clone_on: bool) -> bool:
+    """Choosing `chain` for the application `sys_name` gives the app a copy, not the chain itself: a service On-Bridge
+    chain - always; an ordinary one - when the switch is on and the chain is not the app's own already."""
+    if cm.is_service(chain):
+        return True
+    return bool(clone_on and sys_name and str(chain.get("owner") or "") != sys_name)
+
+
 def _shown_name(node: Optional[dict], sid: str) -> str:
     if node:
         name = " ".join(str(node.get("name") or "").split())
@@ -362,6 +382,7 @@ def build_state(s) -> dict:
         "protos": [{"proto": p, "title": tl} for p, tl, _ in apps_model.PROTOS if p != apps_model.CHAIN],
         "chain_protos": list(cm.CHAIN_PROTOS),
         "chains_n": len([c for c in d.chains.get("chains") or [] if isinstance(c, dict)]),
+        "chain_clone": chain_clone_on(s),
         "runtime": s.runtime(),
     }
 
@@ -383,6 +404,26 @@ def get_state():
         st = build_state(s)
     st["rev"] = rev_of(st)
     return st
+
+
+@router.get("/mod/apps/chain_clone")
+def get_chain_clone():
+    """⚙ "Создавать дубль цепочки": settings "apps_chain_clone" -> {enabled} (no key - false)."""
+    with store() as s:
+        return {"enabled": chain_clone_on(s)}
+
+
+@router.put("/mod/apps/chain_clone")
+def put_chain_clone(body: Any = Body(...)):
+    """{enabled: bool} - settings "apps_chain_clone"; 422 - not a bool. Nothing else changes: the chains already
+    chosen stay as they are, the switch works from the next choice of a chain."""
+    if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+        raise HTTPException(422, "enabled: true или false")
+    with store() as s:
+        if chain_clone_on(s) != body["enabled"]:
+            s.set(CLONE_KEY, body["enabled"])
+            s.after_write()
+        return {"enabled": chain_clone_on(s)}
 
 
 @router.get("/mod/apps/log")
@@ -458,12 +499,15 @@ def draft(body: dict = Body(...)):
 
 @router.get("/mod/apps/chooser")
 def chooser(sys: str = ""):
-    """Every assembled chain for "Выбрать ▾" / "Другая ▾": the picture, owner, users, service (a copy is made),
-    `problem` - why this application may not take it."""
+    """Every assembled chain for "Выбрать ▾" / "Другая ▾": the picture, owner, users, service, `problem` - why this
+    application may not take it; `copy` - choosing it gives the app a copy (a service chain, or any chain not the
+    app's own while "Создавать дубль цепочки" is on), `clone` - the name of the copy the app already has ("" - a new
+    one will be made); `chain_clone` - the switch itself."""
     with store() as s:
         d = Data(s)
         app = d.app(sys) if sys else None
         shown = d.app_chain(app) if app else None
+        clone_on = chain_clone_on(s)
         out = []
         for c in d.chains.get("chains") or []:
             if not isinstance(c, dict):
@@ -473,12 +517,14 @@ def chooser(sys: str = ""):
             inst, oapp = apps_model.find_app(d.apps, owner) if owner else (None, None)
             label = f"{inst['name']} › {oapp['name']}" if oapp is not None and inst is not None else owner
             problem = cm.app_chain_problem(d.chains, d.apps, c["id"], sys, d.nodes) if service else ""
-            clone = cm.clone_of(d.chains, c["id"], owner=sys) if service and sys else None
+            copy_ = bool(sys) and gives_copy(c, sys, clone_on)
+            clone = cm.clone_of(d.chains, c["id"], owner=sys) if copy_ else None
             out.append({"id": c["id"], "name": c.get("name") or c["id"], "view": chain_view(d, c), "owner": label,
                         "users": cm.users(d.apps, c["id"]), "service": service, "problem": problem or "",
+                        "copy": copy_,
                         "clone": (clone.get("name") or clone["id"]) if clone else "",
                         "search": " ".join(cm.hop_title(h, d.nodes, d.apps) for h in c.get("hops") or [])})
-        return {"items": out, "current": shown["id"] if shown else "",
+        return {"items": out, "current": shown["id"] if shown else "", "chain_clone": clone_on,
                 "title": t("chooser_title", app=app["name"]) if app else t("chooser_title_plain")}
 
 
@@ -610,8 +656,12 @@ def _clone_for(d: Data, cid: str, sys_name: str, app_name: str) -> tuple[Optiona
         return have, False
     src = cm.find(d.chains, cid) or {}
     node = str(src.get("node") or "")
-    what = cm.hop_title(cm.hop("proxy", node), d.nodes) if node and d.nodes else \
-        str(src.get("name") or cid).replace("On-Bridge · ", "")
+    if not cm.is_service(src):                      # "Discord · DE → KZ": a copy of an ordinary chain keeps its name
+        what = str(src.get("name") or cid)
+    elif node and d.nodes:
+        what = cm.hop_title(cm.hop("proxy", node), d.nodes)
+    else:
+        what = str(src.get("name") or cid).replace("On-Bridge · ", "")
     try:
         clone = cm.clone_chain(d.chains, cid, d.nodes, owner=sys_name, name=f"{app_name} · {what}" if app_name else "")
     except Exception as e:                          # noqa: BLE001
@@ -812,6 +862,16 @@ def act(s, op: str, a: dict) -> dict:  # noqa: C901 - one dispatch, like the win
             cid = clone["id"]
             chain = cm.find(d.chains, cid) or clone
             text = t("chain_cloned" if made else "chain_clone_used", orig=orig, name=chain.get("name") or cid,
+                     app=app["name"])
+        elif gives_copy(chain, sys_name, chain_clone_on(s)):
+            # "Создавать дубль цепочки": the app's own copy of the ordinary chain - the existing one or a new one
+            orig = chain.get("name") or cid
+            clone, made = _clone_for(d, cid, sys_name, app["name"])
+            if made:
+                d.save_chains()
+            cid = clone["id"]
+            chain = cm.find(d.chains, cid) or clone
+            text = t("chain_dup_made" if made else "chain_dup_used", orig=orig, name=chain.get("name") or cid,
                      app=app["name"])
         apps_model.put_chain_first(app, cid)
         sub = next((x for x in app["subs"] if x["proto"] == apps_model.CHAIN), None)

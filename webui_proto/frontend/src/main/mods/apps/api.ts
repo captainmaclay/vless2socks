@@ -3,7 +3,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
 import { toast } from "sonner";
-import { errText, mget, mpost, useMainEvent } from "../../api";
+import { errText, mget, mpost, mput, useMainEvent } from "../../api";
 
 export interface HopRef { kind: "proxy" | "group"; ref: string }
 export interface HopView {
@@ -38,6 +38,8 @@ export interface AppsState {
   mode: "live" | "sandbox"; mock: boolean; watcher: boolean; instances: Instance[]; nodes: NodeInfo[]; legacy: boolean;
   host_up: boolean; groups: { id: string; name: string }[]; workspaces: { id: string; name: string }[];
   protos: { proto: string; title: string }[]; chain_protos: string[]; chains_n: number; runtime: Runtime; rev: string;
+  /** ⚙ «Создавать дубль цепочки» (settings apps_chain_clone): choosing an ordinary chain gives the app its own copy */
+  chain_clone?: boolean;
 }
 
 export const APPS_KEY = ["main", "mod_apps", "state"] as const;
@@ -78,7 +80,7 @@ export const api = {
   hopCandidates: (body: { sys: string; index: number; replace: boolean; hops?: HopRef[] }) =>
     mpost<{ rows: HopRow[]; current: HopRef | null; protos: string[]; title: string }>("/mod/apps/hop_candidates", body),
   draft: (sys: string, hops: HopRef[]) => mpost<ChainView>("/mod/apps/draft", { sys, hops }),
-  chooser: (sys: string) => mget<{ items: ChooserItem[]; current: string; title: string }>(`/mod/apps/chooser?sys=${encodeURIComponent(sys)}`),
+  chooser: (sys: string) => mget<{ items: ChooserItem[]; current: string; title: string; chain_clone?: boolean }>(`/mod/apps/chooser?sys=${encodeURIComponent(sys)}`),
   hopMenu: (sys: string, index: number) => mget<HopMenu>(`/mod/apps/hop_menu?sys=${encodeURIComponent(sys)}&index=${index}`),
   wizard: (step: 1 | 2, sys: string) => mget<WizardStep>(`/mod/apps/wizard?step=${step}&sys=${encodeURIComponent(sys)}`),
   setCandidates: (body: { types: string[]; reserve: boolean; sys?: string; index?: number }) =>
@@ -87,10 +89,14 @@ export const api = {
   probe: (body: Record<string, unknown>) => mpost<{ ok: boolean }>("/mod/apps/probe", body),
   log: (after = 0) => mget<{ lines: StatusLine[] }>(`/mod/apps/log?after=${after}`),
   reveal: (path: string) => mpost<{ ok: boolean; note?: string }>("/mod/apps/reveal", { path }),
+  getChainClone: () => mget<{ enabled: boolean }>("/mod/apps/chain_clone"),
+  putChainClone: (enabled: boolean) => mput<{ enabled: boolean }>("/mod/apps/chain_clone", { enabled }),
 };
 
 export interface HopRow { hop: HopRef; title: string; proto: string; node: NodeInfo | null; reason: string }
-export interface ChooserItem { id: string; name: string; view: ChainView; owner: string; users: string[]; service: boolean; problem: string; clone: string; search: string }
+export interface ChooserItem { id: string; name: string; view: ChainView; owner: string; users: string[]; service: boolean; problem: string;
+  /** choosing it gives the app a copy (service chain, or any chain not the app's own with «Создавать дубль цепочки» on) */
+  copy?: boolean; clone: string; search: string }
 export interface HopMenu {
   sets: { id: string; name: string; n: number }[]; current: string; current_name: string; sets_ok: boolean;
   fast: boolean; fast_ok: boolean; reserve: boolean; reserve_ok: boolean; new_types: string[]; new_label: string; count: number; service: boolean;

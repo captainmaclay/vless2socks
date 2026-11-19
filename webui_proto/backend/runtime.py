@@ -9,7 +9,10 @@ unit_id}} | None (the mode is off / not running as units).
 "dup_vps" ("Дублирование через VPS", STATE "dup_vps" of chains_units): {running, error, stats} | None.
 hop "par" ("Резервный узел" in parallel, STATE "par" of the mod): [{sid, ok, ms, main, active}] - the own probe of every
 member of the hop's level (main - the hop's own proxy; active - this member carries the level now: priority failover,
-the first one alive in order, 18.11.2026); [] - none / not probed yet.
+the first one alive in order, 18.11.2026); [] - none / not probed yet. A row with "donor": true - the out-of-queue
+donor of that level (RESERVE2_DONOR_CONTRACT.md 2.3: always the last member).
+"donor" (STATE[cid]["donor"] of the mod): {key ("<hop>" | "u:<uid>"): {sid, from, from_name, from_hop, mode, since,
+ok, ms, active}} - the donors the levels hold now ({} - none).
 Unknown (mod down, chain not in VIEWS yet): state "unknown", everything else None / empty.
 No secrets here: VIEWS / STATE carry names, refs, ports, check results only.
 """
@@ -26,6 +29,9 @@ from mod_client import ModClient, ModError
 
 POLL_S = 1.0
 NODES_EVERY_S = 3.0
+#: 19.11.2026 (CPU): no open live view (no /api/events stream, no /api/main/events stream) -> the poller of the
+#: mod only refreshes this rarely; REST reads still get a fresh answer through ensure_fresh(), actions wake() it
+IDLE_POLL_S = 15.0
 DOWN_AFTER_SOFT_MISSES = 3      # LiveRuntime: timeouts in a row before mod_up=False (a refused port - at once)
 START_DELAY_S = 2.0
 
@@ -49,7 +55,7 @@ def unknown(chain: dict) -> dict:
             "hops": [{"index": i, "ref": h.get("ref"), "status": "unknown", "ping_ms": None, "note": None,
                       "error": None, "nested": None, "cands": [], "fav": None, "fav_n": None, "reserve_n": None,
                       "reserve_ok": None, "par": []} for i, h in enumerate(hops)],
-            "mock": False}
+            "donor": {}, "mock": False}
 
 
 def chain_state(running: Optional[bool], ok: Optional[bool], error: str, auto: bool = False) -> str:
@@ -89,6 +95,26 @@ def dup_vps_state(dup: Any) -> Optional[dict]:
             "stats": dup.get("stats") if isinstance(dup.get("stats"), dict) else None}
 
 
+def donor_state(raw: Any) -> dict:
+    """STATE[cid]["donor"] (chains_watcher, RESERVE2_DONOR_CONTRACT.md 2.3) -> rt "donor": {key: {sid, from,
+    from_name, from_hop, mode, since, ok, ms, active}}; {} - none / absent."""
+    out: dict = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, d in raw.items():
+        if not isinstance(d, dict) or not d.get("sid"):
+            continue
+        fh = d.get("from_hop")
+        out[str(key)] = {"sid": str(d.get("sid") or ""), "from": str(d.get("from") or "") or None,
+                         "from_name": str(d.get("from_name") or "") or None,
+                         "from_hop": int(fh) if isinstance(fh, int) and not isinstance(fh, bool) else None,
+                         "mode": "via" if d.get("mode") == "via" else "member",
+                         "since": d.get("since") if isinstance(d.get("since"), (int, float)) else None,
+                         "ok": d.get("ok") if isinstance(d.get("ok"), bool) else None, "ms": _ms(d.get("ms")),
+                         "active": d.get("active") if isinstance(d.get("active"), bool) else None}
+    return out
+
+
 def from_view(chain: dict, view: Optional[dict], st: Optional[dict]) -> dict:
     """VIEW dict (chain_strip.view_to_dict + service/owner/users/auto) + STATE[cid] -> rt."""
     if not isinstance(view, dict):
@@ -125,7 +151,9 @@ def from_view(chain: dict, view: Optional[dict], st: Optional[dict]) -> dict:
             "par": [{"sid": str(r.get("sid") or ""), "ok": r.get("ok") if isinstance(r.get("ok"), bool) else None,
                      "ms": _ms(r.get("ms")), "main": r.get("main") is True,
                      # priority failover (18.11.2026): this member carries the level now (the mod's par_active)
-                     "active": r.get("active") if isinstance(r.get("active"), bool) else None}
+                     "active": r.get("active") if isinstance(r.get("active"), bool) else None,
+                     # the out-of-queue donor of this level (RESERVE2_DONOR_CONTRACT.md 2.3): the last member
+                     **({"donor": True} if r.get("donor") is True else {})}
                     for r in par.get(str(i)) or [] if isinstance(r, dict)]})
     flag = str(view.get("flag") or "") or None
     units = {}
@@ -142,7 +170,8 @@ def from_view(chain: dict, view: Optional[dict], st: Optional[dict]) -> dict:
         "via": st.get("via") if isinstance(st.get("via"), int) and st.get("via") else None,
         "users": [str(x) for x in view.get("users") or []], "active": st.get("active") or None,
         "units": units, "parallel_paths": parallel_paths(st.get("parallel")),
-        "dup_vps": dup_vps_state(st.get("dup_vps")), "hops": hops_out, "mock": False}
+        "dup_vps": dup_vps_state(st.get("dup_vps")), "hops": hops_out, "donor": donor_state(st.get("donor")),
+        "mock": False}
 
 
 class LiveRuntime:
@@ -170,6 +199,15 @@ class LiveRuntime:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._wake = threading.Event()
+        #: bumped when anything rt()/meta()/node_running() returns changed (views, state, mod_up, version, nodes,
+        #: checks): the SSE snapshot of server.py is recomputed only then (19.11.2026, CPU)
+        self.rev = 0
+        #: () -> bool: somebody watches live (an SSE stream is open); None - always (the old behaviour)
+        self.active_fn: Optional[Callable[[], bool]] = None
+        self.idle_s = IDLE_POLL_S
+
+    def _bump(self) -> None:
+        self.rev += 1
 
     # ── polling ──
     def poll_once(self) -> None:
@@ -194,9 +232,14 @@ class LiveRuntime:
         version = self.version
         if up and (not self.mod_up or version is None):
             version = self.client.version()
+        nviews = {str(v.get("id")): v for v in views if v.get("id")}
+        nstate = {str(k): v for k, v in state.items() if isinstance(v, dict)}
         with self._lock:
-            self.views = {str(v.get("id")): v for v in views if v.get("id")}
-            self.state = {str(k): v for k, v in state.items() if isinstance(v, dict)}
+            if (nviews != self.views or nstate != self.state or up != self.mod_up
+                    or (version if up else None) != self.version):
+                self._bump()
+            self.views = nviews
+            self.state = nstate
             self.mod_up, self.version = up, (version if up else None)
             self.polled_at = time.time()
         if self.nodes_fn is not None and time.time() - self.nodes_at >= NODES_EVERY_S:
@@ -205,9 +248,19 @@ class LiveRuntime:
             except Exception:
                 nodes = None
             with self._lock:
+                if nodes != self.nodes:
+                    self._bump()
                 self.nodes, self.nodes_at = nodes, time.time()
 
+    def _busy(self) -> bool:
+        try:
+            return self.active_fn is None or bool(self.active_fn())
+        except Exception:
+            return True
+
     def ensure_fresh(self, max_age: float = 2.5) -> None:
+        if not self._busy():                     # idle poller (no live view): REST reads as fresh as before
+            max_age = min(max_age, self.poll_s)
         if time.time() - self.polled_at > max_age:
             self.poll_once()
 
@@ -221,7 +274,7 @@ class LiveRuntime:
                     self.poll_once()
                 except Exception:
                     pass
-                self._wake.wait(self.poll_s)
+                self._wake.wait(self.poll_s if self._busy() else max(self.poll_s, self.idle_s))
                 self._wake.clear()
         self._thread = threading.Thread(target=loop, daemon=True, name="webui-mod-poll")
         self._thread.start()
@@ -280,6 +333,7 @@ class LiveRuntime:
             if key in self.checks and self.checks[key]["state"] == "running":
                 return {"ok": False, "error": "проверка уже идёт", "busy": True}
             self.checks[key] = {"state": "running", "at": time.time()}
+            self._bump()
         self._emit("check", {"cid": cid, "index": int(index), "state": "running"})
         try:
             res = self.client.check(cid, index)
@@ -288,6 +342,7 @@ class LiveRuntime:
         state = "ok" if res.get("ok") else "fail"
         with self._lock:
             self.checks.pop(key, None)
+            self._bump()
         ev = {"cid": cid, "index": int(index), "state": state}
         if res.get("error"):
             ev["error"] = str(res["error"])
@@ -332,15 +387,49 @@ class MockRuntime:
         self.listeners: list = []
         self.mod_up = True
         self.version = "mock"
-        # the reserve node (18.11.2026, server.load_data sets these): its chain id, settings "parallel_nodes", the
-        # levels "reserve_pool" "default_all" gives a chain ({hop index: ["@reserve"]})
-        self.reserve_cid: Optional[str] = None
-        self.reserve_on = True
+        # the reserve nodes (18.11.2026, server.load_data sets these) by slot (1 - "Резервный узел", 2 - "Резервный
+        # узел 2", RESERVE2_DONOR_CONTRACT.md): their chain ids, their final switch (slot 1 - settings
+        # "parallel_nodes", slot 2 - and "reserve2" "enabled"); the levels "default_all" gives a chain ({hop index:
+        # ["@reserve", "@reserve2"]}). reserve_cid / reserve_on - slot 1 (the older attributes).
+        self.reserve_cids: dict[int, Optional[str]] = {1: None, 2: None}
+        self.reserve_ons: dict[int, bool] = {1: True, 2: False}
         self.levels_fn: Optional[Callable[[dict], dict]] = None
+        # "Донор прокси вне очереди" (RESERVE2_DONOR_CONTRACT.md 2.4, POST /api/sandbox/donor): the levels marked dead
+        # {cid: {key}} and the donors they hold {cid: {key: {sid, from, from_name, from_hop, mode, since, ok, ms,
+        # active}}}; key "<hop>" | "u:<uid>"
+        self.dead_levels: dict[str, set] = {}
+        self.donors: dict[str, dict] = {}
+
+    @property
+    def reserve_cid(self) -> Optional[str]:
+        return self.reserve_cids.get(1)
+
+    @reserve_cid.setter
+    def reserve_cid(self, v: Optional[str]) -> None:
+        self.reserve_cids[1] = v
+
+    @property
+    def reserve_on(self) -> bool:
+        return bool(self.reserve_ons.get(1))
+
+    @reserve_on.setter
+    def reserve_on(self, v: bool) -> None:
+        self.reserve_ons[1] = bool(v)
 
     def clear(self) -> None:
         self.m.clear()
         self.nodes_up.clear()
+        self.dead_levels.clear()
+        self.donors.clear()
+
+    def _slot_of(self, cid: str) -> int:
+        return next((k for k, v in self.reserve_cids.items() if v and v == cid), 0)
+
+    def _reserve_up(self, slot: int) -> bool:
+        rm = self.m.get(self.reserve_cids.get(slot) or "")
+        if rm is not None and rm["state"] == "starting" and time.time() - rm["since"] >= START_DELAY_S:
+            rm["state"] = "up"
+        return bool(self.reserve_ons.get(slot) and rm is not None and rm["state"] == "up")
 
     def meta(self) -> dict:
         return {"up": True, "version": "mock"}
@@ -361,7 +450,8 @@ class MockRuntime:
         m = self.m.get(cid)
         if m is None:
             up = bool(chain and chain.get("auto") and chain.get("hops"))
-            if cid == self.reserve_cid and not self.reserve_on:
+            slot = self._slot_of(cid)
+            if slot and not self.reserve_ons.get(slot):
                 up = False                       # the reserve node off: the mod keeps it stopped
             m = self.m[cid] = {"state": "up" if up else "down", "since": 0.0, "pings": {}, "checked": 0.0}
         if m["state"] == "starting" and time.time() - m["since"] >= START_DELAY_S:
@@ -400,12 +490,17 @@ class MockRuntime:
             levels = (self.levels_fn(chain) or {}) if self.levels_fn is not None else {}
         except Exception:                        # noqa: BLE001 - the mock never breaks a chain
             levels = {}
-        rm = self.m.get(self.reserve_cid or "")
-        if rm is not None and rm["state"] == "starting" and time.time() - rm["since"] >= START_DELAY_S:
-            rm["state"] = "up"
-        reserve_up = bool(self.reserve_on and rm is not None and rm["state"] == "up")
+        reserve_up = {1: self._reserve_up(1), 2: self._reserve_up(2)}
+        dead = self.dead_levels.get(cid) or set()
+        donors = self.donors.get(cid) or {}
         for i, h in enumerate(out["hops"]):
             st, ms = m["pings"].get(i, ("unknown", None)) if m["state"] == "up" else ("unknown", None)
+            # POST /api/sandbox/donor {dead: true}: the whole level is dead (its own proxy and every reserve)
+            keys = [str(i)] + (sorted(k for k in dead | set(donors) if str(k).startswith("u:")) if i == 0 else [])
+            lvl_dead = m["state"] == "up" and any(k in dead for k in keys)
+            don_key = next((k for k in keys if k in donors), None)
+            if lvl_dead:
+                st, ms = "dead", None
             h.update(status=st, ping_ms=ms, checking=False)
             # "Резервный узел" in parallel: every member alive with its own (stable) ping while the chain is up
             sids = [x for x in (hops[i].get("parallel") or []) if isinstance(x, str)] if i < len(hops) else []
@@ -416,17 +511,26 @@ class MockRuntime:
                     for x in ((s_ or {}).get("hop") or {}).get("parallel") or [] if isinstance(s_, dict) else []:
                         if isinstance(x, str) and x not in sids:
                             sids.append(x)
-            if sids and m["state"] == "up":
+            if (sids or don_key) and m["state"] == "up":
                 # priority failover (18.11.2026): the hop's own proxy carries the level while it answers, else the
                 # first reserve (the mock has every reserve alive)
-                # "@reserve" (the chain "Резервный узел") answers only while that chain is up
+                # "@reserve" / "@reserve2" (the chains "Резервный узел" / "Резервный узел 2", both may stand at one
+                # level) answer only while that chain is up; a dead level (sandbox donor) - only its donor answers
                 own_ok = st != "dead"
-                oks = [reserve_up if sid == "@reserve" else True for sid in sids]
+                oks = [False if lvl_dead else reserve_up[1] if sid == "@reserve" else reserve_up[2]
+                       if sid == "@reserve2" else True for sid in sids]
                 first = next((j for j, ok in enumerate(oks) if ok), None)
                 h["par"] = ([{"sid": str(hops[i].get("ref") or ""), "ok": own_ok, "ms": ms if own_ok else None,
                               "main": True, "active": own_ok}]
                             + [{"sid": sid, "ok": oks[j], "ms": _seed("ping", sid).randint(35, 260) if oks[j] else None,
                                 "main": False, "active": not own_ok and j == first} for j, sid in enumerate(sids)])
+                if don_key is not None:          # the donor: the LAST member, carries only a dead level
+                    d = donors[don_key]
+                    d_on = not own_ok and first is None and d.get("ok") is not False
+                    d["active"] = d_on
+                    h["par"].append({"sid": d["sid"], "ok": d.get("ok") is not False, "ms": d.get("ms"),
+                                     "main": False, "active": d_on, "donor": True})
+        out["donor"] = {k: dict(v) for k, v in donors.items()} if m["state"] == "up" else {}
         up = m["state"] == "up" and hops
         out.update(state=m["state"], running=m["state"] in ("up", "starting"), mock=True, checking=False,
                    exit_ip=fake_ip(hops[-1].get("ref", "")) if up else None,

@@ -4,9 +4,12 @@
  * the journal. #/mods/apps/<sys> lights the program up (FOCUS of the host); .../chain/<cid> - the page "+ App.exe". */
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ExternalLink, Plus, RefreshCw, ScrollText, ShieldCheck } from "lucide-react";
+import { AlertTriangle, ExternalLink, Plus, RefreshCw, ScrollText, Settings2, ShieldCheck } from "lucide-react";
+import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { errText } from "../../api";
@@ -104,6 +107,7 @@ function Header({ st, m }: { st: AppsState; m: ModInfo }) {
           <Tip text="Открыть окно мода (старый вид, Tk)">
             <Button size="xs" variant="ghost" onClick={() => void openMod(m.id, m.title)} data-testid="apps-open-window"><ExternalLink /><span className="max-sm:hidden">Старый вид</span></Button>
           </Tip>
+          <AppsGear st={st} />
         </div>
       </div>
       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
@@ -158,6 +162,64 @@ function Header({ st, m }: { st: AppsState; m: ModInfo }) {
       )}
       {status && <div className="mt-2 truncate text-[12px] text-muted-foreground" data-testid="apps-status" title={status}>{status}</div>}
     </section>
+  );
+}
+
+const NOCLONE_TEXT = "Подключать к цепочке без дубля";
+const NOCLONE_HINT = "Включено - приложение подключается к самой выбранной цепочке, без копии, и делит её с другими. Выключено - для приложения создаётся дубль цепочки со своим портом; повторный выбор той же цепочки берёт уже созданный дубль. Служебные цепочки On-Bridge копируются всегда.";
+
+/** ⚙ of the section -> the dialog «Настройки мода Приложения»: «Подключать к цепочке без дубля» = !settings apps_chain_clone
+ * (on by default; GET/PUT /mod/apps/chain_clone). Read on open (the state's chain_clone until then); a change works from
+ * the next choice of a chain. */
+function AppsGear({ st }: { st: AppsState }) {
+  const [open, setOpen] = useState(false);
+  const [clone, setClone] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  const noclone = !(clone ?? !!st.chain_clone);
+  const show = async () => {
+    setOpen(true);
+    try { setClone((await api.getChainClone()).enabled); } catch (e) { toast.error(errText(e)); }
+  };
+  const flip = async (v: boolean) => {
+    setBusy(true);
+    setClone(!v);
+    try {
+      const r = await api.putChainClone(!v);
+      setClone(r.enabled);
+      toast.success(r.enabled ? "Без дубля: выключено - для приложения будет создаваться дубль цепочки" : "Без дубля: включено - приложение подключается к самой цепочке");
+    } catch (e) {
+      setClone(v);
+      toast.error(errText(e));
+    } finally {
+      setBusy(false);
+      void refresh();
+    }
+  };
+  return (
+    <>
+      <Tip text="Настройки мода «Приложения»">
+        <Button size="icon-xs" variant="ghost" onClick={() => void show()} data-testid="apps-gear" aria-label="Настройки мода"><Settings2 /></Button>
+      </Tip>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent data-testid="apps-settings-dlg" className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Настройки мода «Приложения»</DialogTitle>
+            <DialogDescription className="sr-only">Настройки мода «Приложения»</DialogDescription>
+          </DialogHeader>
+          <label className="flex cursor-pointer items-start gap-3 rounded-md border p-3" data-testid="apps-settings-noclone-row" data-on={noclone ? "1" : "0"}>
+            <span className="flex-1">
+              <span className="block text-[13px] font-medium">{NOCLONE_TEXT}</span>
+              <span className="mt-1 block text-xs text-muted-foreground" data-testid="apps-settings-noclone-hint">{NOCLONE_HINT}</span>
+            </span>
+            <Switch data-testid="apps-settings-noclone" checked={noclone} disabled={busy} aria-label={NOCLONE_TEXT}
+              onCheckedChange={(v) => void flip(v)} />
+          </label>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setOpen(false)} data-testid="apps-settings-close">Закрыть</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }
 

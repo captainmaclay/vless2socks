@@ -191,6 +191,11 @@ def create_backup_archive(extra_files: Optional[list] = None) -> bytes:
             zf.write(SETTINGS_FILE, arcname="settings.json")
         if ENV_FILE.exists():
             zf.write(ENV_FILE, arcname=".env")
+        try:
+            import ip_history                       # its writes are merged (SAVE_DELAY): pending records first
+            ip_history.flush()
+        except Exception:
+            pass
         if IP_HISTORY_FILE.exists():
             zf.write(IP_HISTORY_FILE, arcname="ip_history.json")
         for name in wanted:

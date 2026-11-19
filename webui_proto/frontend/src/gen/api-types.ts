@@ -878,6 +878,125 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/settings/reserve2": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Reserve2 Setting
+         * @description ⚙ "Резервный узел 2": settings "reserve2" "enabled" as stored -> {enabled} (no key - false).
+         */
+        get: operations["get_reserve2_setting_api_settings_reserve2_get"];
+        /**
+         * Put Reserve2 Setting
+         * @description {enabled: bool} - settings "reserve2" "enabled" ("Резервный узел 2", RESERVE2_DONOR_CONTRACT.md 1.2): on - the
+         *     chain is made when there is none (its port allocated) and started while "parallel_nodes" is on too; off - stopped
+         *     and hidden, never removed. -> {enabled} (stored). 422 - not a bool.
+         */
+        put: operations["put_reserve2_setting_api_settings_reserve2_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/donor_nodes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Donor Nodes
+         * @description ⚙ "Донор прокси вне очереди": settings "donor_nodes" -> {enabled} (no key - true).
+         */
+        get: operations["get_donor_nodes_api_settings_donor_nodes_get"];
+        /**
+         * Put Donor Nodes
+         * @description {enabled: bool} - settings "donor_nodes" (RESERVE2_DONOR_CONTRACT.md 2.1): off - the chains mod releases every
+         *     donor (sandbox: the mock drops them). 422 - not a bool.
+         */
+        put: operations["put_donor_nodes_api_settings_donor_nodes_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/chains_speed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Chains Speed
+         * @description ⚙ "Скорость проверок": the stored preset, every preset with its intervals and summary, pending_restart.
+         */
+        get: operations["get_chains_speed_api_settings_chains_speed_get"];
+        /**
+         * Put Chains Speed
+         * @description {preset: "max"|"fast"|"eco"|"min"} - settings "chains_speed_preset". The probe cadences / the watcher step
+         *     follow at once (the mod re-reads it, REFRESH); the observatory intervals - at the next start of each xray (see
+         *     pending_restart, POST .../apply). 422 - unknown preset.
+         */
+        put: operations["put_chains_speed_api_settings_chains_speed_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/chains_speed/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply Chains Speed
+         * @description "Применить сейчас": the chain xrays with another preset's observatory start again (the chains mod's RESTART -
+         *     the plain chain / the front and its units; their connections drop for a moment). -> GET + {restarted: [cid]}.
+         *     503 - the chains mod is down; 409 - an older mod without RESTART (restart the mod).
+         */
+        post: operations["apply_chains_speed_api_settings_chains_speed_apply_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/donors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Donors
+         * @description Every donor held now: {enabled, hold_s, release_s, rows: [DonorRow + {cid, name}]}.
+         */
+        get: operations["get_donors_api_donors_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/reserve": {
         parameters: {
             query?: never;
@@ -888,7 +1007,7 @@ export interface paths {
         /**
          * Get Reserve
          * @description The block "Резервный узел" of the reserve chain's detail: its chain, mode, "default_all" and where it is
-         *     applied (reserve_json).
+         *     applied (reserve_json); `?n=2` - "Резервный узел 2". 422 - n not 1 / 2.
          */
         get: operations["get_reserve_api_reserve_get"];
         /**
@@ -920,13 +1039,14 @@ export interface paths {
          *     reserve of hop `hop` of chain `cid` (`unit` - hop 1 of that failover unit; neither - every hop AND every unit's
          *     hop 1), next to the reserves it has (at most 3 per level). -> {applied: [{hop, unit}], skipped: [{hop, unit,
          *     reason}], chain, reserve}. 404 - no chain / hop / unit; 409 - "Резервный узел" off / the reserve chain itself / no
-         *     reserve chain.
+         *     reserve chain. `?n=2` (or "n" in the body; the query wins) - "@reserve2" ("Резервный узел 2").
          */
         post: operations["post_reserve_apply_api_reserve_apply_post"];
         /**
          * Delete Reserve Apply
          * @description {cid, hop?, unit?} - "Снять": "@reserve" leaves those lists (the same targets as POST). -> {applied: [{hop,
-         *     unit}] (removed), skipped: [{hop, unit, reason}], chain, reserve}. 404 - no chain / hop / unit.
+         *     unit}] (removed), skipped: [{hop, unit, reason}], chain, reserve}. 404 - no chain / hop / unit. `?n=2` - of
+         *     "@reserve2".
          */
         delete: operations["delete_reserve_apply_api_reserve_apply_delete"];
         options?: never;
@@ -1190,6 +1310,29 @@ export interface paths {
         put?: never;
         /** Sandbox Reset */
         post: operations["sandbox_reset_api_sandbox_reset_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sandbox/donor": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sandbox Donor
+         * @description Sandbox only (409 in live): {cid, hop, unit?, dead: bool} - the mock marks that level of a recipient (the main
+         *     node / a reserve node) dead and picks a donor with chains_model.donor_pick over the mock states -> {donor:
+         *     DonorRow | null, problem: str | null}; dead false - the level lives again, its donor is released. 404 - no chain
+         *     / hop / unit; 422 - a bad body.
+         */
+        post: operations["sandbox_donor_api_sandbox_donor_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3758,6 +3901,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/main/mod/apps/chain_clone": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Chain Clone
+         * @description ⚙ "Создавать дубль цепочки": settings "apps_chain_clone" -> {enabled} (no key - false).
+         */
+        get: operations["get_chain_clone_api_main_mod_apps_chain_clone_get"];
+        /**
+         * Put Chain Clone
+         * @description {enabled: bool} - settings "apps_chain_clone"; 422 - not a bool. Nothing else changes: the chains already
+         *     chosen stay as they are, the switch works from the next choice of a chain.
+         */
+        put: operations["put_chain_clone_api_main_mod_apps_chain_clone_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/main/mod/apps/log": {
         parameters: {
             query?: never;
@@ -3825,8 +3993,10 @@ export interface paths {
         };
         /**
          * Chooser
-         * @description Every assembled chain for "Выбрать ▾" / "Другая ▾": the picture, owner, users, service (a copy is made),
-         *     `problem` - why this application may not take it.
+         * @description Every assembled chain for "Выбрать ▾" / "Другая ▾": the picture, owner, users, service, `problem` - why this
+         *     application may not take it; `copy` - choosing it gives the app a copy (a service chain, or any chain not the
+         *     app's own while "Создавать дубль цепочки" is on), `clone` - the name of the copy the app already has ("" - a new
+         *     one will be made); `chain_clone` - the switch itself.
          */
         get: operations["chooser_api_main_mod_apps_chooser_get"];
         put?: never;
@@ -5783,7 +5953,7 @@ export interface operations {
             };
         };
     };
-    get_reserve_api_reserve_get: {
+    get_reserve2_setting_api_settings_reserve2_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -5803,9 +5973,227 @@ export interface operations {
             };
         };
     };
-    put_reserve_api_reserve_put: {
+    put_reserve2_setting_api_settings_reserve2_put: {
         parameters: {
             query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_donor_nodes_api_settings_donor_nodes_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    put_donor_nodes_api_settings_donor_nodes_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_chains_speed_api_settings_chains_speed_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    put_chains_speed_api_settings_chains_speed_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    apply_chains_speed_api_settings_chains_speed_apply_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_donors_api_donors_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_reserve_api_reserve_get: {
+        parameters: {
+            query?: {
+                n?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_reserve_api_reserve_put: {
+        parameters: {
+            query?: {
+                n?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -5840,7 +6228,9 @@ export interface operations {
     };
     post_reserve_apply_api_reserve_apply_post: {
         parameters: {
-            query?: never;
+            query?: {
+                n?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -5875,7 +6265,9 @@ export interface operations {
     };
     delete_reserve_apply_api_reserve_apply_delete: {
         parameters: {
-            query?: never;
+            query?: {
+                n?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -6386,6 +6778,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    sandbox_donor_api_sandbox_donor_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -11456,6 +11883,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_chain_clone_api_main_mod_apps_chain_clone_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    put_chain_clone_api_main_mod_apps_chain_clone_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": unknown;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

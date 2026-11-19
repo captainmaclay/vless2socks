@@ -136,3 +136,17 @@ unittest: `tests/test_host_web_settings.py` (19).
 `DELETE /api/settings/system_tun/direct/{sid}`. Формат, поведение live / sandbox, data-testid - `webui_proto/API.md`,
 раздел "Main node", пункт "Direct set". Запись в live идёт через ops хоста `settings.system_tun_direct_refresh /
 _direct_add / _direct_remove` (host_web/settings.py), чтение - локально из settings и `runtime/system_tun_direct.json`.
+
+## Цепочки и Приложения: ключи settings.json вне /options (18-19.11.2026)
+Эти ключи не входят в VALUES `/api/main/options` и в карточки вкладки Настройки: их пишет бэкенд окна Цепочек
+(`backend/server.py`, live - через `server.B`, после записи REFRESH моду chains) или раздел мода Приложения
+(`main_ui/mod_apps.py`). Включаются в ⚙ окна Цепочек (`components/Settings.tsx`), в ⚙ ряда модов (api_mods.md) и в ⚙
+раздела Приложения (api_mod_apps.md).
+| Ключ | Тип / по умолчанию | Эндпоинт | Смысл |
+|---|---|---|---|
+| parallel_nodes | bool / true (нет ключа) | `GET/PUT /api/settings/parallel_nodes` | «Резервный узел» (Р1) и общий выключатель резервов (RESERVE_CHAIN_CONTRACT.md) |
+| reserve2 | `{enabled: bool, default_all: bool}` / оба false | `GET/PUT /api/settings/reserve2` `{enabled}`; `PUT /api/reserve?n=2 {default_all}` | «Резервный узел 2» (`"@reserve2"`), служебная цепочка `reserve_node: 2`; итог «вкл» = `parallel_nodes` AND `reserve2.enabled`; в ⚙ стоит сразу после «Резервного узла» и недоступен, пока тот выключен (RESERVE2_DONOR_CONTRACT.md §1) |
+| donor_nodes | bool / true (нет ключа; выключает только явный false) | `GET/PUT /api/settings/donor_nodes`, `GET /api/donors` | «Донор прокси вне очереди» - только Главному узлу и включённым Р1/Р2; от `parallel_nodes` не зависит (RESERVE2_DONOR_CONTRACT.md §2) |
+| apps_chain_clone | bool / false (только настоящий true) | `GET/PUT /api/main/mod/apps/chain_clone` | Приложения: выбор обычной цепочки даёт приложению личную копию со своим портом; в ⚙ раздела - инверсией «Подключать к цепочке без дубля» (api_mod_apps.md) |
+Все `PUT` принимают `{enabled: bool}` и отвечают `{enabled}`; не bool -> 422. Формы ответов и mock - `webui_proto/API.md`
+(«Reserve node chain», «Reserve node 2», «Out-of-queue donor») и api_mod_apps.md.

@@ -52,6 +52,12 @@ def sandbox_reset():
     return {"ok": True}
 
 
+#: the loop tick and the host liveness ping period: 0.25 s both, as before 19.11.2026 (the UI is as fresh as before
+#: while it is shown; the loop runs only while a /api/main/events stream is open, and the page closes its streams
+#: while hidden - frontend lib/visibility.ts)
+LOOP_TICK_S = 0.25
+HOST_EVERY_S = 0.25
+
 _loop_lock = threading.Lock()
 _loop_thread: threading.Thread | None = None
 
@@ -74,21 +80,25 @@ def _poll_loop() -> None:
     broadcast via ctx.emit to every open queue (a per-stream loop would hand each change to one stream only)."""
     global _loop_thread
     last_up = None
+    ping_at = 0.0
     while True:
         with _loop_lock:
             if not ctx._QUEUES:
                 _loop_thread = None
                 return
-        try:
-            up = ctx.host().up()
-        except Exception:                           # noqa: BLE001
-            up = False
-        if up != last_up:
-            last_up = up
-            ctx.emit("host", {"up": up})
+        now = time.monotonic()
+        if now >= ping_at:                          # app.ping every HOST_EVERY_S
+            ping_at = now + HOST_EVERY_S
+            try:
+                up = ctx.host().up()
+            except Exception:                       # noqa: BLE001
+                up = False
+            if up != last_up:
+                last_up = up
+                ctx.emit("host", {"up": up})
         for name, data in _run_pollers(time.monotonic()):
             ctx.emit(name, data)
-        time.sleep(0.25)
+        time.sleep(LOOP_TICK_S)
 
 
 def _ensure_loop() -> None:
@@ -112,6 +122,8 @@ async def events(request: Request):
         try:
             up = await asyncio.to_thread(lambda: ctx.host().up())
             yield {"event": "host", "data": json.dumps({"up": up})}
+            for name, data in ctx.take_pending():
+                yield {"event": name, "data": json.dumps(data, ensure_ascii=False, default=str)}
             while True:
                 if await request.is_disconnected():
                     break

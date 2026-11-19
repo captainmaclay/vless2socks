@@ -81,9 +81,14 @@ CONSOLE_PORT = env_port(mod_port_var(MOD_ID), 10197)
 CONTROL_MAX = 64 * 1024
 CONTROL_READ_S = 2.0
 UI_TICK_MS = 50
+UI_IDLE_AFTER = 20                              # empty ticks in a row before the slow tick
+UI_IDLE_TICK_MS = 200                           # the Tk thread looks for work this often when idle
 WATCH_S = 2.0                                   # mtime poll of settings.json, TUN state
 NODES_EVERY = 2                                 # NODE_LIST every this many watch ticks
 TASK_EVERY = 30                                 # task_state (runs schtasks) every this many watch ticks
+#: CPU (19.11.2026): with neither the Tk window shown nor the web view asking (WEB) for this long, the watch thread
+#: only follows settings.json; NODE_LIST / chains / VIEWS / schtasks / the header wait until somebody looks again
+WEB_ACTIVE_S = 30.0
 GEOMETRY_KEY = "apps_console_geometry"
 DEFAULT_WH = (560, 720)
 FOCUS_MS = 4000                                 # how long FOCUS lights up an application
@@ -302,6 +307,8 @@ class AppsConsole:
         _set_app_id()
         _set_dpi_aware()
         self.root = tk.Tk()
+        self._tk_shown = not background          # watch thread: draws / asks the host only while somebody looks
+        self._web_seen = 0.0
         if background:
             self.root.withdraw()
         global SCALE
@@ -341,8 +348,17 @@ class AppsConsole:
         self._jobs.put(fn)
 
     def _take_jobs(self) -> None:
+        # CPU (19.11.2026): 20 wake-ups a second only while work comes; idle for a second -> 5 a second
         try:
-            self._jobs_after = self.root.after(UI_TICK_MS, self._take_jobs)
+            first = self._jobs.get_nowait()
+        except queue.Empty:
+            first = None
+        self._idle_ticks = 0 if first is not None else getattr(self, "_idle_ticks", 0) + 1
+        delay = UI_TICK_MS if self._idle_ticks < UI_IDLE_AFTER else UI_IDLE_TICK_MS
+        try:
+            self._jobs_after = self.root.after(delay, self._take_jobs)
+            if first is not None:
+                self.root.after(0, self._job(first))
             while True:
                 self.root.after(0, self._job(self._jobs.get_nowait()))
         except queue.Empty:
@@ -398,31 +414,46 @@ class AppsConsole:
         def watch():
             stamp = _mtime(settings_file())
             tick = 0
+            was_active = True
             while not self._quitting:
                 try:
                     now = _mtime(settings_file())
+                    active = self._looked_at()
+                    if active and not was_active:
+                        tick = 0                     # somebody looks again: everything at once, the task too
+                        self._recheck_task()
+                    was_active = active
                     if now != stamp:
                         stamp = now
                         self.reload(outside=True)
                         self.reload_chains()
-                        self.fetch_views()
+                        if active:
+                            self.fetch_views()
+                    elif not active:
+                        pass                         # nobody looks: no NODE_LIST / VIEWS / schtasks / redraws
                     elif tick % CHAINS_EVERY == 0:
                         self.reload_chains()
                         self.fetch_views()
-                    if tick % NODES_EVERY == 0:
+                    if active and tick % NODES_EVERY == 0:
                         self.fetch_nodes()
-                    if tick and tick % TASK_EVERY == 0:
+                    if active and tick and tick % TASK_EVERY == 0:
                         self._recheck_task()
                     if tick % max(1, int(mod_update.CHECK_EVERY_S / WATCH_S)) == 0:
                         stale = mod_update.is_stale(CODE_STAMP, code_stamp)
                         self._ui(lambda: self.update_notice.set(stale))
-                    self._ui(self.update_header)
+                    if active:
+                        self._ui(self.update_header)
                 except Exception as e:
                     log(f"watch: {e}")
                 tick += 1
                 time.sleep(WATCH_S)
         threading.Thread(target=lambda: _quiet(start_up), daemon=True, name="apps-start-up").start()
         threading.Thread(target=watch, daemon=True, name="apps-watch").start()
+
+    def _looked_at(self) -> bool:
+        """The Tk window is shown or the web view asked within WEB_ACTIVE_S (any thread)."""
+        return bool(getattr(self, "_tk_shown", True)) or (
+            time.monotonic() - float(getattr(self, "_web_seen", 0.0)) < WEB_ACTIVE_S)
 
     def _check_task(self) -> str:
         from vless2socks import app_tun
@@ -2407,6 +2438,7 @@ class AppsConsole:
         if self._tray is None:
             self.root.iconify()
             return
+        self._tk_shown = False
         self.root.withdraw()
 
     def show_default(self) -> None:
@@ -2424,6 +2456,9 @@ class AppsConsole:
         self.show()
 
     def show(self) -> None:
+        if not getattr(self, "_tk_shown", True):
+            self._tk_shown = True
+            self.refresh_once()                      # the watch thread skipped NODE_LIST / chains while hidden
         self.root.deiconify()
         self.root.state("normal")
         if self._big_icons:
@@ -2527,6 +2562,11 @@ class AppsConsole:
             return "OK"
         if verb == "WEB":                             # the web view of the main window (apps_web.py)
             import apps_web
+            refresh = getattr(self, "refresh_once", None)
+            if not AppsConsole._looked_at(self) and callable(refresh):
+                self._web_seen = time.monotonic()
+                refresh()                             # nobody looked for a while: nodes / chains are fresh again
+            self._web_seen = time.monotonic()
             return apps_web.reply(self, rest, LOG, stale=lambda: mod_update.is_stale(CODE_STAMP, code_stamp))
         return "UNKNOWN"
 

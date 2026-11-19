@@ -1,5 +1,5 @@
 /** Обзор: the proxy card (CardModel of Tk) + its menus: right click (3.4), 📁 groups (3.7), "…" service names (3.1). */
-import { useState } from "react";
+import { memo, useState } from "react";
 import { Globe, Loader2, MoreHorizontal, Pencil, Folder, Compass, Settings2 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -65,10 +65,11 @@ interface CardProps {
   drag?: { draggable: boolean; onDragStart: () => void; onDragOver: (e: React.DragEvent) => void; onDrop: () => void; onDragEnd: () => void; over: boolean; dragging: boolean };
 }
 
-export function ProxyCard({ r, selectMode, selected, onSelect, drag }: CardProps) {
+/** 19.11.2026 (CPU): memo - with stable props from the page only the card whose row changed re-renders */
+export const ProxyCard = memo(function ProxyCard({ r, selectMode, selected, onSelect, drag }: CardProps) {
   const refresh = useRefresh();
   const run = useRun();
-  const { go } = useShell();
+  const go = useShell((st) => st.go);
   const [menuOpen, setMenuOpen] = useState(false);
   const t = `ov-card-${r.sid}`;
   const toggleCls = r.toggle.state === "stop" ? "destructive" : r.toggle.state === "busy" ? "secondary" : "success";
@@ -143,7 +144,7 @@ export function ProxyCard({ r, selectMode, selected, onSelect, drag }: CardProps
       {menuOpen && <CardContextMenu r={r} />}
     </ContextMenu>
   );
-}
+});
 
 function CardContextMenu({ r }: { r: CardRow }) {
   const refresh = useRefresh();

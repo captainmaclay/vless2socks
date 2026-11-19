@@ -71,6 +71,32 @@ export const TID = {
   reserveOk: "btn-reserve-ok",
   confirmOk: "btn-confirm-ok",
   confirmCancel: "btn-confirm-cancel",
+  // «Резервный узел 2» (RESERVE2_DONOR_CONTRACT.md §1.4): the slot-1 ids + data-slot="2" / data-reserve-chain="2"
+  rsvchainPlaque: "rsvchain-plaque",
+  rsvchainOnoff: "rsvchain-onoff",
+  rsvchainBlock: "rsvchain-block",
+  rsvchainEnabledSwitch: "rsvchain-enabled-switch",
+  rsvNode: "rsv-node",
+  rsv2Plaque: "rsv2-plaque",
+  rsv2Section: "rsv2-section",
+  rsv2Switch: "rsv2-switch",
+  rsv2Hint: "rsv2-hint",
+  modsRsv2Row: "mods-rsv2-row",
+  modsRsv2: "mods-rsv2",
+  modsRsv2Open: "mods-rsv2-open",
+  modsRsv2Hint: "mods-rsv2-hint",
+  // «Донор прокси вне очереди» (RESERVE2_DONOR_CONTRACT.md §2.5)
+  donorNode: "donor-node",
+  donorLent: "donor-lent",
+  chainDonor: "chain-donor",
+  chainLent: "chain-lent",
+  rsvchainDonors: "rsvchain-donors",
+  rsvchainDonor: "rsvchain-donor",
+  donorSection: "donor-section",
+  donorSwitch: "donor-switch",
+  donorHint: "donor-hint",
+  modsDonorRow: "mods-donor-row",
+  modsDonor: "mods-donor",
 } as const;
 
 export const L = (page: Page) => {

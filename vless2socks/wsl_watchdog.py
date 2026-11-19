@@ -145,7 +145,9 @@ def parse_running_distros(list_output: str) -> list[str]:
 
 
 class WslWatchdog:
+    # 19.11.2026: back to 30 s everywhere (user: recovery speed over CPU); poke() probes right away besides.
     POLL_INTERVAL = 30.0
+    IDLE_INTERVAL = 30.0           # no distro running / disabled / WSL unavailable (same as POLL_INTERVAL)
     RECHECK_INTERVAL = 10.0        # between probes while a failure is being confirmed
     FAILURES_TO_RECOVER = 3
     RESUME_GRACE = 45.0            # WSL needs time to thaw after sleep
@@ -215,6 +217,10 @@ class WslWatchdog:
         self._failures = 0
         self._wake_event.set()
 
+    def poke(self) -> None:
+        """Probe now (a caller saw wsl.exe misbehave) instead of waiting for the next rare healthy tick."""
+        self._wake_event.set()
+
     def note_resume(self, grace: Optional[float] = None) -> None:
         """The machine just woke up (or WSL was restarted on purpose): forget failures, give WSL time."""
         self._failures = 0
@@ -268,7 +274,7 @@ class WslWatchdog:
     def tick(self) -> float:
         if not self.enabled:
             self._set_state(STATUS_IDLE, "watchdog disabled")
-            return self.POLL_INTERVAL
+            return self.IDLE_INTERVAL
 
         now = self._clock()
         if now < self._grace_until:
@@ -300,7 +306,7 @@ class WslWatchdog:
                 if health.status == STATUS_OK:
                     self._known_running = list(health.running)
                 self._set_state(health.status, health.detail)
-                return self.POLL_INTERVAL
+                return self.POLL_INTERVAL if health.status == STATUS_OK else self.IDLE_INTERVAL
 
             self._failures += 1
             self._set_state(health.status, health.detail)

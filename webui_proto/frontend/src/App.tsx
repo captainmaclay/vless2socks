@@ -7,7 +7,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { AppsPage } from "@/components/AppsPage";
 import { ChainDetail } from "@/components/ChainDetail";
 import { ChainList } from "@/components/ChainList";
-import { reserveOf, RSV_ID, visibleChains } from "@/components/ReserveChain";
+import { reserveOf, RSV2_ID, RSV_ID, visibleChains } from "@/components/ReserveChain";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ConfirmDialog, NodePicker, RenameDialog, ReserveDialog } from "@/components/Dialogs";
 import { SetEditor, SetsDialog, SetsPicker } from "@/components/Sets";
@@ -62,9 +62,12 @@ export default function App({ embedded = false }: { embedded?: boolean } = {}) {
   useEffect(() => {
     if (!q.data) return;
     // default: the first ordinary chain (the main node stays first in the list, but is not picked by itself)
-    // RSV_ID - "open the reserve node" before its cid was known (⚙ of the mods, links): its chain
-    const rc = reserveOf(q.data);
-    if (selectedId === RSV_ID && rc.on && rc.chain) { select(rc.chain.id); return; }
+    // RSV_ID / RSV2_ID - "open the reserve node (2)" before its cid was known (⚙ of the mods, links): its chain
+    const alias = selectedId === RSV_ID ? 1 : selectedId === RSV2_ID ? 2 : 0;
+    if (alias) {
+      const rc = reserveOf(q.data, alias);
+      if (rc.on && rc.chain) { select(rc.chain.id); return; }
+    }
     if (!selectedId || !chains.some((c) => c.id === selectedId)) select((chains.find((c) => !c.system_tun && !c.reserve_node) ?? chains[0])?.id ?? null);
   }, [q.data, selectedId, chains, select]);
 

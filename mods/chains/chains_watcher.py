@@ -115,11 +115,29 @@ import chains_texts
 import chains_units
 import chains_on_demand
 
-INTERVAL = 20.0
+INTERVAL = 20.0                                   # a step while a chain is down / undecided / backing off
+                                                  # (= preset "max"; the loop takes step_interval() - the speed
+                                                  # preset of ⚙, vless2socks.chain_speed, 19.11.2026)
+# 19.11.2026: the trigger model (a longer idle step, rarer re-checks of healthy chains / parallel members / "fast"
+# candidates) was rolled back by the user (failover over CPU): every probe on every 20 s step again. Only the extra
+# speed stays - an xray exit (EXIT_HOOKS), wake() and a back-off that ends wake the step earlier.
+IDLE_INTERVAL = INTERVAL                          # 19.11.2026: back to 20 s always (user: failover over CPU)
+HEALTHY_RECHECK_S = 0.0                           # 19.11.2026: 0 - a full probe every step as before
+RESERVE_RECHECK_S = 0.0                           # 19.11.2026: 0 - the parallel members every step as before
 START_GAP = 60.0
+
+
+def step_interval() -> float:
+    """The step of the speed preset of ⚙ stored now (vless2socks.chain_speed "watcher_s", 19.11.2026: read live, no
+    restart); unreadable - INTERVAL (= preset "max")."""
+    try:
+        from vless2socks import chain_speed
+        return float(chain_speed.watcher_s())
+    except Exception:                                  # noqa: BLE001
+        return INTERVAL
 ON_DEMAND_GAP_S = chains_units.ON_DEMAND_GAP_S    # lean startup: on-demand starts of hop 1 candidates (16.11.2026)
 BACKOFF = (30.0, 60.0, 120.0, 300.0)
-EXIT_IP_EVERY = 600.0
+EXIT_IP_EVERY = 600.0                             # (and after every (re)start / path change)
 SHARED_RETRY_S = 30.0                             # chains_model.shares_bridges: retry at most every 30 s (17.11.2026)
 BAD_BRIDGE_S = 600.0                              # a bridge that did not carry the node: skipped for this chain
 VIA_PROBE_S = 8.0                                 # a bridge's own port (5 s cut live bridges under load, 17.11.2026)
@@ -177,6 +195,9 @@ def _awg_factory(chain_dir: Path, name: str):
 
 def _now_text() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+_DONOR_LOCK = threading.RLock()                   # a bare Watcher (tests: Watcher.__new__) has no _lock
 
 
 class Watcher:
@@ -248,6 +269,15 @@ class Watcher:
         # the main node on the user's own sets, all of them dead: the fallback proxy of the direct set (17.11.2026)
         self._fb_sid: dict[str, str] = {}        # chain id -> the fallback sid (memory only: the ref is not changed)
         self._fb_recheck_at: dict[str, float] = {}   # chain id -> clock of the next try of the user's own sets
+        # "Резервный узел 2" (RESERVE2_DONOR_CONTRACT.md §1.3): {slot: the reserve chain of this step | False}
+        self.reserve_rcs: dict = {}
+        self._step_data: Optional[dict] = None    # what this step loaded (read only: the donor checks)
+        # "Донор прокси вне очереди" (§2.3): memory only - never settings.json / a hop ref / a BridgeClaims claim
+        self._donors: dict[str, dict] = {}        # chain id -> {"<hop index>" | "u:<unit id>": the donor}
+        self._dead_since: dict[tuple, float] = {}  # (chain id, key) -> clock since the whole level is dead
+        self._alive_since: dict[tuple, float] = {}  # (chain id, key) -> clock since an own member answers again
+        self._donor_bad: dict[tuple, dict] = {}   # (chain id, key) -> {sid: clock} - a donor that did not carry
+        self._donor_hk: dict[str, str] = {}       # chain id -> _hops_key of the chain its donors were given for
         self.privates: dict[str, list] = {}       # chain id -> the private AmneziaWG copies (chain_awg.PrivateAWG)
         self._reserved: dict[str, str] = {}       # sid -> chain id: reserved on the host (confirmed this step)
         self._reserve_errs: dict[str, str] = {}   # sid -> why it is not reserved
@@ -255,6 +285,13 @@ class Watcher:
         self._released_at: dict[str, float] = {}  # sid -> clock of the last release
         self._reserve_old: Optional[float] = None  # clock when the host answered UNKNOWN to NODE_RESERVE
         self._fast_at: dict[tuple, float] = {}     # (chain id, hop index) -> clock of the last switch
+        # trigger model (19.11.2026): chain id -> clock of its last full check / "fast" measure / parallel probe;
+        # the chains whose xray exited by itself (chain_runtime.EXIT_HOOKS) - checked in full on the next step
+        self._checked_at: dict[str, float] = {}
+        self._fast_meas_at: dict[str, float] = {}
+        self._par_at: dict[str, float] = {}
+        self._trig: set[str] = set()
+        self._healthy_now: dict[str, bool] = {}
         self._save_lock = threading.RLock()       # one load-merge-save of "chains" at a time (the runner too)
         # chains run in parallel: every PICK / WRITE of a shared choice (ports, bridge / hop picks, NODE_START,
         # NODE_CHAIN_BRIDGE) is made under this lock on the data as stored NOW; probes and waits run outside it
@@ -434,6 +471,55 @@ class Watcher:
                 self._force.add(c)
         self.wake()
 
+    def _healthy(self, cid: str) -> bool:
+        """Trigger model (19.11.2026): the plain chain is up (its last check passed, no error), its xray runs, it did
+        not exit by itself meanwhile and its last full check is younger than HEALTHY_RECHECK_S - no probe now."""
+        with self._lock:
+            if cid in self._trig or cid in self._force:
+                return False
+            st = dict(self.chain_state.get(cid) or {})
+        at = self._checked_at.get(cid)
+        if at is None or self.clock() - at >= HEALTHY_RECHECK_S:
+            return False
+        if st.get("ok") is not True or st.get("error"):
+            return False
+        proc = self.procs.get(cid)
+        try:
+            return bool(proc is not None and proc.running())
+        except Exception:                              # noqa: BLE001
+            return False
+
+    def _on_exit(self, proc_id: str) -> None:
+        """chain_runtime.EXIT_HOOKS: a plain chain's xray exited by itself - the next step (now) checks it in full."""
+        cid = str(proc_id)
+        if cid in self.procs:
+            with self._lock:
+                self._trig.add(cid)
+            self.log(f"{cid}: xray exited by itself - checked now (trigger)")
+            self.wake()
+
+    def _step_pause(self) -> float:
+        """How long the loop waits for the next step: the step of the speed preset (step_interval(), "max" =
+        INTERVAL) while a chain is down / undecided, the host is down, the startup is not over or a runner of
+        sub-chains is not steady; else the same (IDLE_INTERVAL when set apart from INTERVAL). A back-off ending
+        earlier shortens it; wake() / an xray exit end it at once."""
+        now = self.clock()
+        with self._lock:
+            busy = (self.host_up is not True or not self._boot_done or bool(self._trig) or bool(self._force)
+                    or any(st.get("running") and (st.get("ok") not in (True, "main") or st.get("error"))
+                           for st in self.chain_state.values()))
+            retry = [t - now for t in self._retry_at.values()]
+        if not busy:
+            try:
+                busy = any(not self.units._steady(r) for r in list(self.units.runs.values()))
+            except Exception:                          # noqa: BLE001
+                busy = True
+        step = step_interval()
+        pause = step if busy else max(step, IDLE_INTERVAL if IDLE_INTERVAL != INTERVAL else step)
+        if retry:
+            pause = min(pause, max(1.0, min(retry) + 0.5))
+        return pause
+
     def is_running(self, cid: str) -> bool:
         proc = self.procs.get(cid)
         try:
@@ -455,6 +541,8 @@ class Watcher:
         self.cand_ports.pop(cid, None)
         self.par_ports.pop(cid, None)
         self._restart_why.pop(cid, None)          # a reason of a restart that will not come (stopped)
+        with self._lock:                          # an exit trigger of a chain we stop is moot (no busy pause forever)
+            self._trig.discard(cid)
         self._stop_privates(cid)
         if proc is not None:
             try:
@@ -499,6 +587,25 @@ class Watcher:
                 self.reserve_rc = copy.deepcopy(chains_model.reserve_chain(data)) or False
             except Exception:                              # noqa: BLE001 - an older model: no reserve chain
                 self.reserve_rc = None
+            # "Резервный узел 2" (§1.3): every slot; slot 1 stays self.reserve_rc (the callers / tests read it)
+            try:
+                try:                                       # "Резервный узел 2" switched off: its member is left out
+                    on = {2: bool(chains_model.reserve_settings(2).get("enabled"))}
+                except Exception:                          # noqa: BLE001 - unreadable settings: as stored
+                    on = None
+                self.reserve_rcs = {int(k): (copy.deepcopy(v) or False)
+                                    for k, v in chains_model.rsvs_of(data, on).items()}
+                self.reserve_rc = self.reserve_rcs.get(1, False)
+            except AttributeError:                         # an older model: slot 1 only
+                self.reserve_rcs = {1: self.reserve_rc}
+            except Exception as e:                         # noqa: BLE001 - never costs the step
+                self.log(f"reserve slots: {type(e).__name__}: {e}")
+                self.reserve_rcs = {1: self.reserve_rc}
+            self._step_data = data
+            try:
+                self._donor_step(data)
+            except Exception as e:                         # noqa: BLE001 - never costs the step
+                self.log(f"donor: {type(e).__name__}: {e}")
             try:
                 apps = self.load_apps()
             except Exception:
@@ -537,6 +644,8 @@ class Watcher:
                     self._stop_chain(cid)
                     self.bridges.release(cid)                  # no longer kept: its bridges are free (17.11.2026)
                     self._put(cid, running=False)
+                    # its donors (§2.3) go too: a stopped recipient never keeps a proxy lent (no restart)
+                    self._donor_drop(cid, reason="donor_drop", why="цепочка остановлена", restart=False)
             with self._lock:
                 for cid in [c for c in self.chain_state if c not in ids]:
                     del self.chain_state[cid]
@@ -669,13 +778,52 @@ class Watcher:
             self.log(f"{cid}: the hops changed and the chain cannot start - the old process is stopped")
             self._stop_chain(cid)
 
+    def restart_chains(self, cids, why: str = "reason=speed_preset: the speed preset of ⚙ applied") -> list:
+        """Restart the xray of these chains (the plain one / the front and every unit) on the next step - on the step
+        thread, never here (POST /api/settings/chains_speed/apply: a new observatory interval of the speed preset
+        is taken only by a new start). Connections of those chains drop for a moment. -> the ids queued."""
+        ids = [str(c) for c in (cids or []) if str(c or "").strip()]
+        if not ids:
+            return []
+        with self._lock:
+            self.__dict__.setdefault("_restart_req", set()).update(ids)
+            for c in ids:
+                self._restart_why[c] = why
+                self._force.add(c)
+                self._retry_at.pop(c, None)
+        self.wake()
+        return ids
+
+    def _take_restart(self, cid: str) -> bool:
+        """A restart_chains() request of `cid`: its sig is dropped (the plain chain starts again) and its runner of
+        sub-chains is stopped (units.keep starts the front and the units again) - on the step thread."""
+        with self._lock:
+            req = self.__dict__.get("_restart_req")
+            if not req or cid not in req:
+                return False
+            req.discard(cid)
+        self.sigs.pop(cid, None)
+        try:
+            if self.units.has(cid):
+                self.units.stop(cid)
+        except Exception as e:                         # noqa: BLE001 - never costs the chain
+            self.log(f"{cid}: restart: {type(e).__name__}: {e}")
+        self.log(f"{cid}: restart requested - {self._restart_why.get(cid) or 'reason=restart'}")
+        return True
+
     def _keep_up(self, data: dict, chain: dict, nodes: list, apps) -> None:
         cid = chain["id"]
+        self._take_restart(cid)
         with self._lock:
             forced = cid in self._force
             self._force.discard(cid)
+        self._healthy_now[cid] = not forced and self._healthy(cid)
         service = chains_model.is_service(chain)
         left = False
+        try:                                           # the donors given for other hops / no longer allowed go
+            self._donor_sync(cid, chain)
+        except Exception as e:                         # noqa: BLE001 - never costs the chain
+            self.log(f"{cid}: donor: {type(e).__name__}: {e}")
         if service:                                    # On-Bridge of a node: the bridge pool follows NODE_LIST
             with self._pick_lock:
                 chain = self._sync_pool(self._fresh(data), chains_model.find(data, cid) or chain, nodes)
@@ -692,6 +840,9 @@ class Watcher:
         candidates = list(chains_model.hop1_candidates(chain, nodes, apps) or [])
         if service and chain["hops"][0].get("ref") not in self._pool(chain, nodes):
             candidates, left = [], True                # the bridge left the pool: not used, not started, repick now
+        held = self._hop1_hold(chain)
+        if held:                                       # the Watcher holds the auto hop's bridge (19.11.2026): out of
+            candidates, left = [], True                # the pool for the hold - not used, not started, repick now
         with self._pick_lock:                          # the bridges the other chains hold NOW
             chain = chains_model.find(self._fresh(data), cid) or chain
             taken = chains_model.bridge_taken(data, chain, str(chain["hops"][0].get("ref") or ""), nodes)
@@ -754,6 +905,15 @@ class Watcher:
                 on_fb = bool(via)
                 if on_fb and not hold:
                     self._fb_recheck_at[cid] = self.clock() + FALLBACK_RECHECK_S
+        on_donor = False
+        if not hold and self._donor_recipient(chain):
+            # (в) the donor "вне очереди" (§2.3, mode "via"): only after the re-pick of hop 1 and the main node's
+            # fallback direct set found nothing; a memory-only loan as _fb_sid (no ref, no claim)
+            try:
+                via, on_donor = self._donor_via(data, chain, nodes, apps, via)
+            except Exception as e:                     # noqa: BLE001 - never costs the chain
+                self.log(f"{cid}: donor: {type(e).__name__}: {e}")
+            on_fb = on_fb and not on_donor
         if via and not on_fb and cid in self._fb_sid:
             self.log(f"{cid}: hop 1 back on the user's own sets (the fallback {self._fb_sid[cid]} is left)")
             self._fallback_off(cid)
@@ -769,10 +929,16 @@ class Watcher:
                 self.log(f"{cid}: bridge1 - {taken or busy}, no free bridge: the chain is stopped"
                          + ("; reason=bridge_taken" if busy else ""))
                 self._stop_chain(cid)                  # a bridge is never shared
+            ref1 = str(chain["hops"][0].get("ref") or "")
+            if held and self.is_running(cid):
+                self.log(f"{cid}: bridge1 {ref1} - {held}, no other live bridge in the pool: the chain is stopped"
+                         " (the held node is out of the auto-pick pool until the hold ends); reason=watcher_hold")
+                self._stop_chain(cid)                  # never kept on a held node
             self._put(cid, running=self.is_running(cid))
             all_busy = self._all_busy(data, chain, nodes, apps)
             geo = (f"bridge1: {blocked[0][1]} - нет разрешённого живого моста"
                    if blocked and blocked[0][0] == 0 else
+                   f"bridge1: {ref1} - {held}: узел вне пула автоподбора, другого живого моста нет" if held else
                    f"bridge1: {taken} - нет свободного живого моста из наборов избранного" if taken else
                    f"bridge1: {busy} - {chains_units.ALL_BUSY}" if busy and all_busy else
                    f"bridge1: {busy} - нет свободного живого моста" if busy else
@@ -785,9 +951,12 @@ class Watcher:
                 # the On-Bridge of a WireGuard node (WorkProxy :1030): no long backoff - the next live bridge soon
                 self._failed(cid, why, SHARED_RETRY_S if chains_model.shares_bridges(chain, nodes) else None)
                 return
-            self._failed(cid, geo or chains_model.hop1_problem(chain, nodes, apps, dead))
+            self._failed(cid, geo or chains_model.hop1_problem(chain, nodes, apps, dead), self._donor_cap(cid))
             return
-        if chains_model.hop_fast(chain["hops"][0]) and not on_fb:   # fastest pick of hop 1 (09.11.2026)
+        if (chains_model.hop_fast(chain["hops"][0]) and not on_fb and not on_donor   # fastest pick of hop 1 (09.11.2026)
+                and not (self._healthy_now.get(cid)
+                         and self.clock() - self._fast_meas_at.get(cid, -1e18) < FAST_HOLD_S)):
+            self._fast_meas_at[cid] = self.clock()   # measured every FAST_HOLD_S while up (19.11.2026: every step)
             via = self._fast_hop1(data, chain, nodes, apps, via)
             chain = chains_model.find(data, cid) or chain
         why = self._reserve_gate(data, chain, nodes, apps)
@@ -896,7 +1065,10 @@ class Watcher:
         if bridge_dests:                               # the node hop's server: a changed link restarts the chain
             extra["bridge_dests"] = dict(bridge_dests)
         if par:                                        # "Резервный узел" in parallel: a member added / gone restarts
-            extra["parallel_urls"] = [f"{i}:{sid}:{u}" for i, items in sorted(par.items()) for sid, u in items]
+            dons = {i: (self._donor_of(cid, str(i)) or {}).get("sid") for i in par}
+            extra["parallel_urls"] = [f"{i}:donor:{sid}:{u}" if (j == len(items) - 1 and sid == dons.get(i))
+                                      else f"{i}:{sid}:{u}" for i, items in sorted(par.items())
+                                      for j, (sid, u) in enumerate(items)]
         sig = self.rt.signature(chain, via, urls, exit_port=exit_p, bridge_port=bridge, node_hop=ni or None,
                                 candidate_urls=cand_urls, **extra)
         restarted = False
@@ -1007,12 +1179,22 @@ class Watcher:
                 self._restart_exit_node(str(chain["hops"][ni].get("ref") or ""), int(exit_p),
                                         why=f"the chain restarted ({why})", cid=cid)
         self._put(cid, reserved=sorted(s for s, c in self._reserved.items() if c == cid))
-        self._check(cid, chain, via, restarted, hosts=_app_hosts(apps, cid))
-        self._probe_parallel(cid)
+        if restarted or not self._healthy_now.get(cid) or self._privates_dead(cid):
+            self._checked_at[cid] = self.clock()
+            with self._lock:
+                self._trig.discard(cid)
+            self._check(cid, chain, via, restarted, hosts=_app_hosts(apps, cid))
+            ok_now = self.state_of(cid).get("ok") is True
+        else:
+            ok_now = True                             # up and checked within HEALTHY_RECHECK_S: no probe (trigger model)
+        if not ok_now or restarted or self.clock() - self._par_at.get(cid, -1e18) >= RESERVE_RECHECK_S:
+            self._par_at[cid] = self.clock()          # the reserve members: on a failure / restart, else rarely
+            self._probe_parallel(cid)
 
     # ── "Резервный узел" in parallel with a hop (decision of the user 18.11.2026) ──
     def parallel_members(self, chain: dict, nodes: list, apps, ni: int, socket_ports: Optional[dict] = None,
-                         private: Optional[dict] = None, hop1: bool = True, first_only: bool = False) -> dict:
+                         private: Optional[dict] = None, hop1: bool = True, first_only: bool = False,
+                         donor_key: Optional[str] = None) -> dict:
         """{hop index: [(sid, url | "socket:<port>"), ...]} - the parallel reserve nodes the chain runs now
         (chains_model.hop_parallel of every hop chains_model.parallel_problem allows - any hop of the row, 18.11.2026;
         nothing with settings "parallel_nodes" off): hop 1 (a proxy / an app group; `hop1` False - not even it) - a
@@ -1022,65 +1204,541 @@ class Watcher:
         its own process through its socket (started when stopped). The node hop, a socket hop, a reserved hop keep
         their own outbound as member 0. A member without a socket / URL now is left out (the level runs with the
         rest). `socket_ports` / `private` / `ni` - kept for the callers (no longer exclude a hop). `first_only` -
-        hop 1 alone (chains_units: every failover unit's OWN list, called with chains_failover.unit_chain)."""
+        hop 1 alone (chains_units: every failover unit's OWN list, called with chains_failover.unit_chain).
+        The donor "вне очереди" (RESERVE2_DONOR_CONTRACT.md §2.3) of a level is its LAST member (after the own proxy
+        and reserves 1..3; also with "parallel_nodes" off): key "<hop index>", hop 1 of a unit - `donor_key`
+        ("u:<unit id>"); never a BridgeClaims check (a loan, the holder stays)."""
         out: dict = {}
         hops = chain.get("hops") or []
         by_sid = {str(n.get("sid") or ""): n for n in nodes or []}
         cid = str(chain.get("id") or "")
         # the card "Резервный узел" (18.11.2026): a level without its own list takes the global pool's reserves when
-        # settings "reserve_pool" "default_all" is on (chains_model.pool_levels; {} - off)
-        rsv = self.__dict__.get("reserve_rc")           # the reserve chain of this step (False - none, None - unknown)
+        # settings "reserve_pool" "default_all" is on (chains_model.pool_levels; {} - off); "Резервный узел 2"
+        # (§1.3) - the slots with their default_all, in order
+        rsvs = self._rsvs()
+        rsv = rsvs.get(1)                               # the reserve chain of this step (False - none, None - unknown)
+        data = self.__dict__.get("_step_data")
         try:
-            levels = chains_model.pool_levels(chain, nodes, apps, rsv=rsv)
+            try:
+                levels = chains_model.pool_levels(chain, nodes, apps, rsv=rsv, rsvs=rsvs, data=data)
+            except TypeError:                          # an older model: slot 1 only
+                levels = chains_model.pool_levels(chain, nodes, apps, rsv=rsv)
         except Exception as e:                         # noqa: BLE001 - never costs the chain
             self.log(f"{cid}: reserve pool: {type(e).__name__}: {e}")
             levels = {}
         for i, h in enumerate(hops):
+            if (i == 0 and not hop1) or (i > 0 and first_only):
+                continue
             sids = chains_model.hop_parallel(h) or list(levels.get(i) or [])
-            if not sids or (i == 0 and not hop1) or (i > 0 and first_only):
-                continue
-            if chains_model.parallel_problem(chain, i):
-                continue
             items = []
-            for sid in sids:
-                if h.get("kind") == "proxy" and sid == str(h.get("ref") or ""):
-                    continue
-                if sid == chains_model.RESERVE_ID:
-                    # "@reserve" (18.11.2026): the chain "Резервный узел" through its local SOCKS port (no dialerProxy -
-                    # it is a path of its own, any level); never its own reserve / a cycle through the main node; no
-                    # port yet - left out; the reserve chain down - the port does not answer, the member is dead
-                    port = int((rsv or {}).get("port") or 0) if isinstance(rsv, dict) else 0
-                    if port and not chains_model.reserve_member_problem(chain, rsv):
-                        items.append((sid, f"{SOCKET_SCHEME}{port}"))
-                    continue
-                node = by_sid.get(sid)
-                own_proc = node is not None and str(node.get("proto") or "") not in chains_model.CHAIN_PROTOS
-                if i == 0 or (own_proc and chains_model.own_process_member(chain, i)):
-                    port = _port(node) if node else 0
-                    if not port:
-                        continue
-                    if i == 0 and self._hop1_claims(chain):
-                        holder = self.bridges.holder(sid)
-                        if holder is not None and holder.cid != cid:
-                            continue                   # a bridge is never shared (BridgeClaims, 17.11.2026)
-                    if node.get("running"):
-                        items.append((sid, f"{SOCKET_SCHEME}{int(port)}"))
-                    else:
-                        self._start_stopped(chain, [(sid, int(port), False)], nodes, apps)
-                    continue
-                if own_proc:
-                    continue
-                conf = self.host.node_conf(sid)
-                url = (conf or {}).get("url") if (conf or {}).get("ok") else None
-                if url:
-                    items.append((sid, url))
+            if sids and not chains_model.parallel_problem(chain, i):
+                items = self._level_members(chain, i, h, sids, rsvs, by_sid, nodes, apps)
+            key = donor_key if (i == 0 and donor_key) else (None if first_only else str(i))
+            got = self._donor_member(chain, i, key, by_sid, nodes, apps) if key else None
+            if got and all(s != got[0] for s, _u in items):
+                items.append(got)                      # LAST: the own proxy and reserves 1..3 go first
             if items:
                 out[i] = items
         return out
 
-    def _probe_parallel(self, cid: str, ports: Optional[dict] = None) -> None:
+    def _rsvs(self) -> dict:
+        """{slot: the reserve chain | False | None} of this step (slot 1 - self.reserve_rc, as before)."""
+        rsvs = dict(self.__dict__.get("reserve_rcs") or {})
+        if "reserve_rc" in self.__dict__ or 1 not in rsvs:
+            rsvs[1] = self.__dict__.get("reserve_rc")
+        return rsvs
+
+    def _reserve_slot(self, sid: str) -> int:
+        try:
+            return int(chains_model.slot_of_id(sid) or 0)
+        except AttributeError:                         # an older model: "@reserve" only
+            return 1 if sid == chains_model.RESERVE_ID else 0
+
+    def _level_members(self, chain: dict, i: int, h: dict, sids: list, rsvs: dict, by_sid: dict, nodes: list,
+                       apps) -> list:
+        cid = str(chain.get("id") or "")
+        data = self.__dict__.get("_step_data")
+        items = []
+        for sid in sids:
+            if h.get("kind") == "proxy" and sid == str(h.get("ref") or ""):
+                continue
+            slot = self._reserve_slot(sid)
+            if slot:
+                # "@reserve" / "@reserve2" (18.11.2026, §1.3): the chain "Резервный узел <slot>" through its local SOCKS
+                # port (no dialerProxy - it is a path of its own, any level); never its own reserve / a cycle (through
+                # the main node, Р1 <-> Р2); no port yet - left out; the reserve chain down - the port does not
+                # answer, the member is dead
+                rc = rsvs.get(slot)
+                port = int(rc.get("port") or 0) if isinstance(rc, dict) else 0
+                if port and not self._reserve_problem(chain, rc, slot, data):
+                    items.append((sid, f"{SOCKET_SCHEME}{port}"))
+                continue
+            node = by_sid.get(sid)
+            own_proc = node is not None and str(node.get("proto") or "") not in chains_model.CHAIN_PROTOS
+            if i == 0 or (own_proc and chains_model.own_process_member(chain, i)):
+                port = _port(node) if node else 0
+                if not port:
+                    continue
+                if i == 0 and self._hop1_claims(chain):
+                    holder = self.bridges.holder(sid)
+                    if holder is not None and holder.cid != cid:
+                        continue                   # a bridge is never shared (BridgeClaims, 17.11.2026)
+                if node.get("running"):
+                    items.append((sid, f"{SOCKET_SCHEME}{int(port)}"))
+                else:
+                    self._start_stopped(chain, [(sid, int(port), False)], nodes, apps)
+                continue
+            if own_proc:
+                continue
+            conf = self.host.node_conf(sid)
+            url = (conf or {}).get("url") if (conf or {}).get("ok") else None
+            if url:
+                items.append((sid, url))
+        return items
+
+    @staticmethod
+    def _reserve_problem(chain: dict, rc: Any, slot: int, data: Optional[dict]) -> str:
+        """chains_model.reserve_member_problem of slot `slot` (the safety net: never itself, never a cycle)."""
+        try:
+            return chains_model.reserve_member_problem(chain, rc, slot, data)
+        except TypeError:                              # an older model: slot 1 only
+            return chains_model.reserve_member_problem(chain, rc) if slot == 1 else "старая модель: нет слота 2"
+
+    # ── "Донор прокси вне очереди" (RESERVE2_DONOR_CONTRACT.md §2.3, decision of the user 18.11.2026) ──
+    # A level of the main node / "Резервный узел 1|2" dead as a whole (the own proxy, reserves 1..3, "@reserve*",
+    # default_all; the auto-pick / bridge rotation / re-pick of hop 1 / the fallback direct set found nobody) for
+    # DONOR_HOLD_S: a live proxy another chain carries now (chains_model.donor_pick) becomes the LAST member of that
+    # level ("member") or, hop 1 of a plain chain without a live via, its via ("via", as _fb_sid). Memory only: no
+    # settings.json, no hop ref, no BridgeClaims claim, no NODE_START / NODE_STOP of the donor's node.
+    def _dd(self, name: str) -> dict:
+        return self.__dict__.setdefault(name, {})
+
+    def _dlock(self):
+        return self.__dict__.get("_lock") or _DONOR_LOCK
+
+    @staticmethod
+    def _dconst(name: str, default: float) -> float:
+        return float(getattr(chains_model, name, default))
+
+    def _donor_on(self) -> bool:
+        """settings "donor_nodes" (no key - on); an older model without donors - off."""
+        f = getattr(chains_model, "donor_enabled", None)
+        try:
+            return bool(f()) if f is not None else False
+        except Exception:                              # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _donor_recipient(chain: Optional[dict]) -> bool:
+        f = getattr(chains_model, "donor_recipient", None)
+        try:
+            return bool(f(chain)) if f is not None and chain else False
+        except Exception:                              # noqa: BLE001
+            return False
+
+    def _donor_of(self, cid: str, key: str) -> Optional[dict]:
+        return (self._dd("_donors").get(cid) or {}).get(key)
+
+    def donors_of(self, cid: str) -> dict:
+        """{key: donor} of the chain (a copy)."""
+        with self._dlock():
+            return {k: dict(d) for k, d in (self._dd("_donors").get(cid) or {}).items()}
+
+    @staticmethod
+    def _donor_where(key: str, d: dict) -> str:
+        where = f"hop {int(d.get('index') or 0) + 1}"
+        return f"{where} ({d.get('unit')})" if key.startswith("u:") and d.get("unit") else where
+
+    def _donor_step(self, data: dict) -> None:
+        """Every step: the recipients of this step; rule (5) "donor_nodes" off - every donor goes; a chain gone - its
+        donors and timers go."""
+        chains = [c for c in (data or {}).get("chains", []) if isinstance(c, dict)]
+        ids = {str(c.get("id") or "") for c in chains}
+        self._donor_rcp = {str(c.get("id") or "") for c in chains if self._donor_recipient(c) and self._slot_on(c)}
+        on = self._donor_on()
+        for cid in list(self._dd("_donors")):
+            if cid not in ids:
+                self._donor_drop(cid, reason="donor_drop", why="цепочки больше нет", restart=False)
+            elif not on:
+                self._donor_drop(cid, reason="donor_drop", why="выключен «Донор прокси вне очереди»")
+            elif cid not in self._donor_rcp:           # "Резервный узел k" switched off (§2.1: enabled ones only)
+                self._donor_drop(cid, reason="donor_drop", why="цепочка не получает доноров", restart=False)
+        with self._dlock():
+            for name in ("_dead_since", "_alive_since", "_donor_bad"):
+                box = self._dd(name)
+                for k in [k for k in box if k[0] not in self._donor_rcp]:
+                    del box[k]
+
+    @staticmethod
+    def _slot_on(chain: dict) -> bool:
+        """The main node - always; "Резервный узел k" - while reserve_settings(k) "enabled" (§2.1)."""
+        try:
+            slot = int(chains_model.reserve_slot(chain) or 0)
+        except AttributeError:                         # an older model: no slots
+            return True
+        if not slot:
+            return True
+        try:
+            return bool(chains_model.reserve_settings(slot).get("enabled"))
+        except Exception:                              # noqa: BLE001 - unreadable settings: as stored
+            return True
+
+    def _donor_sync(self, cid: str, chain: dict) -> None:
+        """Rules (4) and (5) at the keep of the chain: its hops changed (_hops_key), it is no longer a recipient,
+        "donor_nodes" is off - every donor of the chain goes (one restart)."""
+        if not self._dd("_donors").get(cid):
+            return
+        if not self._donor_on():
+            self._donor_drop(cid, reason="donor_drop", why="выключен «Донор прокси вне очереди»")
+        elif not self._donor_recipient(chain):
+            self._donor_drop(cid, reason="donor_drop", why="цепочка не получает доноров")
+        elif self._dd("_donor_hk").get(cid) not in (None, self._hops_key(chain)):
+            self._donor_drop(cid, reason="donor_drop", why="звенья цепочки изменились")
+
+    def _donor_states(self) -> dict:
+        """chains_model.donor_pick `states`: Watcher.chain_state without the rows of the donors themselves."""
+        with self._dlock():
+            st = {cid: dict(v) for cid, v in (self.__dict__.get("chain_state") or {}).items() if isinstance(v, dict)}
+        for v in st.values():
+            v["running"] = bool(v.get("running"))
+            v["par"] = {k: [dict(r) for r in rows or [] if not (isinstance(r, dict) and r.get("donor"))]
+                        for k, rows in (v.get("par") or {}).items()}
+            v.pop("donor", None)
+        return st
+
+    def _donor_lent(self) -> set:
+        with self._dlock():
+            return {str(d.get("sid")) for ds in self._dd("_donors").values() for d in ds.values()}
+
+    def _donor_bad_now(self, k: tuple) -> set:
+        now = self.clock()
+        bad_s = self._dconst("DONOR_BAD_S", 120.0)
+        with self._dlock():
+            marks = self._dd("_donor_bad").get(k) or {}
+            for sid in [s for s, t in marks.items() if now - t >= bad_s]:
+                del marks[sid]
+            return set(marks)
+
+    def _donor_publish(self, cid: str) -> None:
+        """STATE[cid]["donor"] = {key: {sid, from, from_name, from_hop, mode, since, ok, ms, active}} (no donor -
+        the key goes)."""
+        ds = self._dd("_donors").get(cid) or {}
+        if ds:
+            self._put(cid, donor={k: {f: d.get(f) for f in ("sid", "from", "from_name", "from_hop", "mode", "since",
+                                                               "ok", "ms", "active")} for k, d in ds.items()})
+            return
+        with self._dlock():
+            st = (self.__dict__.get("chain_state") or {}).get(cid)
+            if st is not None:
+                st.pop("donor", None)
+
+    def _donor_restart(self, cid: str, why: str) -> None:
+        self._dd("_restart_why")[cid] = why
+        self._dd("sigs").pop(cid, None)
+        with self._dlock():
+            self.__dict__.setdefault("_force", set()).add(cid)
+        self._dd("_retry_at").pop(cid, None)
+        self._dd("_fails").pop(cid, None)
+        try:
+            self.wake()
+        except Exception:                              # noqa: BLE001 - a bare Watcher (tests)
+            pass
+
+    def _donor_drop(self, cid: str, key: Optional[str] = None, reason: str = "donor_drop", why: str = "",
+                    restart: bool = True) -> list:
+        """The donor of `key` (None - every donor of the chain) goes: logged, one restart, STATE updated."""
+        with self._dlock():
+            ds = self._dd("_donors").get(cid) or {}
+            gone = [(k, ds.pop(k)) for k in ([key] if key else list(ds)) if k in ds]
+            if not ds:
+                self._dd("_donors").pop(cid, None)
+                self._dd("_donor_hk").pop(cid, None)
+            for k, _d in gone:
+                self._dd("_alive_since").pop((cid, k), None)
+                self._dd("_dead_since").pop((cid, k), None)
+        for k, d in gone:
+            self.log(f"{cid}: donor {self._donor_where(k, d)}: {d.get('sid')} from {d.get('from')} left"
+                     + (f" ({why})" if why else "") + f"; reason={reason}")
+        if gone and restart:
+            k, d = gone[0]
+            self._donor_restart(cid, f"reason={reason}: {self._donor_where(k, d)} {d.get('sid')}"
+                                     + (f" ({why})" if why else ""))
+        if gone:
+            self._donor_publish(cid)
+        return gone
+
+    def _donor_assign(self, cid: str, key: str, index: int, unit: Optional[str], dead_for: float,
+                      mode: str = "member", chain: Optional[dict] = None, data: Optional[dict] = None,
+                      nodes: Optional[list] = None, apps: Any = None) -> Optional[dict]:
+        """chains_model.donor_pick for the dead level; the pick is kept in memory and the chain restarts with it."""
+        pick_fn = getattr(chains_model, "donor_pick", None)
+        if pick_fn is None:
+            return None
+        if data is None:
+            try:
+                data = self.load()
+            except Exception:                          # noqa: BLE001
+                data = self.__dict__.get("_step_data")
+        chain = chains_model.find(data or {}, cid) or chain
+        if chain is None or not self._donor_recipient(chain):
+            return None
+        nodes = list(self.__dict__.get("nodes") or []) if nodes is None else nodes
+        if apps is None:
+            try:
+                apps = self.load_apps()
+            except Exception:                          # noqa: BLE001
+                apps = None
+        k = (cid, key)
+        pick = pick_fn(data, chain, index, nodes, apps, self._donor_states(), unit=unit,
+                       skip=tuple(sorted(self._donor_bad_now(k))), lent=tuple(sorted(self._donor_lent())))
+        now = self.clock()
+        if not pick or not pick.get("sid"):
+            said = self._dd("_donor_none_at")
+            if now - said.get(k, -1e18) >= self._dconst("DONOR_RELEASE_S", 60.0):
+                said[k] = now
+                where = f"hop {index + 1}" + (f" ({unit})" if unit else "")
+                self.log(f"{cid}: donor {where}: the level is dead {int(dead_for)} s - no live proxy of another"
+                         " chain fits")
+            return None
+        d = {"sid": str(pick["sid"]), "from": pick.get("from_cid"), "from_name": pick.get("from_name"),
+             "from_hop": pick.get("from_hop"), "mode": mode, "since": self.now_text(), "t": now, "ok": None,
+             "ms": pick.get("ms"), "active": False, "index": int(index), "unit": unit}
+        with self._dlock():
+            self._dd("_donors").setdefault(cid, {})[key] = d
+            self._dd("_donor_hk")[cid] = self._hops_key(chain)
+            self._dd("_dead_since").pop(k, None)
+            self._dd("_alive_since").pop(k, None)
+        where = self._donor_where(key, d)
+        self.log(f"{cid}: donor {where}: {d['sid']} from {d['from']} (level dead {int(dead_for)} s); reason=donor")
+        self._donor_restart(cid, f"reason=donor: {where} {d['sid']} from {d['from']}")
+        self._donor_publish(cid)
+        return d
+
+    def _donor_rotate(self, cid: str, key: str) -> Optional[dict]:
+        """Rule (2): the donor is dead too - marked bad for DONOR_BAD_S, the next one at once (one restart)."""
+        d = self._donor_of(cid, key)
+        if d is None:
+            return None
+        k = (cid, key)
+        with self._dlock():
+            self._dd("_donor_bad").setdefault(k, {})[str(d.get("sid"))] = self.clock()
+        self._donor_drop(cid, key, reason="donor_rotate", why="донор не отвечает", restart=False)
+        got = self._donor_assign(cid, key, int(d.get("index") or 0), d.get("unit"),
+                                 self._dconst("DONOR_HOLD_S", 6.0), d.get("mode") or "member")
+        if got is None:
+            self._donor_restart(cid, f"reason=donor_rotate: {self._donor_where(key, d)} {d.get('sid')} does not"
+                                     " answer, no other donor")
+        else:                                          # the restart is the rotation's (§2.3 reason=donor_rotate)
+            self._donor_restart(cid, f"reason=donor_rotate: {self._donor_where(key, d)} {d.get('sid')} does not"
+                                     f" answer -> {got['sid']} from {got.get('from')}")
+        return got
+
+    def _donor_level(self, cid: str, key: str, index: int, unit: Optional[str], own_alive: bool,
+                     drow: Optional[dict], can_assign: bool, mode: str = "member") -> Optional[dict]:
+        """One observation of a level: `own_alive` - a member of its own (the own proxy / a reserve) answers, `drow`
+        - the donor's own row ({"ok", "ms", "active"}) or None. Assigns after DONOR_HOLD_S of a dead level (the
+        donor is the last resort), releases after DONOR_RELEASE_S of an own member alive (rule 1), rotates a dead
+        donor after DONOR_HOLD_S (rule 2). Returns a donor just assigned."""
+        now = self.clock()
+        k = (cid, key)
+        dead, alive = self._dd("_dead_since"), self._dd("_alive_since")
+        d = self._donor_of(cid, key)
+        if d is not None:
+            if drow is not None:
+                d.update(ok=bool(drow.get("ok")), ms=drow.get("ms") if drow.get("ok") else None,
+                         active=bool(drow.get("active")))
+            if own_alive:
+                dead.pop(k, None)
+                since = alive.setdefault(k, now)
+                if now - since >= self._dconst("DONOR_RELEASE_S", 60.0):
+                    self._donor_drop(cid, key, reason="donor_release",
+                                     why=f"своё звено отвечает {int(now - since)} s")
+                return None
+            alive.pop(k, None)
+            if drow is not None and not drow.get("ok"):
+                since = dead.setdefault(k, now)
+                if now - since >= self._dconst("DONOR_HOLD_S", 6.0):
+                    self._donor_rotate(cid, key)
+            else:
+                dead.pop(k, None)
+            return None
+        alive.pop(k, None)
+        if not can_assign:                             # the units decide hop 1 of a front chain (г)
+            return None
+        if own_alive or cid not in self.__dict__.get("_donor_rcp", ()) or not self._donor_on():
+            dead.pop(k, None)
+            return None
+        since = dead.setdefault(k, now)
+        if now - since < self._dconst("DONOR_HOLD_S", 6.0):
+            return None
+        return self._donor_assign(cid, key, index, unit, now - since, mode)
+
+    def _donor_observe(self, cid: str, key: str, index: int, unit: Optional[str], rows: list,
+                       drow: Optional[dict], can_assign: bool) -> Optional[dict]:
+        """(а): the rows of a level (without the donor's own row) - dead when none answers."""
+        return self._donor_level(cid, key, index, unit, any(r.get("ok") for r in rows), drow, can_assign)
+
+    def _donor_dead(self, cid: str, key: str, index: int, assign: bool = True) -> Optional[dict]:
+        """(б): _check found level `index` dead and the auto-pick found nobody. `assign` False (a level with members:
+        its rows decide) - only the hold timer starts (the retry comes after DONOR_HOLD_S, _donor_cap)."""
+        if not assign:
+            if self._donor_of(cid, key) is None and cid in self.__dict__.get("_donor_rcp", ()) and self._donor_on():
+                self._dd("_dead_since").setdefault((cid, key), self.clock())
+            return None
+        return self._donor_level(cid, key, index, None, False, None, True)
+
+    def _donor_ok(self, cid: str) -> None:
+        """The chain answers end to end: no level of it is dead (the hold timers go), a "via" donor carries it."""
+        with self._dlock():
+            dead = self._dd("_dead_since")
+            for k in [k for k in dead if k[0] == cid and not k[1].startswith("u:") and self._donor_of(*k) is None]:
+                del dead[k]
+        d = self._donor_of(cid, "0")
+        if d is not None and d.get("mode") == "via":
+            with self._dlock():
+                self._dd("_dead_since").pop((cid, "0"), None)   # it carries: its rotation timer goes
+            d.update(ok=True, active=True)
+            self._donor_publish(cid)
+
+    def _donor_cap(self, cid: str) -> Optional[float]:
+        """The back-off of a failed recipient while a level waits for its donor: at most DONOR_HOLD_S (the donor
+        comes after the hold, not after 30-300 s)."""
+        if cid not in self.__dict__.get("_donor_rcp", ()) or not self._donor_on():
+            return None
+        hold = self._dconst("DONOR_HOLD_S", 6.0)
+        now = self.clock()
+        with self._dlock():
+            pending = any(k[0] == cid and now - t < hold + 1.0 for k, t in self._dd("_dead_since").items())
+        return hold if pending else None
+
+    def _donor_port(self, d: dict, nodes: list) -> int:
+        node = next((n for n in nodes or [] if str(n.get("sid") or "") == str(d.get("sid"))), None)
+        return int(_port(node) or 0) if node is not None and node.get("running") else 0
+
+    def _donor_via(self, data: dict, chain: dict, nodes: list, apps, via: Optional[int]) -> tuple:
+        """(в) hop 1 of a plain recipient without a live via (after _repick_hop1 / _fallback_via): the donor's
+        running node through its socket - (via, True). Its own via back - the donor stays until it has answered
+        DONOR_RELEASE_S (one restart, rule 1)."""
+        cid = str(chain["id"])
+        key, k = "0", (cid, "0")
+        now = self.clock()
+        dead, alive = self._dd("_dead_since"), self._dd("_alive_since")
+        d = self._donor_of(cid, key)
+        if d is not None and d.get("mode") != "via":
+            d = None                                   # a "member" donor of hop 1: the xray ladder carries it
+        if via:
+            dead.pop(k, None)
+            if d is None:
+                return via, False
+            since = alive.setdefault(k, now)
+            if now - since >= self._dconst("DONOR_RELEASE_S", 60.0):
+                self._donor_drop(cid, key, reason="donor_release", why=f"своё звено 1 отвечает {int(now - since)} s")
+                return via, False
+            port = self._donor_port(d, nodes)
+            if port:
+                return port, True
+            self._donor_drop(cid, key, reason="donor_drop", why="узел-донор не запущен")
+            return via, False
+        alive.pop(k, None)
+        if d is not None:
+            why = self._donor_problem(chain, 0, d, nodes, apps, data)
+            port = 0 if why else self._donor_port(d, nodes)
+            if port:
+                d["active"] = True
+                return port, True
+            self._donor_drop(cid, key, reason="donor_drop", why=why or "узел-донор не запущен")
+        if not self._donor_on() or cid not in self.__dict__.get("_donor_rcp", {cid}):
+            dead.pop(k, None)
+            return None, False
+        since = dead.setdefault(k, now)
+        if now - since < self._dconst("DONOR_HOLD_S", 6.0):
+            return None, False
+        got = self._donor_assign(cid, key, 0, None, now - since, "via", chain=chain, data=data, nodes=nodes,
+                                 apps=apps)
+        port = self._donor_port(got, nodes) if got else 0
+        if got and port:
+            got["active"] = True
+            return port, True
+        if got:
+            self._donor_drop(cid, key, reason="donor_drop", why="узел-донор не запущен", restart=False)
+        return None, False
+
+    def _donor_problem(self, chain: dict, index: int, d: dict, nodes: list, apps, data: Optional[dict]) -> str:
+        """Rule (3): chains_model.donor_problem of the donor now ("" - fine)."""
+        f = getattr(chains_model, "donor_problem", None)
+        if f is None:
+            return ""
+        try:
+            return str(f(chain, index, str(d.get("sid")), nodes, apps, data, unit=d.get("unit")) or "")
+        except Exception as e:                         # noqa: BLE001 - a broken check never drops a donor
+            self.log(f"{chain.get('id')}: donor_problem: {type(e).__name__}: {e}")
+            return ""
+
+    def _donor_member(self, chain: dict, i: int, key: str, by_sid: dict, nodes: list, apps) -> Optional[tuple]:
+        """The donor "member" of level `i` (key `key`) as (sid, url | "socket:<port>") - hop 1 / a node of its own
+        process: its running node's socket; hops 2..N: NODE_CONF URL. A donor_problem drops it at once (rule 3)."""
+        cid = str(chain.get("id") or "")
+        d = self._donor_of(cid, key)
+        if d is None or d.get("mode") != "member":
+            return None
+        why = self._donor_problem(chain, i, d, nodes, apps, self.__dict__.get("_step_data"))
+        if why:
+            self._donor_drop(cid, key, reason="donor_drop", why=why)
+            return None
+        sid = str(d.get("sid"))
+        node = by_sid.get(sid)
+        own_proc = node is not None and str(node.get("proto") or "") not in chains_model.CHAIN_PROTOS
+        if i == 0 or (own_proc and chains_model.own_process_member(chain, i)):
+            port = _port(node) if node else 0
+            return (sid, f"{SOCKET_SCHEME}{int(port)}") if port and node.get("running") else None
+        if own_proc:
+            return None
+        conf = self.host.node_conf(sid)
+        url = (conf or {}).get("url") if (conf or {}).get("ok") else None
+        return (sid, url) if url else None
+
+    def _donor_units(self, cid: str, uid: str, dead: bool, other_ok: bool, bridge_up: bool,
+                     main_kill: Optional[bool] = None) -> Optional[dict]:
+        """(г) a front chain: hop 1 is dead when the front has no eligible unit; the donor goes into the main unit's
+        own hop-1 list (key "u:<main unit>") while its bridge runs. Another unit eligible again for
+        DONOR_RELEASE_S - released (rule 1); the main unit's own rows decide too (_probe_parallel). The main unit
+        in its killswitch again with the donor (`main_kill`) and nothing eligible DONOR_HOLD_S - rotated (rule 2)."""
+        key = f"u:{uid}"
+        k = (cid, key)
+        now = self.clock()
+        dead_t, alive = self._dd("_dead_since"), self._dd("_alive_since")
+        if self._donor_of(cid, key) is not None:
+            if other_ok:
+                dead_t.pop(k, None)
+                since = alive.setdefault(k, now)
+                if now - since >= self._dconst("DONOR_RELEASE_S", 60.0):
+                    self._donor_drop(cid, key, reason="donor_release",
+                                     why=f"другая единица работает {int(now - since)} s")
+                return None
+            alive.pop(k, None)                         # "continuously" (rule 1): a break starts it over
+            # rule (2): with the donor the main unit fell into its killswitch again (`main_kill`; None - not known:
+            # nothing eligible is enough) and no unit is eligible for DONOR_HOLD_S - the next donor
+            if dead and bridge_up and main_kill is not False:
+                since = dead_t.setdefault(k, now)
+                if now - since >= self._dconst("DONOR_HOLD_S", 6.0):
+                    return self._donor_rotate(cid, key)
+            else:
+                dead_t.pop(k, None)
+            return None
+        if not dead or not bridge_up or cid not in self.__dict__.get("_donor_rcp", ()) or not self._donor_on():
+            dead_t.pop(k, None)
+            return None
+        since = dead_t.setdefault(k, now)
+        if now - since < self._dconst("DONOR_HOLD_S", 6.0):
+            return None
+        return self._donor_assign(cid, key, 0, uid, now - since, "member")
+
+    def _probe_parallel(self, cid: str, ports: Optional[dict] = None, unit: Optional[str] = None) -> None:
         """The health of every member of the parallel levels (its own probe inbound par-<k>-<j>): STATE "par" -
-        {"<hop index>": [{"sid", "ok", "ms", "main"}]} (main - the hop's own proxy). No levels - the key goes."""
+        {"<hop index>": [{"sid", "ok", "ms", "main"}]} (main - the hop's own proxy; the donor's row - "donor": true).
+        No levels - the key goes. `unit` - the active failover unit whose levels these are (hop 1 - its own list).
+        Detection (а) of the donor (§2.3): a level whose every member (the own proxy, reserves 1..3, "@reserve*",
+        default_all) is dead; the donor's release / rotation - by the same rows."""
         ports = self.par_ports.get(cid) if ports is None else ports
         if not ports:
             with self._lock:
@@ -1109,6 +1767,16 @@ class Watcher:
             for j, r in enumerate(rows):
                 r["active"] = j == act
             out[str(i)] = rows
+            key = f"u:{unit}" if (unit and int(i) == 0) else str(i)
+            d = self._donor_of(cid, key)
+            if d is not None and len(rows) > 1 and rows[-1]["sid"] == d.get("sid"):
+                rows[-1]["donor"] = True
+            try:                                       # (а): front chains decide hop 1 by their units (г)
+                self._donor_observe(cid, key, int(i), unit if key.startswith("u:") else None,
+                                    [r for r in rows if not r.get("donor")],
+                                    next((r for r in rows if r.get("donor")), None), not key.startswith("u:"))
+            except Exception as e:                     # noqa: BLE001 - never costs the chain
+                self.log(f"{cid}: donor: {type(e).__name__}: {e}")
         known = self.__dict__.setdefault("_par_act", {})
         prev = known.get(cid)
         known[cid] = acts
@@ -1120,6 +1788,7 @@ class Watcher:
                 with self._lock:
                     self._ip_at.pop(cid, None)
         self._put(cid, par=out)
+        self._donor_publish(cid)
 
     @staticmethod
     def _plain_parts(chain: dict, via, urls: list, exit_p, bridge, ni, cand_urls: list, extra: dict) -> dict:
@@ -1247,6 +1916,15 @@ class Watcher:
     @staticmethod
     def _rank(chain: dict) -> tuple:
         return chains_units.claim_rank(chain, (chain.get("hops") or [{}])[0], True)
+
+    @staticmethod
+    def _hop1_hold(chain: dict) -> str:
+        """The Watcher holds the bridge of the auto hop 1 (chains_model.picked_hold, 19.11.2026): out of the pool."""
+        fn = getattr(chains_model, "picked_hold", None)
+        try:
+            return fn((chain.get("hops") or [{}])[0]) if fn is not None else ""
+        except Exception:                              # noqa: BLE001 - never costs the chain
+            return ""
 
     def _held_by_others(self, chain: dict) -> set:
         """The bridges other units / chains of the mod hold (never picked for hop 1 of this plain chain)."""
@@ -1526,7 +2204,18 @@ class Watcher:
                     hops += [None] * (n - len(hops))
                 hops[bad] = False
                 error = f"{chains_model.role(bad, n)} не отвечает"
-                if bad >= 1 and chains_model.hop_auto(chain["hops"][bad]):
+                donor_via = (self._donor_of(cid, "0") or {}).get("mode") == "via"
+                if bad == 0 and donor_via:
+                    # the donor of hop 1 ("via", §2.3 rule 2) does not carry the chain for DONOR_HOLD_S: marked bad,
+                    # the next one at once
+                    dsid = self._donor_of(cid, "0").get("sid")
+                    since = self._dd("_dead_since").setdefault((cid, "0"), self.clock())
+                    if self.clock() - since >= self._dconst("DONOR_HOLD_S", 6.0):
+                        error += f" - донор {dsid} не отвечает, следующий"
+                        self._donor_rotate(cid, "0")
+                    else:
+                        error += f" - донор {dsid} не отвечает"
+                elif bad >= 1 and chains_model.hop_auto(chain["hops"][bad]):
                     new = self._repick_hop(cid, bad)
                     if new:
                         error += f" - автоподбор: {new}, перезапуск"
@@ -1552,6 +2241,19 @@ class Watcher:
                         error += f" - мост не довозит узел, другой мост: {new}, перезапуск"
                     else:
                         error += " - ни один другой живой мост пула (довозящий узел) не найден"
+                with self._lock:
+                    repicked = cid in self._force
+                if not repicked and not (bad == 0 and donor_via):
+                    # (б) the donor (§2.3): the level is dead and the auto-pick / bridge rotation found nobody; a
+                    # level with members is decided by its rows (_probe_parallel, (а)) - here only its timer starts
+                    try:
+                        members = bad in (self.par_ports.get(cid) or {})
+                        if self._donor_dead(cid, str(bad), bad, assign=not members) and not members:
+                            error += " - донор вне очереди, перезапуск"
+                    except Exception as e:             # noqa: BLE001 - never costs the chain
+                        self.log(f"{cid}: donor: {type(e).__name__}: {e}")
+        if ok:
+            self._donor_ok(cid)
         if ok and self._fb_sid.get(cid):                # up, but on the fallback direct set: said in the state
             error = _text("main_fallback", sid=self._fb_sid[cid])
         upd: dict[str, Any] = dict(ok=bool(ok), ping_ms=ms if ok else None, hops=hops, via=via, error=error,
@@ -1581,7 +2283,7 @@ class Watcher:
             if repicked:                          # auto-pick chose another proxy: no back-off, restart now
                 self._put(cid, error=error)
             else:
-                self._failed(cid, error)
+                self._failed(cid, error, self._donor_cap(cid))
 
     # ── fastest pick (decision of the user 09.11.2026) ──
     def _probe_many(self, ports: list, timeout: float = PROBE_S) -> dict:
@@ -2094,6 +2796,8 @@ class Watcher:
         """The first running hop-1 candidate whose local port answers; the last `via` first."""
         ports = [int(p) for _, p, _ in running if p]
         last = self.via.get(cid)
+        if last in ports and self._healthy_now.get(cid):
+            return last                               # up and still running: no probe (trigger model, 19.11.2026)
         if last in ports:
             ports.remove(last)
             ports.insert(0, last)
@@ -2226,6 +2930,10 @@ class Watcher:
             self._boot_started.clear()
             self._boot_want, self._boot_done = set(), False
         self.log("startup: watcher started")
+        try:                                        # trigger model: a chain xray that exits wakes the step
+            self.rt.on_exit(self._on_exit)
+        except Exception:                           # noqa: BLE001 - an injected runtime without hooks
+            pass
         try:
             killed = self.rt.kill_orphans(Path(self.runtime_dir()))
             if killed:
@@ -2239,7 +2947,11 @@ class Watcher:
                 self.log(f"step: {type(e).__name__}: {e}")
             if self._stop.is_set():
                 break
-            self._wake.wait(INTERVAL)
+            try:
+                pause = self._step_pause()
+            except Exception:                       # noqa: BLE001
+                pause = INTERVAL
+            self._wake.wait(pause)
             self._wake.clear()
 
     def start(self) -> "Watcher":

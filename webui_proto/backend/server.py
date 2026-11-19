@@ -187,7 +187,33 @@ def _node_of(cfg: dict) -> Optional[dict]:
             "tun_bypass": cfg.get("tun_bypass") is True}
 
 
+def _stamp(path: Optional[Path]) -> Optional[tuple]:
+    """(path, mtime_ns, size) of a file, None when it cannot be stat-ed."""
+    if path is None:
+        return None
+    try:
+        st = Path(path).stat()
+        return (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+#: 19.11.2026 (CPU): instances.json parsed once per change (mtime, size), not per SSE tick / request
+_INST_CACHE: dict[str, tuple] = {}
+
+
 def nodes_of_instances(path: Path) -> list[dict]:
+    key = _stamp(path)
+    hit = _INST_CACHE.get(str(path))
+    if key is not None and hit is not None and hit[0] == key:
+        return copy.deepcopy(hit[1])
+    out = _nodes_of_instances(path)
+    if key is not None:
+        _INST_CACHE[str(path)] = (key, copy.deepcopy(out))
+    return out
+
+
+def _nodes_of_instances(path: Path) -> list[dict]:
     raw = _read_json(path, [])
     items = raw if isinstance(raw, list) else next((v for v in raw.values() if isinstance(v, list)), []) \
         if isinstance(raw, dict) else []
@@ -247,6 +273,7 @@ def configure(mode: str = "live", *, keep: bool = False, get=None, set_=None, mo
     B.dup_file = Path(os.environ["PROTO_DUP_VPS_FILE"]) if os.environ.get("PROTO_DUP_VPS_FILE") else (
         SANDBOX_DUP if mode == "sandbox" else None)
     _DUP_CACHE.clear()
+    _SPEED_RUNNING.clear()
     if mode == "sandbox":
         _install_stub()
         B.get, B.set_ = get or sb_get, set_ or sb_set
@@ -269,6 +296,7 @@ def configure(mode: str = "live", *, keep: bool = False, get=None, set_=None, mo
     B.notify = notify if notify is not None else _default_notify
     B.rt = rtm.LiveRuntime(B.mod, nodes_fn=lambda: B.host.node_list())
     B.rt.listeners.append(_check_event)
+    B.rt.active_fn = _live_watched
     if poll:
         B.rt.start()
     else:
@@ -331,10 +359,11 @@ def load_apps() -> dict:
 
 def load_data() -> dict:
     data = cm.load(B.get)
-    if not live() and isinstance(B.rt, rtm.MockRuntime):        # the mock: "@reserve" members follow that chain
-        rc = reserve_chain_of(data)
-        B.rt.reserve_cid = rc["id"] if rc else None
-        B.rt.reserve_on = parallel_nodes()
+    if not live() and isinstance(B.rt, rtm.MockRuntime):        # the mock: "@reserve*" members follow those chains
+        for slot in RESERVE_SLOTS:
+            rc = reserve_chain_of(data, slot)
+            B.rt.reserve_cids[slot] = rc["id"] if rc else None
+            B.rt.reserve_ons[slot] = slot_on(slot)
         B.rt.levels_fn = lambda ch: pool_levels_of(ch, None, {}, data=data)
     return data
 
@@ -352,12 +381,16 @@ _UNSET: Any = object()
 
 
 def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[dict] = None,
-               systun_ids: Optional[set] = None, via_ctx: Any = _UNSET, rsv: Any = _UNSET) -> dict:
+               systun_ids: Optional[set] = None, via_ctx: Any = _UNSET, rsv: Any = _UNSET,
+               lent: Any = _UNSET) -> dict:
     """`via_ctx` - systun_via_ctx of the request (GET /api/state computes it once for every chain), else computed;
-    `rsv` - reserve_info of the request (the same)."""
+    `rsv` - reserve_infos of the request (the same); `lent` - lent_map of the request (the same)."""
     rt = rt or rt_of(chain)
     if rsv is _UNSET:
-        rsv = reserve_info(data)
+        rsv = reserve_infos(data)
+    if lent is _UNSET:
+        lent = lent_map(data, nodes)
+    donors = donor_map(chain, rt, nodes, systun_ids)
     if systun_ids is None:
         systun_ids = _systun_raw_ids()
     if via_ctx is _UNSET:
@@ -373,6 +406,7 @@ def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[di
     for i, h in enumerate(hops):
         node = cm._node(nodes, h.get("ref", "")) if h.get("kind") == "proxy" else None
         p = rt["hops"][i] if i < len(rt["hops"]) else rtm.unknown({"hops": [h]})["hops"][0]
+        don = donors.get(str(i))
         hops_out.append({
             "index": i, "id": h.get("id"), "kind": h.get("kind"), "ref": h.get("ref"),
             "label": cm.hop_title(h, nodes, apps), "type": cm.hop_type(h, nodes, apps) or None,
@@ -394,7 +428,9 @@ def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[di
                                       rsv),
             "parallel_problem": chain_parallel_problem(chain, i, front),
             # priority failover (18.11.2026): who carries this level now - 0 the hop itself, j reserve j, None unknown
-            "par_carrier": par_carrier(p) if cm.hop_parallel(h) or plevels.get(i) else None,
+            "par_carrier": par_carrier(p) if cm.hop_parallel(h) or plevels.get(i) or don else None,
+            # "Донор прокси вне очереди" (RESERVE2_DONOR_CONTRACT.md 2.4): the donor this level holds now
+            "donor": don,
             # the Watcher's stop-list / pause (node_backoff, 18.11.2026): the node of this hop is held - the auto-pick
             # never takes such a node, a hop the user set keeps it and is marked here (the scheme shows it)
             "watcher_hold": hold_of(h.get("ref")) if h.get("kind") == "proxy" else None,
@@ -416,9 +452,15 @@ def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[di
         # the main node: its on / off switch IS settings "system_tun" "enabled" (it is kept up warm either way); the
         # reserve node: settings "parallel_nodes" (18.11.2026)
         "enabled": (bool(systun_settings()["enabled"]) if is_systun(chain, systun_ids)
-                    else parallel_nodes() if is_reserve(chain) else bool(chain.get("auto"))),
-        # the service chain "Резервный узел" (RESERVE_CHAIN_CONTRACT.md): other chains' levels take it as "@reserve"
+                    else slot_on(reserve_slot(chain)) if is_reserve(chain) else bool(chain.get("auto"))),
+        # the service chain "Резервный узел" (RESERVE_CHAIN_CONTRACT.md): other chains' levels take it as "@reserve";
+        # "Резервный узел 2" the same ("@reserve2"); reserve_slot - which one (RESERVE2_DONOR_CONTRACT.md 1.2)
         "reserve_node": is_reserve(chain),
+        "reserve_slot": reserve_slot(chain) or None,
+        # "Донор прокси вне очереди": the donors this chain holds (only the main node / reserve nodes) and the proxies
+        # it lends to them now
+        "donors": sorted(donors.values(), key=lambda d: (d["hop"], d["unit"] or "")),
+        "lent": list((lent or {}).get(chain["id"]) or []),
         "state": rt["state"], "local_socks": port,
         "local_http": cm.http_port(port) if port else None, "exit_ip": rt.get("exit_ip"),
         "exit_country": exit_country, "hops": hops_out,
@@ -451,7 +493,7 @@ def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[di
         "apps": [{"sys": s, "label": lb} for s, lb in cm.app_users(apps, chain["id"])],
         "users": cm.users(apps, chain["id"]),
         "standard": chains_failover.is_standard(chain),
-        "units": [units_json(u, nodes, rt, chain, apps, data, rsv) for u in units],
+        "units": [units_json(u, nodes, rt, chain, apps, data, rsv, donors) for u in units],
         "can_add_left": cm.can_add(chain, "left", nodes, apps)[1] or None,
         "can_add_right": cm.can_add(chain, "right", nodes, apps)[1] or None,
         "mock": bool(rt.get("mock")),
@@ -762,15 +804,17 @@ def parallel_json(h: dict, nodes: list, apps: dict, p: dict, problem: Optional[s
     from_pool = not sids and bool(pool_sids)      # the card "Резервный узел": the global pool's default reserves
     if from_pool:
         sids = list(pool_sids or [])
-    rows = {str(r.get("sid") or ""): r for r in (p.get("par") or []) if isinstance(r, dict) and not r.get("main")}
+    rows = {str(r.get("sid") or ""): r for r in (p.get("par") or [])
+            if isinstance(r, dict) and not r.get("main") and not r.get("donor")}
     inactive = bool(problem) and problem != getattr(cm, "PAR_FULL", "")
     carrier = par_carrier(p) if not inactive else None
     out = []
     for j, sid in enumerate(sids, 1):
         r = rows.get(sid) or {}
         ok = r.get("ok")
-        if sid == RESERVE_ID:
-            out.append(reserve_member_json(r, rsv, not inactive, carrier, j, from_pool))
+        slot = slot_of_id(sid)
+        if slot:
+            out.append(reserve_member_json(r, rinfo(rsv, slot), not inactive, carrier, j, from_pool, slot))
             continue
         node = cm._node(nodes, sid)
         out.append({"sid": sid, "label": cm.hop_title(cm.hop("proxy", sid), nodes, apps),
@@ -790,19 +834,20 @@ def parallel_json(h: dict, nodes: list, apps: dict, p: dict, problem: Optional[s
 
 
 def reserve_member_json(r: dict, rsv: Optional[dict], active: bool, carrier: Optional[int], j: int,
-                        from_pool: bool) -> dict:
+                        from_pool: bool, slot: int = 1) -> dict:
     """ParallelNode of the member "@reserve" (the chain "Резервный узел"): label - its name, type "chain", port - its
     local SOCKS port, chain / state - the reserve chain and its state. Not up (or none) - "dead" (the level skips it);
     up - the member's own probe (STATE "par")."""
     ok = r.get("ok")
     up = bool(rsv) and rsv.get("state") == "up"
     status = "dead" if not up else "ok" if ok is True else "dead" if ok is False else "unknown"
-    return {"sid": RESERVE_ID, "label": (rsv or {}).get("name") or RESERVE_NAME, "type": "chain",
+    return {"sid": reserve_id(slot), "label": (rsv or {}).get("name") or reserve_name(slot), "type": "chain",
             "country": (rsv or {}).get("exit_country"), "flag": (rsv or {}).get("exit_flag"),
             "port": (rsv or {}).get("port"), "running": bool((rsv or {}).get("running")) if rsv else None,
             "status": status, "ping_ms": r.get("ms") if status == "ok" else None, "active": active,
             "in_use": (carrier == j) if carrier is not None else None, "pool": from_pool, "watcher_hold": None,
-            "reserve": True, "chain": (rsv or {}).get("cid"), "state": (rsv or {}).get("state") if rsv else None}
+            "reserve": True, "chain": (rsv or {}).get("cid"), "state": (rsv or {}).get("state") if rsv else None,
+            "slot": slot}
 
 
 #: settings.json "reserve_pool": the card "Резервный узел" (the global pool of reserve nodes, 18.11.2026)
@@ -831,11 +876,14 @@ def pool_levels_of(chain: Optional[dict], nodes: Optional[list], apps: dict, poo
         return {}
     try:
         pool = reserve_pool() if pool is None else pool
-        if not pool.get("default_all"):
+        if not pool.get("default_all") and not (has_slot2() and reserve2_settings()["default_all"]):
             return {}
         if data is None:
             data = cm.load(B.get)
-        return fn(chain, nodes or (), apps, pool, enabled=parallel_nodes(), rsv=cm.rsv_of(data))
+        if has_slot2():                          # slot 2 rides in the pool ("reserve2": its final switch)
+            pool = dict(pool, **{RESERVE2_KEY: {"enabled": slot_on(2),
+                                                "default_all": reserve2_settings()["default_all"]}})
+        return fn(chain, nodes or (), apps, pool, enabled=parallel_nodes(), **rsv_kw(data, fn))
     except Exception:                            # noqa: BLE001 - never breaks the chain itself
         return {}
 
@@ -846,51 +894,266 @@ RESERVE_NAME = str(getattr(cm, "RESERVE_CHAIN_NAME", "Резервный узе�
 
 
 def is_reserve(chain: Optional[dict]) -> bool:
+    """A reserve node chain of ANY slot ("Резервный узел" / "Резервный узел 2")."""
     fn = getattr(cm, "is_reserve_chain", None)
     return bool(callable(fn) and fn(chain))
 
 
-def reserve_chain_of(data: Optional[dict]) -> Optional[dict]:
+# ── "Резервный узел 2" (RESERVE2_DONOR_CONTRACT.md 1): slots 1 / 2 ──
+RESERVE2_ID = str(getattr(cm, "RESERVE2_ID", "@reserve2"))
+RESERVE2_NAME = str(getattr(cm, "RESERVE2_CHAIN_NAME", "Резервный узел 2"))
+RESERVE2_KEY = str(getattr(cm, "RESERVE2_KEY", "reserve2"))
+RESERVE_SLOTS = (1, 2)
+_R2_TEXTS = {"locked": "Резервный узел 2 нельзя удалить - выключите «Резервный узел 2» в настройках (⚙)",
+             "self": "Резервный узел 2 не может быть резервом самого себя",
+             "none": "Резервный узел 2 ещё не создан - включите «Резервный узел 2» (⚙)",
+             "off": "«Резервный узел 2» выключен - включите его (⚙)",
+             "twice": "Резервный узел 2 уже стоит резервом этого звена"}
+N_BAD = "n: 1 или 2"
+
+
+def has_slot2() -> bool:
+    """The model knows "Резервный узел 2" (chains_model.rsvs_of / reserve_slot)."""
+    return callable(getattr(cm, "rsvs_of", None)) and callable(getattr(cm, "reserve_slot", None))
+
+
+def reserve_id(slot: int) -> str:
+    return RESERVE2_ID if slot == 2 else RESERVE_ID
+
+
+def reserve_name(slot: int) -> str:
+    return RESERVE2_NAME if slot == 2 else RESERVE_NAME
+
+
+def slot_of_id(sid: Any) -> int:
+    """1 - "@reserve", 2 - "@reserve2", 0 - a proxy."""
+    return 1 if sid == RESERVE_ID else 2 if sid == RESERVE2_ID else 0
+
+
+def reserve_text(slot: int, kind: str) -> str:
+    """chains_model.reserve_text (slot 1 - the old RESERVE_* texts)."""
+    fn = getattr(cm, "reserve_text", None)
+    if callable(fn):
+        try:
+            got = fn(slot, kind)
+            if got:
+                return str(got)
+        except Exception:                        # noqa: BLE001
+            pass
+    if slot == 1:
+        return str(getattr(cm, "RESERVE_" + kind.upper(), "") or kind)
+    return str(getattr(cm, "RESERVE2_" + kind.upper(), "") or _R2_TEXTS.get(kind, kind))
+
+
+def reserve_slot(chain: Optional[dict]) -> int:
+    """0 - an ordinary chain, 1 - "Резервный узел", 2 - "Резервный узел 2"."""
+    fn = getattr(cm, "reserve_slot", None)
+    if callable(fn):
+        try:
+            return int(fn(chain) or 0)
+        except Exception:                        # noqa: BLE001
+            return 0
+    return 1 if is_reserve(chain) else 0
+
+
+def reserve2_settings() -> dict:
+    """settings "reserve2" as stored: {enabled, default_all} (no key - both false)."""
+    try:
+        raw = B.get(RESERVE2_KEY, None)
+    except Exception:                            # noqa: BLE001
+        raw = None
+    raw = raw if isinstance(raw, dict) else {}
+    return {"enabled": raw.get("enabled") is True, "default_all": raw.get("default_all") is True}
+
+
+def slot_on(slot: int) -> bool:
+    """The final switch of a reserve slot: 1 - settings "parallel_nodes"; 2 - "parallel_nodes" AND "reserve2"
+    "enabled" (and a model that knows slot 2)."""
+    if slot == 2:
+        return parallel_nodes() and has_slot2() and reserve2_settings()["enabled"]
+    return parallel_nodes()
+
+
+def reserve_chain_of(data: Optional[dict], slot: int = 1) -> Optional[dict]:
     fn = getattr(cm, "reserve_chain", None)
-    return fn(data) if callable(fn) else None
+    if not callable(fn):
+        return None
+    if slot == 1:
+        rc = fn(data)
+        return rc if rc is None or reserve_slot(rc) in (0, 1) else None
+    if not has_slot2():
+        return None
+    try:
+        return fn(data, slot=slot)
+    except TypeError:
+        return None
 
 
-def rsv_kw(data: Optional[dict]) -> dict:
-    """rsv= for chains_model.add_parallel / set_parallel / parallel_candidate_problem: the reserve chain (False -
-    none) - "@reserve" is checked against it (no chain / itself / a cycle through the main node)."""
-    fn = getattr(cm, "rsv_of", None)
-    return {"rsv": fn(data)} if callable(fn) else {}
+def _accepts(fn: Any, name: str) -> bool:
+    import inspect
+    try:
+        ps = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in ps or any(x.kind == x.VAR_KEYWORD for x in ps.values())
 
 
-def reserve_info(data: Optional[dict]) -> Optional[dict]:
-    """The reserve chain as a member "@reserve" of other levels: {cid, name, port, state, running, exit_country,
-    exit_flag, enabled}; None - there is none."""
-    rc = reserve_chain_of(data)
+def rsv_kw(data: Optional[dict], fn: Any = None) -> dict:
+    """rsv= (+ rsvs= / data= of a model that knows "Резервный узел 2") for chains_model.add_parallel / set_parallel /
+    parallel_candidate_problem / apply_reserve / pool_levels: the reserve chains (False - none) - "@reserve" /
+    "@reserve2" are checked against them (no chain / itself / a cycle). `fn` - only the arguments it takes."""
+    out: dict = {}
+    f = getattr(cm, "rsv_of", None)
+    if callable(f):
+        out["rsv"] = f(data)
+    g = getattr(cm, "rsvs_of", None)
+    if callable(g) and data is not None:
+        try:                                     # a slot switched off: its member is refused ("off")
+            out["rsvs"] = (g(data, on={k: slot_on(k) for k in RESERVE_SLOTS}) if _accepts(g, "on") else g(data))
+            out["data"] = data
+        except Exception:                        # noqa: BLE001
+            pass
+    if fn is not None:
+        out = {k: v for k, v in out.items() if _accepts(fn, k)}
+    elif "rsvs" in out:
+        out = {"rsv": out.get("rsv")} if "rsv" in out else {}
+    return out
+
+
+def reserve_info(data: Optional[dict], slot: int = 1) -> Optional[dict]:
+    """The reserve chain of `slot` as a member "@reserve" / "@reserve2" of other levels: {cid, name, port, state,
+    running, exit_country, exit_flag, enabled, slot}; None - there is none."""
+    rc = reserve_chain_of(data, slot)
     if rc is None:
         return None
     try:
         rt = rt_of(rc)
     except Exception:                            # noqa: BLE001
         rt = {}
-    on = parallel_nodes()
-    return {"cid": rc["id"], "name": rc.get("name") or RESERVE_NAME, "port": int(rc.get("port") or 0) or None,
+    on = slot_on(slot)
+    return {"cid": rc["id"], "name": rc.get("name") or reserve_name(slot), "port": int(rc.get("port") or 0) or None,
             "state": (rt.get("state") or "unknown") if on else "down", "running": bool(rt.get("running")) and on,
-            "exit_country": rt.get("exit_country"), "exit_flag": rt.get("exit_flag"), "enabled": on}
+            "exit_country": rt.get("exit_country"), "exit_flag": rt.get("exit_flag"), "enabled": on, "slot": slot}
+
+
+def reserve_infos(data: Optional[dict]) -> dict:
+    """{1: reserve_info slot 1, 2: slot 2} - the `rsv` of one request."""
+    return {slot: reserve_info(data, slot) for slot in RESERVE_SLOTS}
+
+
+def rinfo(rsv: Any, slot: int) -> Optional[dict]:
+    """The info of `slot` from an `rsv` argument: reserve_infos, or (older callers) the info of slot 1 itself."""
+    if isinstance(rsv, dict) and ("cid" not in rsv) and any(k in rsv for k in RESERVE_SLOTS):
+        return rsv.get(slot)
+    return rsv if slot == 1 else None
+
+
+# ── "Донор прокси вне очереди" (RESERVE2_DONOR_CONTRACT.md 2) ──
+DONOR_KEY = str(getattr(cm, "DONOR_KEY", "donor_nodes"))
+DONOR_OFF = "«Донор прокси вне очереди» выключен (⚙)"
+DONOR_NONE = "нет живого прокси-донора"
+DONOR_OLD = "старая модель цепочек: донор не поддерживается"
+
+
+def donor_nodes() -> bool:
+    """settings "donor_nodes" (no key - true; chains_model.donor_enabled)."""
+    fn = getattr(cm, "donor_enabled", None)
+    if callable(fn):
+        try:
+            return bool(fn(B.get))
+        except Exception:                        # noqa: BLE001
+            pass
+    try:
+        return B.get(DONOR_KEY, True) is not False
+    except Exception:                            # noqa: BLE001
+        return True
+
+
+def donor_recipient(chain: Optional[dict], systun_ids: Optional[set] = None) -> bool:
+    """Only the main node and the reserve nodes take a donor (chains_model.donor_recipient)."""
+    fn = getattr(cm, "donor_recipient", None)
+    if callable(fn):
+        try:
+            return bool(fn(chain))
+        except Exception:                        # noqa: BLE001
+            pass
+    return is_reserve(chain) or is_systun(chain or {}, systun_ids if systun_ids is not None else _systun_raw_ids())
+
+
+def donor_row(key: str, d: dict, nodes: list) -> dict:
+    """DonorRow: {key, hop, unit, sid, label, type, country, flag, from_chain, from_name, from_hop, mode, since,
+    status, ping_ms, in_use} of rt "donor"[key]."""
+    key = str(key)
+    unit = key[2:] if key.startswith("u:") else None
+    try:
+        hop_i = 0 if unit else int(key)
+    except ValueError:
+        hop_i = 0
+    sid = str(d.get("sid") or "")
+    node = cm._node(nodes, sid) if sid else None
+    try:
+        label = cm.hop_title(cm.hop("proxy", sid), nodes, {}) if sid else ""
+    except Exception:                            # noqa: BLE001
+        label = sid
+    ok = d.get("ok")
+    status = "ok" if ok is True else "dead" if ok is False else "unknown"
+    return {"key": key, "hop": hop_i, "unit": unit, "sid": sid, "label": label,
+            "type": (node or {}).get("proto") or None,
+            "country": rtm.flag_code((node or {}).get("flag") or "") or None, "flag": (node or {}).get("flag") or None,
+            "from_chain": d.get("from") or None, "from_name": d.get("from_name") or None,
+            "from_hop": d.get("from_hop"), "mode": "via" if d.get("mode") == "via" else "member",
+            "since": d.get("since"), "status": status, "ping_ms": d.get("ms") if status == "ok" else None,
+            "in_use": d.get("active") if isinstance(d.get("active"), bool) else None}
+
+
+def donor_map(chain: dict, rt: dict, nodes: list, systun_ids: Optional[set] = None) -> dict:
+    """{key: DonorRow} of a recipient chain (rt "donor"); {} - none / not a recipient."""
+    raw = (rt or {}).get("donor") or {}
+    if not raw or not donor_recipient(chain, systun_ids):
+        return {}
+    return {str(k): donor_row(k, v, nodes) for k, v in raw.items() if isinstance(v, dict)}
+
+
+def lent_map(data: Optional[dict], nodes: list) -> dict:
+    """{donor chain id: [{hop, sid, to_chain, to_name, to_hop, to_unit, in_use}]} - Chain.lent of every chain (only
+    the recipients - the main node, the reserve nodes - hold donors)."""
+    out: dict = {}
+    ids = _systun_raw_ids()
+    for c in (data or {}).get("chains", []):
+        if not isinstance(c, dict) or not donor_recipient(c, ids):
+            continue
+        try:
+            rows = donor_map(c, rt_of(c), nodes, ids)
+        except Exception:                        # noqa: BLE001
+            continue
+        for d in rows.values():
+            if d["from_chain"]:
+                out.setdefault(d["from_chain"], []).append(
+                    {"hop": d["from_hop"], "sid": d["sid"], "to_chain": c["id"], "to_name": c.get("name") or c["id"],
+                     "to_hop": d["hop"], "to_unit": d["unit"], "in_use": d["in_use"]})
+    return out
 
 
 def _sb_free(_p: int) -> bool:
     return True
 
 
-def ensure_reserve(ctx: "Ctx", create: bool = True) -> Optional[dict]:
+def ensure_reserve(ctx: "Ctx", create: bool = True, slot: int = 1) -> Optional[dict]:
     """The reserve chain of `ctx` made now (settings "parallel_nodes" on, none yet): the old "reserve_pool" "nodes"
     migrate into it (chains_model.ensure_reserve_chain; the pool's nodes are cleared after), its port allocated
-    (sandbox: no real bind check), saved; the mock starts it. Returns the chain (None - off / an older model)."""
+    (sandbox: no real bind check), saved; the mock starts it. Returns the chain (None - off / an older model).
+    `slot` 2 - "Резервный узел 2" (on: "parallel_nodes" and "reserve2" "enabled"; no migration, no hops)."""
     fn = getattr(cm, "ensure_reserve_chain", None)
     if not callable(fn):
         return None
-    pool = reserve_pool()
-    rc, made = fn(ctx.data, ctx.nodes, enabled=parallel_nodes(), pool=pool, create=create)
+    if slot == 2:
+        if not has_slot2() or not _accepts(fn, "slot"):
+            return None
+        pool = {"nodes": [], "auto": False, "default_all": reserve2_settings()["default_all"]}
+        rc, made = fn(ctx.data, ctx.nodes, enabled=slot_on(2), pool=pool, create=create, slot=2)
+    else:
+        pool = reserve_pool()
+        rc, made = fn(ctx.data, ctx.nodes, enabled=parallel_nodes(), pool=pool, create=create)
     if rc is None or not made:
         return rc
     try:
@@ -899,11 +1162,11 @@ def ensure_reserve(ctx: "Ctx", create: bool = True) -> Optional[dict]:
     except Exception:                            # noqa: BLE001 - the mod allocates it at the start
         pass
     ctx.save()
-    if pool.get("nodes"):
+    if slot == 1 and pool.get("nodes"):
         B.set_(RESERVE_POOL_KEY, cm.reserve_migrated(pool))
-    rc = reserve_chain_of(ctx.data)
+    rc = reserve_chain_of(ctx.data, slot)
     if not live() and rc is not None:
-        B.rt.reserve_cid = rc["id"]
+        B.rt.reserve_cids[slot] = rc["id"]
         if rc.get("hops"):
             B.rt.start_chain(rc["id"], rc)
     return rc
@@ -933,6 +1196,10 @@ def par_reserve_json(chain: dict, hops_out: list) -> list[dict]:
             if r.get("in_use") is True:
                 out.append({"index": h["index"], "sid": r["sid"], "label": r["label"], "country": r.get("country"),
                             "flag": r.get("flag")})
+        d = h.get("donor")
+        if isinstance(d, dict) and d.get("in_use") is True:     # the out-of-queue donor carries the level
+            out.append({"index": h["index"], "sid": d["sid"], "label": d["label"], "country": d.get("country"),
+                        "flag": d.get("flag"), "donor": True})
     return out
 
 
@@ -948,13 +1215,15 @@ def hold_of(sid: Any) -> Optional[str]:
 
 
 def units_json(u: dict, nodes: list, rt: dict, chain: Optional[dict] = None, apps: Optional[dict] = None,
-               data: Optional[dict] = None, rsv: Any = _UNSET) -> dict:
+               data: Optional[dict] = None, rsv: Any = _UNSET, donors: Optional[dict] = None) -> dict:
     r = (rt.get("units") or {}).get(u["id"]) or {}
     out = {"id": u["id"], "main": bool(u.get("main")), "ref": u.get("ref"),
            "bridge": cm.hop_title(cm.hop("proxy", u["ref"]), nodes) if u.get("ref") else None,
            "active": r.get("active"), "ok": r.get("ok"), "ms": r.get("ms"), "error": r.get("error") or None,
            "running": r.get("running"), "kill": r.get("kill"), "via": r.get("via"),
-           "watcher_hold": hold_of(u.get("ref"))}
+           "watcher_hold": hold_of(u.get("ref")),
+           # "Донор прокси вне очереди": the donor of this unit's hop 1 (key "u:<uid>"; the main unit - also "0")
+           "donor": (donors or {}).get(f"u:{u['id']}") or ((donors or {}).get("0") if u.get("main") else None)}
     if chain is not None:
         out.update(unit_parallel_json(chain, u, nodes, apps or {}, rt, data, rsv))
     return out
@@ -975,7 +1244,7 @@ def unit_parallel_json(chain: dict, u: dict, nodes: list, apps: dict, rt: dict, 
         if data is None:
             data = load_data()
         if rsv is _UNSET:
-            rsv = reserve_info(data)
+            rsv = reserve_infos(data)
         pool0 = pool_levels_of(uc, nodes, apps, data=data).get(0)
         hops = (rt or {}).get("hops") or []
         r = ((rt or {}).get("units") or {}).get(u["id"]) or {}
@@ -987,27 +1256,33 @@ def unit_parallel_json(chain: dict, u: dict, nodes: list, apps: dict, rt: dict, 
 
 
 def status_json(chain: dict, nodes: list, rt: Optional[dict] = None, data: Optional[dict] = None,
-                rsv: Any = _UNSET) -> dict:
+                rsv: Any = _UNSET, lent: Any = _UNSET) -> dict:
     """The SSE "status" payload: runtime fields only."""
     rt = rt or rt_of(chain)
     if data is None:
         data = load_data()
     if rsv is _UNSET:
-        rsv = reserve_info(data)
+        rsv = reserve_infos(data)
+    if lent is _UNSET:
+        lent = lent_map(data, nodes)
+    donors = donor_map(chain, rt, nodes)
     units = chains_failover.units(chain) if chains_failover.has_subs(chain) else []
     plevels = pool_levels_of(chain, nodes, {}, data=data)
     hops = [{"index": h["index"], "status": h["status"], "ping_ms": h["ping_ms"], "note": h.get("note"),
              "error": h.get("error"), "nested": h.get("nested"), "reserve_ok": h.get("reserve_ok"),
-             "checking": bool(h.get("checking")),
+             "checking": bool(h.get("checking")), "donor": donors.get(str(h["index"])),
              **({"parallel": _par_status(chain, h, nodes, plevels, rsv), "par_carrier": par_carrier(h)}
-                if _has_par(chain, h, plevels) else {})}
+                if _has_par(chain, h, plevels) or donors.get(str(h["index"])) else {})}
             for h in rt["hops"]]
     return {"cid": chain["id"], "state": rt["state"], "running": rt.get("running"), "ping_ms": rt.get("ping_ms"),
             "exit_ip": rt.get("exit_ip"), "exit_country": rt.get("exit_country"), "exit_flag": rt.get("exit_flag"),
             "checked_at": rt.get("checked_at"), "error": rt.get("error"), "retry_in": rt.get("retry_in"),
             "via": rt.get("via"), "checking": bool(rt.get("checking")),
             "hops": hops, "par_reserve": par_reserve_json(chain, hops),
-            "units": [units_json(u, nodes, rt, chain, None, data, rsv) for u in units], "mock": bool(rt.get("mock"))}
+            "donors": sorted(donors.values(), key=lambda d: (d["hop"], d["unit"] or "")),
+            "lent": list((lent or {}).get(chain["id"]) or []),
+            "units": [units_json(u, nodes, rt, chain, None, data, rsv, donors) for u in units],
+            "mock": bool(rt.get("mock"))}
 
 
 def _has_par(chain: dict, h: dict, plevels: Optional[dict] = None) -> bool:
@@ -1713,19 +1988,32 @@ def get_state():
         rc = reserve_chain_of(ctx.data)
         if rc is None and on:
             rc = ensure_reserve(ctx)
-        # the main node (System TUN) always first (build/system_tun_brief.md 5), the reserve node right after it;
-        # the reserve node is hidden while "Резервный узел" is off (never removed)
-        chains = sorted((c for c in ctx.data["chains"] if on or not is_reserve(c)),
-                        key=lambda c: 0 if is_systun(c, ids) else 1 if is_reserve(c) else 2)
+        # "Резервный узел 2" (RESERVE2_DONOR_CONTRACT.md 1.2): made the same way while its final switch is on
+        on2 = slot_on(2)
+        rc2 = reserve_chain_of(ctx.data, 2)
+        if rc2 is None and on2:
+            rc2 = ensure_reserve(ctx, slot=2)
+        # the main node (System TUN) always first (build/system_tun_brief.md 5), the reserve node right after it,
+        # then "Резервный узел 2"; each reserve node is hidden while its switch is off (never removed)
+        slots = {c["id"]: reserve_slot(c) for c in ctx.data["chains"]}
+        chains = sorted((c for c in ctx.data["chains"] if not slots[c["id"]] or slot_on(slots[c["id"]])),
+                        key=lambda c: 0 if is_systun(c, ids) else slots[c["id"]] or 3)
         try:
             via = systun_via_ctx(ctx.data, ctx.nodes, ctx.apps, ids)
         except Exception:                        # noqa: BLE001
             via = None
-        rsv = reserve_info(ctx.data)
-        return {"chains": [chain_json(c, ctx.data, ctx.nodes, ctx.apps, systun_ids=ids, via_ctx=via, rsv=rsv)
+        rsv = reserve_infos(ctx.data)
+        lent = lent_map(ctx.data, ctx.nodes)
+        return {"chains": [chain_json(c, ctx.data, ctx.nodes, ctx.apps, systun_ids=ids, via_ctx=via, rsv=rsv,
+                                      lent=lent)
                            for c in chains],
                 # the service chain "Резервный узел" (RESERVE_CHAIN_CONTRACT.md): its id while it is on, else null
                 "reserve_chain": rc["id"] if rc is not None and on else None,
+                # "Резервный узел 2": its id while its final switch is on, else null; "reserve2" - the stored switches
+                "reserve_chain2": rc2["id"] if rc2 is not None and on2 else None,
+                "reserve2": reserve2_settings(),
+                # ⚙ "Донор прокси вне очереди" (settings "donor_nodes", no key - on)
+                "donor_nodes": donor_nodes(),
                 "nodes": [node_json(n) for n in ctx.nodes], "sets": sets_json(ctx.data, ctx.nodes),
                 "failover_sets": cm.failover_sets(ctx.data), "meta": meta_json(),
                 "parallel_main_default": parallel_default(),
@@ -1771,7 +2059,7 @@ def delete_chain(cid: str):
         if is_systun(c, _systun_raw_ids()):
             raise conflict(getattr(cm, "SYSTEM_TUN_LOCKED", None) or SYSTUN_LOCKED)
         if is_reserve(c):
-            raise conflict(cm.RESERVE_LOCKED)
+            raise conflict(reserve_text(reserve_slot(c) or 1, "locked"))
         if live():                                   # as the Tk window: the chain process goes down too
             try:                                     # (STOP before the save: the mod refuses an unknown chain)
                 if B.rt.mod_up:
@@ -1802,7 +2090,10 @@ def patch_chain(cid: str, body: dict = Body(...)):
         if is_reserve(c0):                       # the reserve node: its switch IS settings "parallel_nodes"
             if not isinstance(body["enabled"], bool):
                 raise HTTPException(422, "enabled: true или false")
-            put_parallel_nodes({"enabled": body["enabled"]})
+            if reserve_slot(c0) == 2:            # "Резервный узел 2": settings "reserve2" "enabled"
+                put_reserve2_setting({"enabled": body["enabled"]})
+            else:
+                put_parallel_nodes({"enabled": body["enabled"]})
             with _lock:
                 return Ctx().out(cid)
         if main:
@@ -2063,7 +2354,7 @@ def _patch_hop(ctx: Ctx, c: dict, h: dict, index: int, body: dict) -> None:
             if clash:
                 raise ValueError(clash)
             cm.set_parallel(c, index, body["parallel"], ctx.nodes, ctx.apps, chain_front_runs(c), **_par_kw(),
-                            **rsv_kw(ctx.data))
+                            **rsv_kw(ctx.data, cm.set_parallel))
     except (ValueError, IndexError) as e:
         raise conflict(e)
 
@@ -2213,6 +2504,10 @@ def candidates(cid: str, index: int, mode: str = "insert", type: str = "", unit:
             # the chain "Резервный узел" first (18.11.2026): "@reserve" with its state (any type filter keeps it)
             if callable(getattr(cm, "reserve_chain", None)):
                 rows.insert(0, reserve_candidate_json(ctx, c, index, front, kw))
+                # "Резервный узел 2" second - while its switch is stored on (RESERVE2_DONOR_CONTRACT.md 1.2); both
+                # may stand at one level ("@reserve" there never hides "@reserve2" and back)
+                if has_slot2() and reserve2_settings()["enabled"]:
+                    rows.insert(1, reserve_candidate_json(ctx, c, index, front, kw, 2))
             return rows
         base = hops if mode == "replace" else hops[:index] + [{"kind": "proxy", "ref": "<new hop>"}] + hops[index:]
         out = []
@@ -2225,22 +2520,26 @@ def candidates(cid: str, index: int, mode: str = "insert", type: str = "", unit:
         return out
 
 
-def reserve_candidate_json(ctx: "Ctx", c: dict, index: int, front: Optional[bool], kw: dict) -> dict:
-    """The picker row of the member "@reserve" (the chain "Резервный узел"): a Node-like row + reserve: true, chain,
-    state, problem (chains_model.parallel_candidate_problem with the reserve chain of the request)."""
-    info = reserve_info(ctx.data)
-    why = cm.parallel_candidate_problem(c, index, RESERVE_ID, ctx.nodes, ctx.apps, front, **kw, **rsv_kw(ctx.data))
-    return {"id": RESERVE_ID, "sid": RESERVE_ID, "name": (info or {}).get("name") or RESERVE_NAME, "proto": "chain",
+def reserve_candidate_json(ctx: "Ctx", c: dict, index: int, front: Optional[bool], kw: dict,
+                           slot: int = 1) -> dict:
+    """The picker row of the member "@reserve" (the chain "Резервный узел"; slot 2 - "@reserve2"): a Node-like row +
+    reserve: true, chain, state, slot, problem (chains_model.parallel_candidate_problem with the reserve chains of
+    the request)."""
+    info = reserve_info(ctx.data, slot)
+    sid = reserve_id(slot)
+    why = cm.parallel_candidate_problem(c, index, sid, ctx.nodes, ctx.apps, front, **kw,
+                                        **rsv_kw(ctx.data, cm.parallel_candidate_problem))
+    return {"id": sid, "sid": sid, "name": (info or {}).get("name") or reserve_name(slot), "proto": "chain",
             "country": (info or {}).get("exit_country"), "host": "", "flag": (info or {}).get("exit_flag"),
             "port": (info or {}).get("port"), "bridge": False, "running": bool((info or {}).get("running")),
             "problem": why or None, "pool": None, "reserve": True, "chain": (info or {}).get("cid"),
-            "state": (info or {}).get("state")}
+            "state": (info or {}).get("state"), "slot": slot}
 
 
 def _unit_par_clash(ctx: "Ctx", index: int, sid: str) -> str:
     """A `?unit=<sub>` request on hop 1: `sid` is the bridge of ANOTHER unit of the real chain ("" - not). The unit's
     copy of the chain (Ctx.chain) holds no "subs", so parallel_candidate_problem cannot see them."""
-    if index != 0 or ctx._unit_at is None or sid == RESERVE_ID:
+    if index != 0 or ctx._unit_at is None or slot_of_id(sid):
         return ""
     real = ctx._unit_at[1]
     for u in chains_failover.units(real):
@@ -2265,7 +2564,8 @@ def add_parallel(cid: str, index: int, body: dict = Body(...), unit: str = ""):
         if clash:
             raise conflict(clash)
         try:
-            cm.add_parallel(c, index, sid, ctx.nodes, ctx.apps, chain_front_runs(c), **_par_kw(), **rsv_kw(ctx.data))
+            cm.add_parallel(c, index, sid, ctx.nodes, ctx.apps, chain_front_runs(c), **_par_kw(),
+                            **rsv_kw(ctx.data, cm.add_parallel))
         except (ValueError, IndexError) as e:
             raise conflict(e)
         ctx.save()
@@ -2899,21 +3199,197 @@ def put_parallel_nodes(body: dict = Body(...)):
         # the mod stops it (chains_model.needed), the list hides it, it stays stored
         ctx = Ctx()
         rc = ensure_reserve(ctx) if body["enabled"] else reserve_chain_of(ctx.data)
-        if rc is not None and not live():
-            if body["enabled"] and rc.get("hops"):
-                if B.rt.rt(rc)["state"] == "down":
-                    B.rt.start_chain(rc["id"], rc)
-            elif not body["enabled"]:
-                B.rt.stop_chain(rc["id"], rc)
+        _mock_switch(rc, body["enabled"])
+        # "Резервный узел 2" rides the same general switch (its own one stays as stored)
+        on2 = slot_on(2)
+        rc2 = ensure_reserve(Ctx(), slot=2) if on2 else reserve_chain_of(ctx.data, 2)
+        _mock_switch(rc2, on2)
         return {"enabled": parallel_nodes()}
 
 
+def _mock_switch(rc: Optional[dict], on: bool) -> None:
+    """Sandbox: start (on, has hops, down) / stop (off) a reserve node chain as the mod would."""
+    if rc is None or live():
+        return
+    if on and rc.get("hops"):
+        if B.rt.rt(rc)["state"] == "down":
+            B.rt.start_chain(rc["id"], rc)
+    elif not on:
+        B.rt.stop_chain(rc["id"], rc)
+
+
+@app.get("/api/settings/reserve2")
+def get_reserve2_setting():
+    """⚙ "Резервный узел 2": settings "reserve2" "enabled" as stored -> {enabled} (no key - false)."""
+    with _lock:
+        return {"enabled": reserve2_settings()["enabled"]}
+
+
+@app.put("/api/settings/reserve2")
+def put_reserve2_setting(body: dict = Body(...)):
+    """{enabled: bool} - settings "reserve2" "enabled" ("Резервный узел 2", RESERVE2_DONOR_CONTRACT.md 1.2): on - the
+    chain is made when there is none (its port allocated) and started while "parallel_nodes" is on too; off - stopped
+    and hidden, never removed. -> {enabled} (stored). 422 - not a bool."""
+    if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+        raise HTTPException(422, "enabled: true или false")
+    with _lock:
+        cur = reserve2_settings()
+        if cur["enabled"] != body["enabled"]:
+            B.set_(RESERVE2_KEY, dict(cur, enabled=body["enabled"]))
+            after_write()
+        ctx = Ctx()
+        on2 = slot_on(2)
+        rc2 = ensure_reserve(ctx, slot=2) if on2 else reserve_chain_of(ctx.data, 2)
+        _mock_switch(rc2, on2)
+        return {"enabled": reserve2_settings()["enabled"]}
+
+
+@app.get("/api/settings/donor_nodes")
+def get_donor_nodes():
+    """⚙ "Донор прокси вне очереди": settings "donor_nodes" -> {enabled} (no key - true)."""
+    with _lock:
+        return {"enabled": donor_nodes()}
+
+
+@app.put("/api/settings/donor_nodes")
+def put_donor_nodes(body: dict = Body(...)):
+    """{enabled: bool} - settings "donor_nodes" (RESERVE2_DONOR_CONTRACT.md 2.1): off - the chains mod releases every
+    donor (sandbox: the mock drops them). 422 - not a bool."""
+    if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+        raise HTTPException(422, "enabled: true или false")
+    with _lock:
+        if donor_nodes() != body["enabled"]:
+            B.set_(DONOR_KEY, body["enabled"])
+            after_write()
+        if not body["enabled"] and isinstance(B.rt, rtm.MockRuntime):
+            B.rt.donors.clear()
+        return {"enabled": donor_nodes()}
+
+
+# ── ⚙ "Скорость проверок" (speed presets of the chains mod, 19.11.2026; vless2socks/chain_speed.py) ──
+from vless2socks import chain_speed  # noqa: E402
+
+SPEED_KEY = chain_speed.KEY
+_SPEED_RUNNING: dict = {}              # sandbox: {"preset": id the mock xrays run with} (in memory)
+
+
+def speed_preset() -> str:
+    """settings "chains_speed_preset" through B.get (unknown / missing - "max")."""
+    try:
+        return chain_speed.normalize(B.get(SPEED_KEY, chain_speed.DEFAULT))
+    except Exception:                    # noqa: BLE001
+        return chain_speed.DEFAULT
+
+
+def _chains_runtime_dir() -> Path:
+    """runtime/mods/chains of the live app (the configs of the running chain xrays)."""
+    try:
+        import mod_host
+        return Path(mod_host.runtime_dir(cm.MOD_ID))
+    except Exception:                    # noqa: BLE001
+        return PROJECT / "runtime" / "mods" / str(getattr(cm, "MOD_ID", "chains"))
+
+
+def _speed_stale(pid: str) -> list:
+    """Ids of the running chains whose xray still has another preset's observatory interval. Live - the configs of
+    runtime/mods/chains (only the observatory fields are read); sandbox - every running mock chain while the preset
+    differs from the one the mock "started" them with."""
+    if live():
+        return chain_speed.stale_chains(_chains_runtime_dir(), chain_speed.PRESETS[pid])
+    running = _SPEED_RUNNING.setdefault("preset", pid)
+    if running == pid:
+        return []
+    out = []
+    for c in load_data().get("chains") or []:
+        try:
+            if rt_of(c)["state"] in ("up", "starting"):
+                out.append(str(c["id"]))
+        except Exception:                # noqa: BLE001
+            continue
+    return out
+
+
+def speed_json() -> dict:
+    pid = speed_preset()
+    stale = _speed_stale(pid)
+    return {"preset": pid, "default": chain_speed.DEFAULT, "presets": chain_speed.presets_json(),
+            "pending_restart": bool(stale), "stale": stale}
+
+
+@app.get("/api/settings/chains_speed")
+def get_chains_speed():
+    """⚙ "Скорость проверок": the stored preset, every preset with its intervals and summary, pending_restart."""
+    with _lock:
+        return speed_json()
+
+
+@app.put("/api/settings/chains_speed")
+def put_chains_speed(body: dict = Body(...)):
+    """{preset: "max"|"fast"|"eco"|"min"} - settings "chains_speed_preset". The probe cadences / the watcher step
+    follow at once (the mod re-reads it, REFRESH); the observatory intervals - at the next start of each xray (see
+    pending_restart, POST .../apply). 422 - unknown preset."""
+    pid = body.get("preset") if isinstance(body, dict) else None
+    if not isinstance(pid, str) or pid not in chain_speed.PRESETS:
+        raise HTTPException(422, "preset: " + " / ".join(chain_speed.ORDER))
+    with _lock:
+        if not live():
+            _SPEED_RUNNING.setdefault("preset", speed_preset())
+        if speed_preset() != pid:
+            B.set_(SPEED_KEY, pid)
+            chain_speed.invalidate()
+            after_write()
+        return speed_json()
+
+
+@app.post("/api/settings/chains_speed/apply")
+def apply_chains_speed():
+    """"Применить сейчас": the chain xrays with another preset's observatory start again (the chains mod's RESTART -
+    the plain chain / the front and its units; their connections drop for a moment). -> GET + {restarted: [cid]}.
+    503 - the chains mod is down; 409 - an older mod without RESTART (restart the mod)."""
+    with _lock:
+        pid = speed_preset()
+        stale = _speed_stale(pid)
+        if not live():
+            _SPEED_RUNNING["preset"] = pid
+            return dict(speed_json(), restarted=stale)
+    if not stale:
+        return dict(speed_json(), restarted=[])
+    if B.mod is None:
+        raise ModError("нет клиента")
+    reply = B.mod.restart(stale)
+    if not reply.get("ok"):
+        if reply.get("error") == "unknown verb":
+            raise HTTPException(409, "служба Цепочек старой версии: перезапустите мод, чтобы применить сейчас")
+        raise HTTPException(409, str(reply.get("error") or "служба Цепочек не перезапустила цепочки"))
+    if B.rt is not None:
+        B.rt.wake()
+    with _lock:
+        return dict(speed_json(), restarted=list(reply.get("queued") or []))
+
+
+@app.get("/api/donors")
+def get_donors():
+    """Every donor held now: {enabled, hold_s, release_s, rows: [DonorRow + {cid, name}]}."""
+    B.rt.ensure_fresh()
+    with _lock:
+        data, nodes = load_data(), load_nodes()
+        ids = _systun_raw_ids()
+        rows = []
+        for c in data.get("chains", []):
+            if not donor_recipient(c, ids):
+                continue
+            for d in sorted(donor_map(c, rt_of(c), nodes, ids).values(), key=lambda d: (d["hop"], d["unit"] or "")):
+                rows.append(dict(d, cid=c["id"], name=c.get("name") or c["id"]))
+        return {"enabled": donor_nodes(), "hold_s": float(getattr(cm, "DONOR_HOLD_S", 6.0)),
+                "release_s": float(getattr(cm, "DONOR_RELEASE_S", 60.0)), "rows": rows}
+
+
 # ── the card "Резервный узел" (decision of the user 18.11.2026): the global pool of reserve nodes ──
-def _applied_state(rows: list[dict], via: str) -> str:
+def _applied_state(rows: list[dict], via: str, sid: str = RESERVE_ID) -> str:
     """The state of a level's reserve for GET /api/reserve applied[]: "active" - a reserve carries the level now (the
-    member "@reserve" for via reserve / pool), "dead" - that reserve (every reserve for via own) is dead, else
-    "standby"."""
-    mine = [r for r in rows if r.get("sid") == RESERVE_ID] if via != "own" else list(rows)
+    member `sid` - "@reserve" / "@reserve2" - for via reserve / pool), "dead" - that reserve (every reserve for via
+    own) is dead, else "standby"."""
+    mine = [r for r in rows if r.get("sid") == sid] if via != "own" else list(rows)
     if any(r.get("in_use") is True for r in mine):
         return "active"
     if mine and all(r.get("status") == "dead" for r in mine):
@@ -2921,18 +3397,36 @@ def _applied_state(rows: list[dict], via: str) -> str:
     return "standby"
 
 
-def reserve_json(ctx: "Ctx") -> dict:
+def _slot_arg(n: Any) -> int:
+    """?n= / body "n" of /api/reserve: 1 (none) or 2; else 422."""
+    if n is None or n == "":
+        return 1
+    if isinstance(n, bool):
+        raise HTTPException(422, N_BAD)
+    try:
+        k = int(n)
+    except (TypeError, ValueError):
+        raise HTTPException(422, N_BAD)
+    if k not in RESERVE_SLOTS or str(n).strip() not in ("1", "2"):
+        raise HTTPException(422, N_BAD)
+    return k
+
+
+def reserve_json(ctx: "Ctx", n: int = 1) -> dict:
     """GET /api/reserve (RESERVE_CHAIN_CONTRACT.md): {chain: cid|null, enabled (settings "parallel_nodes"),
     default_all, mode "failover", name, port, state, applied: [{cid, name, hop, unit, via own|pool|reserve, state
     standby|active|dead, label, role, sids, labels}]} - every level (and every failover unit's hop 1) that has a
     reserve: via "reserve" - "@reserve" in its own list, "pool" - "@reserve" by "default_all", "own" - only its own
-    reserve proxies."""
+    reserve proxies. `n` 2 - "Резервный узел 2" ("@reserve2", settings "reserve2"; via "own" - any other reserve,
+    "@reserve" too); + n, sid, donors (the DonorRows the reserve chain holds)."""
     pool = reserve_pool()
     data = ctx.data
-    rsv = reserve_info(data)
+    rsvs = reserve_infos(data)
+    rsv = rsvs.get(n)
+    sid_n = reserve_id(n)
     applied = []
     for c in data.get("chains", []):
-        if is_reserve(c):
+        if reserve_slot(c) == n:
             continue
         rt = rt_of(c)
         cj_hops = c.get("hops") or []
@@ -2955,29 +3449,39 @@ def reserve_json(ctx: "Ctx") -> dict:
                 sids = own or list(lv or [])
                 if not sids:
                     continue
-                via = "reserve" if RESERVE_ID in own else "own" if own else "pool"
-                rows = parallel_json(hh, ctx.nodes, ctx.apps, pp or {}, chain_parallel_problem(c, i, front), lv, rsv)
+                via = "reserve" if sid_n in own else "own" if own or sid_n not in (lv or []) else "pool"
+                rows = parallel_json(hh, ctx.nodes, ctx.apps, pp or {}, chain_parallel_problem(c, i, front), lv, rsvs)
                 applied.append({"cid": c["id"], "name": c.get("name") or c["id"], "hop": i, "index": i,
-                                "unit": uid, "via": via, "state": _applied_state(rows, via),
+                                "unit": uid, "via": via, "state": _applied_state(rows, via, sid_n),
                                 "role": cm.role(i, len(cj_hops)), "label": cm.hop_title(hh, ctx.nodes, ctx.apps),
                                 "sids": sids, "labels": [r["label"] for r in rows],
                                 "source": "pool" if via == "pool" else "own", "carrier": par_carrier(pp or {})})
-    return {"chain": (rsv or {}).get("cid"), "enabled": parallel_nodes(), "default_all": bool(pool["default_all"]),
-            "mode": "failover", "name": (rsv or {}).get("name") or RESERVE_NAME, "port": (rsv or {}).get("port"),
-            "state": (rsv or {}).get("state"), "max_level": MAX_PARALLEL, "applied": applied}
+    rc = reserve_chain_of(data, n)
+    donors = []
+    if rc is not None:
+        try:
+            donors = sorted(donor_map(rc, rt_of(rc), ctx.nodes).values(), key=lambda d: (d["hop"], d["unit"] or ""))
+        except Exception:                        # noqa: BLE001
+            donors = []
+    default_all = bool(pool["default_all"]) if n == 1 else reserve2_settings()["default_all"]
+    return {"chain": (rsv or {}).get("cid"), "enabled": slot_on(n), "default_all": default_all,
+            "mode": "failover", "name": (rsv or {}).get("name") or reserve_name(n), "port": (rsv or {}).get("port"),
+            "state": (rsv or {}).get("state"), "max_level": MAX_PARALLEL, "applied": applied,
+            "n": n, "sid": sid_n, "donors": donors}
 
 
 @app.get("/api/reserve")
-def get_reserve():
+def get_reserve(n: Optional[str] = None):
     """The block "Резервный узел" of the reserve chain's detail: its chain, mode, "default_all" and where it is
-    applied (reserve_json)."""
+    applied (reserve_json); `?n=2` - "Резервный узел 2". 422 - n not 1 / 2."""
+    k = _slot_arg(n)
     B.rt.ensure_fresh()
     with _lock:
-        return reserve_json(Ctx())
+        return reserve_json(Ctx(), k)
 
 
 @app.put("/api/reserve")
-def put_reserve(body: dict = Body(...)):
+def put_reserve(body: dict = Body(...), n: Optional[str] = None):
     """{default_all: bool} -> settings "reserve_pool" "default_all" ("Резерв по умолчанию для всех узлов": every level
     without its own reserves takes "@reserve" - the chain "Резервный узел"; each such chain restarts once) ->
     reserve_json. 422 - not a bool / the old pool fields (nodes / auto: the pool became the reserve chain)."""
@@ -2987,6 +3491,14 @@ def put_reserve(body: dict = Body(...)):
         raise HTTPException(422, "пул резервных узлов заменён цепочкой «Резервный узел»: меняйте её звенья и сабцепочки")
     if "default_all" in body and not isinstance(body["default_all"], bool):
         raise HTTPException(422, "default_all: true или false")
+    k = _slot_arg(n)
+    if k == 2:                                   # "Резервный узел 2": settings "reserve2" "default_all"
+        with _lock:
+            cur2 = reserve2_settings()
+            if "default_all" in body and cur2["default_all"] != body["default_all"]:
+                B.set_(RESERVE2_KEY, dict(cur2, default_all=body["default_all"]))
+                after_write()
+            return reserve_json(Ctx(), 2)
     with _lock:
         cur = reserve_pool()
         if "default_all" in body and cur["default_all"] != body["default_all"]:
@@ -3009,45 +3521,53 @@ def _apply_body(body: Any) -> tuple[str, Optional[int], Optional[str]]:
     return cid, hop, (unit or None)
 
 
-def _reserve_apply(body: Any, add: bool) -> dict:
+def _reserve_apply(body: Any, add: bool, n: Optional[str] = None) -> dict:
     cid, hop, unit = _apply_body(body)
+    k = _slot_arg(n if n not in (None, "") else body.get("n"))
     with _lock:
         ctx = Ctx()
         c = ctx.chain(cid)
         if add:
             if not parallel_nodes():
                 raise conflict(cm.PAR_OFF)
-            if is_reserve(c):
-                raise conflict(cm.RESERVE_SELF)
-            if reserve_chain_of(ctx.data) is None:
-                raise conflict(cm.RESERVE_NONE)
+            if k == 2 and not slot_on(2):
+                raise conflict(reserve_text(2, "off"))
+            if reserve_slot(c) == k:
+                raise conflict(reserve_text(k, "self"))
+            if reserve_chain_of(ctx.data, k) is None:
+                raise conflict(reserve_text(k, "none"))
+        kw = rsv_kw(ctx.data, cm.apply_reserve)
+        if k == 2:
+            if not _accepts(cm.apply_reserve, "slot"):
+                raise conflict(reserve_text(2, "none"))
+            kw["slot"] = 2
         try:
-            done, skipped = cm.apply_reserve(c, hop, unit, add=add, front=chain_front_runs(c), **_par_kw(),
-                                             **rsv_kw(ctx.data))
+            done, skipped = cm.apply_reserve(c, hop, unit, add=add, front=chain_front_runs(c), **_par_kw(), **kw)
         except IndexError:
             raise HTTPException(404, f"нет звена {hop}")
         except KeyError:
             raise HTTPException(404, f"нет единицы {unit}")
         if done:
             ctx.save()
-        return {"applied": done, "skipped": skipped, "chain": ctx.out(cid), "reserve": reserve_json(Ctx())}
+        return {"applied": done, "skipped": skipped, "chain": ctx.out(cid), "reserve": reserve_json(Ctx(), k)}
 
 
 @app.post("/api/reserve/apply")
-def post_reserve_apply(body: dict = Body(...)):
+def post_reserve_apply(body: dict = Body(...), n: Optional[str] = None):
     """{cid, hop?: int | null, unit?: str | null} - "Применить": "@reserve" (the chain "Резервный узел") becomes an OWN
     reserve of hop `hop` of chain `cid` (`unit` - hop 1 of that failover unit; neither - every hop AND every unit's
     hop 1), next to the reserves it has (at most 3 per level). -> {applied: [{hop, unit}], skipped: [{hop, unit,
     reason}], chain, reserve}. 404 - no chain / hop / unit; 409 - "Резервный узел" off / the reserve chain itself / no
-    reserve chain."""
-    return _reserve_apply(body, True)
+    reserve chain. `?n=2` (or "n" in the body; the query wins) - "@reserve2" ("Резервный узел 2")."""
+    return _reserve_apply(body, True, n)
 
 
 @app.delete("/api/reserve/apply")
-def delete_reserve_apply(body: dict = Body(...)):
+def delete_reserve_apply(body: dict = Body(...), n: Optional[str] = None):
     """{cid, hop?, unit?} - "Снять": "@reserve" leaves those lists (the same targets as POST). -> {applied: [{hop,
-    unit}] (removed), skipped: [{hop, unit, reason}], chain, reserve}. 404 - no chain / hop / unit."""
-    return _reserve_apply(body, False)
+    unit}] (removed), skipped: [{hop, unit, reason}], chain, reserve}. 404 - no chain / hop / unit. `?n=2` - of
+    "@reserve2"."""
+    return _reserve_apply(body, False, n)
 
 
 @app.get("/api/settings/system_tun")
@@ -3336,7 +3856,86 @@ def sandbox_reset():
         raise conflict("режим live: песочницы нет")
     init_sandbox(fresh=True)
     B.rt.clear()
+    _SPEED_RUNNING.clear()
     return {"ok": True}
+
+
+def _mock_states(data: dict) -> dict:
+    """chains_model.donor_pick `states` from the mock (the shape C builds from Watcher.chain_state)."""
+    out = {}
+    for c in data.get("chains", []):
+        try:
+            rt = rt_of(c)
+        except Exception:                        # noqa: BLE001
+            continue
+        hops = [True if h.get("status") in ("ok", "slow") else False if h.get("status") == "dead" else None
+                for h in rt.get("hops") or []]
+        running = bool(rt.get("running"))
+        out[c["id"]] = {
+            "ok": True if rt.get("state") == "up" else False if rt.get("state") == "error" else None,
+            "running": running, "hops": hops,
+            "par": {str(h["index"]): list(h.get("par") or []) for h in rt.get("hops") or [] if h.get("par")},
+            "units": [dict(u, id=uid) for uid, u in (rt.get("units") or {}).items()],
+            "cands": {}, "ping_ms": rt.get("ping_ms")}
+    return out
+
+
+@app.post("/api/sandbox/donor")
+def sandbox_donor(body: dict = Body(...)):
+    """Sandbox only (409 in live): {cid, hop, unit?, dead: bool} - the mock marks that level of a recipient (the main
+    node / a reserve node) dead and picks a donor with chains_model.donor_pick over the mock states -> {donor:
+    DonorRow | null, problem: str | null}; dead false - the level lives again, its donor is released. 404 - no chain
+    / hop / unit; 422 - a bad body."""
+    if live():
+        raise conflict("режим live: песочницы нет")
+    if not isinstance(body, dict) or not isinstance(body.get("cid"), str) or not isinstance(body.get("dead"), bool):
+        raise HTTPException(422, "ожидается {cid, hop, unit?, dead: bool}")
+    unit = body.get("unit")
+    if unit is not None and not isinstance(unit, str):
+        raise HTTPException(422, "unit: id единицы или null")
+    unit = unit or None
+    hop = body.get("hop", 0 if unit else None)
+    if not isinstance(hop, int) or isinstance(hop, bool):
+        raise HTTPException(422, "hop: номер звена (с 0)")
+    cid = body["cid"]
+    with _lock:
+        ctx = Ctx()
+        c = ctx.chain(cid)
+        if not 0 <= hop < len(c.get("hops") or []):
+            raise HTTPException(404, f"нет звена {hop}")
+        if unit is not None:
+            if hop != 0:
+                raise HTTPException(422, "unit: только звено 1 (hop 0)")
+            if chains_failover.unit_of(c, unit) is None:
+                raise HTTPException(404, f"нет единицы {unit}")
+        key = f"u:{unit}" if unit else str(hop)
+        rt = B.rt
+        rt.donors.setdefault(cid, {}).pop(key, None)
+        if not body["dead"]:
+            rt.dead_levels.get(cid, set()).discard(key)
+            return {"donor": None, "problem": None}
+        rt.dead_levels.setdefault(cid, set()).add(key)
+        if not donor_nodes():
+            return {"donor": None, "problem": DONOR_OFF}
+        if not donor_recipient(c):
+            return {"donor": None, "problem": str(getattr(cm, "DONOR_NOT_RECIPIENT", "")
+                                                  or "донор - только для Главного и Резервных узлов")}
+        fn = getattr(cm, "donor_pick", None)
+        if not callable(fn):
+            return {"donor": None, "problem": DONOR_OLD}
+        lent = [d["sid"] for x in rt.donors.values() for d in x.values()]
+        try:
+            pick = fn(ctx.data, c, hop, ctx.nodes, ctx.apps, _mock_states(ctx.data), unit=unit, skip=(), lent=lent)
+        except Exception as e:                   # noqa: BLE001 - the model's reason
+            return {"donor": None, "problem": str(e) or DONOR_NONE}
+        if not pick:
+            return {"donor": None, "problem": DONOR_NONE}
+        d = {"sid": str(pick.get("sid") or ""), "from": pick.get("from_cid"), "from_name": pick.get("from_name"),
+             "from_hop": pick.get("from_hop"), "mode": "via" if pick.get("mode") == "via" else "member",
+             "since": time.time(), "ok": True, "ms": pick.get("ms") if isinstance(pick.get("ms"), int) else None,
+             "active": True}
+        rt.donors[cid][key] = d
+        return {"donor": donor_row(key, d, ctx.nodes), "problem": None}
 
 
 # the main window web UI (/api/main/..., docs/main/API_MAIN.md) - before the SPA catch-all below
@@ -3348,6 +3947,17 @@ app.include_router(main_ui.router)
 _SSE_QUEUES: list = []                           # [(loop, asyncio.Queue)] of the open /api/events
 
 
+def _live_watched() -> bool:
+    """A live view is open: an /api/events or /api/main/events stream (LiveRuntime polls fast only then)."""
+    if _SSE_QUEUES:
+        return True
+    try:
+        from main_ui import ctx as mctx
+        return bool(mctx._QUEUES)
+    except Exception:                            # noqa: BLE001
+        return True
+
+
 def _check_event(name: str, data: dict) -> None:
     """From worker threads: push an event to every open SSE stream."""
     for loop, q in list(_SSE_QUEUES):
@@ -3357,8 +3967,52 @@ def _check_event(name: str, data: dict) -> None:
             pass
 
 
+#: 19.11.2026 (CPU): live - the SSE snapshot is shared by every /api/events stream and recomputed only when its
+#: inputs changed (the runtime rev: mod VIEWS/STATE/nodes/checks; settings.json, instances.json, dup_vps.json stamps)
+#: or SNAP_MAX_AGE_S passed (any other source: apps / systun status files, time-based staleness - not all in the key,
+#: so the cap is short, ~1 SSE tick); the sandbox (mock jitter) - every tick as before
+SNAP_MAX_AGE_S = 1.5
+_SNAP: dict[str, Any] = {"key": None, "at": 0.0, "val": None}
+_SNAP_LOCK = threading.Lock()
+
+
+def _settings_stamp() -> Any:
+    sm = sys.modules.get("settings_manager")
+    fn = getattr(sm, "file_stamp", None)
+    if callable(fn):
+        try:
+            return (fn(), getattr(sm, "_save_gen", 0))
+        except Exception:                        # noqa: BLE001
+            pass
+    return _stamp(LIVE_SETTINGS)
+
+
+def _snapshot_key() -> Optional[tuple]:
+    if not live() or B.rt is None or not hasattr(B.rt, "rev"):
+        return None
+    try:
+        dup = B.dup_file or dvm.path()
+    except Exception:                            # noqa: BLE001
+        dup = None
+    return (B.rt.rev, id(B.get), _settings_stamp(), _stamp(B.instances), _stamp(dup) if dup else None)
+
+
 def _snapshot() -> tuple[dict, dict, str]:
-    """(meta, {cid: status}, fingerprint of chains + apps) - blocking, for asyncio.to_thread."""
+    """(meta, {cid: status}, fingerprint of chains + apps) - blocking, for asyncio.to_thread. Live: cached while
+    nothing it is built from changed (the same tuple object comes back - the streams skip the diff then)."""
+    key = _snapshot_key()
+    if key is not None:
+        with _SNAP_LOCK:
+            if _SNAP["key"] == key and _SNAP["val"] is not None and time.monotonic() - _SNAP["at"] < SNAP_MAX_AGE_S:
+                return _SNAP["val"]
+    val = _snapshot_build()
+    if key is not None:
+        with _SNAP_LOCK:
+            _SNAP.update(key=key, at=time.monotonic(), val=val)
+    return val
+
+
+def _snapshot_build() -> tuple[dict, dict, str]:
     with _lock:
         data = load_data()
         apps = load_apps()
@@ -3366,10 +4020,12 @@ def _snapshot() -> tuple[dict, dict, str]:
         if not live():
             for c in data["chains"]:
                 B.rt.jitter(c)
-        rsv = reserve_info(data)
-        items = {c["id"]: status_json(c, nodes, None, data, rsv) for c in data["chains"]}
+        rsv = reserve_infos(data)
+        lent = lent_map(data, nodes)
+        items = {c["id"]: status_json(c, nodes, None, data, rsv, lent) for c in data["chains"]}
     fp = hashlib.md5(json.dumps([data, apps, systun_settings(), [n.get("sid") for n in _bypass_nodes()],
-                                 parallel_nodes(), reserve_pool()], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                                 parallel_nodes(), reserve_pool(), reserve2_settings(), donor_nodes()],
+                                sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     m = B.rt.meta()
     return {"up": bool(m["up"]), "version": m.get("version")}, items, fp
 
@@ -3385,24 +4041,30 @@ async def events(request: Request):
         last: dict[str, str] = {}
         last_meta: Optional[dict] = None
         last_fp: Optional[str] = None
+        last_snap: Any = None
+        if B.rt is not None and hasattr(B.rt, "wake"):
+            B.rt.wake()                          # an idle runtime poller (no stream was open): fresh data now
         try:
             while True:
                 if await request.is_disconnected():
                     break
-                meta, items, fp = await asyncio.to_thread(_snapshot)
-                if meta != last_meta:
-                    last_meta = meta
-                    yield {"event": "mod", "data": json.dumps(meta, ensure_ascii=False)}
-                if last_fp is not None and (fp != last_fp or set(items) != set(last)):
-                    yield {"event": "changed", "data": json.dumps({"reason": "settings"})}
-                last_fp = fp
-                for cid in [c for c in last if c not in items]:
-                    last.pop(cid, None)
-                for cid, it in items.items():
-                    text = json.dumps(it, ensure_ascii=False, sort_keys=True)
-                    if last.get(cid) != text:
-                        last[cid] = text
-                        yield {"event": "status", "data": json.dumps(it, ensure_ascii=False)}
+                snap = await asyncio.to_thread(_snapshot)
+                if snap is not last_snap:          # live, nothing changed: the same cached tuple - no diff work
+                    last_snap = snap
+                    meta, items, fp = snap
+                    if meta != last_meta:
+                        last_meta = meta
+                        yield {"event": "mod", "data": json.dumps(meta, ensure_ascii=False)}
+                    if last_fp is not None and (fp != last_fp or set(items) != set(last)):
+                        yield {"event": "changed", "data": json.dumps({"reason": "settings"})}
+                    last_fp = fp
+                    for cid in [c for c in last if c not in items]:
+                        last.pop(cid, None)
+                    for cid, it in items.items():
+                        text = json.dumps(it, ensure_ascii=False, sort_keys=True)
+                        if last.get(cid) != text:
+                            last[cid] = text
+                            yield {"event": "status", "data": json.dumps(it, ensure_ascii=False)}
                 deadline = loop.time() + SSE_EVERY_S
                 while True:
                     left = deadline - loop.time()

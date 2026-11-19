@@ -1,13 +1,18 @@
 /** Tab "Обзор" (req_overview.md): header, Watcher, view bar (modes / ⇅ / filter / group tabs), actions, selection,
  * the rows the host builds (topology, sections, cards, mods' sections). State: GET /overview/state; SSE
  * "nodes.states" patches the cards, "overview.changed" refetches. */
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errText } from "../api";
 import { api, useOverview, useOverviewEvents, useRun, type Row } from "./api";
 import { ActionsBar, OverviewHeader, SelectionBar, ViewBar, WatcherBar } from "./Bars";
 import { ProxyCard } from "./Card";
 import { DialogHost } from "./dialogs";
 import { Hint, ModCard, ModHeader, SectionHeader, Topology, useModAction } from "./Rows";
+
+interface DragProps {
+  draggable: boolean; onDragStart: () => void; onDragOver: (e: React.DragEvent) => void; onDrop: () => void; onDragEnd: () => void;
+  over: boolean; dragging: boolean;
+}
 
 export default function OverviewPage() {
   const [reveal, setReveal] = useState(false);
@@ -42,36 +47,52 @@ export default function OverviewPage() {
   const fixed = useMemo(() => new Set((s?.rows ?? []).flatMap((r) => (r.kind === "header" && r.fixed_order ? [r.section] : []))), [s]);
   const modReorder = useMemo(() => new Set((s?.rows ?? []).flatMap((r) => (r.kind === "mod_header" && r.reorder ? [r.section] : []))), [s]);
 
+  // 19.11.2026 (CPU): stable callbacks and per-card drag props (handlers read the latest state from a ref, the object
+  // is rebuilt only when that card's own flags change) - the cards are memo(): an SSE refetch / one card's state
+  // re-renders that card, not all ~200 of them
+  const toggleSel = useCallback((sid: string) => setSelected((cur) => { const n = new Set(cur); if (n.has(sid)) n.delete(sid); else n.add(sid); return n; }), []);
+  const toggleMod = useCallback((k: string) => setModSel((cur) => { const n = new Set(cur); if (n.has(k)) n.delete(k); else n.add(k); return n; }), []);
+  const setSel = useCallback((sids: string[], on: boolean) => setSelected((cur) => { const n = new Set(cur); sids.forEach((x) => (on ? n.add(x) : n.delete(x))); return n; }), []);
+  const live = useRef({ drag, sections, act, run });
+  live.current = { drag, sections, act, run };
+  const dragCache = useRef(new Map<string, DragProps>());
+
   if (q.isLoading) return <div className="p-6 text-muted-foreground">Загрузка...</div>;
   if (q.isError || !s) return <div className="p-6 text-destructive" data-testid="ov-error">{errText(q.error)}</div>;
 
-  const toggleSel = (sid: string) => setSelected((cur) => { const n = new Set(cur); if (n.has(sid)) n.delete(sid); else n.add(sid); return n; });
-  const toggleMod = (k: string) => setModSel((cur) => { const n = new Set(cur); if (n.has(k)) n.delete(k); else n.add(k); return n; });
-  const setSel = (sids: string[], on: boolean) => setSelected((cur) => { const n = new Set(cur); sids.forEach((x) => (on ? n.add(x) : n.delete(x))); return n; });
 
-  const dragProps = (key: string, section: string, mod?: string) => {
+  const dragProps = (key: string, section: string, mod?: string): DragProps => {
     const keys = sections.get(section) ?? [];
     const can = keys.length > 1 && !fixed.has(section) && (!mod || modReorder.has(section));
-    return {
+    const isOver = over === key && drag?.key !== key && drag?.section === section;
+    const dragging = drag?.key === key;
+    const ck = `${mod ?? ""}|${section}|${key}`;
+    const old = dragCache.current.get(ck);
+    if (old && old.draggable === can && old.over === isOver && old.dragging === dragging) return old;
+    const p: DragProps = {
       draggable: can,
       onDragStart: () => setDrag({ key, section }),
-      onDragOver: (e: React.DragEvent) => { if (drag && drag.section === section) { e.preventDefault(); setOver(key); } },
+      onDragOver: (e: React.DragEvent) => { const d = live.current.drag; if (d && d.section === section) { e.preventDefault(); setOver(key); } },
       onDrop: () => {
-        if (drag && drag.section === section && drag.key !== key) {
-          const ids = keys.filter((k) => k !== drag.key);
-          const from = keys.indexOf(drag.key);
-          const to = keys.indexOf(key);
+        const { drag: d, sections: secs, act: doAct, run: doRun } = live.current;
+        const ks = secs.get(section) ?? [];
+        if (d && d.section === section && d.key !== key) {
+          const ids = ks.filter((k) => k !== d.key);
+          const from = ks.indexOf(d.key);
+          const to = ks.indexOf(key);
           const at = ids.indexOf(key);
-          ids.splice(from < to ? at + 1 : at, 0, drag.key);
-          if (mod) void act(mod, { ref: "reorder", keys: ids });
-          else void run(() => api.reorder(ids), "📦 порядок карточек сохранён");
+          ids.splice(from < to ? at + 1 : at, 0, d.key);
+          if (mod) void doAct(mod, { ref: "reorder", keys: ids });
+          else void doRun(() => api.reorder(ids), "📦 порядок карточек сохранён");
         }
         setDrag(null); setOver(null);
       },
       onDragEnd: () => { setDrag(null); setOver(null); },
-      over: over === key && drag?.key !== key && drag?.section === section,
-      dragging: drag?.key === key,
+      over: isOver,
+      dragging,
     };
+    dragCache.current.set(ck, p);
+    return p;
   };
 
   const row = (r: Row, i: number) => {

@@ -20,9 +20,10 @@ export function StateDot({ state: raw, className }: { state: ChainState | null; 
   const state = st(raw);
   return (
     <span className={cn("relative inline-flex size-2.5 shrink-0", className)}>
-      {(state === "up" || state === "starting") && (
-        <span className={cn("absolute inset-0 rounded-full opacity-60", STATE_COLOR[state] ?? "bg-unknown", state === "starting" ? "animate-ping" : "animate-[ping_2.6s_ease-out_infinite]")} />
-      )}
+      {/* up - a soft breathing halo (index.css .v2s-halo: transform + opacity only, composited; paused while the page is
+          hidden, a still halo with prefers-reduced-motion); starting - the quicker ping (something in progress) */}
+      {state === "starting" && <span className={cn("absolute inset-0 rounded-full opacity-60 animate-ping", STATE_COLOR[state])} />}
+      {state === "up" && <span className={cn("v2s-halo absolute inset-0 rounded-full", STATE_COLOR[state])} />}
       <span className={cn("relative inline-flex size-2.5 rounded-full", STATE_COLOR[state] ?? "bg-unknown", state === "unknown" && "opacity-50")} />
     </span>
   );

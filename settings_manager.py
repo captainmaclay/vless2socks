@@ -188,7 +188,8 @@ def _snapshot() -> dict[str, Any]:
                 data = json.load(f)
                 if isinstance(data, dict):
                     cfg.update(data)
-            _cache = (str(path), stamp, copy.deepcopy(cfg))
+            # the keys really present in the file (set_setting's skip must not count a default as stored)
+            _cache = (str(path), stamp, copy.deepcopy(cfg), frozenset(data) if isinstance(data, dict) else frozenset())
             return _cache[2]
         except Exception:
             pass
@@ -260,8 +261,17 @@ def _app_tun_clients(cfg: dict[str, Any], default: Any = None) -> Any:
 
 
 def set_setting(key: str, value: Any) -> None:
-    """Update and persist a single setting value."""
-    cfg = load_settings()
+    """Update and persist a single setting value. 19.11.2026 (CPU / disk): a value equal to the stored one is not
+    written again (settings.json is rewritten whole; callers set the same flag on every tick / click)."""
+    snap = _snapshot()
+    stored = _cache[3] if _cache is not None and _cache[2] is snap else frozenset()
+    if key in stored and file_stamp() is not None:
+        try:
+            if snap[key] == value and type(snap[key]) is type(value):
+                return
+        except Exception:
+            pass
+    cfg = copy.deepcopy(snap)
     cfg[key] = value
     save_settings(cfg)
 

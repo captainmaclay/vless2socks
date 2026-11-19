@@ -2208,11 +2208,11 @@
         }
       }
     },
-    "/api/reserve": {
+    "/api/settings/reserve2": {
       "get": {
-        "summary": "Get Reserve",
-        "description": "The block \"Резервный узел\" of the reserve chain's detail: its chain, mode, \"default_all\" and where it is\napplied (reserve_json).",
-        "operationId": "get_reserve_api_reserve_get",
+        "summary": "Get Reserve2 Setting",
+        "description": "⚙ \"Резервный узел 2\": settings \"reserve2\" \"enabled\" as stored -> {enabled} (no key - false).",
+        "operationId": "get_reserve2_setting_api_settings_reserve2_get",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -2225,9 +2225,9 @@
         }
       },
       "put": {
-        "summary": "Put Reserve",
-        "description": "{default_all: bool} -> settings \"reserve_pool\" \"default_all\" (\"Резерв по умолчанию для всех узлов\": every level\nwithout its own reserves takes \"@reserve\" - the chain \"Резервный узел\"; each such chain restarts once) ->\nreserve_json. 422 - not a bool / the old pool fields (nodes / auto: the pool became the reserve chain).",
-        "operationId": "put_reserve_api_reserve_put",
+        "summary": "Put Reserve2 Setting",
+        "description": "{enabled: bool} - settings \"reserve2\" \"enabled\" (\"Резервный узел 2\", RESERVE2_DONOR_CONTRACT.md 1.2): on - the\nchain is made when there is none (its port allocated) and started while \"parallel_nodes\" is on too; off - stopped\nand hidden, never removed. -> {enabled} (stored). 422 - not a bool.",
+        "operationId": "put_reserve2_setting_api_settings_reserve2_put",
         "requestBody": {
           "content": {
             "application/json": {
@@ -2262,11 +2262,26 @@
         }
       }
     },
-    "/api/reserve/apply": {
-      "post": {
-        "summary": "Post Reserve Apply",
-        "description": "{cid, hop?: int | null, unit?: str | null} - \"Применить\": \"@reserve\" (the chain \"Резервный узел\") becomes an OWN\nreserve of hop `hop` of chain `cid` (`unit` - hop 1 of that failover unit; neither - every hop AND every unit's\nhop 1), next to the reserves it has (at most 3 per level). -> {applied: [{hop, unit}], skipped: [{hop, unit,\nreason}], chain, reserve}. 404 - no chain / hop / unit; 409 - \"Резервный узел\" off / the reserve chain itself / no\nreserve chain.",
-        "operationId": "post_reserve_apply_api_reserve_apply_post",
+    "/api/settings/donor_nodes": {
+      "get": {
+        "summary": "Get Donor Nodes",
+        "description": "⚙ \"Донор прокси вне очереди\": settings \"donor_nodes\" -> {enabled} (no key - true).",
+        "operationId": "get_donor_nodes_api_settings_donor_nodes_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Put Donor Nodes",
+        "description": "{enabled: bool} - settings \"donor_nodes\" (RESERVE2_DONOR_CONTRACT.md 2.1): off - the chains mod releases every\ndonor (sandbox: the mock drops them). 422 - not a bool.",
+        "operationId": "put_donor_nodes_api_settings_donor_nodes_put",
         "requestBody": {
           "content": {
             "application/json": {
@@ -2299,11 +2314,28 @@
             }
           }
         }
+      }
+    },
+    "/api/settings/chains_speed": {
+      "get": {
+        "summary": "Get Chains Speed",
+        "description": "⚙ \"Скорость проверок\": the stored preset, every preset with its intervals and summary, pending_restart.",
+        "operationId": "get_chains_speed_api_settings_chains_speed_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
       },
-      "delete": {
-        "summary": "Delete Reserve Apply",
-        "description": "{cid, hop?, unit?} - \"Снять\": \"@reserve\" leaves those lists (the same targets as POST). -> {applied: [{hop,\nunit}] (removed), skipped: [{hop, unit, reason}], chain, reserve}. 404 - no chain / hop / unit.",
-        "operationId": "delete_reserve_apply_api_reserve_apply_delete",
+      "put": {
+        "summary": "Put Chains Speed",
+        "description": "{preset: \"max\"|\"fast\"|\"eco\"|\"min\"} - settings \"chains_speed_preset\". The probe cadences / the watcher step\nfollow at once (the mod re-reads it, REFRESH); the observatory intervals - at the next start of each xray (see\npending_restart, POST .../apply). 422 - unknown preset.",
+        "operationId": "put_chains_speed_api_settings_chains_speed_put",
         "requestBody": {
           "content": {
             "application/json": {
@@ -2315,6 +2347,252 @@
             }
           },
           "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/settings/chains_speed/apply": {
+      "post": {
+        "summary": "Apply Chains Speed",
+        "description": "\"Применить сейчас\": the chain xrays with another preset's observatory start again (the chains mod's RESTART -\nthe plain chain / the front and its units; their connections drop for a moment). -> GET + {restarted: [cid]}.\n503 - the chains mod is down; 409 - an older mod without RESTART (restart the mod).",
+        "operationId": "apply_chains_speed_api_settings_chains_speed_apply_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/donors": {
+      "get": {
+        "summary": "Get Donors",
+        "description": "Every donor held now: {enabled, hold_s, release_s, rows: [DonorRow + {cid, name}]}.",
+        "operationId": "get_donors_api_donors_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/reserve": {
+      "get": {
+        "summary": "Get Reserve",
+        "description": "The block \"Резервный узел\" of the reserve chain's detail: its chain, mode, \"default_all\" and where it is\napplied (reserve_json); `?n=2` - \"Резервный узел 2\". 422 - n not 1 / 2.",
+        "operationId": "get_reserve_api_reserve_get",
+        "parameters": [
+          {
+            "name": "n",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "N"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Put Reserve",
+        "description": "{default_all: bool} -> settings \"reserve_pool\" \"default_all\" (\"Резерв по умолчанию для всех узлов\": every level\nwithout its own reserves takes \"@reserve\" - the chain \"Резервный узел\"; each such chain restarts once) ->\nreserve_json. 422 - not a bool / the old pool fields (nodes / auto: the pool became the reserve chain).",
+        "operationId": "put_reserve_api_reserve_put",
+        "parameters": [
+          {
+            "name": "n",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "N"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/reserve/apply": {
+      "post": {
+        "summary": "Post Reserve Apply",
+        "description": "{cid, hop?: int | null, unit?: str | null} - \"Применить\": \"@reserve\" (the chain \"Резервный узел\") becomes an OWN\nreserve of hop `hop` of chain `cid` (`unit` - hop 1 of that failover unit; neither - every hop AND every unit's\nhop 1), next to the reserves it has (at most 3 per level). -> {applied: [{hop, unit}], skipped: [{hop, unit,\nreason}], chain, reserve}. 404 - no chain / hop / unit; 409 - \"Резервный узел\" off / the reserve chain itself / no\nreserve chain. `?n=2` (or \"n\" in the body; the query wins) - \"@reserve2\" (\"Резервный узел 2\").",
+        "operationId": "post_reserve_apply_api_reserve_apply_post",
+        "parameters": [
+          {
+            "name": "n",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "N"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Reserve Apply",
+        "description": "{cid, hop?, unit?} - \"Снять\": \"@reserve\" leaves those lists (the same targets as POST). -> {applied: [{hop,\nunit}] (removed), skipped: [{hop, unit, reason}], chain, reserve}. 404 - no chain / hop / unit. `?n=2` - of\n\"@reserve2\".",
+        "operationId": "delete_reserve_apply_api_reserve_apply_delete",
+        "parameters": [
+          {
+            "name": "n",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "N"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
         },
         "responses": {
           "200": {
@@ -2959,6 +3237,45 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/sandbox/donor": {
+      "post": {
+        "summary": "Sandbox Donor",
+        "description": "Sandbox only (409 in live): {cid, hop, unit?, dead: bool} - the mock marks that level of a recipient (the main\nnode / a reserve node) dead and picks a donor with chains_model.donor_pick over the mock states -> {donor:\nDonorRow | null, problem: str | null}; dead false - the level lives again, its donor is released. 404 - no chain\n/ hop / unit; 422 - a bad body.",
+        "operationId": "sandbox_donor_api_sandbox_donor_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -9125,6 +9442,64 @@
         }
       }
     },
+    "/api/main/mod/apps/chain_clone": {
+      "get": {
+        "tags": [
+          "main"
+        ],
+        "summary": "Get Chain Clone",
+        "description": "⚙ \"Создавать дубль цепочки\": settings \"apps_chain_clone\" -> {enabled} (no key - false).",
+        "operationId": "get_chain_clone_api_main_mod_apps_chain_clone_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "main"
+        ],
+        "summary": "Put Chain Clone",
+        "description": "{enabled: bool} - settings \"apps_chain_clone\"; 422 - not a bool. Nothing else changes: the chains already\nchosen stay as they are, the switch works from the next choice of a chain.",
+        "operationId": "put_chain_clone_api_main_mod_apps_chain_clone_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/main/mod/apps/log": {
       "get": {
         "tags": [
@@ -9256,7 +9631,7 @@
           "main"
         ],
         "summary": "Chooser",
-        "description": "Every assembled chain for \"Выбрать ▾\" / \"Другая ▾\": the picture, owner, users, service (a copy is made),\n`problem` - why this application may not take it.",
+        "description": "Every assembled chain for \"Выбрать ▾\" / \"Другая ▾\": the picture, owner, users, service, `problem` - why this\napplication may not take it; `copy` - choosing it gives the app a copy (a service chain, or any chain not the\napp's own while \"Создавать дубль цепочки\" is on), `clone` - the name of the copy the app already has (\"\" - a new\none will be made); `chain_clone` - the switch itself.",
         "operationId": "chooser_api_main_mod_apps_chooser_get",
         "parameters": [
           {

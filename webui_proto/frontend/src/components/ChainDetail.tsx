@@ -16,7 +16,7 @@ import { CountryChip, hasExitNode, HopFlags, nestedOf, PingBadge, STATE_TEXT, St
 import { ChainGraph } from "./ChainGraph";
 import { HopPanel, NextSetNodeButton } from "./HopMenu";
 import { lockedOf, SysTunPlaque, useChainActions } from "./ChainList";
-import { ReserveBlock, ReserveStrip, RsvChainPlaque } from "./ReserveChain";
+import { ReserveBlock, ReserveStrip, RsvChainPlaque, slotOf } from "./ReserveChain";
 import { useGlobe } from "./globe";
 import { UnitBanner, UnitsPanel, useUnitScreen } from "./Units";
 
@@ -38,6 +38,8 @@ export function ChainDetail({ chain }: { chain: Chain }) {
   /** subs added by "Стандартная отказоустойчивость" (meta.max_subs = STANDARD_UNITS - 1); "＋ Сабцепочка" has no limit */
   const stdSubs = data?.meta?.max_subs ?? 2;
   const nodes = data?.nodes ?? [];
+  /** "Резервный узел" (1) / "Резервный узел 2" (2) / an ordinary chain (0) */
+  const slot = slotOf(chain, data);
   const running = chain.state === "up" || chain.state === "starting";
   const at = useCheckedAt(chain);
   const scr = useUnitScreen(chain);              // a sub-chain picked in the units panel: its scheme + hop 1
@@ -102,7 +104,7 @@ export function ChainDetail({ chain }: { chain: Chain }) {
             {chain.tun_bypass && !chain.system_tun && (<><span>·</span><Tip text={T.bypass_tip}><span data-testid="chain-detail-direct" className="text-peach">↗ {T.bypass}{data?.system_tun?.enabled ? "" : ` (${T.bypass_off_note})`}</span></Tip></>)}
           </div>
           {chain.system_tun && <SysTunPlaque st={sysTun} chain={chain} className="mt-1" />}
-          {chain.reserve_node && !chain.system_tun && <RsvChainPlaque chain={chain} className="mt-1" />}
+          {slot > 0 && !chain.system_tun && <RsvChainPlaque chain={chain} slot={slot || 1} className="mt-1" />}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {running ? (
@@ -193,7 +195,7 @@ export function ChainDetail({ chain }: { chain: Chain }) {
                 </span>
               </DropdownMenuCheckboxItem>
               <DropdownMenuSeparator />
-              <DropdownMenuItem variant="destructive" data-testid="menu-delete" disabled={!!lockedOf(chain)} onSelect={() => a.remove(chain)}><Trash2 />{lockedOf(chain) || T.delete_tip}</DropdownMenuItem>
+              <DropdownMenuItem variant="destructive" data-testid="menu-delete" disabled={!!lockedOf(chain, data)} onSelect={() => a.remove(chain)}><Trash2 />{lockedOf(chain, data) || T.delete_tip}</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
@@ -213,7 +215,7 @@ export function ChainDetail({ chain }: { chain: Chain }) {
         </div>
       )}
       <div className="flex flex-col gap-4 px-5 py-4">
-        {chain.reserve_node && <ReserveStrip />}
+        {slot > 0 && <ReserveStrip slot={slot || 1} />}
         <UnitBanner chain={chain} scr={scr} />
         <ChainGraph chain={scr.shown ?? chain} />
 
@@ -225,13 +227,18 @@ export function ChainDetail({ chain }: { chain: Chain }) {
           {chain.state === "up" && total > 0 && (<><span className="text-muted-foreground">·</span><span className="font-mono tabular">{total} мс</span></>)}
           {chain.exit_ip && (<><span className="text-muted-foreground">·</span><CountryChip cc={chain.exit_country} /><span className="font-mono tabular">{chain.exit_ip}</span></>)}
           {/* priority failover of "Резервный узел": the levels a reserve carries now - the real path */}
-          {(chain.par_reserve ?? []).map((r) => (
-            <Tip key={`${r.index}:${r.sid}`} text={T.rsv_total_tip}>
-              <span data-testid="chain-total-rsv" data-hop={r.index} data-sid={r.sid} className="flex items-center gap-1 text-slow">
-                <span className="text-muted-foreground">·</span><CountryChip cc={r.country} />{T.rsv_total(r.label, roleOf(r.index, chain.hops.length))}
-              </span>
-            </Tip>
-          ))}
+          {(chain.par_reserve ?? []).map((r) => {
+            // a borrowed donor carries the level ("Донор прокси вне очереди"): name the chain it comes from
+            const d = r.donor ? (chain.donors ?? []).find((x) => x.hop === r.index && x.sid === r.sid) : undefined;
+            const role = roleOf(r.index, chain.hops.length);
+            return (
+              <Tip key={`${r.index}:${r.sid}`} text={d ? T.donor_tip(d.label, d.from_name, role) : T.rsv_total_tip}>
+                <span data-testid="chain-total-rsv" data-hop={r.index} data-sid={r.sid} data-donor={r.donor ? "1" : undefined} className="flex items-center gap-1 text-slow">
+                  <span className="text-muted-foreground">·</span><CountryChip cc={r.country} />{d ? T.donor_total(d.label, d.from_name, role) : T.rsv_total(r.label, role)}
+                </span>
+              </Tip>
+            );
+          })}
           {at && <span className="text-muted-foreground">· проверено {at}</span>}
           {chain.error && <span className={chain.state === "up" ? "text-slow" : "text-dead"}>· {chain.error}{chain.retry_in ? ` (повтор через ${chain.retry_in} с)` : ""}</span>}
           {/* sub-chains: any chain, the service ones too (On-Bridge, the main node; 17.11.2026) */}
@@ -256,7 +263,7 @@ export function ChainDetail({ chain }: { chain: Chain }) {
           <HopTable chain={scr.shown ?? chain} />
           <Endpoints chain={chain} />
         </div>
-        {chain.reserve_node && <ReserveBlock chain={chain} />}
+        {slot > 0 && <ReserveBlock chain={chain} slot={slot || 1} />}
       </div>
     </section>
   );

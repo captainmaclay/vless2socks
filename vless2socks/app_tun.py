@@ -428,8 +428,30 @@ function W([string]$state, [string]$msg, [int]$procId) {
     $o = @{ state = $state; msg = $msg; pid = $procId; ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
     [IO.File]::WriteAllText($status, ($o | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false))
 }
+# CPU: the log of mihomo (level info) grows with every connection; only the bytes added since the last call are read
+$script:logPos = 0
+$script:lastErr = ''
 function TunError() {
-    $line = Get-Content $log -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { $_ -match 'level=(error|fatal)' } | Select-Object -Last 1
+    try { $fs = [IO.File]::Open($log, 'Open', 'Read', 'ReadWrite, Delete') } catch { $fs = $null }
+    if ($fs) {
+        try {
+            $len = $fs.Length
+            if ($len -lt $script:logPos) { $script:logPos = 0 }
+            if ($len -gt $script:logPos) {
+                $fs.Position = $script:logPos
+                $buf = New-Object byte[] ($len - $script:logPos)
+                $read = $fs.Read($buf, 0, $buf.Length)
+                $cut = if ($read -gt 0) { [Array]::LastIndexOf($buf, [byte]10, $read - 1) } else { -1 }
+                if ($cut -ge 0) {
+                    $script:logPos += $cut + 1
+                    foreach ($l in ([Text.Encoding]::UTF8.GetString($buf, 0, $cut + 1) -split "`n")) {
+                        if ($l -match 'level=(error|fatal)') { $script:lastErr = $l.TrimEnd() }
+                    }
+                }
+            }
+        } catch { } finally { $fs.Close() }
+    }
+    $line = $script:lastErr
     if ($line -match 'msg="(.*)"') { return $Matches[1] }
     return $line
 }
@@ -489,7 +511,7 @@ try {
         if ($up) { W 'running' '' $p.Id }
         elseif ($n -gt 20) { $reason = 'адаптер ' + $TunName + ' не появился за 20 с'; break }
         else { W 'starting' 'mihomo поднимает адаптер' $p.Id }
-        Start-Sleep -Milliseconds 1000
+        $p.WaitForExit(1000) | Out-Null          # wakes at once when mihomo exits, else a 1 s heartbeat
         $n++
     }
 } finally {

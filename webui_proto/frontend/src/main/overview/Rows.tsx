@@ -1,6 +1,6 @@
 /** Обзор: non-card rows - topology, section header (inline rename, ▶ / ■, select group, menus), hint,
  * mods' sections and cards (MOD_CARDS). */
-import { useState } from "react";
+import { memo, useState } from "react";
 import { Eye, EyeOff, Globe, Loader2, Pencil, Play, Square } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -214,7 +214,7 @@ interface ModCardProps {
   drag?: { draggable: boolean; onDragStart: () => void; onDragOver: (e: React.DragEvent) => void; onDrop: () => void; onDragEnd: () => void; over: boolean; dragging: boolean };
 }
 
-export function ModCard({ r, selectMode, selected, onSelect, drag }: ModCardProps) {
+export const ModCard = memo(function ModCard({ r, selectMode, selected, onSelect, drag }: ModCardProps) {
   const run = useRun();
   const act = useModAction();
   const t = `ov-mod-${r.mod}-${r.key}`;
@@ -268,4 +268,4 @@ export function ModCard({ r, selectMode, selected, onSelect, drag }: ModCardProp
       </div>
     </div>
   );
-}
+});

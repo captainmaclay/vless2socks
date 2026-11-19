@@ -319,7 +319,8 @@ class OnDemandUnitsTest(tf.RunnerBase):
     def kill_running_bridges(self):
         for p in (1262, 1310, 1263):
             self.rt.alive.pop(p, None)
-        for _ in range(3):
+        for _ in range(3):                    # probes every PROBE_EVERY_S, killswitch after FAIL_SPAN_S (f201218)
+            self.clock.now += max(chains_units.PROBE_EVERY_S, chains_units.FAIL_SPAN_S / 2) + 1
             self.u.tick(self.cid())
 
     def test_silent_pool_starts_the_next_stopped_bridge_and_repick_takes_it(self):

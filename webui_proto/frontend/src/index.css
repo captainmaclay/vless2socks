@@ -114,3 +114,45 @@ html:root, :root body { background: var(--background); }
 
 /* the graph must not scroll inside (scrollIntoView of a hop card would shift it) */
 .react-flow, .react-flow__renderer, .react-flow__pane { overflow: clip !important; }
+
+/* ── motion (19.11.2026) ─────────────────────────────────────────────────────────────────────────────────────────────
+   Decorative animations run only while the page is shown: lib/motion.ts sets <html data-motion="on|off|reduce">
+   from visibilitychange (the webview minimized / in the tray = hidden) and prefers-reduced-motion. "off" pauses every
+   CSS animation (and motion.ts pauses the Web Animations); "reduce" stops the decorative ones (a still picture).
+   Only transform / opacity are animated (composited) - no per-frame repaint of the scheme. */
+:root[data-motion="off"] *, :root[data-motion="off"] *::before, :root[data-motion="off"] *::after { animation-play-state: paused !important; }
+
+/* Frame budget: a running animation makes the compositor draw every vsync (60 fps) - the slow decorative ones are
+   quantized with steps() so they change (and are drawn) only ~20 fps (halo) / ~15 fps (breathing); the eye does not see
+   the difference at these speeds, the GPU / CPU does. */
+
+/* the status dot of a running chain: a soft halo breathing out of it (an ease-out drawn by the keyframes) */
+@keyframes v2s-halo {
+  0% { transform: scale(1); opacity: .55; animation-timing-function: steps(12); }
+  20% { transform: scale(1.6); opacity: .36; animation-timing-function: steps(15); }
+  45% { transform: scale(2); opacity: .15; animation-timing-function: steps(15); }
+  70%, 100% { transform: scale(2.3); opacity: 0; }
+}
+.v2s-halo { animation: v2s-halo 3s infinite; }
+:root[data-motion="reduce"] .v2s-halo { animation: none; transform: scale(1.5); opacity: .25; }
+
+/* a card carrying live traffic: the glow at its status bar breathes */
+@keyframes v2s-breathe {
+  0%, 100% { opacity: .35; animation-timing-function: steps(27); }
+  50% { opacity: 1; animation-timing-function: steps(27); }
+}
+.v2s-breathe { animation: v2s-breathe 3.6s infinite; }
+:root[data-motion="reduce"] .v2s-breathe { animation: none; opacity: .6; }
+
+/* the edges of the chain graph (components/FlowEdge.tsx): no react-flow dashdraw - the traffic is drawn by particles */
+.react-flow__edge-flow.animated path { stroke-dasharray: none; animation: none; }
+.flow .flow-base { transition: stroke .6s ease, opacity .6s ease, stroke-width .3s ease; }
+.flow .flow-glow { stroke: var(--flow-c); stroke-width: 7; stroke-linecap: round; opacity: .13; pointer-events: none; }
+.dark .flow .flow-glow { opacity: .2; }
+.flow .flow-dot-halo { fill: var(--flow-c); opacity: .22; }
+.flow .flow-dot-core { fill: var(--flow-c); }
+.dark .flow .flow-dot-halo { opacity: .35; }
+.dark .flow .flow-dot-core { fill: color-mix(in oklab, var(--flow-c) 55%, white); stroke: none; }
+.flow .flow-surge-line { stroke: var(--flow-c); stroke-width: 4; stroke-linecap: round; pointer-events: none; }
+.flow .flow-surge-core { fill: color-mix(in oklab, var(--flow-c) 40%, white); }
+.flow .flow-die { stroke: var(--dead); stroke-width: 5; stroke-linecap: round; pointer-events: none; }

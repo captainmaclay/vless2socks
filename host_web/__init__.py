@@ -121,6 +121,12 @@ def call(app, name: str, args: Optional[dict] = None) -> dict:
     return res
 
 
+#: 19.11.2026 (CPU): the read-only ops the web view polls / re-reads (overview.state ~450 ms on the Tk thread with
+#: ~160 nodes; py-spy: a stat of settings.json per get_setting per card, several per card) run in one
+#: settings_manager.read_scope: a write of another process is seen by the next request, of this process at once.
+READ_SCOPE_OPS = frozenset({"overview.state", "overview.rev", "nodes.states", "app.state", "mods.state"})
+
+
 def handle(app, raw: str) -> str:
     """The WEB command: parse, check, run (Tk thread unless tk=False), reply one JSON line."""
     try:
@@ -145,6 +151,10 @@ def handle(app, raw: str) -> str:
 
     def run() -> str:
         try:
+            if name in READ_SCOPE_OPS:            # one stat of settings.json per reply (settings_manager.read_scope)
+                import settings_manager
+                with settings_manager.read_scope():
+                    return _reply(spec["fn"](app, args))
             return _reply(spec["fn"](app, args))
         except WebError as e:
             return _err(e.text, e.code)

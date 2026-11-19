@@ -23,6 +23,7 @@ import os
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -36,6 +37,8 @@ PROBE_TIMEOUT_S = 8.0
 PERIOD_S = 1800.0                  # a re-probe every 30 min
 RETRY_EMPTY_S = 300.0              # ... every 5 min while the last probe found nothing alive
 NET_POLL_S = 30.0                  # how often the physical IP / gateway is looked at (a background thread)
+NET_MIN_GAP_S = 5.0                # trigger model (19.11.2026): after a route change - looked at once after this
+NET_BACKSTOP_S = NET_POLL_S        # ... and every NET_POLL_S anyway (the original poll period stays the backstop)
 CHUNK = 32                         # proxies per temporary xray
 MAX_PROCS = 4                      # temporary xray processes at once
 WORKERS = 24                       # parallel requests per xray
@@ -413,6 +416,46 @@ class Controller:
     def _gap(self, st: dict) -> float:
         return self.retry_empty if st.get("asked") and not st.get("alive") else self.period
 
+    def _route_watch(self) -> bool:
+        """The route-change thread runs (started on the first call); False - not available (poll instead)."""
+        if getattr(self, "_rw_state", None) is None:
+            self._rw_state = "off"
+            if sys.platform == "win32" and self.network is network_signature:
+                try:
+                    import ctypes
+                    fn = ctypes.windll.iphlpapi.NotifyRouteChange
+                    fn.argtypes, fn.restype = [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_ulong
+                except Exception:                    # noqa: BLE001
+                    return False
+                self._rw_state = "on"
+
+                def look() -> None:
+                    try:
+                        self.net = tuple(self.network())
+                    except Exception:                # noqa: BLE001
+                        pass
+                    self._net_at = time.monotonic()
+
+                def changed() -> None:
+                    while True:
+                        try:
+                            rc = fn(None, None)      # blocks until a route of this machine changes
+                        except Exception:            # noqa: BLE001
+                            rc = -1
+                        if rc != 0:
+                            self._rw_state = "off"   # back to polling
+                            return
+                        time.sleep(NET_MIN_GAP_S)    # a burst of route changes (an adapter up): looked at once
+                        look()
+
+                def backstop() -> None:
+                    while self._rw_state == "on":
+                        look()
+                        time.sleep(NET_BACKSTOP_S)
+                threading.Thread(target=changed, daemon=True, name="system-tun-route-change").start()
+                threading.Thread(target=backstop, daemon=True, name="system-tun-net").start()
+        return self._rw_state == "on"
+
     # the triggers
     def ask(self) -> None:
         """A request of the user in this process: probe at the next tick."""
@@ -429,7 +472,12 @@ class Controller:
         return False
 
     def poll_network(self) -> None:
-        """Look at the physical IP / gateway in a background thread, at most every NET_POLL_S."""
+        """Look at the physical IP / gateway in a background thread. 19.11.2026 (CPU, trigger model): on Windows a
+        daemon thread blocks in iphlpapi NotifyRouteChange and runs `route print` only after a route change (at most
+        every NET_MIN_GAP_S, plus a backstop every NET_BACKSTOP_S); elsewhere / when that fails - every NET_POLL_S
+        as before."""
+        if self._route_watch():
+            return
         now = time.monotonic()
         if self._net_busy or now - self._net_at < NET_POLL_S:
             return

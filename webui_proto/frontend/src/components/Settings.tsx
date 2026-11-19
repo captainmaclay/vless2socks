@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Globe2, Loader2, Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2, TriangleAlert, X } from "lucide-react";
 import { toast } from "sonner";
+import { ChainSpeedSection } from "@/components/ChainSpeed";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -57,13 +58,16 @@ export function SettingsDialog({ state }: { state: AppState }) {
   };
   return (
     <Dialog open={settingsOpen} onOpenChange={openSettings}>
-      <DialogContent data-testid="dlg-settings" className="max-h-[92vh] overflow-y-auto sm:max-w-[520px]">
+      <DialogContent data-testid="dlg-settings" className="max-h-[92vh] overflow-y-auto sm:max-w-[520px] [&>*]:min-w-0">
         <DialogHeader>
           <DialogTitle>{T.settings_title}</DialogTitle>
         </DialogHeader>
         <SystemTunSection state={state} />
         <ParallelNodesSection state={state} />
+        <Reserve2Section state={state} />
+        <DonorSection state={state} />
         <ParallelDefaultSection state={state} />
+        <ChainSpeedSection state={state} />
         <section className="flex flex-col gap-2 rounded-xl border bg-card p-4">
           <h3 className="flex items-center gap-2 text-sm font-semibold"><ShieldCheck className="size-4 text-ok" />{T.fo_sets_head}</h3>
           <div className="flex items-center gap-2">
@@ -103,6 +107,42 @@ function ParallelNodesSection({ state }: { state: AppState }) {
           onCheckedChange={(v) => void act(() => api.putParallelNodes(v), v ? T.rsv_mode_on : T.rsv_mode_off)} />
       </label>
       <p className="text-xs text-muted-foreground">{T.rsv_hint}</p>
+    </section>
+  );
+}
+
+/** ⚙ "Резервный узел 2": settings "reserve2" {enabled} - right after "Резервный узел", works only under it (the common
+ * switch of the reserves "parallel_nodes"): with it off the switch is disabled and says so. */
+function Reserve2Section({ state }: { state: AppState }) {
+  const act = useAct();
+  const stored = !!state.reserve2?.enabled;
+  const main = state.parallel_nodes !== false;
+  return (
+    <section data-testid="rsv2-section" data-on={stored ? "1" : "0"} data-main={main ? "1" : "0"} className="flex flex-col gap-2 rounded-xl border bg-card p-4">
+      <label className={main ? "flex cursor-pointer items-center gap-2" : "flex cursor-not-allowed items-center gap-2 opacity-70"}>
+        <span className="flex-1 text-sm font-semibold">∥ {T.rsv2_head}</span>
+        <Switch data-testid="rsv2-switch" checked={stored} disabled={!main}
+          onCheckedChange={(v) => void act(() => api.putReserve2(v), v ? T.rsv2_mode_on : T.rsv2_mode_off)} />
+      </label>
+      <p data-testid="rsv2-hint" className={main ? "text-xs text-muted-foreground" : "text-xs text-slow"}>{main ? T.rsv2_hint : T.rc2_need_main}</p>
+    </section>
+  );
+}
+
+/** ⚙ "Донор прокси вне очереди": settings "donor_nodes" (no key - on); independent of "parallel_nodes". */
+function DonorSection({ state }: { state: AppState }) {
+  const act = useAct();
+  const on = state.donor_nodes !== false;
+  const n = state.chains.reduce((k, c) => k + (c.donors?.length ?? 0), 0);
+  return (
+    <section data-testid="donor-section" data-on={on ? "1" : "0"} className="flex flex-col gap-2 rounded-xl border bg-card p-4">
+      <label className="flex cursor-pointer items-center gap-2">
+        <span className="flex-1 text-sm font-semibold">{T.donor_setting}</span>
+        {n > 0 && <span data-testid="donor-count" className="text-xs text-muted-foreground tabular">{n}</span>}
+        <Switch data-testid="donor-switch" checked={on}
+          onCheckedChange={(v) => void act(() => api.putDonorNodes(v), v ? T.donor_on : T.donor_off)} />
+      </label>
+      <p data-testid="donor-hint" className="text-xs text-muted-foreground">{T.donor_hint}</p>
     </section>
   );
 }

@@ -415,9 +415,12 @@ def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports
 # carries the traffic always; reserve 1, 2, 3 - in this order, only while every member before it is dead; back to the
 # main one as soon as it answers again. No balancing by speed.
 LEVEL_PREFIX = "lvl-"                    # the loopback inbound tag / balancer tag of a level: lvl-<k>[-<r>]
-PAR_PROBE_INTERVAL = "2s"                # observatory pause between rounds: a dead member leaves within this + the
-                                         # probe (refused - at once, silence - xray's 5 s) - as the ~2 s tick of the
-                                         # sub-chain switch / the main node probe (chains_units.TICK_S)
+# observatory pause between rounds: a dead member leaves within this + the probe (refused - at once, silence -
+# xray's 5 s) - as the ~2 s tick of the sub-chain switch / the main node probe (chains_units.TICK_S). 19.11.2026: was
+# 30 s for a few hours (CPU), back to 2 s (user: failover over CPU); later 19.11.2026 max -> 5 s (CPU measure: 2 s
+# cost ~7-12 % over 20 units); process exits also wake the mod (EXIT_HOOKS)
+PAR_PROBE_INTERVAL = "5s"                # preset "max"; the config takes chain_speed.observatory_interval() (the
+                                         # speed preset of ⚙, 19.11.2026) - on the next start of the chain's xray
 PAR_STRATEGY = "random"                  # one member per balancer: random over [it] = it while the observatory says
                                          # alive; with a fallbackTag xray filters by the observatory (26.10.21)
 PAR_MEMBER = "p"                         # hop<k>p0 - the hop's own proxy, hop<k>p<j> - parallel reserve node j
@@ -461,6 +464,10 @@ def _add_levels(parallel: Optional[dict], n: int, ni: int, sockets: dict, inboun
         members = list(spec.get("members") or [])
         if not members:
             continue
+        # at most 9 members (the selector hop<k>p<j> is a PREFIX: p1 would match p10..): the hop's own proxy, up to
+        # MAX_PARALLEL = 3 reserves and the donor "вне очереди" (RESERVE2_DONOR_CONTRACT.md §2.3: member 4, the LAST
+        # one - after the own proxy and reserves 1..3; it is never stored, only the chains mod adds it)
+        assert len(members) <= 9, f"level {i + 1}: {len(members)} members (max 9)"
         k = i + 1
         if not 0 <= i <= n - 1:
             raise ChainError(f"резервный узел: неверное звено {k}")
@@ -498,8 +505,17 @@ def _add_levels(parallel: Optional[dict], n: int, ni: int, sockets: dict, inboun
         selectors.append(f"hop{k}{PAR_MEMBER}")
     if not balancers:
         return None
-    return {"subjectSelector": selectors, "probeUrl": PROBE_URL, "probeInterval": PAR_PROBE_INTERVAL,
+    return {"subjectSelector": selectors, "probeUrl": PROBE_URL, "probeInterval": _par_probe_interval(),
             "enableConcurrency": True, "balancers": balancers}
+
+
+def _par_probe_interval() -> str:
+    """The observatory pause of the speed preset (chain_speed); unreadable - PAR_PROBE_INTERVAL."""
+    try:
+        from . import chain_speed
+        return chain_speed.observatory_interval()
+    except Exception:                    # noqa: BLE001
+        return PAR_PROBE_INTERVAL
 
 
 def signature(chain: dict, via: int, urls: list[str], exit_port: Optional[int] = None,
@@ -586,6 +602,32 @@ def _unlink(path: Path) -> None:
         pass
 
 
+# 19.11.2026 (CPU, trigger model): callbacks run when a chain / unit / front xray EXITS BY ITSELF (not on stop()):
+# hook(chain_id). A daemon thread per running process blocks in Popen.wait() (no polling, ~0 CPU); the chains mod
+# wakes its Watcher / the runner of that chain at once instead of finding the exit on its next tick.
+EXIT_HOOKS: list = []
+
+
+def on_exit(hook) -> None:
+    """Register hook(chain_id) for an unexpected exit of any ChainProcess (once per hook)."""
+    if hook not in EXIT_HOOKS:
+        EXIT_HOOKS.append(hook)
+
+
+def _watch_exit(owner: "ChainProcess", proc) -> None:
+    try:
+        proc.wait()
+    except Exception:
+        return
+    if owner._proc is not proc:                # stopped / replaced by us: not an outage
+        return
+    for hook in list(EXIT_HOOKS):
+        try:
+            hook(owner.chain_id)
+        except Exception:
+            pass
+
+
 class ChainProcess:
     """The xray of one chain: config and pid in <runtime_dir>/<chain_id>/."""
 
@@ -645,6 +687,9 @@ class ChainProcess:
             if self._proc.poll() is not None:
                 break
             if port and _port_open(port):
+                if EXIT_HOOKS and isinstance(self._proc, subprocess.Popen):
+                    threading.Thread(target=_watch_exit, args=(self, self._proc), daemon=True,
+                                     name=f"xray-exit-{self.chain_id}").start()
                 return
             if time.monotonic() >= deadline:
                 break

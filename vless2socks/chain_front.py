@@ -66,6 +66,8 @@ BAL_BRIDGE = "bal-bridge"
 VIA_MAIN = "via-main"                                  # parallel mode: the main node's socket
 PAR_PREFIX = "par-"                                    # parallel mode: the current bridge (par-<unit id>)
 PAR_PROBE_INTERVAL = "10s"                             # burstObservatory: 10 s is the least that works (26.10.21)
+# ^ preset "max"; the config takes chain_speed.front_observatory_interval() (the speed preset of ⚙, 19.11.2026) -
+#   on the next start of the front's xray
 PAR_PROBE_SAMPLING = 2
 PAR_PROBE_TIMEOUT = "5s"
 PAR_PROBE_DEST = (chain_runtime.PROBE_HOST, 80)        # what the probe of par-* dials through the unit's bridge-in
@@ -79,6 +81,15 @@ _BAL_PLACEHOLDER = "\x00balancer"
 def unit_tag(uid: str, kind: str) -> str:
     """The front's outbound of unit `uid`: kind "c" - its chain port, "b" - its bridge port."""
     return f"{uid}.{kind}"
+
+
+def _front_probe_interval() -> str:
+    """The burstObservatory interval of the speed preset (chain_speed); unreadable - PAR_PROBE_INTERVAL."""
+    try:
+        from . import chain_speed
+        return chain_speed.front_observatory_interval()
+    except Exception:                                  # noqa: BLE001
+        return PAR_PROBE_INTERVAL
 
 
 def front_dir(cid: str) -> str:
@@ -204,7 +215,7 @@ def build_front_config(port: int, units: list, active: Optional[str], api_port: 
             balancers.append({"tag": BAL_BRIDGE, "selector": [VIA_MAIN, PAR_PREFIX],
                               "strategy": {"type": "roundRobin"}, "fallbackTag": BLOCK_TAG})
             observatory = {"subjectSelector": [VIA_MAIN, PAR_PREFIX], "pingConfig": {
-                "destination": chain_runtime.PROBE_URL, "interval": PAR_PROBE_INTERVAL,
+                "destination": chain_runtime.PROBE_URL, "interval": _front_probe_interval(),
                 "sampling": PAR_PROBE_SAMPLING, "timeout": PAR_PROBE_TIMEOUT}}
     out = {
         "log": {"loglevel": "warning", "access": "none"},

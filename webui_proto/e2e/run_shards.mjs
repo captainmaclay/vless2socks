@@ -114,6 +114,9 @@ function planShards() {
     cmd: [PY_PROTO, "-X", "utf8", "-m", "pytest", "-q", "-p", "no:cacheprovider", "backend/test_api.py"] });
   shards.push({ kind: "py", key: "pytest.test_parity", name: "pytest.test_parity", tests: null, cwd: PROTO,
     cmd: [PY_PROTO, "-X", "utf8", "-m", "pytest", "-q", "-p", "no:cacheprovider", "backend/test_parity.py"] });
+  // ⚙ «Создавать дубль цепочки» of the mod «Приложения» (main_ui/mod_apps.py on the sandbox, 19.11.2026)
+  shards.push({ kind: "py", key: "pytest.test_mod_apps_clone", name: "pytest.test_mod_apps_clone", tests: null, cwd: PROTO,
+    cmd: [PY_PROTO, "-X", "utf8", "-m", "pytest", "-q", "-p", "no:cacheprovider", "backend/test_mod_apps_clone.py"] });
   shards.push({ kind: "py", key: "gen_types", name: "gen_types --check", tests: 1, cwd: PROTO,
     cmd: [PY_PROTO, "-X", "utf8", "tools/gen_types.py", "--check"] });
   return shards;
@@ -153,7 +156,8 @@ function mapFile(f) {
   let m;
   const ALL = ["ALL"], E2E = ["E2E"];                                           // E2E = every playwright shard
   if ((m = f.match(/^webui_proto\/frontend\/src\/main\/mods\/(profiles|apps)\//))) return [`main.mod${m[1]}`];
-  if ((m = f.match(/^webui_proto\/backend\/main_ui\/(?:sandbox\/)?mod_(profiles|apps)\.py$/))) return [`main.mod${m[1]}`, "pytest.test_parity"];
+  if ((m = f.match(/^webui_proto\/backend\/main_ui\/(?:sandbox\/)?mod_(profiles|apps)\.py$/)))
+    return [`main.mod${m[1]}`, "pytest.test_parity", ...(m[1] === "apps" ? ["pytest.test_mod_apps_clone"] : [])];
   if ((m = f.match(/^webui_proto\/frontend\/src\/main\/([^/]+)\//))) return TABS[m[1]] ? [`main.${TABS[m[1]]}`] : E2E;
   if (/^webui_proto\/frontend\/src\/main\//.test(f)) return E2E;                 // api.ts, MainApp.tsx, store.ts, tabs.tsx
   if (/^webui_proto\/frontend\/src\/gen\//.test(f)) return ["E2E", "gen_types"];
@@ -169,6 +173,7 @@ function mapFile(f) {
   }
   if (f === "webui_proto/backend/test_api.py") return ["pytest.test_api"];
   if (f === "webui_proto/backend/test_parity.py") return ["pytest.test_parity"];
+  if (f === "webui_proto/backend/test_mod_apps_clone.py") return ["pytest.test_mod_apps_clone"];
   if (f === "webui_proto/backend/test_live.py") return [];
   if ((m = f.match(/^host_web\/([a-z_]+)\.py$/))) {
     const t = m[1], py = (x) => `py.test_host_web_${x}`, par = "pytest.test_parity";

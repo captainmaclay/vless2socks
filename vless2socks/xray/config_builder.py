@@ -35,9 +35,14 @@ _TRANSPORT_SETTINGS_KEY = {
 #: xray ожидает "ws", а не "websocket"; "h2" он называет "http".
 _NETWORK_ALIASES = {"websocket": "ws", "h2": "http", "mkcp": "kcp"}
 
+# The node's OWN xray log (not the python logger: "info" there stays "info", its "готов:" is what gui.py waits for).
+# "info" -> xray "warning" + no access log (CPU 19.11.2026): at info xray writes a line per connection (+ the access
+# log to stdout by default), main.py pumps each into log.info -> stderr -> gui.py _reader -> _log, ~108 nodes at
+# once - xray, the node python and the GUI all burnt CPU on traffic noise nobody parses. Only "debug" keeps xray's
+# info/debug lines and the access log (an explicit troubleshooting choice).
 _LOG_LEVELS = {
     "debug": "debug",
-    "info": "info",
+    "info": "warning",
     "warning": "warning",
     "warn": "warning",
     "error": "error",
@@ -307,7 +312,7 @@ def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[
         }
 
     res = {
-        "log": {"loglevel": _LOG_LEVELS.get(config.log_level.lower(), "warning")},
+        "log": _log_section(config.log_level),
         "inbounds": [_socks_inbound(config), _http_inbound(config)],
         "outbounds": outbounds,
     }
@@ -316,6 +321,15 @@ def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[
     if dns:
         res["dns"] = dns
     return res
+
+
+def _log_section(level: str) -> dict[str, Any]:
+    """xray "log": the level by _LOG_LEVELS; the access log and the DNS log only at "debug" ("access": "none" - an
+    omitted "access" means stdout, a line per connection)."""
+    lvl = _LOG_LEVELS.get(str(level or "").lower(), "warning")
+    if lvl == "debug":
+        return {"loglevel": "debug"}
+    return {"loglevel": lvl, "access": "none", "dnsLog": False}
 
 
 _DNS_TAG = "dns-out"

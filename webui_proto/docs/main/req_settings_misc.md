@@ -218,6 +218,11 @@ gui.py:471-474), `telegram_proxy_port_migrated` (однократная мигр
 `wsl_watchdog_enabled` (трей), `wsl_watchdog_auto_recover` (True), `wsl_watchdog_recover_gui` (False) - только при
 старте (gui.py:6265-6267, рестарт), `awg_bind_interface` (""), `vendor_desktop_shortcuts` (мод profiles),
 `system_proxy`/`work_proxy`/`System_Proxy`/`Work_Proxy` (цели SystemProxy/WorkProxy).
+Ключи модов, которые меняются не во вкладке Опции, а в ⚙ окна Цепочек / ⚙ ряда модов / ⚙ раздела Приложения
+(18-19.11.2026; таблица - api_settings.md, раздел "Цепочки и Приложения: ключи settings.json вне /options"):
+`parallel_nodes` (True, "Резервный узел"), `reserve2` (`{enabled, default_all}`, оба False, "Резервный узел 2" - только
+при `parallel_nodes`), `donor_nodes` (True, "Донор прокси вне очереди"), `apps_chain_clone` (False, дубль цепочки
+для приложения; в вебе - инверсией "Подключать к цепочке без дубля").
 
 ### 2.3 Вкладка Бэкап
 | # | Элемент | Ключ / файл | Валидация | Поведение / побочные эффекты | Код |
@@ -520,3 +525,5 @@ i18n: `TRANSLATIONS = {"en": {...}, "ru": {...}}` (i18n.py:13, 819); `t(key, **k
 17. **Потоки трея:** `_tray_toggle_wsl/_work_proxy/_system_proxy/_telegram_proxy` вызывают `BooleanVar.set()` из потока pystray (13716, 13771...), не через after - потенциальная гонка Tk. Не влияет на веб, отметить для Tk.
 18. **`mod_update.py`** к основному окну не относится (только окна модов). Его раздел - группа mods.
 19. Авто-ротация: включение (`auto_rotation_enabled`) - в меню Watcher (группа overview); здесь только размеры набора. Согласовать с req_overview.
+20. Новые ключи 18-19.11.2026 (`reserve2`, `donor_nodes`, `apps_chain_clone`) во вкладку Опции не выносятся: их ⚙ - в окне
+    Цепочек, в ряду модов и в разделе Приложения (так сделано 18-19.11.2026; см. 2.2 и api_settings.md).

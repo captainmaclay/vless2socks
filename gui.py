@@ -212,6 +212,10 @@ RESTART_PROXIES_TIMEOUT_SEC = 45
 #: How often the open RestartServices menu re-reads the TelegramProxy port / upstream
 RESTART_MENU_TG_REFRESH_MS = 1000
 UI_QUEUE_POLL_MS = 20
+#: 19.11.2026 (CPU): the pump backs off to this while the queue stays empty (20 ms = 50 wakeups/s for nothing)
+UI_QUEUE_IDLE_MS = 120
+LOG_FLUSH_HIDDEN_MS = 5000   # Tk window hidden (tray / web view): the proxy logs reach the widget this rarely
+AUTO_BACKUP_CHECK_S = 60.0   # the auto-backup due-check (was every 4 s housekeeping tick)
 LOG_FLUSH_MS = 200          # proxy log lines reach the widget in batches, not one redraw per line
 LOG_WIDGET_MAX_LINES = 500  # the log widget keeps only the tail; an unbounded Text makes every append slow
 BASE_PORT = 1081
@@ -254,6 +258,33 @@ def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
             return True
     except OSError:
         return False
+
+
+_CHAIN_SIDS_CACHE: list = [None, frozenset()]
+
+
+def _chain_member_sids() -> frozenset:
+    """19.11.2026 (CPU): every string in settings "chains" (hops, reserves, pools, On-Bridge nodes) - a node found
+    here is a main / reserve node and keeps the frequent tunnel probe. Re-walked only when settings.json changed."""
+    try:
+        stamp = settings_manager.file_stamp()
+    except Exception:
+        stamp = None
+    if stamp is not None and _CHAIN_SIDS_CACHE[0] == stamp:
+        return _CHAIN_SIDS_CACHE[1]
+    out: set = set()
+    stack = [settings_manager.get_setting("chains", None)]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, str):
+            out.add(v)
+        elif isinstance(v, dict):
+            stack.extend(v.values())
+        elif isinstance(v, (list, tuple)):
+            stack.extend(v)
+    res = frozenset(out)
+    _CHAIN_SIDS_CACHE[0], _CHAIN_SIDS_CACHE[1] = stamp, res
+    return res
 
 
 def is_port_alive(host: str, port: int, timeout: float = 0.8) -> bool:
@@ -413,6 +444,8 @@ _APP_T0 = time.monotonic()
 SP_PIN_TOP_KEY = "sp_pin_top"       # Options -> View: the mods' sections above the list / groups / WorkSpace views
 HOST_IP_MASK = "***.***.***.***"   # host IP on the Overview until the eye is clicked
 TOPOLOGY_PERIOD_S = 120.0     # Main-Proxy-Bridge line: host / tunnel IPs re-measured this often
+ORDINARY_PORT_CHECK_S = 0.0    # 19.11.2026: 0 - every node's port at every 5 s sweep as before (was 15 s for a while)
+ORDINARY_PROBE_INTERVAL_S = 20.0  # tunnel probe of a node that is no hop / bridge / SystemProfile (20 s as before)
 BRIDGE_PROBE_INTERVAL_S = 10.0  # end-to-end probe period of an On-Bridge proxy (others: 20 s)
 BRIDGE_FALLBACK_THRESHOLD = 2  # failed end-to-end probes (20 s apart) before a bridged node goes direct
 FRESH_UPKEEP_PERIOD_S = 180.0      # nodes tagged keep_fresh by a live mod: fresh IP check + bridge measurement
@@ -425,6 +458,7 @@ TELEGRAM_PICK_TIMEOUT_S = 4.0       # MTProto probe timeout of the quick pick (a
 TELEGRAM_PROBE_TIMEOUT_S = 6.0
 TG_RESTART_FAILS = 6           # silent Telegram relays in a row through one TelegramProxy -> the Watcher restarts it
 TG_RESTART_COOLDOWN_S = 90.0   # ... at most once per this period per proxy
+NET_CHECK_IDLE_S = 10.0        # the same check while Windows notifies of address / route changes (10 s as before)
 NET_CHECK_PERIOD_S = 10.0      # physical adapter IP checked this often (xray outbounds are bound to it)   # end-to-end MTProto probe of a TelegramProxy (every 20 s, 3 failures = down)
 #: Grey example in the "paste a SOCKS5 link" field (documentation address, not a real server)
 SOCKS_LINK_PLACEHOLDER = "socks5://user:pass@203.0.113.10:1080"
@@ -3168,6 +3202,7 @@ class ProxyInstance:
         self._start_time = now
         self._last_tunnel_probe = now + 15.0
         self._upstream_failures = 0
+        self._port_ok_at = -1e9                 # a new process: its port is checked at the next sweep
         self._consecutive_unhealthy = 0
         self._was_healthy = False
         self._log(f"Started (PID {self.process.pid})")
@@ -3281,6 +3316,7 @@ class ProxyInstance:
         self._start_time = now
         self._last_tunnel_probe = now + 15.0
         self._upstream_failures = 0
+        self._port_ok_at = -1e9                 # a new process: its port is checked at the next sweep
         self._consecutive_unhealthy = 0
         self._was_healthy = False
         self._log(f"Started (PID {proc.pid})")
@@ -3702,8 +3738,18 @@ class ProxyInstance:
             return False
 
         # 1. Quick local loopback port check
-        if not is_port_alive(h, p, timeout=timeout):
+        # 19.11.2026 (CPU): an ordinary node (no hop / bridge / SystemProfile / WorkProxy / TelegramProxy / userspace
+        # tunnel) whose process runs and whose port answered within ORDINARY_PORT_CHECK_S is not knocked on at every
+        # sweep (every 5 s x ~160 nodes woke each node process). Its exit is seen at once anyway (_watcher: proc.wait);
+        # the nodes that matter keep the check at every sweep.
+        now_m = time.monotonic()
+        if now_m - getattr(self, "_port_ok_at", -1e9) < ORDINARY_PORT_CHECK_S and self._port_check_relaxed():
+            pass
+        elif not is_port_alive(h, p, timeout=timeout):
+            self._port_ok_at = -1e9
             return False
+        else:
+            self._port_ok_at = now_m
 
         # 2. If running, periodically verify actual outbound tunnel connectivity
         if self.running and not self.is_transitioning:
@@ -3714,7 +3760,15 @@ class ProxyInstance:
                 return True
 
             # On-Bridge proxies are probed twice as often: a dead route is noticed in ~20 s
-            probe_every = BRIDGE_PROBE_INTERVAL_S if self._bridge_via_active() else 20.0
+            # 19.11.2026 (CPU): only the nodes that matter keep 20 s (SystemProfile / On-Bridge / chain hops / bridges /
+            # userspace tunnels / TelegramProxy); an ordinary node is probed every ORDINARY_PROBE_INTERVAL_S
+            if self._bridge_via_active():
+                probe_every = BRIDGE_PROBE_INTERVAL_S
+            elif (self._deep_probe() or self.is_telegram_proxy()
+                  or str(self.cfg.get("sid") or "") in _chain_member_sids()):
+                probe_every = 20.0
+            else:
+                probe_every = ORDINARY_PROBE_INTERVAL_S
             if now - getattr(self, "_last_tunnel_probe", 0.0) >= probe_every:
                 self._last_tunnel_probe = now
                 try:
@@ -3743,6 +3797,19 @@ class ProxyInstance:
                 return False
 
         return True
+
+    def _port_check_relaxed(self) -> bool:
+        """check_health_sync: may this node skip the port check of a sweep (ORDINARY_PORT_CHECK_S)?"""
+        proc = getattr(self, "process", None)
+        if not (self.running and not self.is_transitioning and proc is not None):
+            return False
+        try:
+            if proc.poll() is not None:
+                return False
+        except Exception:
+            return False
+        return not (self._bridge_via_active() or self._deep_probe() or self.is_telegram_proxy()
+                    or self.is_work_proxy() or str(self.cfg.get("sid") or "") in _chain_member_sids())
 
     def apply_health_status(self, alive: bool) -> bool:
         """Apply health status on main thread. Returns True if status changed."""
@@ -3951,6 +4018,20 @@ class ProxyInstance:
             self._pending_log = []
             self._log_flush_scheduled = False
         if not self.log_text or not lines:
+            return
+        shown = getattr(self.app, "_tk_shown", None)
+        if shown is not None and not shown():
+            # 19.11.2026 (CPU): the window is hidden - keep the tail and write it in one go much later
+            with self._log_lock:
+                self._pending_log = (lines + self._pending_log)[-LOG_WIDGET_MAX_LINES:]
+                schedule = not self._log_flush_scheduled
+                self._log_flush_scheduled = True
+            if schedule:
+                try:
+                    self.app.after(LOG_FLUSH_HIDDEN_MS, self._flush_log)
+                except Exception:
+                    with self._log_lock:
+                        self._log_flush_scheduled = False
             return
         try:
             follow = self.log_text.yview()[1] >= 0.999  # do not yank the view while the user reads older lines
@@ -6218,13 +6299,43 @@ class RestartHUDWindow(tk.Toplevel):
             pass
 
 
+#: url -> server_key / server_dest: NODE_LIST and the System TUN tick (every 4 s) asked them per node, and each parses
+#: the whole link (py-spy 19.11.2026: parse_proxy_url under server_key ~6% of the GUI process). Same link - same
+#: answer (both are pure functions of the link).
+_SERVER_KEY_CACHE: dict = {}
+_SERVER_DEST_CACHE: dict = {}
+_URL_CACHE_MAX = 4096
+
+
 def _node_server_key(url) -> str:
     """NODE_LIST "server_key" (I3 by server, 10.11.2026): a hash of the server host:port, never the link."""
+    url = str(url or "")
+    got = _SERVER_KEY_CACHE.get(url)
+    if got is not None:
+        return got
     try:
         from vless2socks.chain_runtime import server_key
-        return server_key(str(url or ""))
+        out = server_key(url)
     except Exception:
         return ""
+    if len(_SERVER_KEY_CACHE) >= _URL_CACHE_MAX:
+        _SERVER_KEY_CACHE.clear()
+    _SERVER_KEY_CACHE[url] = out
+    return out
+
+
+def _server_dest_cached(url) -> tuple:
+    """chain_runtime.server_dest of the link, remembered per link (only an answer: a link without a server raises
+    its ChainError every time, as server_dest does)."""
+    url = str(url or "")
+    got = _SERVER_DEST_CACHE.get(url)
+    if got is None:
+        from vless2socks import chain_runtime
+        got = chain_runtime.server_dest(url)
+        if len(_SERVER_DEST_CACHE) >= _URL_CACHE_MAX:
+            _SERVER_DEST_CACHE.clear()
+        _SERVER_DEST_CACHE[url] = got
+    return got
 
 
 _KEY_HASH_CACHE: dict = {}          # url -> key_hash: NODE_LIST asks every few seconds for every node
@@ -6293,6 +6404,7 @@ class VlessApp(tk.Tk):
         # Protocols & Window State Handlers
         self.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
         self.bind("<Unmap>", self._on_main_unmap, add="+")
+        self.bind("<Map>", self._on_main_map, add="+")
         self.bind("<Deactivate>", self._on_main_deactivate, add="+")
 
         # Proxy configs live in instances/ now: move the ones left in the root by older versions
@@ -7140,6 +7252,9 @@ class VlessApp(tk.Tk):
         view = getattr(self, "overview_view", None)
         if view is None or not dirty:
             return
+        if not self._tk_shown():
+            self._overview_stale = True          # 19.11.2026 (CPU): one full redraw on <Map> instead
+            return
         shown_run = getattr(self, "_overview_run_shown", None) or {}
         if (any(i in shown_run and shown_run[i] != bool(getattr(i, "running", False)) for i in dirty)
                 and ordering.is_running_first(settings_manager.get_setting)):
@@ -7195,6 +7310,9 @@ class VlessApp(tk.Tk):
             if not view.canvas.winfo_exists():
                 return
         except Exception:
+            return
+        if not reset_scroll and not self._tk_shown():
+            self._overview_stale = True          # 19.11.2026 (CPU): drawn once the window is shown again
             return
 
         if not hasattr(self, "overview_view_mode"):
@@ -11155,6 +11273,9 @@ class VlessApp(tk.Tk):
         after the GUI starts also catches processes adopted from the previous session (02.11.2026)."""
         if getattr(self, "_net_check_busy", False):
             return
+        watch = getattr(type(self), "_net_change_watch", None)
+        if watch is not None:
+            watch(self)
         self._net_check_busy = True
         self._net_check_at = time.monotonic()
         running = [i for i in self.instances if i.running and not i.is_transitioning]
@@ -11187,16 +11308,63 @@ class VlessApp(tk.Tk):
                 self._net_check_busy = False
         threading.Thread(target=work, daemon=True, name="net-route-check").start()
 
+    def _net_change_watch(self) -> None:
+        """19.11.2026 (CPU): two daemon threads blocked in iphlpapi NotifyAddrChange / NotifyRouteChange (Windows); a
+        change of an address or of a route makes the next sweep run _check_network_route at once, so the periodic
+        check can be rare (NET_CHECK_IDLE_S). Started once; off Windows / on any failure the 10 s period stays."""
+        if getattr(self, "_net_watch_started", False) or sys.platform != "win32":
+            return
+        self._net_watch_started = True
+        try:
+            import ctypes
+            iphlp = ctypes.WinDLL("iphlpapi")
+        except Exception:
+            return
+
+        def watch(fn_name: str) -> None:
+            fn = getattr(iphlp, fn_name)
+            fails = 0
+            while fails < 5:
+                try:
+                    rc = fn(None, None)              # synchronous: returns when the table changes
+                except Exception:
+                    rc = -1
+                if rc != 0:
+                    fails += 1
+                    time.sleep(5.0)
+                    continue
+                fails = 0
+                self._net_check_at = -1e9            # the next sweep (<= its period) checks the adapter IP
+            self._net_watch_on = False               # the notifications failed: back to the 10 s period
+
+        try:
+            for name in ("NotifyAddrChange", "NotifyRouteChange"):
+                threading.Thread(target=watch, args=(name,), daemon=True, name=f"net-{name}").start()
+            self._net_watch_on = True
+        except Exception:
+            self._net_watch_on = False
+
     def _bound_to_other_ip(self, inst, phys: str) -> bool:
         """Its running xray is bound (sendThrough) to an adapter IP that is not the physical one now.
-        An address the user set explicitly, "none" and On-Bridge proxies (no sendThrough) are left alone."""
+        An address the user set explicitly, "none" and On-Bridge proxies (no sendThrough) are left alone.
+        19.11.2026 (CPU): the sendThrough of a config is remembered per (file, mtime, size) - read again only when
+        the config is rewritten (every running node's config was parsed at every check)."""
         explicit = str(inst.cfg.get("sendThrough") or "").strip()
         if explicit and explicit != "auto":
             return False
         try:
             port = int(inst.get_listen()[1])
-            with open(ROOT_DIR / "runtime" / f"xray-config-{port}.json", "r", encoding="utf-8") as f:
-                bound = str(json.load(f)["outbounds"][0].get("sendThrough") or "")
+            path = ROOT_DIR / "runtime" / f"xray-config-{port}.json"
+            st = path.stat()
+            key = (st.st_mtime_ns, st.st_size)
+            cache = self.__dict__.setdefault("_bound_cache", {})
+            got = cache.get(port)
+            if got is not None and got[0] == key:
+                bound = got[1]
+            else:
+                with open(path, "r", encoding="utf-8") as f:
+                    bound = str(json.load(f)["outbounds"][0].get("sendThrough") or "")
+                cache[port] = (key, bound)
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             return False
         return bool(bound) and bound.count(".") == 3 and bound != phys
@@ -13437,6 +13605,9 @@ class VlessApp(tk.Tk):
 
     def _update_header_stats_now(self):
         self._header_stats_pending = False
+        if not self._tk_shown():
+            self._header_stats_stale = True      # 19.11.2026 (CPU): counted on <Map>
+            return
         row = getattr(self, "_rows_cache", {}).get("top") if getattr(self, "_rows_cache", None) else None
         if row is not None:
             try:
@@ -13826,10 +13997,13 @@ class VlessApp(tk.Tk):
         return super().after(ms, func, *args)
 
     def _drain_ui_queue(self):
-        """GUI-thread pump for callbacks queued by worker threads through ``after``."""
+        """GUI-thread pump for callbacks queued by worker threads through ``after``. 19.11.2026 (CPU): adaptive -
+        20 ms right after work came, then the gap doubles up to UI_QUEUE_IDLE_MS while the queue stays empty."""
+        got = False
         try:
             while True:
                 ms, func, args = self._ui_queue.get_nowait()
+                got = True
                 try:
                     super().after(ms, func, *args)
                 except Exception:
@@ -13839,7 +14013,30 @@ class VlessApp(tk.Tk):
         except Exception:
             pass
         finally:
-            super().after(UI_QUEUE_POLL_MS, self._drain_ui_queue)
+            gap = UI_QUEUE_POLL_MS if got else min(UI_QUEUE_IDLE_MS, getattr(self, "_ui_queue_gap", UI_QUEUE_POLL_MS) * 2)
+            self._ui_queue_gap = gap
+            super().after(gap, self._drain_ui_queue)
+
+    def _tk_shown(self) -> bool:
+        """19.11.2026 (CPU): is the Tk main window on screen? Hidden to tray / minimized / never shown (the web view
+        is the main window) - redraws are skipped and done once on <Map> (_on_main_map)."""
+        if getattr(self, "_hidden", False):
+            return False
+        try:
+            return self.state() not in ("withdrawn", "iconic")
+        except Exception:
+            return True
+
+    def _on_main_map(self, event=None):
+        """The Tk window came back on screen: draw what was skipped while it was hidden."""
+        if event is not None and event.widget is not self:
+            return
+        if getattr(self, "_overview_stale", False):
+            self._overview_stale = False
+            self.refresh_overview()
+        if getattr(self, "_header_stats_stale", False):
+            self._header_stats_stale = False
+            self._update_header_stats()
 
     def _log(self, msg: str):
         """Application-level logger for background service operations."""
@@ -14555,7 +14752,7 @@ class VlessApp(tk.Tk):
         self._start_status_sweep()
         self._schedule_status_poll()
 
-        # Check periodic auto-backup asynchronously
+        # Check periodic auto-backup asynchronously (19.11.2026: once per AUTO_BACKUP_CHECK_S, not every 4 s tick)
         def _bg_backup():
             try:
                 ok, msg, path = backup_manager.check_and_run_auto_backup()
@@ -14563,7 +14760,9 @@ class VlessApp(tk.Tk):
                     self.after(0, self._on_auto_backup_done)
             except Exception:
                 pass
-        threading.Thread(target=_bg_backup, daemon=True).start()
+        if time.monotonic() - getattr(self, "_auto_backup_check_at", -1e9) >= AUTO_BACKUP_CHECK_S:
+            self._auto_backup_check_at = time.monotonic()
+            threading.Thread(target=_bg_backup, daemon=True).start()
 
         # Main-Proxy-Bridge topology line: re-measured every TOPOLOGY_PERIOD_S in the background
         refresh_topology = getattr(type(self), "_refresh_topology", None)
@@ -14574,7 +14773,8 @@ class VlessApp(tk.Tk):
         tun_tick = getattr(type(self), "_system_tun_tick", None)
         if tun_tick:
             try:
-                tun_tick(self)
+                with settings_manager.read_scope():      # 19.11.2026 (CPU): one stat of settings.json per tick
+                    tun_tick(self)
             except Exception as err:
                 self._log(f"⚠️ [System TUN] {err}")
 
@@ -14666,7 +14866,9 @@ class VlessApp(tk.Tk):
             self._system_tun_view = (False, frozenset())
             return                            # off and never on in this run: nothing to do (cheap)
         nodes = self._system_tun_nodes()
-        data = chains_model.load()
+        # re-read + normalize only when settings.json / a chains save changed (data_version); a deep copy - may change
+        loader = getattr(chains_model, "load_cached", None) or chains_model.load
+        data = loader()
         problem = ""
         if on:
             base = json.loads(json.dumps(data))
@@ -14836,7 +15038,7 @@ class VlessApp(tk.Tk):
         for inst in list(self.instances):
             if str(inst.cfg.get("sid") or "") in direct or inst.cfg.get("tun_bypass") is True:
                 try:
-                    host = chain_runtime.server_dest(str(inst.cfg.get("url") or ""))[0]
+                    host = _server_dest_cached(str(inst.cfg.get("url") or ""))[0]
                 except Exception:
                     continue
                 if host and host not in hosts:
@@ -14917,7 +15119,7 @@ class VlessApp(tk.Tk):
         for inst in list(self.instances) if ref else []:
             if str(inst.cfg.get("sid") or "") == ref:
                 try:
-                    host = str(chain_runtime.server_dest(str(inst.cfg.get("url") or ""))[0] or "")
+                    host = str(_server_dest_cached(str(inst.cfg.get("url") or ""))[0] or "")
                 except Exception:
                     host = ""
                 break
@@ -15119,7 +15321,7 @@ class VlessApp(tk.Tk):
             if not sid:
                 continue
             try:
-                servers[sid] = chain_runtime.server_dest(str(inst.cfg.get("url") or ""))
+                servers[sid] = _server_dest_cached(str(inst.cfg.get("url") or ""))
             except Exception:
                 continue
         chain = chains_model.system_tun_chain(data)
@@ -15236,23 +15438,29 @@ class VlessApp(tk.Tk):
                 node._safe_log(f"⚠️ [Upkeep] bridge rotation: {err}")
 
     def _apply_poll_results(self, statuses):
-        self._poll_sweep_running = False
-        changed = False
-        for inst, alive in statuses:
-            if inst in self.instances:
-                if inst.apply_health_status(alive):
-                    changed = True
-        self._report_telegram_health()
-        heal = getattr(type(self), "_restart_failing_telegram", None)
-        if heal is not None:
-            heal(self)
-        net_check = getattr(type(self), "_check_network_route", None)
-        if net_check is not None and time.monotonic() - getattr(self, "_net_check_at", -1e9) >= NET_CHECK_PERIOD_S:
-            net_check(self)
-        self._watcher_tick()
-        if changed:
-            self.update_tray_icon()
-            self._update_header_stats()
+        # 19.11.2026 (CPU): one stat of settings.json for the whole tick (Watcher / Reviver / rotation read it per
+        # node: py-spy ~5% of the GUI process); writes of this process are seen at once (settings_manager.read_scope)
+        with settings_manager.read_scope():
+            self._poll_sweep_running = False
+            changed = False
+            for inst, alive in statuses:
+                if inst in self.instances:
+                    if inst.apply_health_status(alive):
+                        changed = True
+            self._report_telegram_health()
+            heal = getattr(type(self), "_restart_failing_telegram", None)
+            if heal is not None:
+                heal(self)
+            net_check = getattr(type(self), "_check_network_route", None)
+            # 19.11.2026 (CPU): with the address / route change notifications of Windows on (_net_change_watch: a
+            # change re-checks at the next sweep) the periodic check is only a fallback - every NET_CHECK_IDLE_S
+            net_every = NET_CHECK_IDLE_S if getattr(self, "_net_watch_on", False) else NET_CHECK_PERIOD_S
+            if net_check is not None and time.monotonic() - getattr(self, "_net_check_at", -1e9) >= net_every:
+                net_check(self)
+            self._watcher_tick()
+            if changed:
+                self.update_tray_icon()
+                self._update_header_stats()
 
     def _on_auto_backup_done(self):
         if hasattr(self, "backup_list_container"):

@@ -104,3 +104,14 @@
     WM_CLOSE извне (TaskManagerClosing) закрывают окно как раньше. Для проверок: `V2S_WEBUI_INSTANCE=<tag>` (свои
     мьютекс/события/заголовок), `V2S_WEBUI_OFFSCREEN=1` (окно за экраном, без фокуса). Тесты
     `tests/test_host_web_window.py` (TrayTest), `tests/test_host_web_launch.py` (QuitWebuiTests).
+16. Цепочки и Приложения, 18-19.11.2026 (суть - req_mods.md раздел 10, ключи settings - api_settings.md раздел "Цепочки и
+    Приложения: ключи settings.json вне /options"). **Резервный узел 2** - вторая служебная резервная цепочка (`"@reserve2"`,
+    `reserve_node: 2`, settings `reserve2 {enabled, default_all}`, в ⚙ сразу после «Резервного узла», только при
+    `parallel_nodes`); на одно звено через «＋ резерв» - до двух резервов `"@reserve"` + `"@reserve2"`. **Донор прокси
+    вне очереди** (settings `donor_nodes`, по умолчанию вкл): Главному узлу и Р1/Р2 при мёртвом >= 6 с уровне -
+    чужой живой прокси последним членом лестницы, только в памяти мода; снятие через 60 с работы своего, плохой донор -
+    в сторону на 120 с. Контракт - docs/RESERVE2_DONOR_CONTRACT.md, API - webui_proto/API.md, testid -
+    frontend/TESTIDS.md; ⚙ ряда модов - api_mods.md. **Блок Watcher** (пауза / стоп-лист): держанный узел на время блока
+    вне пула авто-подбора цепочек, 🔒 / ручное звено держит свой узел (req_mods.md 10.3). **Приложения**: settings
+    `apps_chain_clone` (по умолчанию выкл - приложение подключается к цепочке без дубля), ⚙ раздела - модальное окно
+    (api_mod_apps.md).

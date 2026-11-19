@@ -144,6 +144,21 @@ def _install_stop_handlers(stop: asyncio.Event) -> None:
             pass
 
 
+IDLE_TICK_S = 5.0   # safety wake of the idle node loops (they wait on events; see _run_with_python / _run_with_xray)
+
+
+async def _wait_any(*aws, timeout: float) -> None:
+    """Wait until any of `aws` (coroutines / futures) finishes or `timeout` passes; the coroutines' wrapper tasks are
+    cancelled, a passed future (the supervisor) is left alone."""
+    tasks = [a if isinstance(a, asyncio.Future) else asyncio.ensure_future(a) for a in aws]
+    own = [t for t, a in zip(tasks, aws) if t is not a]
+    try:
+        await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in own:
+            t.cancel()
+
+
 async def run_server(config: AppConfig) -> int:
     try:
         choice = resolve_backend(config)
@@ -225,10 +240,11 @@ async def _run_with_python(config: AppConfig) -> int:
     stop = asyncio.Event()
     _install_stop_handlers(stop)
     try:
-        # start_server уже принимает соединения; периодический тик нужен,
-        # чтобы Ctrl+C гарантированно доходил до цикла событий на Windows.
+        # start_server уже принимает соединения. Ждём событие, а не тикаем по 0.5 с (CPU 19.11.2026: ~158 узлов
+        # по 2 пробуждения в секунду). Ctrl+C на Windows будит ProactorEventLoop сам (Python 3.8+, wakeup fd);
+        # IDLE_TICK_S - лишь страховка.
         while not stop.is_set():
-            await asyncio.sleep(0.5)
+            await _wait_any(stop.wait(), timeout=IDLE_TICK_S)
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
@@ -262,12 +278,15 @@ async def _run_with_xray(config: AppConfig, choice, tunnel=None) -> int:
     _install_stop_handlers(stop)
     supervisor = asyncio.ensure_future(process.supervise())
     try:
+        # Event-driven (CPU 19.11.2026): wake on the stop event / xray's supervisor ending; the 0.5 s tick only
+        # while a tunnel (OpenVPN / AmneziaWG) is watched - its done() is a poll, and a broken tunnel must exit fast.
+        tick = 0.5 if tunnel is not None else IDLE_TICK_S
         while not stop.is_set() and not supervisor.done():
             if tunnel is not None and tunnel.done():
                 label = "AmneziaWG" if type(tunnel).__name__ == "AmneziaWGTunnel" else "OpenVPN"
                 log.error("%s: туннель оборвался (%s)", label, (tunnel.log_tail() or ["—"])[-1])
                 return 2
-            await asyncio.sleep(0.5)
+            await _wait_any(stop.wait(), supervisor, timeout=tick)
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:

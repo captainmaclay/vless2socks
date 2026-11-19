@@ -1,10 +1,10 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState, type CSSProperties } from "react";
 import {
   Background, BackgroundVariant, Handle, MarkerType, Position, ReactFlow, ReactFlowProvider, useReactFlow,
   type Edge, type Node, type NodeProps,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { ArrowUpRight, Globe, Link2, Loader2, Monitor, Plus, ShieldCheck, TriangleAlert, X } from "lucide-react";
+import { ArrowUpRight, Globe, HeartHandshake, Link2, Loader2, Monitor, Plus, ShieldCheck, TriangleAlert, X } from "lucide-react";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tip } from "@/components/ui/tooltip";
@@ -13,11 +13,12 @@ import { useUi } from "@/store";
 import { protoTitle, roleOf, T } from "@/texts";
 import { api, useAct, useAppState } from "@/hooks";
 import { scoped } from "@/api";
-import type { Chain, Hop, HopStatus, ParallelNode, RouteBridge, ViaMain } from "@/types";
+import type { Chain, DonorRow, Hop, HopStatus, ParallelNode, RouteBridge, ViaMain } from "@/types";
 import { CountryChip, hasExitNode, HopFlags, hs, nestedOf, PingBadge } from "./bits";
 import { useGlobe } from "./globe";
 import { HopContextMenu, HopPanel, NextSetNodeButton } from "./HopMenu";
-import { isRsvSid, RSV_ID, useReserveChain } from "./ReserveChain";
+import { isRsvSid, rcText, sidSlot, slotAlias, useReserveChain } from "./ReserveChain";
+import { edgeTypes, type FlowRole } from "./FlowEdge";
 
 const HOP_W = 212;
 const HOP_H = 96;
@@ -46,6 +47,8 @@ type HopData = { chain: Chain; hop: Hop };
 type EndData = { kind: "pc" | "net"; chain: Chain };
 type PlusData = { side: "left" | "right"; chain: Chain };
 type RsvData = { chain: Chain; hop: Hop; node: ParallelNode };
+/** "Донор прокси вне очереди": the borrowed proxy - the last card of the level's ladder */
+type DonorData = { chain: Chain; hop: Hop; donor: DonorRow };
 /** pick - the "Резервный узел" add mode of the chain (header switch / button): the "＋" is highlighted */
 type RsvPlusData = { chain: Chain; hop: Hop; pick?: boolean };
 /** "Резервный узел" on (settings "parallel_nodes") and the add mode of this chain */
@@ -66,6 +69,19 @@ const handles = (
     <Handle type="source" position={Position.Right} isConnectable={false} />
   </>
 );
+
+/** The card carries live traffic: its soft breathing glow at the status bar (index.css .v2s-breathe - opacity only,
+ * paused while the page is hidden, still with prefers-reduced-motion). */
+function Glow({ status }: { status: HopStatus }) {
+  if (status !== "ok" && status !== "slow") return null;
+  return (
+    <span aria-hidden className={cn("v2s-breathe pointer-events-none absolute inset-y-0 left-0 w-12 bg-linear-to-r to-transparent",
+      status === "slow" ? "from-slow/25" : "from-ok/25")} />
+  );
+}
+/** a hop of a running chain that carries its level itself (no reserve / donor of the level in use) */
+const hopGlow = (chain: Chain, hop: Hop) => chain.state === "up"
+  && !(ladderOf(hop).some((p) => p.in_use === true && p.active !== false) || donorOf(chain, hop)?.in_use === true);
 
 const HopNode = memo(function HopNode({ data }: NodeProps<Node<HopData>>) {
   const { chain, hop } = data;
@@ -97,6 +113,7 @@ const HopNode = memo(function HopNode({ data }: NodeProps<Node<HopData>>) {
               )}
             >
               {handles}
+              {hopGlow(chain, hop) && <Glow status={hs(hop.status)} />}
               <div className="flex items-center gap-1.5">
                 <span className={cn("shrink-0 rounded px-1.5 py-px text-[10px] leading-4 font-bold", exit ? "bg-peach text-background" : "bg-primary text-primary-foreground")}>
                   {role}
@@ -141,6 +158,16 @@ const HopNode = memo(function HopNode({ data }: NodeProps<Node<HopData>>) {
                     <span data-testid="hop-rsv-carrier" data-carrier={hop.par_carrier ?? 0} className="shrink-0 rounded bg-slow/20 px-1 text-[10px] leading-4 font-semibold text-slow">{T.rsv_main_off}</span>
                   </Tip>
                 )}
+                {(chain.lent ?? []).filter((l) => l.hop === hop.index).slice(0, 1).map((l) => (
+                  <Tip key={`${l.to_chain}:${l.to_hop}`} text={T.donor_lent_tip(l.to_name, `bridge${l.to_hop + 1}`)}>
+                    <button data-testid="donor-lent" data-to={l.to_chain} data-sid={l.sid} data-in-use={l.in_use === true ? "1" : l.in_use === false ? "0" : undefined}
+                      onClick={(e) => { e.stopPropagation(); select(l.to_chain); }}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      className="flex min-w-0 shrink cursor-pointer items-center gap-0.5 truncate rounded bg-peach/15 px-1 text-[10px] leading-4 font-semibold text-peach hover:bg-peach/25">
+                      <HeartHandshake className="size-3 shrink-0" /><span className="truncate">{T.donor_lent(l.to_name)}</span>
+                    </button>
+                  </Tip>
+                ))}
                 {hop.watcher_hold && (
                   <Tip text={T.hold_tip(hop.watcher_hold)}>
                     <span data-testid="hop-hold" data-hold={hop.watcher_hold} className="shrink-0 rounded bg-dead/15 px-1 text-[10px] leading-4 font-semibold text-dead">{T.hold_badge}</span>
@@ -207,6 +234,7 @@ const MainNode = memo(function MainNode({ data }: NodeProps<Node<MainData>>) {
         )}
       >
         {handles}
+        {via.state === "up" && <Glow status={status} />}
         <div className="flex items-center gap-1.5">
           <span className="flex shrink-0 items-center gap-0.5 rounded bg-primary/15 px-1.5 py-px text-[10px] leading-4 font-bold text-primary">
             <ShieldCheck className="size-3" />{T.via_badge}
@@ -267,22 +295,24 @@ function RsvChainNode({ data }: { data: RsvData }) {
   const { chain, hop, node } = data;
   const act = useAct();
   const select = useUi((s) => s.select);
-  const rc = useReserveChain();
+  const slot = node.slot === 1 || node.slot === 2 ? node.slot : sidSlot(node.sid) || 1;
+  const tx = rcText(slot);
+  const rc = useReserveChain(slot);
   const inactive = node.active === false || !rc.on;
   const status = inactive ? "unknown" : hs(node.status);
   const st = node.in_use ? T.rc_state_active : status === "dead" ? T.rc_state_dead : T.rc_state_standby;
   const cid = node.chain ?? rc.cid;
   const port = rc.chain?.local_socks ?? node.port;
   const subs = Math.max(0, (rc.chain?.units?.length ?? 0) - 1);
-  const sub = rc.chain && !rc.chain.hops.length ? T.rc_no_hops : rc.chain || port ? `${port ? `:${port}` : ""}${subs ? ` · +${subs}` : ""}` : T.rc_none;
-  const go = () => select(cid ?? RSV_ID);
+  const sub = rc.chain && !rc.chain.hops.length ? T.rc_no_hops : rc.chain || port ? `${port ? `:${port}` : ""}${subs ? ` · +${subs}` : ""}` : tx.none;
+  const go = () => select(cid ?? slotAlias(slot));
   return (
-    <Tip text={inactive ? T.rsv_inactive(hop.parallel_problem ?? T.rc_off_note) : T.rc_card_tip(st)}>
+    <Tip text={inactive ? T.rsv_inactive(hop.parallel_problem ?? tx.off) : tx.cardTip(st)}>
       <div
         role="button"
         tabIndex={0}
         data-testid="rsv-node"
-        data-reserve-chain="1"
+        data-reserve-chain={slot}
         data-hop={hop.index}
         data-sid={node.sid}
         data-status={status}
@@ -300,8 +330,9 @@ function RsvChainNode({ data }: { data: RsvData }) {
         )}
       >
         {handles}
+        {!inactive && node.in_use === true && <Glow status={status} />}
         <div className="flex items-center gap-1.5">
-          <span className="shrink-0 rounded bg-primary/15 px-1.5 py-px text-[10px] leading-4 font-bold text-primary">{node.pool ? T.rsv_pool_badge : T.rc_card}</span>
+          <span className="shrink-0 rounded bg-primary/15 px-1.5 py-px text-[10px] leading-4 font-bold text-primary">{node.pool ? T.rsv_pool_badge : tx.card}</span>
           {!inactive && (
             <span data-testid="rsv-in-use" data-on={node.in_use ? "1" : "0"}
               className={cn("shrink-0 rounded px-1 py-px text-[10px] leading-4 font-semibold",
@@ -315,7 +346,7 @@ function RsvChainNode({ data }: { data: RsvData }) {
               <button
                 data-testid="rsv-remove"
                 aria-label={T.rsv_remove}
-                onClick={(e) => { e.stopPropagation(); void act(() => api.removeParallel(scoped(chain, hop.index), hop.index, node.sid), T.rsv_removed(T.rsv_mode)); }}
+                onClick={(e) => { e.stopPropagation(); void act(() => api.removeParallel(scoped(chain, hop.index), hop.index, node.sid), T.rsv_removed(tx.name)); }}
                 onPointerDown={(e) => e.stopPropagation()}
                 className="flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-dead/15 hover:text-dead"
               >
@@ -362,6 +393,7 @@ const RsvNodeCard = memo(function RsvNodeCard({ data }: { data: RsvData }) {
         )}
       >
         {handles}
+        {!inactive && node.in_use === true && <Glow status={status} />}
         <div className="flex items-center gap-1.5">
           <span className="shrink-0 rounded bg-primary/15 px-1.5 py-px text-[10px] leading-4 font-bold text-primary">{node.pool ? T.rsv_pool_badge : T.rsv_badge}</span>
           {!inactive && node.in_use != null && (
@@ -397,6 +429,56 @@ const RsvNodeCard = memo(function RsvNodeCard({ data }: { data: RsvData }) {
               <span data-testid="rsv-hold" data-hold={node.watcher_hold} className="ml-auto shrink-0 rounded bg-dead/15 px-1 text-[10px] leading-4 font-semibold text-dead">{T.hold_badge}</span>
             </Tip>
           )}
+        </div>
+      </div>
+    </Tip>
+  );
+});
+
+/** "донор: <прокси> из <цепочки>" - the last card of a dead level of the main node / a reserve chain (Hop.donor): a live
+ * proxy of another chain borrowed out of turn (not stored); a click opens the donor chain. */
+const DonorNode = memo(function DonorNode({ data }: NodeProps<Node<DonorData>>) {
+  const { chain, hop, donor } = data;
+  const select = useUi((s) => s.select);
+  const role = roleOf(hop.index, chain.hops.length);
+  const status = hs(donor.status);
+  const go = () => select(donor.from_chain);
+  return (
+    <Tip text={T.donor_tip(donor.label, donor.from_name, role)}>
+      <div
+        role="button"
+        tabIndex={0}
+        data-testid="donor-node"
+        data-hop={hop.index}
+        data-unit={donor.unit ?? undefined}
+        data-sid={donor.sid}
+        data-from={donor.from_chain}
+        data-mode={donor.mode}
+        data-status={status}
+        data-in-use={donor.in_use === true ? "1" : donor.in_use === false ? "0" : undefined}
+        onClick={(e) => { e.stopPropagation(); go(); }}
+        onKeyDown={(e) => e.key === "Enter" && go()}
+        style={{ width: HOP_W, height: RSV_H }}
+        className={cn(
+          "nodrag nopan relative flex cursor-pointer flex-col overflow-hidden rounded-lg border border-dashed border-peach/60 bg-peach/5 px-3 pt-1.5 pb-1 text-left shadow-sm hover:bg-peach/10",
+          "before:absolute before:inset-y-0 before:left-0 before:w-[3px]",
+          STATUS_RING[status],
+        )}
+      >
+        {handles}
+        {donor.in_use === true && <Glow status={status} />}
+        <div className="flex items-center gap-1.5">
+          <span className="flex shrink-0 items-center gap-0.5 rounded bg-peach/20 px-1.5 py-px text-[10px] leading-4 font-bold text-peach"><HeartHandshake className="size-3" />донор</span>
+          <span data-testid="donor-in-use" className={cn("shrink-0 rounded px-1 py-px text-[10px] leading-4 font-semibold",
+            status === "dead" ? "bg-dead/15 text-dead" : donor.in_use ? "bg-slow/20 text-slow" : "bg-muted text-muted-foreground")}>
+            {status === "dead" ? T.donor_dead : donor.in_use ? T.donor_in_use : T.donor_standby}
+          </span>
+          {donor.mode === "via" && <span className="truncate text-[10px] text-muted-foreground">{T.donor_via}</span>}
+          <PingBadge status={status} ms={donor.ping_ms} className="ml-auto min-w-[46px]" />
+        </div>
+        <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+          <CountryChip cc={donor.country} />
+          <span className="truncate text-[12px] leading-[16px] font-semibold" title={T.donor_badge(donor.label, donor.from_name)}>{T.donor_badge(donor.label, donor.from_name)}</span>
         </div>
       </div>
     </Tip>
@@ -467,6 +549,7 @@ const RouteNode = memo(function RouteNode({ data }: NodeProps<Node<RouteData>>) 
         )}
       >
         {handles}
+        {data.chain.state === "up" && <Glow status={status} />}
         <div className="flex items-center gap-1.5">
           <span data-testid="route-bridge-badge" className="shrink-0 rounded bg-purple/20 px-1.5 py-px text-[10px] leading-4 font-bold text-purple">🌉 {T.route_bridge_badge}</span>
           <PingBadge status={bridge.status} ms={bridge.ping_ms} className="ml-auto min-w-[46px]" />
@@ -513,16 +596,37 @@ const BadgeNode = memo(function BadgeNode() {
   );
 });
 
-const nodeTypes = { hop: HopNode, end: EndNode, plus: PlusNode, main: MainNode, badge: BadgeNode, rsv: RsvNode, rsvplus: RsvPlusNode, route: RouteNode };
+const nodeTypes = { hop: HopNode, end: EndNode, plus: PlusNode, main: MainNode, badge: BadgeNode, rsv: RsvNode, rsvplus: RsvPlusNode, route: RouteNode, donor: DonorNode };
+
+/** the stored reserves of a level (a donor row the backend may put in the list is drawn by Hop.donor, last) */
+const ladderOf = (hop: Hop) => (hop.parallel ?? []).filter((p) => !p.donor);
+/** the donor of a level: Hop.donor, else a row {donor: true} of Hop.parallel */
+function donorOf(chain: Chain, hop: Hop): DonorRow | null {
+  if (hop.donor) return hop.donor;
+  const p = (hop.parallel ?? []).find((x) => x.donor);
+  if (!p) return null;
+  const d = (chain.donors ?? []).find((x) => x.hop === hop.index && x.sid === p.sid);
+  return d ?? { key: String(hop.index), hop: hop.index, unit: null, sid: p.sid, label: p.label, type: p.type, country: p.country, flag: p.flag,
+    from_chain: "", from_name: "", from_hop: 0, mode: "member", status: p.status === "dead" ? "dead" : p.status === "ok" || p.status === "slow" ? "ok" : "unknown",
+    ping_ms: p.ping_ms, in_use: p.in_use ?? null };
+}
 
 /** The parallel reserve nodes of a hop (Hop.parallel) stacked under its card at (x, y of the card) + the "＋" under
  * them; the ids of the level's cards (the hop first) - every edge into / out of the level goes to each of them. */
 function stack(nodes: Node[], chain: Chain, hop: Hop, x: number, y: number, rsv: RsvOpts): string[] {
   const ids = [`h${hop.index}`];
   let yy = y + HOP_H + RSV_GAP;
-  for (const p of hop.parallel ?? []) {
+  for (const p of ladderOf(hop)) {
     const id = `r${hop.index}-${p.sid}`;
     nodes.push({ id, type: "rsv", data: { chain, hop, node: p }, position: { x, y: yy }, draggable: false, selectable: false } as Node);
+    ids.push(id);
+    yy += RSV_H + RSV_GAP;
+  }
+  // "Донор прокси вне очереди": the last of the ladder - after the hop and every reserve
+  const donor = donorOf(chain, hop);
+  if (donor) {
+    const id = `d${hop.index}`;
+    nodes.push({ id, type: "donor", data: { chain, hop, donor }, position: { x, y: yy }, draggable: false, selectable: false } as Node);
     ids.push(id);
     yy += RSV_H + RSV_GAP;
   }
@@ -540,13 +644,44 @@ function cardStatus(nodes: Node[], id: string): HopStatus | null {
     const d = n.data as RsvData;
     return d.node.active === false ? "unknown" : hs(d.node.status);
   }
+  if (n.type === "donor") return hs((n.data as DonorData).donor.status);
   if (n.type === "hop") return hs((n.data as HopData).hop.status);
   if (n.type === "route") return hs((n.data as RouteData).bridge.status);
   return null;
 }
 
+/** The card carries the traffic of its level now: a reserve / donor - "in use"; the hop - unless a reserve or the
+ * donor of its level is in use; the other cards (ПК, ＋, main node, route bridge) - always. */
+function carries(nodes: Node[], id: string): boolean {
+  const n = nodes.find((x) => x.id === id);
+  if (!n) return true;
+  if (n.type === "rsv") { const d = n.data as RsvData; return d.node.in_use === true && d.node.active !== false; }
+  if (n.type === "donor") return (n.data as DonorData).donor.in_use === true;
+  if (n.type === "hop") {
+    const { chain, hop } = n.data as HopData;
+    return !(ladderOf(hop).some((p) => p.in_use === true && p.active !== false) || donorOf(chain, hop)?.in_use === true);
+  }
+  return true;
+}
+
+/** What the edge a -> b draws (FlowEdge): live traffic, an alive standby path, dead, or plain. */
+function flowRole(up: boolean, st: HopStatus, nodes: Node[], a: string, b: string, blocked = false): FlowRole {
+  if (!up) return "idle";
+  if (st === "dead") return "dead";
+  if (st !== "ok" && st !== "slow") return "idle";
+  if (blocked) return "idle";
+  return carries(nodes, a) && carries(nodes, b) ? "live" : "standby";
+}
+
+/** the style of an edge by its role: standby - thin, faint, dashed; dead - red dashed, dimmer */
+function flowStyle(role: FlowRole, color: string, up: boolean, w: number): CSSProperties {
+  if (role === "standby") return { stroke: color, strokeWidth: w - 0.5, opacity: 0.42, strokeDasharray: "3 5" };
+  if (role === "dead") return { stroke: color, strokeWidth: w, opacity: 0.7, strokeDasharray: "6 4" };
+  return { stroke: color, strokeWidth: w, opacity: up ? 0.95 : 0.55 };
+}
+
 /** The deepest stack of the chain: the graph grows down by it. */
-export const stackDepth = (chain: Chain) => Math.max(0, ...chain.hops.map((h) => (h.index === 0 && routeOf(chain) ? 0 : (h.parallel ?? []).length)));
+export const stackDepth = (chain: Chain) => Math.max(0, ...chain.hops.map((h) => (h.index === 0 && routeOf(chain) ? 0 : ladderOf(h).length + (donorOf(chain, h) ? 1 : 0))));
 
 /** "Главный ∥ мост" (Chain.parallel_main): ПК -> {main node, bridge} stacked in one column -> the exit node; both paths
  * active at once - each edge live (animated) while its path is alive, red dashed while dead. */
@@ -588,11 +723,12 @@ function buildParallel(chain: Chain, via: ViaMain, rsv: RsvOpts): { nodes: Node[
     const color = up ? EDGE_COLOR[st] : "var(--unknown)";
     const dead = st === "dead";
     const live = up && (st === "ok" || st === "slow");
+    const role = flowRole(up, st, nodes, source, target);
     edges.push({
-      id, source, target,
-      animated: live,
+      id, source, target, type: "flow", data: { st, role },
+      animated: role === "live",
       className: path ? `par-edge par-${path} ${dead ? "par-dead" : live ? "par-live" : "par-idle"}` : undefined,
-      style: { stroke: color, strokeWidth: 1.8, opacity: up ? 0.95 : 0.55, ...(path && dead ? { strokeDasharray: "6 4" } : {}) },
+      style: flowStyle(role, color, up, 1.8),
       markerEnd: target === "addR" ? undefined : { type: MarkerType.ArrowClosed, color, width: 16, height: 16 },
     });
   };
@@ -651,8 +787,9 @@ function build(chain: Chain, via: ViaMain | null, rsv: RsvOpts): { nodes: Node[]
     if (seen.has(id)) return;
     seen.add(id);
     const color = up ? EDGE_COLOR[st] : "var(--unknown)";
-    edges.push({ id, source: a, target: b, animated: up && (st === "ok" || st === "slow") && from !== "dead",
-      style: { stroke: color, strokeWidth: 1.6, opacity: up ? 0.9 : 0.5 },
+    const role = flowRole(up, st, nodes, a, b, from === "dead");
+    edges.push({ id, source: a, target: b, type: "flow", data: { st, role }, animated: role === "live",
+      style: flowStyle(role, color, up, 1.6),
       markerEnd: b === "addR" ? undefined : { type: MarkerType.ArrowClosed, color, width: 14, height: 14 } });
   };
   levels.forEach((ids, k) => {
@@ -671,12 +808,14 @@ function build(chain: Chain, via: ViaMain | null, rsv: RsvOpts): { nodes: Node[]
       : hopB?.status ?? (b.id === "addL" ? (via ? viaStatus(via) : route ? hs(route.bridge.status) : chain.hops[0]?.status) : chain.hops.at(-1)?.status) ?? "unknown";
     const color = up ? EDGE_COLOR[st] : "var(--unknown)";
     const toPlus = b.type === "plus";
+    const role = flowRole(up, st, nodes, a.id, b.id, !!(hopA && hopA.status === "dead"));
     edges.push({
       id: `e${i}`,
       source: a.id,
       target: b.id,
-      animated: up && (st === "ok" || st === "slow") && !(hopA && hopA.status === "dead"),
-      style: { stroke: color, strokeWidth: 1.8, opacity: up ? 0.95 : 0.55 },
+      type: "flow", data: { st, role },
+      animated: role === "live",
+      style: flowStyle(role, color, up, 1.8),
       markerEnd: toPlus ? undefined : { type: MarkerType.ArrowClosed, color, width: 16, height: 16 },
     });
   }
@@ -687,11 +826,14 @@ function build(chain: Chain, via: ViaMain | null, rsv: RsvOpts): { nodes: Node[]
 function useVia(chain: Chain): ViaMain | null {
   const chains = useAppState().data?.chains;
   const v = chain.via_main;
+  // 19.11.2026 (CPU): keyed by the 3 live values, not by the chain list - a "status" of any other chain must not
+  // rebuild this scheme (new nodes/edges -> every node of react-flow re-rendered)
+  const m = v ? chains?.find((c) => c.id === v.chain) : undefined;
+  const found = !!m, mState = m?.state, mCountry = m?.exit_country, mPing = m?.ping_ms;
   return useMemo(() => {
     if (!v) return null;
-    const m = chains?.find((c) => c.id === v.chain);
-    return m ? { ...v, state: m.state ?? v.state, exit_country: m.exit_country ?? v.exit_country, ping_ms: m.ping_ms ?? v.ping_ms } : v;
-  }, [v, chains]);
+    return found ? { ...v, state: mState ?? v.state, exit_country: mCountry ?? v.exit_country, ping_ms: mPing ?? v.ping_ms } : v;
+  }, [v, found, mState, mCountry, mPing]);
 }
 
 /** "Главный ∥ мост" is drawn: the flag on and a bridge + an exit node (hops >= 2). */
@@ -728,12 +870,20 @@ function Graph({ chain }: { chain: Chain }) {
   const via = isParallel(chain) ? null : via0;
   const rsvOn = useAppState().data?.parallel_nodes !== false;
   const pick = useUi((s) => s.rsvPick) === chain.id;
+  const rf = useReactFlow();
   const { nodes, edges } = useMemo(() => {
     const rsv = { on: rsvOn, pick };
-    return parVia ? buildParallel(chain, parVia, rsv) : build(chain, via, rsv);
-  }, [chain, via, parVia, rsvOn, pick]);
-  const rf = useReactFlow();
-  const shape = `${chain.id}:${chain.unit ?? ""}:${chain.hops.length}:${via ? 1 : 0}:${parVia ? 1 : 0}:${rsvOn ? 1 : 0}:${chain.par_route?.bridge ? 1 : 0}:${chain.hops.map((h) => (h.parallel ?? []).length).join(",")}`;
+    const g = parVia ? buildParallel(chain, parVia, rsv) : build(chain, via, rsv);
+    // 19.11.2026: a rebuilt node without `measured` makes react-flow drop its handle bounds and measure it again - every
+    // edge vanished for a frame and was mounted anew (its traffic flow restarted on every status event); the cards
+    // have fixed sizes, so the size measured before is carried over (react-flow's ResizeObserver still updates it)
+    for (const n of g.nodes) {
+      const m = rf.getInternalNode(n.id)?.measured;
+      if (m?.width && m?.height) n.measured = { width: m.width, height: m.height };
+    }
+    return g;
+  }, [chain, via, parVia, rsvOn, pick, rf]);
+  const shape = `${chain.id}:${chain.unit ?? ""}:${chain.hops.length}:${via ? 1 : 0}:${parVia ? 1 : 0}:${rsvOn ? 1 : 0}:${chain.par_route?.bridge ? 1 : 0}:${chain.hops.map((h) => `${(h.parallel ?? []).length}${donorOf(chain, h) ? "d" : ""}`).join(",")}`;
   useEffect(() => {
     const t = requestAnimationFrame(() => void rf.fitView({ padding: 0.06, maxZoom: 1, duration: 250 }));
     return () => cancelAnimationFrame(t);
@@ -748,6 +898,7 @@ function Graph({ chain }: { chain: Chain }) {
       nodes={nodes}
       edges={edges}
       nodeTypes={nodeTypes}
+      edgeTypes={edgeTypes}
       fitView
       fitViewOptions={{ padding: 0.06, maxZoom: 1 }}
       minZoom={0.35}

@@ -200,9 +200,27 @@ def poller(every: float = 1.0) -> Callable:
 
 _QUEUES: list = []                    # [(loop, asyncio.Queue)]
 
+#: 19.11.2026 (CPU): the page closes its stream while hidden (minimized / tray); a "navigate" sent with no stream open
+#: (a second start shows the window, then navigates) is kept REPLAY_S and handed to the next stream that opens
+REPLAY_EVENTS = ("navigate",)
+REPLAY_S = 15.0
+_PENDING: dict[str, tuple] = {}
+
+
+def take_pending() -> list:
+    """[(event, data)] kept for the next stream (fresh ones only); cleared."""
+    import time
+    now = time.monotonic()
+    out = [(n, d) for n, (at, d) in list(_PENDING.items()) if now - at <= REPLAY_S]
+    _PENDING.clear()
+    return out
+
 
 def emit(name: str, data: dict) -> None:
     """From any thread: push one event to every open /api/main/events stream."""
+    if name in REPLAY_EVENTS and not _QUEUES:
+        import time
+        _PENDING[name] = (time.monotonic(), data)
     for loop, q in list(_QUEUES):
         try:
             loop.call_soon_threadsafe(q.put_nowait, (name, data))

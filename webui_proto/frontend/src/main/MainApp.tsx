@@ -1,14 +1,14 @@
 /** Shell of the main window web UI: header + left navigation + the active tab (route = location.hash). */
 import { Suspense, useEffect, useState } from "react";
 import { Moon, Sun, Unplug } from "lucide-react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { cn } from "@/lib/utils";
 import { useUi } from "@/store";
-import { mget, useMainEvent } from "./api";
+import { mget, useMainEvent, useMainResume } from "./api";
 import { HeaderBar } from "./shared/HeaderBar";
 import { useShell } from "./store";
 import { TABS } from "./tabs";
@@ -20,6 +20,12 @@ export default function MainApp() {
   const { theme, toggleTheme } = useUi();
   const meta = useQuery({ queryKey: ["main", "meta"], queryFn: () => mget<Meta>("/meta"), staleTime: 30_000 });
   const [hostUp, setHostUp] = useState<boolean | null>(null);
+  const qc = useQueryClient();
+  // the stream reopened after a hidden pause: re-read the tab data its events would have refreshed (one-shot
+  // previews - staleTime Infinity - stay as they are)
+  useMainResume(() => void qc.invalidateQueries({
+    predicate: (q) => q.queryKey[0] === "main" && (q.options as { staleTime?: unknown }).staleTime !== Infinity,
+  }));
   useMainEvent("host", (d: { up: boolean }) => setHostUp(!!d?.up));
   useMainEvent("navigate", (d: { tab?: string; sub?: string[] }) => {
     if (d?.tab && TABS.some((t) => t.key === d.tab)) go(d.tab as never, ...(d.sub ?? []));

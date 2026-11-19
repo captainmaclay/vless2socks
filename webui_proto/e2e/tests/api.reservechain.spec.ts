@@ -12,7 +12,7 @@ const RSV = "@reserve";
 type N = { id: string; name: string; proto: string; problem?: string | null; reserve?: boolean; chain?: string };
 type P = { sid: string; status: string; type: string; chain: string | null; reserve?: boolean; pool: boolean };
 type H = { index: number; parallel: P[] };
-type C = { id: string; name: string; reserve_node: boolean; system_tun: boolean; local_socks: number | null;
+type C = { id: string; name: string; reserve_node: boolean; reserve_slot?: number | null; system_tun: boolean; local_socks: number | null;
   enabled: boolean; state: string; hops: H[]; tun_bypass: boolean };
 
 let defaultAll = false;
@@ -49,7 +49,7 @@ test("the reserve chain: made while on, second after the main node, own port, hi
   expect(rc.enabled).toBe(true);
   expect(rc.local_socks).toBeGreaterThanOrEqual(1900);
   expect(rc.local_socks).toBeLessThan(2000);
-  expect(s.chains.filter((c) => c.reserve_node)).toHaveLength(1);
+  expect(s.chains.filter((c) => c.reserve_node && c.reserve_slot !== 2)).toHaveLength(1);   // Резервный узел 2 (slot 2) - отдельно
   const del = await request.delete(`/api/chains/${rid}`);
   expect(del.status()).toBe(409);
   // off: hidden from the list, "reserve_chain" null, the chain itself still answers; PATCH {enabled} = the setting

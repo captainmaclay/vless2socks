@@ -3008,6 +3008,14 @@ class ChainsConsole:
                 self.watcher.manual_stop(cid)
             self._ui(self.update_states)
             return "OK"
+        if verb == "RESTART":                        # RESTART <cid> [<cid> ...]: their xray starts again (the
+            ids = rest.split()                       # speed preset of ⚙ applied now, 19.11.2026)
+            if not ids:
+                return json.dumps({"ok": False, "error": "usage: RESTART <chain id> [<chain id> ...]"})
+            known = {str(c.get("id")) for c in chains_model.load().get("chains") or [] if isinstance(c, dict)}
+            queued = self.watcher.restart_chains([c for c in ids if c in known])
+            return json.dumps({"ok": True, "queued": queued, "unknown": [c for c in ids if c not in known]},
+                              ensure_ascii=False)
         if verb == "STATE":
             return json.dumps(self.state(), ensure_ascii=False)
         if verb == "CLAIMS":                         # exclusive bridges over every chain (check of the rule)

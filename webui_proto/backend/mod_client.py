@@ -4,7 +4,7 @@
 Blocking socket calls: never call these from the asyncio event loop thread (use asyncio.to_thread / run_in_threadpool).
 
 Verbs: PING, VERSION, SHOW, QUIT, REFRESH, FOCUS <cid>, NEW <app sys> <sid>, START <cid>, STOP <cid>, STATE (json),
-LOG [n] (json), CHECK <cid> <index> (json, blocks for the probe), VIEWS / VIEW <cid> (json), EVENT <name> <json>.
+RESTART <cid>... (json), LOG [n] (json), CHECK <cid> <index> (json, blocks for the probe), VIEWS / VIEW <cid> (json), EVENT <name> <json>.
 """
 
 from __future__ import annotations
@@ -132,6 +132,22 @@ class ModClient:
     def check(self, cid: str, index: int = -1, timeout: float = CHECK_S) -> dict:
         """CHECK <cid> <index> (-1 - the whole chain): blocks for the probe -> {"ok": bool, "error"?}."""
         d = self.request_json(f"CHECK {cid} {int(index)}", timeout=timeout)
+        return d if isinstance(d, dict) else {"ok": False, "error": "bad reply"}
+
+    def restart(self, cids: list) -> dict:
+        """RESTART <cid> ...: the mod starts the xray of these chains again on its next step (the speed preset of ⚙
+        applied now) -> {"ok": bool, "queued": [cid], "unknown": [cid]}; an older mod answers UNKNOWN ->
+        {"ok": False, "error": "unknown verb"}."""
+        ids = [str(c) for c in cids if str(c or "").strip()]
+        if not ids:
+            return {"ok": True, "queued": [], "unknown": []}
+        reply = self.request("RESTART " + " ".join(ids))
+        if reply.strip() == "UNKNOWN":
+            return {"ok": False, "error": "unknown verb"}
+        try:
+            d = json.loads(reply)
+        except ValueError:
+            return {"ok": False, "error": reply or "нет ответа"}
         return d if isinstance(d, dict) else {"ok": False, "error": "bad reply"}
 
     def log(self, n: int = 50) -> list:

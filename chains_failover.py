@@ -218,16 +218,20 @@ def unit_parallel(chain: Optional[dict], uid: Optional[str]) -> list[str]:
 
 
 def unit_parallel_problem(chain: dict, uid: Optional[str], sid: str, nodes=(), apps_data=None,
-                          front: Optional[bool] = None, enabled: Optional[bool] = None, rsv: Any = None) -> str:
+                          front: Optional[bool] = None, enabled: Optional[bool] = None, rsv: Any = None,
+                          rsvs: Optional[dict] = None, data: Optional[dict] = None) -> str:
     """Why proxy `sid` cannot be a reserve node of hop 1 of unit `uid` ("" - it can): the checks of a plain hop 1 on
     the unit's own chain (unit_chain) + not the bridge of another unit of the chain. The same proxy may stand in
     the lists of several units (each unit's xray dials the node's socket on its own). `sid` "@reserve" - the chain
-    "Резервный узел" (chains_model.reserve_member_problem; `rsv` - that chain / False - none / None - not checked)."""
+    "Резервный узел" (chains_model.reserve_member_problem; `rsv` - that chain / False - none / None - not checked);
+    "@reserve2" - "Резервный узел 2" (`rsvs` {slot: chain}, `data` - as chains_model.parallel_candidate_problem)."""
     cm = _cm()
     if uid and uid != main_id(chain) and _sub(chain, uid) is not None:
-        why = cm.parallel_candidate_problem(unit_chain(chain, uid), 0, sid, nodes, apps_data, front, enabled, rsv)
+        why = cm.parallel_candidate_problem(unit_chain(chain, uid), 0, sid, nodes, apps_data, front, enabled, rsv,
+                                          rsvs, data)
     else:
-        why = cm.parallel_candidate_problem(chain, 0, sid, nodes, apps_data, front, enabled, rsv)
+        why = cm.parallel_candidate_problem(chain, 0, sid, nodes, apps_data, front, enabled, rsv,
+                                          rsvs, data)
     if why:
         return why
     other = next((u for u in units(chain) if u["ref"] == str(sid or "").strip() and u["id"] != (uid or main_id(chain))),

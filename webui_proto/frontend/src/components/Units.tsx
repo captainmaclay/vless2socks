@@ -11,7 +11,7 @@ import { useUi } from "@/store";
 import { T } from "@/texts";
 import type { Chain, Hop, Unit } from "@/types";
 import { CountryChip, hs, unitView, type UnitStatus } from "./bits";
-import { isRsvSid, RSV_ID, useReserveChain } from "./ReserveChain";
+import { rcText, reserveOf, sidSlot, slotAlias } from "./ReserveChain";
 import { HopContextMenu, HopPanel } from "./HopMenu";
 
 const U_TEXT: Record<UnitStatus, string> = { ok: T.unit_ok, kill: T.unit_kill, wait: T.unit_wait, down: T.unit_down };
@@ -177,10 +177,11 @@ function UnitRow({ chain, unit: u, n, shown, onOpen, onPromote, onRemove }: {
 function UnitReserve({ chain, unit: u, n }: { chain: Chain; unit: Unit; n: number }) {
   const act = useAct();
   const openPicker = useUi((s) => s.openPicker);
-  const on = useAppState().data?.parallel_nodes !== false;
+  const data = useAppState().data;
+  const on = data?.parallel_nodes !== false;
   const select = useUi((s) => s.select);
-  const rc = useReserveChain();
-  const list = u.parallel ?? [];
+  // the donor row (if the backend lists it) is not a stored reserve: no × for it
+  const list = (u.parallel ?? []).filter((p) => !p.donor);
   if (!on && !list.length) return null;
   const name = u.main ? T.unit_main : T.unit_sub(n);
   const bridge = u.bridge ?? u.ref ?? "—";
@@ -193,21 +194,24 @@ function UnitReserve({ chain, unit: u, n }: { chain: Chain; unit: Unit; n: numbe
       {list.length === 0 && <span className="text-muted-foreground">{T.rsv_unit_none}</span>}
       {list.map((p) => {
         const st = p.active === false ? "unknown" : hs(p.status);
+        // "@reserve" / "@reserve2": the reserve chain of that slot
+        const slot = sidSlot(p.sid);
+        const tx = rcText(slot || 1);
         return (
-          <Tip key={p.sid} text={p.active === false ? T.rsv_inactive(why ?? "") : isRsvSid(p.sid) ? T.rc_card_tip(p.in_use ? T.rc_state_active : T.rc_state_standby) : T.rsv_unit_tip(p.label, name)}>
-            <span data-testid="unit-rsv-chip" data-sid={p.sid} data-reserve-chain={isRsvSid(p.sid) ? "1" : undefined} data-status={st}
+          <Tip key={p.sid} text={p.active === false ? T.rsv_inactive(why ?? "") : slot ? tx.cardTip(p.in_use ? T.rc_state_active : T.rc_state_standby) : T.rsv_unit_tip(p.label, name)}>
+            <span data-testid="unit-rsv-chip" data-sid={p.sid} data-reserve-chain={slot ? String(slot) : undefined} data-status={st}
               data-in-use={p.in_use === true ? "1" : p.in_use === false ? "0" : undefined}
               className={cn("flex max-w-[200px] items-center gap-1 rounded-md border border-dashed bg-background/60 px-1.5 py-0.5", p.active === false && "opacity-55")}>
               <span className={cn("size-1.5 shrink-0 rounded-full", DOT[st])} />
-              {isRsvSid(p.sid) ? (
+              {slot ? (
                 <button type="button" data-testid="unit-rsv-goto" className="cursor-pointer truncate font-medium text-primary hover:underline"
-                  onClick={(e) => { e.stopPropagation(); select(p.chain ?? rc.cid ?? RSV_ID); }}>{T.rc_card}</button>
+                  onClick={(e) => { e.stopPropagation(); select(p.chain ?? reserveOf(data, slot).cid ?? slotAlias(slot)); }}>{tx.card}</button>
               ) : (<><CountryChip cc={p.country} /><span className="truncate">{p.label}</span></>)}
               {p.watcher_hold && <span data-testid="unit-rsv-hold" title={T.hold_tip(p.watcher_hold)} className="text-[10px] font-semibold text-dead">⛔</span>}
               {p.ping_ms != null && p.active !== false && <span className="font-mono text-[10.5px] text-muted-foreground">{p.ping_ms}</span>}
               {p.in_use === true && p.active !== false && <span data-testid="unit-rsv-in-use" title={T.rsv_in_use_tip} className="text-[10px] font-semibold text-slow">{T.rsv_in_use}</span>}
               <button type="button" data-testid="unit-rsv-remove" aria-label={T.rsv_remove}
-                onClick={(e) => { e.stopPropagation(); void act(() => api.removeParallel(cid, 0, p.sid), T.rsv_removed(isRsvSid(p.sid) ? T.rsv_mode : p.label)); }}
+                onClick={(e) => { e.stopPropagation(); void act(() => api.removeParallel(cid, 0, p.sid), T.rsv_removed(slot ? tx.name : p.label)); }}
                 className="flex size-4 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-dead/15 hover:text-dead">
                 <X className="size-3" />
               </button>
