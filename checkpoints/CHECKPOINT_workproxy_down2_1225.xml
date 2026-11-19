@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<checkpoint date="17.11.2026" time="12:28" reason="usage-guard 86% - stop, diagnosis only" project="C:\proj\vless2socks" prev="checkpoints\CHECKPOINT_workproxy_fix_20261117_1101.xml">
+  <task>WorkProxy :1030/:1905/:1910 снова лежит с ~11:15. Найти причину, починить, curl 2 раза с интервалом 5 мин, тесты только затронутые (.venv unittest).</task>
+  <state>НИЧЕГО не изменено (код, settings, процессы). Бэкап ещё не делался.</state>
+  <findings>
+    <f id="cfg">settings.json chains.chains chain-26 переписана после 11:00: hop1 снова sets ["set-2"] + bridge_src "sets" (в 11:00 было source=group без наборов), добавлены unit (unit-1 :1926/:2009) и subs unit-2 (sets set-2+set-11, :1928/:2010). Каждое такое изменение - add_sub (webui_proto/backend/server.py:1976 -> chains_failover.add_sub :314) и/или PATCH sets; лог: chains.log:1083 "11:14:05 chain-26: stopped", :1131-1140 первый старт юнитов. Кто сделал (пользователь в веб-UI / другая сессия / lost update) - по логам не установлено.</f>
+    <f id="pool">Замер 12:26 (curl generate_204 через порт узла): set-11 - 11/12 живы (159,160,161,163,156,157,158,212,214,215,216 =204; 121 нет). set-2 живы только MSK/NSK BRIDGE 206,207,208,209,210,224 (204), остальные ~60 узлов set-2 000. Пул main-unit chain-26 = только set-2 -> живые 206-210 эксклюзивно держат другие цепочки/юниты (chains_model bridge_taken), 224 держит chain-25 -> "pool silent 0/28". unit-2 имеет set-11, но все живые set-11 заняты chain-22 (7 юнитов) и On-Bridge юнитами.</f>
+    <f id="mass">Массовые смерти: 11:49 все мосты разом "refused/reset" (chains.log:1478-1530) - перезапуск gui.py в 11:50:31 (процессы gui/main.py/мод созданы 11:50:31-36; startup.log 11:51:36 autostart). 11:15:02-08 и 11:16:26-42 две волны "xray exited (code 1)" у всех юнитов chain-20/22 и др. - причина НЕ найдена (рестарта мода/gui в 11:15 по логам нет; xray.log юнитов перезаписываются при старте). Сирот xray нет: 179 xray, все юниты - дети текущего мода pid 70440 (lock 11:50:35).</f>
+    <f id="msg">"звено-узел: нет данных прокси от vless2socks" - mods/chains/chains_watcher.py:780/800/824, chains_units.py:520/562: у мода нет конфига узла Proxy-7 от vless2socks (IPC с main.py/gui) в момент сборки - бывает при перезапуске gui/узла.</f>
+    <f id="25">chain-25 hop1 ref Proxy-224 (:1294) - по curl сейчас ЖИВ (204 за 5 s, медленный); мод считает "не пропускает трафик" - вероятно таймаут пробы при 5 s ответа.</f>
+  </findings>
+  <next>
+    <s>Бэкап settings.json/instances.json в C:\proj\vless2socks_backups\ с меткой времени.</s>
+    <s>Данные: chain-26 - убрать subs/unit (DELETE sub через API :8765) и вернуть hop1 source=group/без наборов, как в 11:00 (POST onbridge / hops/0/sets {set_ids:[]}); либо sets [set-11,set-2].</s>
+    <s>Код: служебная цепочка WorkProxy (service on_bridge с узлом WG) должна брать любой живой мост, в т.ч. занятый (разрешить делить мост для service-цепочки в chains_model.bridge_taken/pool_candidates), и не держать молчащий пул; разобраться с таймаутом пробы моста 224.</s>
+    <s>Рестарт мода только: .venv\Scripts\python.exe mod_host.py --mod-restart chains --background (один экземпляр). Проверка curl :1030/:1905/:1910 jira.ed-it.ru 200 x2 через 5 мин.</s>
+  </next>
+  <rules>Не трогать LeakGuard, :1015, не коммитить. Сабагенты только opus. Тесты только затронутые python (.venv -m unittest).</rules>
+</checkpoint>

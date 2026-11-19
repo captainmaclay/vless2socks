@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Промежуточная точка (без остановки работы) по просьбе пользователя: 15.7 замок bridge-in, 15.8 A+B+C слиты в основную копию, идёт полный прогон тестов.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_repin3_bridgelock_failover_20261110_1400.xml. Сессия 51d08883-f646-4888-8cac-ecbcde7f2856 (профиль C:\Users\Admin\.claude-7). -->
+<checkpoint date="10.11.2026" time="14:47" reason="workflow" usage_5h="34" resets_at="10.11.2026 15:40"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_repin3_bridgelock_failover_20261110_1400.xml">
+
+  <environment>
+    <item name="vless2socks GUI">Живая система не трогалась в этом чате: GUI (IPC 127.0.0.1:10199) и моды работают на СТАРОМ коде; правки 15.7 / 15.8 только в файлах на диске. Состояние Profile-3 (Proxy-257 :1327) - как в предыдущем чекпоинте.</item>
+    <item name="git C:\proj\vless2socks">Ветка feature/apps-mod, без upstream, ничего не закоммичено. В рабочей копии наложены: правки 15.7 и repin (прошлый чат), agent-a.patch (15.8 A+B), agent-c2.patch (15.8 C, 12 файлов, git apply без коммита). Откат C: git apply -R C:\Users\Admin\AppData\Local\Temp\claude\9cc3f64bf6c24cf3\51d08883-f646-4888-8cac-ecbcde7f2856\scratchpad\agents\agent-c2.patch</item>
+    <item name="worktree">Старые: ...\231324611455d94e\6ed18b80-...\scratchpad\agents\wt-a и wt-c (больше не нужны). Новый: C:\Users\Admin\AppData\Local\Temp\claude\9cc3f64bf6c24cf3\51d08883-f646-4888-8cac-ecbcde7f2856\scratchpad\agents\wt-c2 (база base2.patch staged + правки агента C unstaged). Удалить все три после завершения: git -C C:\proj\vless2socks worktree remove --force &lt;путь&gt;.</item>
+  </environment>
+
+  <done>
+    <item id="A-tests">Прогон основной копии с наложенным A (15.8 A+B): Ran 2214, OK (skipped=2), EXIT 0 - лог ...\9cc3f64bf6c24cf3\51d08883-...\scratchpad\main_full_A.txt. Падение test_workspaces в wt-a (inspect.getsource) было артефактом правки gui.py во время прогона, не повторилось.</item>
+    <item id="C-impl">15.8 C сделан сабагентом в wt-c2: vless2socks\chain_front.py (фронт: block первым, outbounds uid.c/uid.b, балансировщики bal-chain/bal-bridge, замок 15.7 на bridge-in фронта, API RoutingService 127.0.0.1, unit_config с killswitch и probe-node, api bo), mods\chains\chains_units.py (раннер: пробы единиц раз в 2 с, 2 неудачи - killswitch + api bo на здоровую с меньшим пингом, смена ролей сохраняется merged, при сбое API - рестарт фронта; воркер переподбора моста; все лежат - фронт в block), хуки chains_model.py / chains_watcher.py (_save_lock), mods\chains\chains_subs_ui.py + chains_console.py + chains_texts.py, tests\test_chains_failover.py (27 тестов, в т.ч. с реальным xray), MODS_CONTRACT.md "## Failover sub-chains (10.11.2026)", ссылка в 15.8 исправлена на два реальных раздела, MOD_IMPORTS в vless2socks.spec. Прогон в wt-c2: 2241, 2 ERROR только из-за отсутствия bin\xray.exe в worktree (с xray оба OK).</item>
+    <item id="C-merge">agent-c2.patch наложен на C:\proj\vless2socks (git apply --check OK, секретов в патче нет). tests.test_chains_failover + tests.test_chains_mod на основной копии: Ran 165, OK.</item>
+    <in_progress>Полный прогон основной копии с A+C: лог C:\Users\Admin\AppData\Local\Temp\claude\9cc3f64bf6c24cf3\51d08883-f646-4888-8cac-ecbcde7f2856\scratchpad\main_full_AC.txt (строка EXIT n в конце; нет EXIT - прогон оборвался, перезапустить: cd C:\proj\vless2socks; .venv\Scripts\python.exe -m unittest discover -s tests -t . , ~11 мин, в фоне). Разобрать падения, если будут.</in_progress>
+  </done>
+
+  <remaining>
+    <item n="1">Дождаться / проверить main_full_AC.txt (см. in_progress), разобрать падения.</item>
+    <item n="2">Отчёт пользователю: 15.8 A, B, C - что реализовано, числа тестов (A: 2214 OK; C-модули: 165 OK; полный A+C - из main_full_AC.txt).</item>
+    <item n="3">Сообщить отклонения 15.8 C для решения пользователя: добавление сабцепочки перезапускает фронт, а у узловой цепочки и узел (NODE_RESTART); удаление ничего не перезапускает (единица остаётся во фронте неиспользуемой); звенья 2..N в режиме сабцепочек фиксированы (нет авто-подбора / fast, fast звена 1 игнорируется, резервные звенья запрещены), сломанное звено 2..N кладёт все единицы - фронт в block; WG/AWG-узел: 12 с после переключения проба через его сокет, NODE_RESTART только если не ожил; проба WG/AWG-единицы доходит лишь до звена перед узлом (generate_204), перенос UDP узла мостом виден только по этой проверке после переключения.</item>
+    <item n="4">Открытые вопросы из прошлых чатов (ответов не было): агент A - снимать ли автоматически классический флаг у OpenVPN-узла (сейчас пропускается переносом и остаётся на классическом мосте); удаление набора, бывшего последним источником моста, откатывает на группу Bridge - ок?; (a) I3: проверка по серверу / выходному IP при SP_PIN и repin, предупреждение о дубликатах серверов, развести мосты SOCKS-профилей (4 из 5 через Proxy-50); (b) ложный FAIL проверки 1 в new_claude\repin_system_profile.py:286; (c) OpenVPN без On-Bridge и "без разрыва" = новые соединения; (d) Image #2 не дошла.</item>
+    <item n="5">Применение в живой системе - ТОЛЬКО по явной команде: перезапуск GUI + модов оборвёт профили 1, 3, 5, 6, 7 и WorkProxy. После: curl --socks5-hostname 127.0.0.1:2006 https://icanhazip.com - пусто/ошибка; через :1327 - 45.130.126.21; Check IP + 🌉 у Proxy-257 - IP моста.</item>
+    <item n="6">После завершения - удалить worktree wt-a, wt-c, wt-c2 (git worktree remove --force).</item>
+  </remaining>
+
+  <sync generated="2026-11-10T14:47:16+03:00" since="2026-11-10T14:05:31+03:00" transcript="C:\Users\Admin\.claude-7\projects\C--Vendor-C-Profiles-Cli-Profile-7\51d08883-f646-4888-8cac-ecbcde7f2856.jsonl">
+    <skills>
+    </skills>
+    <repos>
+      <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="feature/apps-mod" dirty="198" ahead="no-upstream" commits_in_chat="0" touched="MODS_CONTRACT.md, SYSTEM_PROFILE_SPEC.md, chains_failover.py, chains_model.py, mods/chains/chains_console.py, mods/chains/chains_subs_ui.py, mods/chains/chains_texts.py, mods/chains/chains_units.py, mods/chains/chains_watcher.py, tests/test_chains_failover.py, vless2socks.spec, vless2socks/chain_front.py"/>
+    </repos>
+    <specs_no_git>
+    </specs_no_git>
+  </sync>
+
+  <progress title="v2s: сабцепочки" stage="1" total="4" elapsed_sec="4414" tokens_new="1049399" tokens_out="274066" tokens_cache="49287607">
+    <stage n="1" name="сабагенты A+C" min="60" status="current" actual_sec="4414"/>
+    <stage n="2" name="слияние" min="15" status="pending" actual_sec="0"/>
+    <stage n="3" name="тесты" min="15" status="pending" actual_sec="0"/>
+    <stage n="4" name="отчёт" min="5" status="pending" actual_sec="0"/>
+  </progress>
+
+  <rules>
+    <rule>Агент запускается не из профиля .claude-3; живую систему vless2socks (IPC 10199, живые instances.json / settings.json, процессы xray, runtime/) не трогать; перезапуск GUI/модов - только по команде пользователя.</rule>
+    <rule>Связи узлов только по служебному названию Proxy-n (sid).</rule>
+    <rule>Тесты - только C:\proj\vless2socks\.venv\Scripts\python.exe -m unittest; полный набор ~11 мин - в фоне.</rule>
+    <rule>GUI-проверки - в фоне, без окон поверх и захвата фокуса (скилл gui-background-tests).</rule>
+    <rule>Ничего не коммитить и не пушить без явной просьбы; не откатывать перепривязку Profile-3.</rule>
+    <rule>Секреты (ссылки прокси, логины SOCKS) не печатать и не писать в файлы.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks: 15.7 замок bridge-in и 15.8 A/B/C (C:\proj\vless2socks). Запускай из профиля Claude, отличного от .claude-3.
+Прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_subchains_merge_20261110_1447.xml (если в папке checkpoints есть более свежий чекпоинт - бери его). Сначала проверь, что из <in_progress> завершилось (main_full_AC.txt, строка EXIT).
+Затем progress.py resume этого XML (python -I <config>\skills\progress-status\scripts\progress.py resume <XML>).
+Шаг 0 (синхронизация) - push ПРОПУСТИТЬ: пользователь коммитов и push не просил; блок sync - только перечень изменённых файлов для отчёта.
+Затем remaining 1-4 и 6. Ограничения: не перезапускать vless2socks и моды, не трогать IPC 10199 и живые instances.json / settings.json, не коммитить и не пушить, не откатывать перепривязку Profile-3 (remaining 5 - только по явной команде).
+В конце коротко отчитайся: что реализовано по 15.8 A, B, C, числа тестов, отклонения C, что не применено в живой системе и что нужно от пользователя.
+]]></continue_prompt>
+</checkpoint>

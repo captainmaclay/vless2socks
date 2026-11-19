@@ -1,0 +1,419 @@
+{
+ "log": {
+  "loglevel": "warning",
+  "access": "none"
+ },
+ "inbounds": [
+  {
+   "tag": "chain-in",
+   "listen": "127.0.0.1",
+   "port": 1915,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": true,
+    "ip": "127.0.0.1"
+   },
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls",
+     "quic"
+    ],
+    "routeOnly": false
+   }
+  },
+  {
+   "tag": "chain-http",
+   "listen": "127.0.0.1",
+   "port": 11915,
+   "protocol": "http",
+   "settings": {},
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls"
+    ],
+    "routeOnly": false
+   }
+  },
+  {
+   "tag": "bridge-in",
+   "listen": "127.0.0.1",
+   "port": 2014,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": true,
+    "ip": "127.0.0.1"
+   }
+  },
+  {
+   "tag": "probe-1",
+   "listen": "127.0.0.1",
+   "port": 52318,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": false,
+    "ip": "127.0.0.1"
+   },
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls",
+     "quic"
+    ],
+    "routeOnly": false
+   }
+  },
+  {
+   "tag": "probe-2",
+   "listen": "127.0.0.1",
+   "port": 52319,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": false,
+    "ip": "127.0.0.1"
+   },
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls",
+     "quic"
+    ],
+    "routeOnly": false
+   }
+  },
+  {
+   "tag": "par-1-1",
+   "listen": "127.0.0.1",
+   "port": 52333,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": false,
+    "ip": "127.0.0.1"
+   },
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls",
+     "quic"
+    ],
+    "routeOnly": false
+   }
+  },
+  {
+   "tag": "par-1-2",
+   "listen": "127.0.0.1",
+   "port": 52334,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": false,
+    "ip": "127.0.0.1"
+   },
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls",
+     "quic"
+    ],
+    "routeOnly": false
+   }
+  },
+  {
+   "tag": "par-1-0",
+   "listen": "127.0.0.1",
+   "port": 52331,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": false,
+    "ip": "127.0.0.1"
+   },
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls",
+     "quic"
+    ],
+    "routeOnly": false
+   }
+  },
+  {
+   "tag": "probe-node",
+   "listen": "127.0.0.1",
+   "port": 53005,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": false,
+    "ip": "127.0.0.1"
+   }
+  }
+ ],
+ "outbounds": [
+  {
+   "tag": "hop1p0",
+   "protocol": "socks",
+   "settings": {
+    "servers": [
+     {
+      "address": "127.0.0.1",
+      "port": 1229
+     }
+    ]
+   }
+  },
+  {
+   "tag": "hop2",
+   "protocol": "socks",
+   "settings": {
+    "servers": [
+     {
+      "address": "127.0.0.1",
+      "port": 1313
+     }
+    ]
+   }
+  },
+  {
+   "tag": "hop1p1",
+   "protocol": "socks",
+   "settings": {
+    "servers": [
+     {
+      "address": "127.0.0.1",
+      "port": 1914
+     }
+    ]
+   }
+  },
+  {
+   "tag": "hop1p2",
+   "protocol": "socks",
+   "settings": {
+    "servers": [
+     {
+      "address": "127.0.0.1",
+      "port": 1906
+     }
+    ]
+   }
+  },
+  {
+   "tag": "hop1",
+   "protocol": "loopback",
+   "settings": {
+    "inboundTag": "lvl-1"
+   }
+  },
+  {
+   "tag": "lvl-1-1",
+   "protocol": "loopback",
+   "settings": {
+    "inboundTag": "lvl-1-1"
+   }
+  },
+  {
+   "tag": "lvl-1-2",
+   "protocol": "loopback",
+   "settings": {
+    "inboundTag": "lvl-1-2"
+   }
+  },
+  {
+   "tag": "block",
+   "protocol": "blackhole",
+   "settings": {
+    "response": {
+     "type": "none"
+    }
+   }
+  }
+ ],
+ "routing": {
+  "domainStrategy": "AsIs",
+  "rules": [
+   {
+    "type": "field",
+    "inboundTag": [
+     "chain-in",
+     "chain-http"
+    ],
+    "outboundTag": "hop2"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "probe-1"
+    ],
+    "outboundTag": "hop1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "probe-2"
+    ],
+    "outboundTag": "hop2"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "par-1-1"
+    ],
+    "outboundTag": "hop1p1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "par-1-2"
+    ],
+    "outboundTag": "hop1p2"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "par-1-0"
+    ],
+    "outboundTag": "hop1p0"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "lvl-1"
+    ],
+    "balancerTag": "lvl-1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "lvl-1-1"
+    ],
+    "balancerTag": "lvl-1-1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "lvl-1-2"
+    ],
+    "balancerTag": "lvl-1-2"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "bridge-in"
+    ],
+    "ip": [
+     "142.251.150.120",
+     "142.251.151.120",
+     "142.251.152.120",
+     "142.251.153.120",
+     "142.251.154.120",
+     "142.251.155.120",
+     "142.251.156.120",
+     "142.251.157.120"
+    ],
+    "port": "80",
+    "outboundTag": "hop1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "bridge-in"
+    ],
+    "domain": [
+     "full:www.gstatic.com"
+    ],
+    "port": "80",
+    "outboundTag": "hop1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "bridge-in"
+    ],
+    "ip": [
+     "45.149.80.118"
+    ],
+    "port": "62717",
+    "outboundTag": "hop1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "bridge-in"
+    ],
+    "outboundTag": "block"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "probe-node"
+    ],
+    "ip": [
+     "45.149.80.118"
+    ],
+    "port": "62717",
+    "outboundTag": "hop1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "probe-node"
+    ],
+    "outboundTag": "block"
+   }
+  ],
+  "balancers": [
+   {
+    "tag": "lvl-1",
+    "selector": [
+     "hop1p0"
+    ],
+    "strategy": {
+     "type": "random"
+    },
+    "fallbackTag": "lvl-1-1"
+   },
+   {
+    "tag": "lvl-1-1",
+    "selector": [
+     "hop1p1"
+    ],
+    "strategy": {
+     "type": "random"
+    },
+    "fallbackTag": "lvl-1-2"
+   },
+   {
+    "tag": "lvl-1-2",
+    "selector": [
+     "hop1p2"
+    ],
+    "strategy": {
+     "type": "random"
+    },
+    "fallbackTag": "hop1p0"
+   }
+  ]
+ },
+ "observatory": {
+  "subjectSelector": [
+   "hop1p"
+  ],
+  "probeUrl": "http://www.gstatic.com/generate_204",
+  "probeInterval": "2s",
+  "enableConcurrency": true
+ }
+}

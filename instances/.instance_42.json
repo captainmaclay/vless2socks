@@ -1,0 +1,34 @@
+{
+  "name": "🇱🇹 LITHUANIA 1 VLESS TCP",
+  "order": 46,
+  "url": "vless://6b5987ec-5332-4aa8-8ad8-891d41120613@lt1.un1.pro:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=lt1.un1.pro&fp=edge&pbk=yjzV8rfdg929syNZNs5efMwnoPIHFON2VTXisP4NTGA&sid=6ba85179e30d4fc2#%F0%9F%87%B1%F0%9F%87%B9%20LITHUANIA%201%20VLESS%20TCP",
+  "listen": "127.0.0.1:1122",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": true,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_9374a75b39",
+  "groups": [
+    "g_41380bbb81",
+    "g_da4ca3b980"
+  ],
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-50",
+  "bridge": true,
+  "dnd_pos": 49.0,
+  "sendThrough": "auto"
+}

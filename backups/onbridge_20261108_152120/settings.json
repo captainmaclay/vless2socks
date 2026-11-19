@@ -1,0 +1,217 @@
+{
+  "language": "ru",
+  "force_port_takeover": true,
+  "autostart_proxies": true,
+  "force_restart": true,
+  "start_minimized_tray": true,
+  "launch_at_startup": true,
+  "auto_reconnect": true,
+  "reconnect_intervals": "10, 15, 30, 60, 120, 180, 30",
+  "auto_backup_enabled": false,
+  "backup_interval_hours": 24,
+  "backup_dir": "C:/Users/Admin/OneDrive/backup/vless2socks",
+  "last_backup_time": "2026-11-05 00:23:28",
+  "backup_password": "Uvilol95",
+  "system_proxy": "127.0.0.1:1015",
+  "work_proxy": "127.0.0.1:1030",
+  "System_Proxy": true,
+  "Work_Proxy": true,
+  "restart_wsl": true,
+  "restart_work_proxy": true,
+  "restart_system_proxy": true,
+  "wsl_watchdog_enabled": true,
+  "wsl_watchdog_auto_recover": true,
+  "wsl_watchdog_recover_gui": false,
+  "proxy_start_port": 1080,
+  "sp_pin_top": true,
+  "vendor_desktop_shortcuts": false,
+  "workspaces": [
+    {
+      "id": "ws_e1180526aa",
+      "number": 1,
+      "name": "WorkSpace1",
+      "groups": []
+    }
+  ],
+  "workspace_current": "ws_e1180526aa",
+  "bridge_ports": "",
+  "main_proxy_bridge": false,
+  "zapret2_watcher_enabled": true,
+  "zapret2_watch_main": true,
+  "zapret2_watch_tg": true,
+  "telegram_proxy_port": 9910,
+  "restart_telegram_proxy": true,
+  "overview_view_mode": "list",
+  "proxy_groups": [
+    {
+      "id": "g_41380bbb81",
+      "name": "ALL"
+    },
+    {
+      "id": "g_c81736473f",
+      "name": "Finland"
+    },
+    {
+      "id": "g_da4ca3b980",
+      "name": "World_vless"
+    },
+    {
+      "id": "g_082e8180bd",
+      "name": "Finland2"
+    },
+    {
+      "id": "g_0cb47484c2",
+      "name": "finland3"
+    },
+    {
+      "id": "g_2824a36300",
+      "name": "Germany1"
+    },
+    {
+      "id": "g_ccf795f90a",
+      "name": "PaidSocks"
+    },
+    {
+      "id": "g_3975686058",
+      "name": "amnesia"
+    }
+  ],
+  "subscriptions": [
+    {
+      "id": "sub_9374a75b39",
+      "url": "https://subs.un1.pro/vZyJqN4s2hu1om7k",
+      "type": "vless",
+      "group": "g_41380bbb81",
+      "last_added": 21,
+      "updated": "2026-10-29 14:14:11"
+    },
+    {
+      "id": "sub_5ddd12c0db",
+      "url": "https://subs.un1.pro/wPeTa5r89F-Tfqhw",
+      "type": "vless",
+      "group": "g_394bbc9123",
+      "last_added": 2,
+      "updated": "2026-10-28 18:17:52"
+    },
+    {
+      "id": "sub_a160d721fb",
+      "url": "https://subs.un1.pro/n8NzCPm-bEUruNqC",
+      "type": "vless",
+      "group": "g_c81736473f",
+      "last_added": 1,
+      "updated": "2026-10-29 14:08:38"
+    },
+    {
+      "id": "sub_21f087096f",
+      "url": "https://subs.un1.pro/AJuKFpt0AeHhX3x_",
+      "type": "vless",
+      "group": "g_0cb47484c2",
+      "last_added": 64,
+      "updated": "2026-10-29 14:26:59"
+    },
+    {
+      "id": "sub_656892d400",
+      "url": "https://subs.un1.pro/pSP55FxY24W5_b74",
+      "type": "vless",
+      "group": "g_2824a36300",
+      "last_added": 48,
+      "updated": "2026-10-30 12:43:03"
+    }
+  ],
+  "overview_group_tabs": [
+    "sys:system",
+    "sys:profile",
+    "g_ccf795f90a",
+    "g_082e8180bd",
+    "g_c81736473f",
+    "sys:telegram",
+    "sys:bridge",
+    "sys:work",
+    "g_3975686058"
+  ],
+  "telegram_proxy_port_migrated": true,
+  "window_size_dip": [
+    1126,
+    662
+  ],
+  "watcher_targets": [
+    "all"
+  ],
+  "watcher_enabled": true,
+  "profiles_console_geometry": "356x495+2210+642",
+  "profiles_console_size": "compact",
+  "sort_default": false,
+  "profiles_console_buttons": [
+    "cli",
+    "gui",
+    "wslcli"
+  ],
+  "nav_tab_order": [
+    "overview",
+    "mods",
+    "options",
+    "backup",
+    "proxies",
+    "wsl",
+    "localization",
+    "update"
+  ],
+  "apps": {
+    "version": 1,
+    "watcher": true,
+    "counters": {
+      "discord": 2
+    },
+    "instances": [
+      {
+        "id": "app-de34c29a",
+        "name": "TUN: Proxy 234",
+        "auto": true,
+        "apps": [
+          {
+            "sys": "discord2",
+            "exe": "Discord.exe",
+            "name": "Discord",
+            "subs": [
+              {
+                "proto": "chain",
+                "proxies": [
+                  "chain-2"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "apps_console_geometry": "775x715+300+291",
+  "chains_console_geometry": "708x486+580+711",
+  "chains": {
+    "version": 1,
+    "counter": 3,
+    "chains": [
+      {
+        "id": "chain-2",
+        "name": "🇫🇮 FINLAND 7 VLESS TCP.wireguard",
+        "named": false,
+        "auto": true,
+        "port": 1901,
+        "owner": "discord1",
+        "hops": [
+          {
+            "kind": "proxy",
+            "ref": "Proxy-26"
+          },
+          {
+            "kind": "proxy",
+            "ref": "Proxy-242"
+          }
+        ],
+        "exit_node": true,
+        "node_hop": 1,
+        "bridge_port": 2000
+      }
+    ]
+  }
+}

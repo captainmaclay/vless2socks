@@ -1,0 +1,1050 @@
+2026-11-19 12:15:40,313 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:40,316 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 149.154.167.50:80: без ответа (отправлено 419 Б, 2.1 с)
+2026-11-19 12:15:40,317 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:40,317 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 149.154.167.50:443: без ответа (отправлено 341 Б, 2.0 с)
+2026-11-19 12:15:40,317 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:40,318 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 149.154.167.41:80: без ответа (отправлено 515 Б, 2.0 с)
+2026-11-19 12:15:40,318 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:40,320 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 149.154.167.50:443: без ответа (отправлено 349 Б, 2.1 с)
+2026-11-19 12:15:40,322 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 8 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:40,342 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> '🇱🇻 LATVIA 3 VLESS TCP' (127.0.0.1:1121)
+2026-11-19 12:15:41,364 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 149.154.175.100:80: без ответа (отправлено 456 Б, 2.0 с)
+2026-11-19 12:15:41,365 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 9 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:41,366 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 149.154.175.100:443: без ответа (отправлено 233 Б, 2.0 с)
+2026-11-19 12:15:41,367 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 10 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:42,380 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 149.154.167.50:443: без ответа (отправлено 181 Б, 2.0 с)
+2026-11-19 12:15:42,381 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 149.154.167.41:443: без ответа (отправлено 277 Б, 2.0 с)
+2026-11-19 12:15:42,381 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:42,384 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 149.154.167.41:80: без ответа (отправлено 363 Б, 2.0 с)
+2026-11-19 12:15:42,385 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:42,385 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 149.154.167.50:80: без ответа (отправлено 306 Б, 2.0 с)
+2026-11-19 12:15:42,386 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:42,400 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 149.154.167.50:443: без ответа (отправлено 241 Б, 2.0 с)
+2026-11-19 12:15:42,401 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:42,402 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 149.154.167.41:443: без ответа (отправлено 281 Б, 2.0 с)
+2026-11-19 12:15:42,402 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:42,406 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 149.154.167.50:80: без ответа (отправлено 387 Б, 2.0 с)
+2026-11-19 12:15:42,406 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:42,407 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 149.154.167.41:80: без ответа (отправлено 427 Б, 2.0 с)
+2026-11-19 12:15:42,407 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 8 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:42,432 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'GERMANY-SOCKS-1' (127.0.0.1:1308)
+2026-11-19 12:15:42,441 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.50:443: без ответа (отправлено 209 Б, 0.0 с)
+2026-11-19 12:15:42,443 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 297 Б, 0.0 с)
+2026-11-19 12:15:42,443 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:42,443 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.50:80: без ответа (отправлено 507 Б, 0.0 с)
+2026-11-19 12:15:42,443 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:42,444 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 351 Б, 0.0 с)
+2026-11-19 12:15:42,444 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:42,483 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> '🇦🇹 AUSTRIA 3 VLESS TCP' (127.0.0.1:1088)
+2026-11-19 12:15:43,416 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 149.154.175.100:443: без ответа (отправлено 169 Б, 2.0 с)
+2026-11-19 12:15:43,416 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 9 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:43,416 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 149.154.175.100:80: без ответа (отправлено 364 Б, 2.0 с)
+2026-11-19 12:15:43,416 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 10 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:43,591 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 91.105.192.100:80: без ответа (отправлено 298 Б, 2.1 с)
+2026-11-19 12:15:43,591 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 11 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:43,592 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 91.105.192.100:80: без ответа (отправлено 467 Б, 2.1 с)
+2026-11-19 12:15:43,592 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 12 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:43,592 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 91.105.192.100:443: без ответа (отправлено 117 Б, 2.1 с)
+2026-11-19 12:15:43,592 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 13 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:43,594 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 91.105.192.100:443: без ответа (отправлено 153 Б, 2.1 с)
+2026-11-19 12:15:43,594 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 14 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:43,594 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 91.105.192.100:80: без ответа (отправлено 286 Б, 2.1 с)
+2026-11-19 12:15:43,595 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 15 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:43,595 INFO Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' -> 91.105.192.100:443: без ответа (отправлено 141 Б, 2.1 с)
+2026-11-19 12:15:43,595 WARNING Telegram Proxy: '🇱🇻 LATVIA 3 VLESS TCP' 16 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:45,067 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.105.192.100:80: без ответа (отправлено 511 Б, 2.0 с)
+2026-11-19 12:15:45,069 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.105.192.100:443: без ответа (отправлено 141 Б, 2.0 с)
+2026-11-19 12:15:45,069 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:45,762 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.92:443: без ответа (отправлено 205 Б, 2.0 с)
+2026-11-19 12:15:45,762 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:45,764 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.92:80: без ответа (отправлено 367 Б, 2.0 с)
+2026-11-19 12:15:45,764 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:47,096 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.51:443: без ответа (отправлено 149 Б, 2.0 с)
+2026-11-19 12:15:47,097 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:47,097 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.41:443: без ответа (отправлено 329 Б, 2.0 с)
+2026-11-19 12:15:47,097 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:47,100 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.41:80: без ответа (отправлено 266 Б, 2.0 с)
+2026-11-19 12:15:47,100 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:47,100 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.51:80: без ответа (отправлено 347 Б, 2.0 с)
+2026-11-19 12:15:47,100 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 8 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:47,809 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.92:443: без ответа (отправлено 153 Б, 2.0 с)
+2026-11-19 12:15:47,809 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 9 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:47,810 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.92:80: без ответа (отправлено 455 Б, 2.0 с)
+2026-11-19 12:15:47,811 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 10 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:48,147 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.175.100:80: без ответа (отправлено 400 Б, 2.0 с)
+2026-11-19 12:15:48,148 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 11 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:48,151 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.175.100:443: без ответа (отправлено 145 Б, 2.0 с)
+2026-11-19 12:15:48,151 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 12 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:48,235 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.175.100:443: без ответа (отправлено 173 Б, 2.0 с)
+2026-11-19 12:15:48,236 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 13 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:48,241 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.175.100:80: без ответа (отправлено 356 Б, 2.0 с)
+2026-11-19 12:15:48,242 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 14 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:48,982 INFO TelegramProxy pool updated: 13 proxies available
+2026-11-19 12:15:49,354 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.91:443: без ответа (отправлено 133 Б, 2.0 с)
+2026-11-19 12:15:49,355 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 15 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:49,358 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.91:80: без ответа (отправлено 415 Б, 2.0 с)
+2026-11-19 12:15:49,358 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 16 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:50,193 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.175.100:443: без ответа (отправлено 173 Б, 2.0 с)
+2026-11-19 12:15:50,194 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 17 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:50,202 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.175.100:80: без ответа (отправлено 344 Б, 2.0 с)
+2026-11-19 12:15:50,203 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 18 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:50,299 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.175.100:443: без ответа (отправлено 193 Б, 2.0 с)
+2026-11-19 12:15:50,299 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 19 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:50,301 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.175.100:80: без ответа (отправлено 396 Б, 2.0 с)
+2026-11-19 12:15:50,302 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 20 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:51,387 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.91:443: без ответа (отправлено 253 Б, 2.0 с)
+2026-11-19 12:15:51,387 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 21 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:51,391 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.91:80: без ответа (отправлено 367 Б, 2.0 с)
+2026-11-19 12:15:51,391 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 22 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:51,755 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> '🇩🇪 GERMANY 5 VLESS TCP' (127.0.0.1:1106)
+2026-11-19 12:15:51,884 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.91:80: без ответа (отправлено 359 Б, 0.6 с)
+2026-11-19 12:15:51,885 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.91:443: без ответа (отправлено 317 Б, 0.5 с)
+2026-11-19 12:15:51,885 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:51,886 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.92:80: без ответа (отправлено 318 Б, 0.8 с)
+2026-11-19 12:15:51,886 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:51,887 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.91:443: без ответа (отправлено 261 Б, 0.7 с)
+2026-11-19 12:15:51,887 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:51,888 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.91:80: без ответа (отправлено 278 Б, 0.5 с)
+2026-11-19 12:15:51,888 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:51,888 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.92:443: без ответа (отправлено 293 Б, 0.8 с)
+2026-11-19 12:15:51,888 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:53,890 INFO Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' -> 91.108.56.133:80: без ответа (отправлено 358 Б, 2.1 с)
+2026-11-19 12:15:53,892 INFO Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' -> 91.108.56.133:443: без ответа (отправлено 173 Б, 2.1 с)
+2026-11-19 12:15:53,892 WARNING Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:53,913 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> '🇫🇮 FINLAND 4 VLESS TCP' (127.0.0.1:1082)
+2026-11-19 12:15:55,923 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 91.108.56.133:443: без ответа (отправлено 341 Б, 2.0 с)
+2026-11-19 12:15:55,930 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 91.108.56.133:80: без ответа (отправлено 301 Б, 2.0 с)
+2026-11-19 12:15:55,931 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:55,957 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'GERMANY-SOCKS-1' (127.0.0.1:1308)
+2026-11-19 12:15:55,961 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.133:443: без ответа (отправлено 349 Б, 0.0 с)
+2026-11-19 12:15:55,965 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.133:80: без ответа (отправлено 313 Б, 0.0 с)
+2026-11-19 12:15:55,966 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:55,996 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.133:443: без ответа (отправлено 225 Б, 0.0 с)
+2026-11-19 12:15:55,996 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,000 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.133:80: без ответа (отправлено 486 Б, 0.0 с)
+2026-11-19 12:15:56,000 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,770 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:443: без ответа (отправлено 217 Б, 0.0 с)
+2026-11-19 12:15:56,771 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,773 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:80: без ответа (отправлено 318 Б, 0.0 с)
+2026-11-19 12:15:56,773 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,795 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:443: без ответа (отправлено 337 Б, 0.0 с)
+2026-11-19 12:15:56,795 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,797 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:80: без ответа (отправлено 327 Б, 0.0 с)
+2026-11-19 12:15:56,797 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 8 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,842 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:443: без ответа (отправлено 113 Б, 0.0 с)
+2026-11-19 12:15:56,842 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 9 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,844 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:80: без ответа (отправлено 451 Б, 0.0 с)
+2026-11-19 12:15:56,845 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 10 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,868 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:443: без ответа (отправлено 205 Б, 0.0 с)
+2026-11-19 12:15:56,869 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 11 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,873 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:80: без ответа (отправлено 427 Б, 0.0 с)
+2026-11-19 12:15:56,873 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 12 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,932 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 149.154.167.92:443: без ответа (отправлено 213 Б, 2.0 с)
+2026-11-19 12:15:56,932 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,932 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 149.154.167.92:80: без ответа (отправлено 375 Б, 2.0 с)
+2026-11-19 12:15:56,932 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,939 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 149.154.167.91:443: без ответа (отправлено 197 Б, 2.0 с)
+2026-11-19 12:15:56,941 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,941 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 149.154.167.91:80: без ответа (отправлено 351 Б, 2.0 с)
+2026-11-19 12:15:56,941 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,955 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.92:443: без ответа (отправлено 113 Б, 0.0 с)
+2026-11-19 12:15:56,956 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 13 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,961 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.91:443: без ответа (отправлено 309 Б, 0.0 с)
+2026-11-19 12:15:56,961 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 14 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,961 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.92:80: без ответа (отправлено 322 Б, 0.0 с)
+2026-11-19 12:15:56,962 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 15 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,965 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.91:80: без ответа (отправлено 375 Б, 0.0 с)
+2026-11-19 12:15:56,965 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 16 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,989 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.91:443: без ответа (отправлено 217 Б, 0.0 с)
+2026-11-19 12:15:56,990 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 17 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,992 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.91:80: без ответа (отправлено 515 Б, 0.0 с)
+2026-11-19 12:15:56,993 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 18 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,996 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.92:443: без ответа (отправлено 117 Б, 0.0 с)
+2026-11-19 12:15:56,996 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 19 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:56,999 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.92:80: без ответа (отправлено 322 Б, 0.0 с)
+2026-11-19 12:15:57,000 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 20 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:57,457 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 91.108.56.117:80: без ответа (отправлено 482 Б, 2.1 с)
+2026-11-19 12:15:57,458 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:57,458 INFO Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' -> 91.108.56.117:443: без ответа (отправлено 213 Б, 2.1 с)
+2026-11-19 12:15:57,458 WARNING Telegram Proxy: '🇫🇮 FINLAND 4 VLESS TCP' 8 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:57,484 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.117:443: без ответа (отправлено 325 Б, 0.0 с)
+2026-11-19 12:15:57,485 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 21 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:57,490 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.117:80: без ответа (отправлено 330 Б, 0.0 с)
+2026-11-19 12:15:57,490 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 22 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:57,514 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.117:443: без ответа (отправлено 297 Б, 0.0 с)
+2026-11-19 12:15:57,514 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 23 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:57,516 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.117:80: без ответа (отправлено 374 Б, 0.0 с)
+2026-11-19 12:15:57,516 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 24 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:57,549 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.117:443: без ответа (отправлено 169 Б, 0.0 с)
+2026-11-19 12:15:57,549 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 25 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:57,552 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.117:80: без ответа (отправлено 446 Б, 0.0 с)
+2026-11-19 12:15:57,552 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 26 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:57,898 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:443: без ответа (отправлено 149 Б, 0.0 с)
+2026-11-19 12:15:57,899 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 27 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:57,901 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:80: без ответа (отправлено 411 Б, 0.0 с)
+2026-11-19 12:15:57,902 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 28 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:58,018 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.91:443: без ответа (отправлено 313 Б, 0.0 с)
+2026-11-19 12:15:58,019 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 29 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:58,022 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.91:80: без ответа (отправлено 507 Б, 0.0 с)
+2026-11-19 12:15:58,022 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 30 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:58,022 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.92:443: без ответа (отправлено 229 Б, 0.0 с)
+2026-11-19 12:15:58,022 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 31 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:58,024 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.92:80: без ответа (отправлено 359 Б, 0.0 с)
+2026-11-19 12:15:58,024 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 32 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:58,563 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.117:443: без ответа (отправлено 137 Б, 0.0 с)
+2026-11-19 12:15:58,563 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 33 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:58,566 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.117:80: без ответа (отправлено 390 Б, 0.0 с)
+2026-11-19 12:15:58,566 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 34 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:58,718 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:15:59,124 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:443: без ответа (отправлено 177 Б, 0.0 с)
+2026-11-19 12:15:59,125 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 35 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,129 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:80: без ответа (отправлено 462 Б, 0.0 с)
+2026-11-19 12:15:59,129 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 36 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,161 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:443: без ответа (отправлено 341 Б, 0.0 с)
+2026-11-19 12:15:59,162 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 37 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,166 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:80: без ответа (отправлено 285 Б, 0.0 с)
+2026-11-19 12:15:59,166 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 38 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,188 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:443: без ответа (отправлено 213 Б, 0.0 с)
+2026-11-19 12:15:59,189 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 39 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,192 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:80: без ответа (отправлено 486 Б, 0.0 с)
+2026-11-19 12:15:59,193 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 40 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,226 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:443: без ответа (отправлено 145 Б, 0.0 с)
+2026-11-19 12:15:59,227 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 41 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,232 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:80: без ответа (отправлено 293 Б, 0.0 с)
+2026-11-19 12:15:59,232 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 42 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,249 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:443: без ответа (отправлено 333 Б, 0.0 с)
+2026-11-19 12:15:59,250 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 43 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,253 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:80: без ответа (отправлено 442 Б, 0.0 с)
+2026-11-19 12:15:59,253 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 44 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,297 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:443: без ответа (отправлено 133 Б, 0.0 с)
+2026-11-19 12:15:59,297 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 45 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,302 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:80: без ответа (отправлено 285 Б, 0.0 с)
+2026-11-19 12:15:59,302 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 46 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,344 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:443: без ответа (отправлено 309 Б, 0.0 с)
+2026-11-19 12:15:59,345 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 47 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,350 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:80: без ответа (отправлено 390 Б, 0.0 с)
+2026-11-19 12:15:59,351 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 48 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,389 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:443: без ответа (отправлено 145 Б, 0.0 с)
+2026-11-19 12:15:59,389 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 49 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,393 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:80: без ответа (отправлено 342 Б, 0.0 с)
+2026-11-19 12:15:59,394 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 50 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,909 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:443: без ответа (отправлено 189 Б, 0.0 с)
+2026-11-19 12:15:59,910 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 51 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:15:59,911 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:80: без ответа (отправлено 439 Б, 0.0 с)
+2026-11-19 12:15:59,911 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 52 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:00,161 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:16:00,255 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:443: без ответа (отправлено 205 Б, 0.0 с)
+2026-11-19 12:16:00,255 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 53 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:00,260 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:80: без ответа (отправлено 321 Б, 0.0 с)
+2026-11-19 12:16:00,260 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 54 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:00,332 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:443: без ответа (отправлено 225 Б, 0.0 с)
+2026-11-19 12:16:00,333 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 55 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:00,345 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:80: без ответа (отправлено 359 Б, 0.0 с)
+2026-11-19 12:16:00,346 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 56 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:00,379 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:443: без ответа (отправлено 241 Б, 0.0 с)
+2026-11-19 12:16:00,380 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 57 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:00,384 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:80: без ответа (отправлено 290 Б, 0.0 с)
+2026-11-19 12:16:00,384 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 58 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:00,407 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:443: без ответа (отправлено 169 Б, 0.0 с)
+2026-11-19 12:16:00,407 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 59 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:00,412 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:80: без ответа (отправлено 363 Б, 0.0 с)
+2026-11-19 12:16:00,413 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 60 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:00,413 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:443: без ответа (отправлено 137 Б, 0.0 с)
+2026-11-19 12:16:00,414 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 61 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:00,415 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:80: без ответа (отправлено 326 Б, 0.0 с)
+2026-11-19 12:16:00,415 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 62 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:00,445 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:443: без ответа (отправлено 157 Б, 0.0 с)
+2026-11-19 12:16:00,445 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 63 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:00,449 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:80: без ответа (отправлено 327 Б, 0.0 с)
+2026-11-19 12:16:00,449 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 64 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:00,761 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:16:01,475 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:443: без ответа (отправлено 153 Б, 0.0 с)
+2026-11-19 12:16:01,475 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 65 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:01,478 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:80: без ответа (отправлено 294 Б, 0.0 с)
+2026-11-19 12:16:01,479 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 66 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:02,268 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:443: без ответа (отправлено 213 Б, 0.0 с)
+2026-11-19 12:16:02,269 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 67 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:02,271 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:80: без ответа (отправлено 301 Б, 0.0 с)
+2026-11-19 12:16:02,271 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 68 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:02,298 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:16:02,425 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:443: без ответа (отправлено 105 Б, 0.0 с)
+2026-11-19 12:16:02,425 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 69 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:02,427 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:80: без ответа (отправлено 305 Б, 0.0 с)
+2026-11-19 12:16:02,427 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 70 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:02,559 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:16:02,899 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:16:02,899 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:16:03,488 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:443: без ответа (отправлено 173 Б, 0.0 с)
+2026-11-19 12:16:03,488 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 71 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:03,492 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:80: без ответа (отправлено 274 Б, 0.0 с)
+2026-11-19 12:16:03,492 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 72 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:03,925 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:443: без ответа (отправлено 217 Б, 0.0 с)
+2026-11-19 12:16:03,926 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 73 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:03,929 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:80: без ответа (отправлено 423 Б, 0.0 с)
+2026-11-19 12:16:03,929 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 74 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:04,754 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 313 Б, 0.0 с)
+2026-11-19 12:16:04,755 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 75 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:04,759 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 306 Б, 0.0 с)
+2026-11-19 12:16:04,760 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 76 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:04,800 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 117 Б, 0.0 с)
+2026-11-19 12:16:04,800 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 77 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:04,801 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 503 Б, 0.0 с)
+2026-11-19 12:16:04,802 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 78 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:04,834 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 269 Б, 0.0 с)
+2026-11-19 12:16:04,834 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 79 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:04,838 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 347 Б, 0.0 с)
+2026-11-19 12:16:04,838 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 80 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:04,850 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 333 Б, 0.0 с)
+2026-11-19 12:16:04,851 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 81 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:04,854 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 407 Б, 0.0 с)
+2026-11-19 12:16:04,854 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 82 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:05,864 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 205 Б, 0.0 с)
+2026-11-19 12:16:05,865 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 83 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:05,867 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 335 Б, 0.0 с)
+2026-11-19 12:16:05,868 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 84 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:06,288 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:443: без ответа (отправлено 245 Б, 0.0 с)
+2026-11-19 12:16:06,288 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 85 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:06,292 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.177:80: без ответа (отправлено 354 Б, 0.0 с)
+2026-11-19 12:16:06,292 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 86 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:06,429 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:443: без ответа (отправлено 133 Б, 0.0 с)
+2026-11-19 12:16:06,430 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 87 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:06,434 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.108.56.106:80: без ответа (отправлено 478 Б, 0.0 с)
+2026-11-19 12:16:06,435 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 88 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:06,695 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:16:07,258 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.50:443: без ответа (отправлено 249 Б, 0.0 с)
+2026-11-19 12:16:07,258 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 89 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,263 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.50:80: без ответа (отправлено 503 Б, 0.0 с)
+2026-11-19 12:16:07,264 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 90 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,269 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:443: без ответа (отправлено 149 Б, 0.0 с)
+2026-11-19 12:16:07,269 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 91 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,271 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:80: без ответа (отправлено 359 Б, 0.0 с)
+2026-11-19 12:16:07,271 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 92 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,304 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:443: без ответа (отправлено 105 Б, 0.0 с)
+2026-11-19 12:16:07,304 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 93 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,309 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:80: без ответа (отправлено 431 Б, 0.0 с)
+2026-11-19 12:16:07,309 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 94 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,319 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.50:443: без ответа (отправлено 209 Б, 0.0 с)
+2026-11-19 12:16:07,320 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 95 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,326 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.50:80: без ответа (отправлено 367 Б, 0.0 с)
+2026-11-19 12:16:07,387 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 96 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,459 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:443: без ответа (отправлено 197 Б, 0.0 с)
+2026-11-19 12:16:07,459 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 97 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,459 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:80: без ответа (отправлено 371 Б, 0.0 с)
+2026-11-19 12:16:07,459 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 98 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,466 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.50:443: без ответа (отправлено 209 Б, 0.0 с)
+2026-11-19 12:16:07,467 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 99 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,467 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.50:80: без ответа (отправлено 375 Б, 0.0 с)
+2026-11-19 12:16:07,468 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 100 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,477 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:443: без ответа (отправлено 273 Б, 0.0 с)
+2026-11-19 12:16:07,477 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 101 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,480 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.55:80: без ответа (отправлено 483 Б, 0.0 с)
+2026-11-19 12:16:07,481 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 102 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,529 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:443: без ответа (отправлено 205 Б, 0.0 с)
+2026-11-19 12:16:07,530 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 103 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,530 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.50:443: без ответа (отправлено 209 Б, 0.0 с)
+2026-11-19 12:16:07,530 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 104 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,537 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.53:80: без ответа (отправлено 387 Б, 0.0 с)
+2026-11-19 12:16:07,538 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 105 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,539 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.175.50:80: без ответа (отправлено 479 Б, 0.0 с)
+2026-11-19 12:16:07,540 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 106 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,853 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 325 Б, 0.0 с)
+2026-11-19 12:16:07,894 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 391 Б, 0.0 с)
+2026-11-19 12:16:07,896 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,904 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 169 Б, 0.0 с)
+2026-11-19 12:16:07,905 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,905 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.50:443: без ответа (отправлено 273 Б, 0.0 с)
+2026-11-19 12:16:07,906 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,917 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.50:80: без ответа (отправлено 306 Б, 0.0 с)
+2026-11-19 12:16:07,919 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,920 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 341 Б, 0.0 с)
+2026-11-19 12:16:07,920 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,922 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 347 Б, 0.0 с)
+2026-11-19 12:16:07,924 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,930 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 310 Б, 0.0 с)
+2026-11-19 12:16:07,933 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 8 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:07,965 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'USA_SOCKS-2' (127.0.0.1:1313)
+2026-11-19 12:16:08,205 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.51:443: без ответа (отправлено 357 Б, 0.0 с)
+2026-11-19 12:16:08,208 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.41:443: без ответа (отправлено 257 Б, 0.0 с)
+2026-11-19 12:16:08,209 WARNING Telegram Proxy: 'USA_SOCKS-2' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,211 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.41:80: без ответа (отправлено 455 Б, 0.0 с)
+2026-11-19 12:16:08,211 WARNING Telegram Proxy: 'USA_SOCKS-2' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,212 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.51:80: без ответа (отправлено 351 Б, 0.0 с)
+2026-11-19 12:16:08,212 WARNING Telegram Proxy: 'USA_SOCKS-2' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,215 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.50:80: без ответа (отправлено 286 Б, 0.0 с)
+2026-11-19 12:16:08,215 WARNING Telegram Proxy: 'USA_SOCKS-2' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,215 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.41:80: без ответа (отправлено 306 Б, 0.0 с)
+2026-11-19 12:16:08,216 WARNING Telegram Proxy: 'USA_SOCKS-2' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,218 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.41:443: без ответа (отправлено 193 Б, 0.0 с)
+2026-11-19 12:16:08,219 WARNING Telegram Proxy: 'USA_SOCKS-2' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,220 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.50:443: без ответа (отправлено 165 Б, 0.0 с)
+2026-11-19 12:16:08,220 WARNING Telegram Proxy: 'USA_SOCKS-2' 8 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,227 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'USA_SOCKS-3' (127.0.0.1:1327)
+2026-11-19 12:16:08,399 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.51:443: без ответа (отправлено 293 Б, 0.0 с)
+2026-11-19 12:16:08,401 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.41:443: без ответа (отправлено 161 Б, 0.0 с)
+2026-11-19 12:16:08,402 WARNING Telegram Proxy: 'USA_SOCKS-3' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,402 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.51:80: без ответа (отправлено 395 Б, 0.0 с)
+2026-11-19 12:16:08,404 WARNING Telegram Proxy: 'USA_SOCKS-3' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,406 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.41:80: без ответа (отправлено 487 Б, 0.0 с)
+2026-11-19 12:16:08,407 WARNING Telegram Proxy: 'USA_SOCKS-3' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,446 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'USA_SOCKS-4' (127.0.0.1:1326)
+2026-11-19 12:16:08,457 INFO Telegram Proxy: 'USA_SOCKS-4' -> 149.154.167.41:443: без ответа (отправлено 181 Б, 0.0 с)
+2026-11-19 12:16:08,460 INFO Telegram Proxy: 'USA_SOCKS-4' -> 149.154.167.51:443: без ответа (отправлено 345 Б, 0.0 с)
+2026-11-19 12:16:08,460 WARNING Telegram Proxy: 'USA_SOCKS-4' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,467 INFO Telegram Proxy: 'USA_SOCKS-4' -> 149.154.167.51:80: без ответа (отправлено 499 Б, 0.0 с)
+2026-11-19 12:16:08,468 WARNING Telegram Proxy: 'USA_SOCKS-4' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,469 INFO Telegram Proxy: 'USA_SOCKS-4' -> 149.154.167.41:80: без ответа (отправлено 294 Б, 0.0 с)
+2026-11-19 12:16:08,470 WARNING Telegram Proxy: 'USA_SOCKS-4' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,488 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'USA_SOCKS-5' (127.0.0.1:1099)
+2026-11-19 12:16:08,504 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.175.55:443: без ответа (отправлено 217 Б, 0.0 с)
+2026-11-19 12:16:08,521 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.175.55:80: без ответа (отправлено 322 Б, 0.0 с)
+2026-11-19 12:16:08,521 WARNING Telegram Proxy: 'USA_SOCKS-5' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,529 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.167.41:443: без ответа (отправлено 105 Б, 0.0 с)
+2026-11-19 12:16:08,529 WARNING Telegram Proxy: 'USA_SOCKS-5' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,850 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:16:08,858 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.167.51:443: без ответа (отправлено 165 Б, 0.3 с)
+2026-11-19 12:16:08,862 WARNING Telegram Proxy: 'USA_SOCKS-5' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,866 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.167.41:80: без ответа (отправлено 347 Б, 0.3 с)
+2026-11-19 12:16:08,866 WARNING Telegram Proxy: 'USA_SOCKS-5' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,870 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.167.51:80: без ответа (отправлено 499 Б, 0.3 с)
+2026-11-19 12:16:08,870 WARNING Telegram Proxy: 'USA_SOCKS-5' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:08,882 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> '🇦🇹 AUSTRIA 3 VLESS TCP' (127.0.0.1:1088)
+2026-11-19 12:16:10,993 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:16:11,006 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:16:11,528 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:16:12,893 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:16:15,024 WARNING Telegram Proxy quick pick: Telegram answers through none of 13 upstreams
+2026-11-19 12:16:45,377 INFO Telegram Proxy quick pick: answering 4 of 13
+2026-11-19 12:16:45,378 INFO Telegram Proxy: быстрый подбор -> 'GERMANY-SOCKS-1' (127.0.0.1:1308)
+2026-11-19 12:16:45,384 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.105.192.100:443: без ответа (отправлено 293 Б, 5.8 с)
+2026-11-19 12:16:45,384 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.105.192.100:443: без ответа (отправлено 337 Б, 5.8 с)
+2026-11-19 12:16:45,384 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,385 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.108.56.177:443: без ответа (отправлено 193 Б, 3.2 с)
+2026-11-19 12:16:45,385 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,385 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.41:443: без ответа (отправлено 229 Б, 0.6 с)
+2026-11-19 12:16:45,385 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,385 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.105.192.100:80: без ответа (отправлено 403 Б, 5.8 с)
+2026-11-19 12:16:45,386 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,386 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.108.56.177:80: без ответа (отправлено 293 Б, 3.2 с)
+2026-11-19 12:16:45,386 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,386 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.175.53:443: без ответа (отправлено 169 Б, 2.1 с)
+2026-11-19 12:16:45,386 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,386 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.105.192.100:80: без ответа (отправлено 479 Б, 5.8 с)
+2026-11-19 12:16:45,387 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 8 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,387 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.41:80: без ответа (отправлено 359 Б, 2.2 с)
+2026-11-19 12:16:45,387 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 9 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,387 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.105.192.100:80: без ответа (отправлено 447 Б, 5.8 с)
+2026-11-19 12:16:45,387 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 10 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,387 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.51:443: без ответа (отправлено 281 Б, 2.2 с)
+2026-11-19 12:16:45,388 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 11 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,388 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.105.192.100:443: без ответа (отправлено 113 Б, 5.8 с)
+2026-11-19 12:16:45,388 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 12 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,388 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.175.53:80: без ответа (отправлено 451 Б, 2.1 с)
+2026-11-19 12:16:45,388 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 13 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,388 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.105.192.100:443: без ответа (отправлено 301 Б, 4.3 с)
+2026-11-19 12:16:45,389 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 14 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,389 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.41:80: без ответа (отправлено 351 Б, 0.6 с)
+2026-11-19 12:16:45,389 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 15 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,389 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.105.192.100:80: без ответа (отправлено 322 Б, 4.3 с)
+2026-11-19 12:16:45,390 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 16 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,390 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.108.56.106:443: без ответа (отправлено 317 Б, 3.2 с)
+2026-11-19 12:16:45,390 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 17 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,390 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.41:443: без ответа (отправлено 141 Б, 2.2 с)
+2026-11-19 12:16:45,390 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 18 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,390 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.51:80: без ответа (отправлено 503 Б, 2.2 с)
+2026-11-19 12:16:45,391 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 19 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:16:45,391 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 91.108.56.106:80: без ответа (отправлено 309 Б, 3.2 с)
+2026-11-19 12:16:45,391 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 20 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:17:09,398 INFO Telegram Proxy self-check OK: resPQ in 2765 ms
+2026-11-19 12:17:39,001 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.222:80: без ответа (отправлено 512 Б, 2.6 с)
+2026-11-19 12:18:01,683 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.222:80: без ответа (отправлено 524 Б, 15.8 с)
+2026-11-19 12:18:01,684 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.222:80: без ответа (отправлено 524 Б, 15.8 с)
+2026-11-19 12:18:01,684 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:18:01,685 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.222:80: без ответа (отправлено 508 Б, 15.8 с)
+2026-11-19 12:18:01,685 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 12:18:47,670 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:80: нет ответа 60 с после отправки — туннель закрыт
+2026-11-19 12:18:55,283 INFO Telegram Proxy self-check OK: resPQ in 2436 ms
+2026-11-19 12:18:55,931 INFO Telegram Proxy self-check OK: resPQ in 2750 ms
+2026-11-19 12:19:01,004 INFO Telegram Proxy self-check OK: resPQ in 2811 ms
+2026-11-19 12:19:02,730 INFO Telegram Proxy self-check OK: resPQ in 2530 ms
+2026-11-19 12:20:32,959 INFO Telegram Proxy self-check OK: resPQ in 3530 ms
+2026-11-19 12:20:33,033 INFO Telegram Proxy self-check OK: resPQ in 2764 ms
+2026-11-19 12:20:44,968 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 42 Б, 12.0 с)
+2026-11-19 12:20:53,183 INFO Telegram Proxy quick pick: answering 6 of 13
+2026-11-19 12:20:53,184 INFO Telegram Proxy: быстрый подбор -> 'USA_SOCKS-1' (127.0.0.1:1306)
+2026-11-19 12:20:53,184 WARNING Telegram Proxy self-check FAILED (TimeoutError: timed out after 12015 ms): ротация на 'USA_SOCKS-1', закрыто туннелей: 10
+2026-11-19 12:21:00,193 INFO Telegram Proxy quick pick: answering 6 of 13
+2026-11-19 12:22:12,991 INFO Telegram Proxy self-check OK: resPQ in 2204 ms
+2026-11-19 12:23:51,721 INFO Telegram Proxy self-check OK: resPQ in 1500 ms
+2026-11-19 12:23:53,609 INFO Telegram Proxy self-check OK: resPQ in 2344 ms
+2026-11-19 12:24:31,927 INFO Telegram Proxy self-check OK: resPQ in 2219 ms
+2026-11-19 12:25:57,471 INFO Telegram Proxy self-check OK: resPQ in 2280 ms
+2026-11-19 12:27:11,913 INFO Telegram Proxy self-check OK: resPQ in 2155 ms
+2026-11-19 12:28:53,524 INFO Telegram Proxy self-check OK: resPQ in 1719 ms
+2026-11-19 12:30:31,711 INFO Telegram Proxy self-check OK: resPQ in 1687 ms
+2026-11-19 12:32:16,514 INFO Telegram Proxy self-check OK: resPQ in 5468 ms
+2026-11-19 12:33:52,191 INFO Telegram Proxy self-check OK: resPQ in 1594 ms
+2026-11-19 12:34:17,839 INFO Telegram Proxy self-check OK: resPQ in 2218 ms
+2026-11-19 12:34:22,601 INFO Telegram Proxy self-check OK: resPQ in 2219 ms
+2026-11-19 12:35:32,551 INFO Telegram Proxy self-check OK: resPQ in 2250 ms
+2026-11-19 12:37:12,228 INFO Telegram Proxy self-check OK: resPQ in 1578 ms
+2026-11-19 12:38:51,251 INFO Telegram Proxy self-check OK: resPQ in 2202 ms
+2026-11-19 12:40:27,121 INFO Telegram Proxy self-check OK: resPQ in 2312 ms
+2026-11-19 12:40:31,262 INFO Telegram Proxy self-check OK: resPQ in 1610 ms
+2026-11-19 12:42:13,851 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 42 Б, 10.0 с)
+2026-11-19 12:42:23,112 INFO Telegram Proxy quick pick: answering 5 of 13
+2026-11-19 12:42:23,114 WARNING Telegram Proxy self-check FAILED (ConnectionError: closed after 0 of 1 bytes after 10015 ms): ротация на 'USA_SOCKS-1', закрыто туннелей: 10
+2026-11-19 12:42:31,125 INFO Telegram Proxy quick pick: answering 5 of 13
+2026-11-19 12:43:51,368 INFO Telegram Proxy self-check OK: resPQ in 1579 ms
+2026-11-19 12:44:37,249 INFO Telegram Proxy self-check OK: resPQ in 1594 ms
+2026-11-19 12:47:05,579 INFO Telegram Proxy self-check OK: resPQ in 2500 ms
+2026-11-19 12:47:59,844 INFO Telegram Proxy self-check OK: resPQ in 2296 ms
+2026-11-19 12:48:19,968 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 314 Б, 13.9 с)
+2026-11-19 12:49:35,369 INFO Telegram Proxy self-check OK: resPQ in 2406 ms
+2026-11-19 12:49:40,129 INFO Telegram Proxy self-check OK: resPQ in 1594 ms
+2026-11-19 12:50:01,953 INFO Telegram Proxy self-check OK: resPQ in 1500 ms
+2026-11-19 12:51:42,779 INFO Telegram Proxy self-check OK: resPQ in 1483 ms
+2026-11-19 12:53:22,013 INFO Telegram Proxy self-check OK: resPQ in 1485 ms
+2026-11-19 12:55:02,711 INFO Telegram Proxy self-check OK: resPQ in 2905 ms
+2026-11-19 12:55:51,448 INFO Telegram Proxy self-check OK: resPQ in 1610 ms
+2026-11-19 12:57:31,637 INFO Telegram Proxy self-check OK: resPQ in 2202 ms
+2026-11-19 12:59:13,422 INFO Telegram Proxy self-check OK: resPQ in 2172 ms
+2026-11-19 13:00:53,754 INFO Telegram Proxy self-check OK: resPQ in 1484 ms
+2026-11-19 13:01:43,459 INFO Telegram Proxy self-check OK: resPQ in 1484 ms
+2026-11-19 13:03:33,107 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 42 Б, 12.0 с)
+2026-11-19 13:03:42,321 INFO Telegram Proxy quick pick: answering 5 of 13
+2026-11-19 13:03:42,321 WARNING Telegram Proxy self-check FAILED (TimeoutError: timed out after 12015 ms): ротация на 'USA_SOCKS-1', закрыто туннелей: 10
+2026-11-19 13:04:46,923 WARNING Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:80: нет ответа 60 с после отправки — туннель закрыт
+2026-11-19 13:04:47,032 WARNING Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:80: нет ответа 60 с после отправки — туннель закрыт
+2026-11-19 13:05:07,493 INFO Telegram Proxy quick pick: answering 2 of 13
+2026-11-19 13:05:07,494 INFO Telegram Proxy: быстрый подбор -> 'USA_SOCKS-2' (127.0.0.1:1313)
+2026-11-19 13:05:26,327 INFO Telegram Proxy self-check OK: resPQ in 1889 ms
+2026-11-19 13:05:57,110 INFO Telegram Proxy self-check OK: resPQ in 1844 ms
+2026-11-19 13:07:08,612 INFO Telegram Proxy self-check OK: resPQ in 1906 ms
+2026-11-19 13:07:47,436 INFO Telegram Proxy self-check OK: resPQ in 13000 ms
+2026-11-19 13:08:18,435 INFO Telegram Proxy self-check OK: resPQ in 2297 ms
+2026-11-19 13:08:53,767 INFO Telegram Proxy self-check OK: resPQ in 2030 ms
+2026-11-19 13:08:54,079 INFO Telegram Proxy self-check OK: resPQ in 2250 ms
+2026-11-19 13:09:44,027 INFO Telegram Proxy self-check OK: resPQ in 1750 ms
+2026-11-19 13:09:44,041 INFO Telegram Proxy self-check OK: resPQ in 1717 ms
+2026-11-19 13:11:24,272 INFO Telegram Proxy self-check OK: resPQ in 1640 ms
+2026-11-19 13:11:35,865 INFO Telegram Proxy self-check OK: resPQ in 1625 ms
+2026-11-19 13:12:11,267 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,269 WARNING Telegram Proxy: 'USA_SOCKS-2' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,298 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,298 WARNING Telegram Proxy: 'USA_SOCKS-2' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,299 WARNING Telegram Proxy: 'USA_SOCKS-2' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,299 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,299 WARNING Telegram Proxy: 'USA_SOCKS-2' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,299 WARNING Telegram Proxy: 'USA_SOCKS-2' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,299 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,300 WARNING Telegram Proxy: 'USA_SOCKS-2' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,300 WARNING Telegram Proxy: 'USA_SOCKS-2' 8 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,300 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,300 WARNING Telegram Proxy: 'USA_SOCKS-2' 9 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,300 WARNING Telegram Proxy: 'USA_SOCKS-2' 10 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,301 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,301 WARNING Telegram Proxy: 'USA_SOCKS-2' 11 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,301 WARNING Telegram Proxy: 'USA_SOCKS-2' 12 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,302 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,302 WARNING Telegram Proxy: 'USA_SOCKS-2' 13 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,302 WARNING Telegram Proxy: 'USA_SOCKS-2' 14 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,302 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,302 WARNING Telegram Proxy: 'USA_SOCKS-2' 15 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,303 WARNING Telegram Proxy: 'USA_SOCKS-2' 16 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,303 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,303 WARNING Telegram Proxy: 'USA_SOCKS-2' 17 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,303 WARNING Telegram Proxy: 'USA_SOCKS-2' 18 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,303 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,303 WARNING Telegram Proxy: 'USA_SOCKS-2' 19 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,303 WARNING Telegram Proxy: 'USA_SOCKS-2' 20 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,303 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,303 WARNING Telegram Proxy: 'USA_SOCKS-2' 21 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,304 WARNING Telegram Proxy: 'USA_SOCKS-2' 22 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,314 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,314 WARNING Telegram Proxy: 'USA_SOCKS-2' 23 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,314 WARNING Telegram Proxy: 'USA_SOCKS-2' 24 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,314 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,314 WARNING Telegram Proxy: 'USA_SOCKS-2' 25 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,314 WARNING Telegram Proxy: 'USA_SOCKS-2' 26 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,314 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,315 WARNING Telegram Proxy: 'USA_SOCKS-2' 27 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,315 WARNING Telegram Proxy: 'USA_SOCKS-2' 28 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,315 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,316 WARNING Telegram Proxy: 'USA_SOCKS-2' 29 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,316 WARNING Telegram Proxy: 'USA_SOCKS-2' 30 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,316 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,316 WARNING Telegram Proxy: 'USA_SOCKS-2' 31 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,316 WARNING Telegram Proxy: 'USA_SOCKS-2' 32 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,316 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,316 WARNING Telegram Proxy: 'USA_SOCKS-2' 33 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,316 WARNING Telegram Proxy: 'USA_SOCKS-2' 34 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,329 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,330 WARNING Telegram Proxy: 'USA_SOCKS-2' 35 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,330 WARNING Telegram Proxy: 'USA_SOCKS-2' 36 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,330 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,330 WARNING Telegram Proxy: 'USA_SOCKS-2' 37 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,330 WARNING Telegram Proxy: 'USA_SOCKS-2' 38 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,330 WARNING Сбой подключения через 'USA_SOCKS-2': локальный SOCKS5 127.0.0.1:1313 недоступен: [WinError 1225] The remote computer refused the network connection. Ротация...
+2026-11-19 13:12:11,330 WARNING Telegram Proxy: 'USA_SOCKS-2' 39 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:12:11,330 WARNING Telegram Proxy: 'USA_SOCKS-2' 40 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:15:21,532 INFO TelegramProxy pool updated: 13 proxies available
+2026-11-19 13:15:21,534 INFO Telegram Proxy Dispatcher запущен на 127.0.0.1:9910
+2026-11-19 13:15:22,598 INFO TelegramProxy pool updated: 13 proxies available
+2026-11-19 13:15:25,474 INFO Telegram Proxy: РОТАЦИЯ (нет здоровых, берём доступный) -> '🇦🇹 AUSTRIA 3 VLESS TCP' (127.0.0.1:1088)
+2026-11-19 13:15:26,774 INFO Telegram Proxy: РОТАЦИЯ (нет здоровых, берём доступный) -> 'USA_SOCKS-4' (127.0.0.1:1326)
+2026-11-19 13:15:26,845 INFO Telegram Proxy: РОТАЦИЯ (нет здоровых, берём доступный) -> 'USA_SOCKS-5' (127.0.0.1:1099)
+2026-11-19 13:15:27,789 INFO Telegram Proxy: 'USA_SOCKS-4' -> 91.105.192.100:80: без ответа (отправлено 411 Б, 1.0 с)
+2026-11-19 13:15:27,868 INFO Telegram Proxy: 'USA_SOCKS-5' -> 91.105.192.100:443: без ответа (отправлено 181 Б, 1.0 с)
+2026-11-19 13:15:27,877 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.167.51:443: без ответа (отправлено 325 Б, 1.0 с)
+2026-11-19 13:15:27,877 WARNING Telegram Proxy: 'USA_SOCKS-5' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:15:27,878 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.167.41:443: без ответа (отправлено 209 Б, 1.0 с)
+2026-11-19 13:15:27,879 WARNING Telegram Proxy: 'USA_SOCKS-5' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:18:54,939 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.167.222:80: без ответа (отправлено 540 Б, 11.0 с)
+2026-11-19 13:18:54,964 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.167.222:80: без ответа (отправлено 556 Б, 13.1 с)
+2026-11-19 13:18:54,978 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.167.222:80: без ответа (отправлено 796 Б, 13.1 с)
+2026-11-19 13:18:54,979 WARNING Telegram Proxy: 'USA_SOCKS-5' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:18:54,988 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.167.222:80: без ответа (отправлено 428 Б, 13.1 с)
+2026-11-19 13:18:54,989 WARNING Telegram Proxy: 'USA_SOCKS-5' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:18:55,607 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> '🇦🇹 AUSTRIA 3 VLESS TCP' (127.0.0.1:1088)
+2026-11-19 13:19:09,535 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.222:80: без ответа (отправлено 484 Б, 11.0 с)
+2026-11-19 13:19:20,990 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.222:443: без ответа (отправлено 245 Б, 11.3 с)
+2026-11-19 13:19:21,001 INFO Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' -> 149.154.167.222:80: без ответа (отправлено 332 Б, 11.3 с)
+2026-11-19 13:19:21,002 WARNING Telegram Proxy: '🇦🇹 AUSTRIA 3 VLESS TCP' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:19:21,057 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> '🇩🇪 GERMANY 5 VLESS TCP' (127.0.0.1:1106)
+2026-11-19 13:19:34,690 INFO Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' -> 149.154.167.41:443: без ответа (отправлено 109 Б, 11.0 с)
+2026-11-19 13:19:34,691 INFO Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' -> 149.154.167.41:80: без ответа (отправлено 355 Б, 11.8 с)
+2026-11-19 13:19:34,692 WARNING Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:19:34,693 INFO Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' -> 149.154.167.51:80: без ответа (отправлено 379 Б, 11.8 с)
+2026-11-19 13:19:34,693 WARNING Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:19:34,693 INFO Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' -> 149.154.167.51:443: без ответа (отправлено 229 Б, 11.0 с)
+2026-11-19 13:19:34,694 WARNING Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:19:35,400 INFO Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' -> 149.154.167.41:80: без ответа (отправлено 331 Б, 11.8 с)
+2026-11-19 13:19:35,400 WARNING Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:19:35,401 INFO Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' -> 149.154.167.51:80: без ответа (отправлено 278 Б, 11.8 с)
+2026-11-19 13:19:35,401 WARNING Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:19:35,481 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> '🇫🇮 FINLAND 4 VLESS TCP' (127.0.0.1:1082)
+2026-11-19 13:20:04,547 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'USA_SOCKS-1' (127.0.0.1:1306)
+2026-11-19 13:20:07,002 INFO Telegram Proxy quick pick: answering 6 of 13
+2026-11-19 13:20:07,012 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 339 Б, 0.3 с)
+2026-11-19 13:20:07,012 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:80: без ответа (отправлено 419 Б, 0.3 с)
+2026-11-19 13:20:07,012 WARNING Telegram Proxy: 'USA_SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:07,013 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:80: без ответа (отправлено 328 Б, 0.4 с)
+2026-11-19 13:20:07,013 WARNING Telegram Proxy: 'USA_SOCKS-1' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:07,013 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:443: без ответа (отправлено 329 Б, 0.4 с)
+2026-11-19 13:20:07,013 WARNING Telegram Proxy: 'USA_SOCKS-1' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:07,013 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 141 Б, 0.3 с)
+2026-11-19 13:20:07,014 WARNING Telegram Proxy: 'USA_SOCKS-1' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:07,014 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 213 Б, 0.3 с)
+2026-11-19 13:20:07,014 WARNING Telegram Proxy: 'USA_SOCKS-1' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:07,015 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 237 Б, 0.3 с)
+2026-11-19 13:20:07,015 WARNING Telegram Proxy: 'USA_SOCKS-1' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:07,015 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 274 Б, 0.3 с)
+2026-11-19 13:20:07,015 WARNING Telegram Proxy: 'USA_SOCKS-1' 8 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:07,015 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 337 Б, 0.3 с)
+2026-11-19 13:20:07,016 WARNING Telegram Proxy: 'USA_SOCKS-1' 9 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:07,016 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.91:80: без ответа (отправлено 327 Б, 0.5 с)
+2026-11-19 13:20:07,016 WARNING Telegram Proxy: 'USA_SOCKS-1' 10 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:07,016 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:80: без ответа (отправлено 427 Б, 0.3 с)
+2026-11-19 13:20:07,016 WARNING Telegram Proxy: 'USA_SOCKS-1' 11 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:07,017 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.91:443: без ответа (отправлено 273 Б, 0.5 с)
+2026-11-19 13:20:07,017 WARNING Telegram Proxy: 'USA_SOCKS-1' 12 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:07,020 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'GERMANY-SOCKS-1' (127.0.0.1:1308)
+2026-11-19 13:20:08,479 INFO Telegram Proxy quick pick: answering 6 of 13
+2026-11-19 13:20:08,479 INFO Telegram Proxy: быстрый подбор -> 'USA_SOCKS-1' (127.0.0.1:1306)
+2026-11-19 13:20:08,528 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 331 Б, 1.4 с)
+2026-11-19 13:20:08,529 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.51:80: без ответа (отправлено 395 Б, 1.4 с)
+2026-11-19 13:20:08,529 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,530 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 321 Б, 1.4 с)
+2026-11-19 13:20:08,530 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,530 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 309 Б, 1.4 с)
+2026-11-19 13:20:08,530 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,531 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.222:80: без ответа (отправлено 468 Б, 1.4 с)
+2026-11-19 13:20:08,531 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,531 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 351 Б, 0.4 с)
+2026-11-19 13:20:08,531 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,532 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 331 Б, 0.5 с)
+2026-11-19 13:20:08,532 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,533 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 161 Б, 1.4 с)
+2026-11-19 13:20:08,533 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 8 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,533 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 261 Б, 0.4 с)
+2026-11-19 13:20:08,533 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 9 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,533 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 349 Б, 1.4 с)
+2026-11-19 13:20:08,534 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 10 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,534 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.50:80: без ответа (отправлено 331 Б, 0.4 с)
+2026-11-19 13:20:08,534 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 11 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,534 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:443: без ответа (отправлено 225 Б, 0.5 с)
+2026-11-19 13:20:08,534 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 12 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,534 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 270 Б, 0.4 с)
+2026-11-19 13:20:08,534 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 13 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,535 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 42 Б, 1.5 с)
+2026-11-19 13:20:08,535 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 14 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,535 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:443: без ответа (отправлено 113 Б, 0.5 с)
+2026-11-19 13:20:08,536 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 15 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,536 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:443: без ответа (отправлено 157 Б, 0.5 с)
+2026-11-19 13:20:08,536 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 16 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,537 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.51:80: без ответа (отправлено 274 Б, 1.4 с)
+2026-11-19 13:20:08,537 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 17 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,537 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.91:443: без ответа (отправлено 189 Б, 1.4 с)
+2026-11-19 13:20:08,537 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 18 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,538 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 335 Б, 0.5 с)
+2026-11-19 13:20:08,538 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 19 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,538 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.91:80: без ответа (отправлено 471 Б, 1.4 с)
+2026-11-19 13:20:08,539 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 20 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,539 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 371 Б, 0.4 с)
+2026-11-19 13:20:08,540 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 21 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,540 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 181 Б, 0.5 с)
+2026-11-19 13:20:08,540 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 22 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,540 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 42 Б, 1.2 с)
+2026-11-19 13:20:08,541 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 23 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,541 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 286 Б, 1.4 с)
+2026-11-19 13:20:08,541 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 24 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,542 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 367 Б, 0.5 с)
+2026-11-19 13:20:08,542 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 25 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,542 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:443: без ответа (отправлено 269 Б, 0.4 с)
+2026-11-19 13:20:08,542 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 26 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,543 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.50:80: без ответа (отправлено 463 Б, 0.5 с)
+2026-11-19 13:20:08,543 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 27 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,544 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.50:443: без ответа (отправлено 181 Б, 0.5 с)
+2026-11-19 13:20:08,544 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 28 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,544 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 499 Б, 0.5 с)
+2026-11-19 13:20:08,544 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 29 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,545 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.222:443: без ответа (отправлено 113 Б, 1.5 с)
+2026-11-19 13:20:08,545 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 30 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,545 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.50:443: без ответа (отправлено 145 Б, 0.4 с)
+2026-11-19 13:20:08,545 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 31 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:08,546 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 321 Б, 0.5 с)
+2026-11-19 13:20:08,546 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 32 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,077 INFO Telegram Proxy quick pick: answering 6 of 13
+2026-11-19 13:20:09,121 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 391 Б, 0.4 с)
+2026-11-19 13:20:09,121 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:80: без ответа (отправлено 500 Б, 0.5 с)
+2026-11-19 13:20:09,123 WARNING Telegram Proxy: 'USA_SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,123 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 221 Б, 0.5 с)
+2026-11-19 13:20:09,123 WARNING Telegram Proxy: 'USA_SOCKS-1' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,123 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 249 Б, 0.5 с)
+2026-11-19 13:20:09,124 WARNING Telegram Proxy: 'USA_SOCKS-1' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,124 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.50:443: без ответа (отправлено 273 Б, 0.4 с)
+2026-11-19 13:20:09,124 WARNING Telegram Proxy: 'USA_SOCKS-1' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,124 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 515 Б, 0.5 с)
+2026-11-19 13:20:09,124 WARNING Telegram Proxy: 'USA_SOCKS-1' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,125 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 310 Б, 0.5 с)
+2026-11-19 13:20:09,125 WARNING Telegram Proxy: 'USA_SOCKS-1' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,125 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 42 Б, 0.6 с)
+2026-11-19 13:20:09,126 WARNING Telegram Proxy: 'USA_SOCKS-1' 8 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,127 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:443: без ответа (отправлено 273 Б, 0.5 с)
+2026-11-19 13:20:09,127 WARNING Telegram Proxy: 'USA_SOCKS-1' 9 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,127 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 499 Б, 0.4 с)
+2026-11-19 13:20:09,127 WARNING Telegram Proxy: 'USA_SOCKS-1' 10 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,128 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 157 Б, 0.5 с)
+2026-11-19 13:20:09,128 WARNING Telegram Proxy: 'USA_SOCKS-1' 11 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,128 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:443: без ответа (отправлено 181 Б, 0.5 с)
+2026-11-19 13:20:09,129 WARNING Telegram Proxy: 'USA_SOCKS-1' 12 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,129 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:443: без ответа (отправлено 221 Б, 0.5 с)
+2026-11-19 13:20:09,129 WARNING Telegram Proxy: 'USA_SOCKS-1' 13 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,130 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 347 Б, 0.4 с)
+2026-11-19 13:20:09,130 WARNING Telegram Proxy: 'USA_SOCKS-1' 14 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,130 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 351 Б, 0.5 с)
+2026-11-19 13:20:09,131 WARNING Telegram Proxy: 'USA_SOCKS-1' 15 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,131 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:80: без ответа (отправлено 391 Б, 0.5 с)
+2026-11-19 13:20:09,131 WARNING Telegram Proxy: 'USA_SOCKS-1' 16 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,131 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 349 Б, 0.5 с)
+2026-11-19 13:20:09,131 WARNING Telegram Proxy: 'USA_SOCKS-1' 17 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,132 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 269 Б, 0.5 с)
+2026-11-19 13:20:09,132 WARNING Telegram Proxy: 'USA_SOCKS-1' 18 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,132 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:443: без ответа (отправлено 213 Б, 0.5 с)
+2026-11-19 13:20:09,132 WARNING Telegram Proxy: 'USA_SOCKS-1' 19 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,133 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.91:80: без ответа (отправлено 459 Б, 0.5 с)
+2026-11-19 13:20:09,133 WARNING Telegram Proxy: 'USA_SOCKS-1' 20 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,133 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:443: без ответа (отправлено 241 Б, 0.5 с)
+2026-11-19 13:20:09,133 WARNING Telegram Proxy: 'USA_SOCKS-1' 21 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,134 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.50:443: без ответа (отправлено 145 Б, 0.5 с)
+2026-11-19 13:20:09,134 WARNING Telegram Proxy: 'USA_SOCKS-1' 22 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,134 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 411 Б, 0.5 с)
+2026-11-19 13:20:09,134 WARNING Telegram Proxy: 'USA_SOCKS-1' 23 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,134 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 233 Б, 0.5 с)
+2026-11-19 13:20:09,135 WARNING Telegram Proxy: 'USA_SOCKS-1' 24 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,135 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.50:80: без ответа (отправлено 515 Б, 0.4 с)
+2026-11-19 13:20:09,135 WARNING Telegram Proxy: 'USA_SOCKS-1' 25 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,136 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:80: без ответа (отправлено 459 Б, 0.5 с)
+2026-11-19 13:20:09,136 WARNING Telegram Proxy: 'USA_SOCKS-1' 26 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,137 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 125 Б, 0.5 с)
+2026-11-19 13:20:09,137 WARNING Telegram Proxy: 'USA_SOCKS-1' 27 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,138 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.50:80: без ответа (отправлено 379 Б, 0.5 с)
+2026-11-19 13:20:09,138 WARNING Telegram Proxy: 'USA_SOCKS-1' 28 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,138 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.91:443: без ответа (отправлено 233 Б, 0.5 с)
+2026-11-19 13:20:09,138 WARNING Telegram Proxy: 'USA_SOCKS-1' 29 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,139 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 483 Б, 0.5 с)
+2026-11-19 13:20:09,139 WARNING Telegram Proxy: 'USA_SOCKS-1' 30 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,140 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 479 Б, 0.5 с)
+2026-11-19 13:20:09,140 WARNING Telegram Proxy: 'USA_SOCKS-1' 31 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:20:09,147 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'GERMANY-SOCKS-1' (127.0.0.1:1308)
+2026-11-19 13:20:11,355 INFO Telegram Proxy self-check OK: resPQ in 2250 ms
+2026-11-19 13:20:11,362 INFO Telegram Proxy quick pick: answering 6 of 13
+2026-11-19 13:20:11,363 INFO Telegram Proxy: быстрый подбор -> 'USA_SOCKS-1' (127.0.0.1:1306)
+2026-11-19 13:20:11,949 INFO Telegram Proxy quick pick: answering 6 of 13
+2026-11-19 13:20:13,023 INFO Telegram Proxy quick pick: answering 6 of 13
+2026-11-19 13:20:14,018 INFO Telegram Proxy self-check OK: resPQ in 2655 ms
+2026-11-19 13:20:17,983 INFO Telegram Proxy quick pick: answering 6 of 13
+2026-11-19 13:20:17,985 WARNING Telegram Proxy self-check FAILED (ConnectionError: closed after 0 of 1 bytes after 1202 ms): ротация на 'USA_SOCKS-1', закрыто туннелей: 12
+2026-11-19 13:20:17,989 INFO Telegram Proxy quick pick: answering 6 of 13
+2026-11-19 13:20:17,992 WARNING Telegram Proxy self-check FAILED (ConnectionError: closed after 0 of 1 bytes after 1485 ms): ротация на 'USA_SOCKS-1', закрыто туннелей: 12
+2026-11-19 13:20:18,041 INFO Telegram Proxy quick pick: answering 6 of 13
+2026-11-19 13:20:18,045 WARNING Telegram Proxy self-check FAILED (ConnectionError: closed after 0 of 1 bytes after 609 ms): ротация на 'USA_SOCKS-1', закрыто туннелей: 12
+2026-11-19 13:20:18,145 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:443: без ответа (отправлено 285 Б, 1.8 с)
+2026-11-19 13:20:24,572 INFO Telegram Proxy quick pick: answering 6 of 13
+2026-11-19 13:20:28,140 INFO Telegram Proxy self-check OK: resPQ in 2875 ms
+2026-11-19 13:20:59,692 INFO Telegram Proxy self-check OK: resPQ in 2094 ms
+2026-11-19 13:21:01,252 INFO Telegram Proxy self-check OK: resPQ in 1561 ms
+2026-11-19 13:21:54,407 INFO Telegram Proxy self-check OK: resPQ in 1545 ms
+2026-11-19 13:21:55,987 INFO Telegram Proxy self-check OK: resPQ in 1579 ms
+2026-11-19 13:21:58,141 INFO Telegram Proxy self-check OK: resPQ in 2140 ms
+2026-11-19 13:22:43,251 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 347 Б, 50.3 с)
+2026-11-19 13:23:52,447 INFO Telegram Proxy self-check OK: resPQ in 2594 ms
+2026-11-19 13:23:54,156 INFO Telegram Proxy self-check OK: resPQ in 1561 ms
+2026-11-19 13:26:33,503 INFO Telegram Proxy self-check OK: resPQ in 1889 ms
+2026-11-19 13:26:35,124 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 42 Б, 12.0 с)
+2026-11-19 13:26:43,660 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 42 Б, 12.0 с)
+2026-11-19 13:26:45,264 INFO Telegram Proxy quick pick: answering 3 of 13
+2026-11-19 13:26:45,264 INFO Telegram Proxy: быстрый подбор -> 'USA_SOCKS-2' (127.0.0.1:1313)
+2026-11-19 13:26:45,265 WARNING Telegram Proxy self-check FAILED (TimeoutError: timed out after 12014 ms): ротация на 'USA_SOCKS-2', закрыто туннелей: 9
+2026-11-19 13:26:56,228 INFO Telegram Proxy quick pick: answering 3 of 13
+2026-11-19 13:26:56,229 WARNING Telegram Proxy self-check FAILED (TimeoutError: timed out after 12077 ms): ротация на 'USA_SOCKS-2', закрыто туннелей: 0
+2026-11-19 13:28:51,828 INFO Telegram Proxy quick pick: answering 6 of 13
+2026-11-19 13:28:51,829 INFO Telegram Proxy: быстрый подбор -> 'USA_SOCKS-1' (127.0.0.1:1306)
+2026-11-19 13:29:08,744 INFO Telegram Proxy self-check OK: resPQ in 4234 ms
+2026-11-19 13:29:10,073 INFO Telegram Proxy self-check OK: resPQ in 5171 ms
+2026-11-19 13:29:55,157 INFO Telegram Proxy self-check OK: resPQ in 1592 ms
+2026-11-19 13:31:14,901 INFO Telegram Proxy self-check OK: resPQ in 1485 ms
+2026-11-19 13:32:24,496 INFO Telegram Proxy self-check OK: resPQ in 1500 ms
+2026-11-19 13:33:49,930 INFO Telegram Proxy self-check OK: resPQ in 1968 ms
+2026-11-19 13:34:34,865 INFO Telegram Proxy self-check OK: resPQ in 4905 ms
+2026-11-19 13:35:40,136 INFO Telegram Proxy self-check OK: resPQ in 1718 ms
+2026-11-19 13:36:51,793 INFO Telegram Proxy self-check OK: resPQ in 3233 ms
+2026-11-19 13:37:56,055 INFO Telegram Proxy self-check OK: resPQ in 1765 ms
+2026-11-19 13:39:02,221 INFO Telegram Proxy self-check OK: resPQ in 1937 ms
+2026-11-19 13:40:25,794 INFO Telegram Proxy self-check OK: resPQ in 2860 ms
+2026-11-19 13:41:29,565 INFO Telegram Proxy self-check OK: resPQ in 1735 ms
+2026-11-19 13:42:21,856 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:80: без ответа (отправлено 279 Б, 0.1 с)
+2026-11-19 13:42:27,871 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:443: без ответа (отправлено 285 Б, 0.7 с)
+2026-11-19 13:42:27,873 WARNING Telegram Proxy: 'USA_SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:42:27,899 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:80: без ответа (отправлено 408 Б, 0.0 с)
+2026-11-19 13:42:27,900 WARNING Telegram Proxy: 'USA_SOCKS-1' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:42:27,902 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:443: без ответа (отправлено 209 Б, 0.0 с)
+2026-11-19 13:42:27,903 WARNING Telegram Proxy: 'USA_SOCKS-1' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:42:27,904 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:80: без ответа (отправлено 368 Б, 0.0 с)
+2026-11-19 13:42:27,904 WARNING Telegram Proxy: 'USA_SOCKS-1' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:42:27,923 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'GERMANY-SOCKS-1' (127.0.0.1:1308)
+2026-11-19 13:42:27,928 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.222:443: без ответа (отправлено 221 Б, 0.0 с)
+2026-11-19 13:42:27,937 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.222:443: без ответа (отправлено 109 Б, 0.0 с)
+2026-11-19 13:42:27,938 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:42:27,939 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.222:80: без ответа (отправлено 319 Б, 0.0 с)
+2026-11-19 13:42:27,939 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:42:27,944 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.222:80: без ответа (отправлено 323 Б, 0.0 с)
+2026-11-19 13:42:27,944 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:42:27,969 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'USA_SOCKS-2' (127.0.0.1:1313)
+2026-11-19 13:43:02,089 INFO Telegram Proxy self-check OK: resPQ in 8311 ms
+2026-11-19 13:43:12,520 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.222:80: без ответа (отправлено 412 Б, 23.8 с)
+2026-11-19 13:43:12,520 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.222:80: без ответа (отправлено 428 Б, 23.8 с)
+2026-11-19 13:43:12,520 WARNING Telegram Proxy: 'USA_SOCKS-2' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:43:12,521 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.222:80: без ответа (отправлено 476 Б, 23.8 с)
+2026-11-19 13:43:12,521 WARNING Telegram Proxy: 'USA_SOCKS-2' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:44:32,452 INFO Telegram Proxy self-check OK: resPQ in 1860 ms
+2026-11-19 13:45:45,838 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.51:443: без ответа (отправлено 42 Б, 12.0 с)
+2026-11-19 13:45:54,016 INFO Telegram Proxy quick pick: answering 7 of 13
+2026-11-19 13:45:54,017 INFO Telegram Proxy: быстрый подбор -> 'USA_SOCKS-1' (127.0.0.1:1306)
+2026-11-19 13:45:54,017 WARNING Telegram Proxy self-check FAILED (TimeoutError: timed out after 12031 ms): ротация на 'USA_SOCKS-1', закрыто туннелей: 10
+2026-11-19 13:46:27,077 INFO Telegram Proxy quick pick: answering 7 of 13
+2026-11-19 13:47:14,743 INFO Telegram Proxy self-check OK: resPQ in 1500 ms
+2026-11-19 13:48:34,616 INFO Telegram Proxy self-check OK: resPQ in 1500 ms
+2026-11-19 13:49:48,254 INFO Telegram Proxy self-check OK: resPQ in 1639 ms
+2026-11-19 13:51:07,291 INFO Telegram Proxy self-check OK: resPQ in 3906 ms
+2026-11-19 13:52:41,855 INFO Telegram Proxy self-check OK: resPQ in 2750 ms
+2026-11-19 13:54:09,493 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 42 Б, 12.0 с)
+2026-11-19 13:54:11,916 WARNING Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:80: нет ответа 60 с после отправки — туннель закрыт
+2026-11-19 13:54:11,930 WARNING Telegram Proxy: 'USA_SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:54:28,258 WARNING Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:80: нет ответа 60 с после отправки — туннель закрыт
+2026-11-19 13:54:28,259 WARNING Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:80: нет ответа 60 с после отправки — туннель закрыт
+2026-11-19 13:54:28,259 WARNING Telegram Proxy: 'USA_SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:54:36,299 INFO Telegram Proxy quick pick: answering 4 of 13
+2026-11-19 13:54:36,309 INFO Telegram Proxy: быстрый подбор -> 'GERMANY-SOCKS-1' (127.0.0.1:1308)
+2026-11-19 13:54:36,311 WARNING Telegram Proxy self-check FAILED (TimeoutError: timed out after 12016 ms): ротация на 'GERMANY-SOCKS-1', закрыто туннелей: 11
+2026-11-19 13:54:45,125 INFO Telegram Proxy quick pick: answering 3 of 13
+2026-11-19 13:54:45,126 INFO Telegram Proxy: быстрый подбор -> 'USA_SOCKS-1' (127.0.0.1:1306)
+2026-11-19 13:54:45,958 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 455 Б, 0.8 с)
+2026-11-19 13:54:45,965 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.222:443: без ответа (отправлено 281 Б, 0.9 с)
+2026-11-19 13:54:45,965 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:54:45,965 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:443: без ответа (отправлено 177 Б, 0.9 с)
+2026-11-19 13:54:45,966 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:54:45,966 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:443: без ответа (отправлено 289 Б, 0.9 с)
+2026-11-19 13:54:45,967 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:54:45,967 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:443: без ответа (отправлено 313 Б, 0.9 с)
+2026-11-19 13:54:45,968 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:54:45,969 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 335 Б, 0.9 с)
+2026-11-19 13:54:45,969 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:54:45,969 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 91.105.192.100:443: без ответа (отправлено 165 Б, 0.9 с)
+2026-11-19 13:54:45,969 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:55:02,789 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 257 Б, 13.5 с)
+2026-11-19 13:55:02,790 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:443: без ответа (отправлено 293 Б, 12.9 с)
+2026-11-19 13:55:02,790 WARNING Telegram Proxy: 'USA_SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:55:02,791 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:443: без ответа (отправлено 161 Б, 13.5 с)
+2026-11-19 13:55:02,791 WARNING Telegram Proxy: 'USA_SOCKS-1' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:55:04,105 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 270 Б, 14.2 с)
+2026-11-19 13:55:04,105 INFO Telegram Proxy: 'USA_SOCKS-1' -> 149.154.167.222:80: без ответа (отправлено 356 Б, 14.2 с)
+2026-11-19 13:55:04,106 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 355 Б, 14.2 с)
+2026-11-19 13:55:04,107 WARNING Telegram Proxy: 'USA_SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:55:04,107 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 411 Б, 14.2 с)
+2026-11-19 13:55:04,107 WARNING Telegram Proxy: 'USA_SOCKS-1' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:55:04,108 INFO Telegram Proxy: 'USA_SOCKS-1' -> 91.105.192.100:80: без ответа (отправлено 314 Б, 14.2 с)
+2026-11-19 13:55:04,108 WARNING Telegram Proxy: 'USA_SOCKS-1' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 13:55:04,852 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'USA_SOCKS-2' (127.0.0.1:1313)
+2026-11-19 13:55:40,345 INFO Telegram Proxy self-check OK: resPQ in 1750 ms
+2026-11-19 13:56:51,884 INFO Telegram Proxy self-check OK: resPQ in 1406 ms
+2026-11-19 13:58:04,097 INFO Telegram Proxy self-check OK: resPQ in 1358 ms
+2026-11-19 13:59:14,524 INFO Telegram Proxy self-check OK: resPQ in 1969 ms
+2026-11-19 14:00:27,926 INFO Telegram Proxy self-check OK: resPQ in 2328 ms
+2026-11-19 14:01:27,710 INFO Telegram Proxy self-check OK: resPQ in 3188 ms
+2026-11-19 14:02:27,787 INFO Telegram Proxy self-check OK: resPQ in 1921 ms
+2026-11-19 14:03:40,495 INFO Telegram Proxy self-check OK: resPQ in 2141 ms
+2026-11-19 14:04:41,322 INFO Telegram Proxy self-check OK: resPQ in 1766 ms
+2026-11-19 14:05:53,447 INFO Telegram Proxy self-check OK: resPQ in 2421 ms
+2026-11-19 14:07:18,650 INFO Telegram Proxy self-check OK: resPQ in 4844 ms
+2026-11-19 14:08:20,006 INFO Telegram Proxy self-check OK: resPQ in 2171 ms
+2026-11-19 14:09:22,036 INFO Telegram Proxy self-check OK: resPQ in 1843 ms
+2026-11-19 14:10:33,616 INFO Telegram Proxy self-check OK: resPQ in 3110 ms
+2026-11-19 14:12:02,738 INFO Telegram Proxy self-check OK: resPQ in 1906 ms
+2026-11-19 14:13:37,680 INFO Telegram Proxy self-check OK: resPQ in 2359 ms
+2026-11-19 14:14:27,140 INFO Telegram Proxy self-check OK: resPQ in 1297 ms
+2026-11-19 14:15:39,021 WARNING Сбой подключения через 'USA_SOCKS-2': таймаут подключения к 127.0.0.1:1313. Ротация...
+2026-11-19 14:15:39,021 WARNING Telegram Proxy: 'USA_SOCKS-2' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:15:39,037 INFO Telegram Proxy: ручная ротация -> 'USA_SOCKS-3' (127.0.0.1:1327)
+2026-11-19 14:16:01,646 INFO Telegram Proxy self-check OK: resPQ in 8328 ms
+2026-11-19 14:17:04,962 INFO Telegram Proxy self-check OK: resPQ in 2250 ms
+2026-11-19 14:18:14,323 INFO Telegram Proxy self-check OK: resPQ in 2641 ms
+2026-11-19 14:19:45,331 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.41:80: без ответа (отправлено 290 Б, 15.2 с)
+2026-11-19 14:19:48,581 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.51:443: без ответа (отправлено 253 Б, 0.0 с)
+2026-11-19 14:19:48,589 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.51:443: без ответа (отправлено 42 Б, 0.0 с)
+2026-11-19 14:19:48,589 WARNING Telegram Proxy: 'USA_SOCKS-3' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:19:48,665 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.41:80: без ответа (отправлено 278 Б, 0.1 с)
+2026-11-19 14:19:48,665 WARNING Telegram Proxy: 'USA_SOCKS-3' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:19:48,673 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.41:80: без ответа (отправлено 294 Б, 0.1 с)
+2026-11-19 14:19:48,673 WARNING Telegram Proxy: 'USA_SOCKS-3' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:19:48,682 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.51:80: без ответа (отправлено 298 Б, 0.1 с)
+2026-11-19 14:19:48,682 WARNING Telegram Proxy: 'USA_SOCKS-3' 5 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:19:48,685 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.41:443: без ответа (отправлено 337 Б, 0.1 с)
+2026-11-19 14:19:48,685 WARNING Telegram Proxy: 'USA_SOCKS-3' 6 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:19:48,694 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.41:443: без ответа (отправлено 305 Б, 0.1 с)
+2026-11-19 14:19:48,695 WARNING Telegram Proxy: 'USA_SOCKS-3' 7 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:19:48,736 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'USA_SOCKS-4' (127.0.0.1:1326)
+2026-11-19 14:19:57,940 INFO Telegram Proxy quick pick: answering 5 of 13
+2026-11-19 14:19:57,941 INFO Telegram Proxy: быстрый подбор -> 'USA_SOCKS-1' (127.0.0.1:1306)
+2026-11-19 14:19:57,942 WARNING Telegram Proxy self-check FAILED (ConnectionError: closed after 0 of 1 bytes after 1733 ms): ротация на 'USA_SOCKS-1', закрыто туннелей: 10
+2026-11-19 14:20:20,554 INFO Telegram Proxy quick pick: answering 4 of 13
+2026-11-19 14:20:20,554 INFO Telegram Proxy: быстрый подбор -> 'GERMANY-SOCKS-1' (127.0.0.1:1308)
+2026-11-19 14:20:55,768 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 359 Б, 14.0 с)
+2026-11-19 14:20:55,768 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.50:80: без ответа (отправлено 439 Б, 14.0 с)
+2026-11-19 14:20:55,769 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:21:15,494 INFO Telegram Proxy self-check OK: resPQ in 2360 ms
+2026-11-19 14:22:55,585 INFO Telegram Proxy self-check OK: resPQ in 4733 ms
+2026-11-19 14:23:29,848 INFO Telegram Proxy self-check OK: resPQ in 2468 ms
+2026-11-19 14:25:15,540 INFO Telegram Proxy self-check OK: resPQ in 3109 ms
+2026-11-19 14:26:14,175 INFO Telegram Proxy self-check OK: resPQ in 2358 ms
+2026-11-19 14:26:52,676 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.51:443: без ответа (отправлено 241 Б, 0.0 с)
+2026-11-19 14:26:52,778 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:443: без ответа (отправлено 149 Б, 0.0 с)
+2026-11-19 14:26:52,778 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:26:52,792 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.41:80: без ответа (отправлено 407 Б, 0.0 с)
+2026-11-19 14:26:52,792 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:26:52,826 INFO Telegram Proxy: 'GERMANY-SOCKS-1' -> 149.154.167.51:80: без ответа (отправлено 290 Б, 0.1 с)
+2026-11-19 14:26:52,827 WARNING Telegram Proxy: 'GERMANY-SOCKS-1' 4 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:26:53,551 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'USA_SOCKS-2' (127.0.0.1:1313)
+2026-11-19 14:27:27,067 INFO Telegram Proxy self-check OK: resPQ in 1516 ms
+2026-11-19 14:28:57,157 INFO Telegram Proxy self-check OK: resPQ in 3437 ms
+2026-11-19 14:28:59,309 WARNING Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.51:443: нет ответа 60 с после отправки — туннель закрыт
+2026-11-19 14:30:13,905 INFO Telegram Proxy self-check OK: resPQ in 3453 ms
+2026-11-19 14:31:27,004 INFO Telegram Proxy self-check OK: resPQ in 2546 ms
+2026-11-19 14:32:25,593 INFO Telegram Proxy self-check OK: resPQ in 6281 ms
+2026-11-19 14:33:31,788 INFO Telegram Proxy self-check OK: resPQ in 1562 ms
+2026-11-19 14:34:39,094 INFO Telegram Proxy self-check OK: resPQ in 2108 ms
+2026-11-19 14:35:59,373 INFO Telegram Proxy self-check OK: resPQ in 3014 ms
+2026-11-19 14:36:43,892 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.222:80: без ответа (отправлено 396 Б, 20.7 с)
+2026-11-19 14:36:43,897 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.222:80: без ответа (отправлено 364 Б, 20.7 с)
+2026-11-19 14:37:02,952 INFO Telegram Proxy self-check OK: resPQ in 2375 ms
+2026-11-19 14:38:52,734 INFO Telegram Proxy self-check OK: resPQ in 3125 ms
+2026-11-19 14:39:55,135 INFO Telegram Proxy self-check OK: resPQ in 1750 ms
+2026-11-19 14:40:20,576 WARNING Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.41:443: нет ответа 60 с после отправки — туннель закрыт
+2026-11-19 14:41:20,008 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.222:80: без ответа (отправлено 315 Б, 12.9 с)
+2026-11-19 14:41:25,231 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.222:80: без ответа (отправлено 412 Б, 18.2 с)
+2026-11-19 14:41:25,232 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.222:80: без ответа (отправлено 460 Б, 18.2 с)
+2026-11-19 14:41:25,233 WARNING Telegram Proxy: 'USA_SOCKS-2' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:41:32,157 INFO Telegram Proxy self-check OK: resPQ in 11561 ms
+2026-11-19 14:42:29,617 INFO Telegram Proxy self-check OK: resPQ in 1328 ms
+2026-11-19 14:43:51,433 INFO Telegram Proxy self-check OK: resPQ in 2046 ms
+2026-11-19 14:44:29,264 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.166.120:80: без ответа (отправлено 364 Б, 20.7 с)
+2026-11-19 14:44:29,265 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.166.120:80: без ответа (отправлено 508 Б, 20.7 с)
+2026-11-19 14:44:29,265 WARNING Telegram Proxy: 'USA_SOCKS-2' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:44:58,807 INFO Telegram Proxy self-check OK: resPQ in 1296 ms
+2026-11-19 14:45:06,455 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.175.55:80: без ответа (отправлено 411 Б, 15.6 с)
+2026-11-19 14:45:06,648 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.175.55:80: без ответа (отправлено 363 Б, 15.8 с)
+2026-11-19 14:45:06,648 WARNING Telegram Proxy: 'USA_SOCKS-2' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:45:06,650 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.175.55:80: без ответа (отправлено 363 Б, 15.8 с)
+2026-11-19 14:45:06,651 WARNING Telegram Proxy: 'USA_SOCKS-2' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:45:32,507 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.222:80: без ответа (отправлено 396 Б, 27.4 с)
+2026-11-19 14:46:20,218 INFO Telegram Proxy self-check OK: resPQ in 7500 ms
+2026-11-19 14:47:28,735 INFO Telegram Proxy self-check OK: resPQ in 1265 ms
+2026-11-19 14:48:30,283 INFO Telegram Proxy self-check OK: resPQ in 1421 ms
+2026-11-19 14:49:32,487 INFO Telegram Proxy self-check OK: resPQ in 1280 ms
+2026-11-19 14:50:53,523 INFO Telegram Proxy self-check OK: resPQ in 2000 ms
+2026-11-19 14:51:55,568 INFO Telegram Proxy self-check OK: resPQ in 2266 ms
+2026-11-19 14:52:32,493 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.222:80: без ответа (отправлено 412 Б, 11.9 с)
+2026-11-19 14:52:32,813 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.222:80: без ответа (отправлено 396 Б, 10.2 с)
+2026-11-19 14:52:32,815 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.222:80: без ответа (отправлено 492 Б, 12.8 с)
+2026-11-19 14:52:32,815 WARNING Telegram Proxy: 'USA_SOCKS-2' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 14:53:00,208 INFO Telegram Proxy self-check OK: resPQ in 1984 ms
+2026-11-19 14:54:13,136 INFO Telegram Proxy self-check OK: resPQ in 1858 ms
+2026-11-19 14:55:16,837 INFO Telegram Proxy self-check OK: resPQ in 1703 ms
+2026-11-19 14:56:55,852 INFO Telegram Proxy self-check OK: resPQ in 2046 ms
+2026-11-19 14:57:59,635 INFO Telegram Proxy self-check OK: resPQ in 1264 ms
+2026-11-19 14:59:13,554 INFO Telegram Proxy self-check OK: resPQ in 1703 ms
+2026-11-19 15:00:19,894 INFO Telegram Proxy self-check OK: resPQ in 1406 ms
+2026-11-19 15:01:24,853 INFO Telegram Proxy self-check OK: resPQ in 1280 ms
+2026-11-19 15:02:48,444 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.51:443: без ответа (отправлено 117 Б, 0.0 с)
+2026-11-19 15:02:49,113 INFO Telegram Proxy: 'USA_SOCKS-2' -> 149.154.167.41:443: без ответа (отправлено 121 Б, 0.6 с)
+2026-11-19 15:02:49,113 WARNING Telegram Proxy: 'USA_SOCKS-2' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 15:02:49,834 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'USA_SOCKS-3' (127.0.0.1:1327)
+2026-11-19 15:03:17,083 INFO Telegram Proxy self-check OK: resPQ in 2985 ms
+2026-11-19 15:03:25,539 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.41:80: без ответа (отправлено 463 Б, 10.2 с)
+2026-11-19 15:03:25,540 INFO Telegram Proxy: 'USA_SOCKS-3' -> 149.154.167.50:80: без ответа (отправлено 359 Б, 10.2 с)
+2026-11-19 15:03:25,540 WARNING Telegram Proxy: 'USA_SOCKS-3' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 15:03:25,566 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'USA_SOCKS-4' (127.0.0.1:1326)
+2026-11-19 15:03:41,585 INFO Telegram Proxy: 'USA_SOCKS-4' -> 149.154.167.41:80: без ответа (отправлено 395 Б, 10.2 с)
+2026-11-19 15:03:41,600 INFO Telegram Proxy: 'USA_SOCKS-4' -> 149.154.167.41:80: без ответа (отправлено 539 Б, 10.2 с)
+2026-11-19 15:03:41,601 WARNING Telegram Proxy: 'USA_SOCKS-4' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 15:03:41,653 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'USA_SOCKS-5' (127.0.0.1:1099)
+2026-11-19 15:04:26,149 INFO Telegram Proxy self-check OK: resPQ in 2250 ms
+2026-11-19 15:05:38,039 INFO Telegram Proxy self-check OK: resPQ in 7139 ms
+2026-11-19 15:07:03,219 INFO Telegram Proxy self-check OK: resPQ in 2421 ms
+2026-11-19 15:08:20,362 INFO Telegram Proxy self-check OK: resPQ in 1766 ms
+2026-11-19 15:09:46,698 INFO Telegram Proxy self-check OK: resPQ in 9844 ms
+2026-11-19 15:10:42,045 INFO Telegram Proxy self-check OK: resPQ in 1671 ms
+2026-11-19 15:11:53,717 INFO Telegram Proxy self-check OK: resPQ in 2046 ms
+2026-11-19 15:13:00,277 INFO Telegram Proxy self-check OK: resPQ in 4188 ms
+2026-11-19 15:14:15,814 INFO Telegram Proxy self-check OK: resPQ in 2125 ms
+2026-11-19 15:16:00,983 INFO Telegram Proxy self-check OK: resPQ in 6703 ms
+2026-11-19 15:16:30,058 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.167.222:80: без ответа (отправлено 460 Б, 15.4 с)
+2026-11-19 15:16:30,060 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.167.222:80: без ответа (отправлено 460 Б, 15.4 с)
+2026-11-19 15:16:30,061 INFO Telegram Proxy: 'USA_SOCKS-5' -> 149.154.167.222:80: без ответа (отправлено 428 Б, 15.4 с)
+2026-11-19 15:16:30,061 WARNING Telegram Proxy: 'USA_SOCKS-5' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 15:16:36,295 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> '🇩🇪 GERMANY 5 VLESS TCP' (127.0.0.1:1106)
+2026-11-19 15:17:13,081 INFO Telegram Proxy self-check OK: resPQ in 234 ms
+2026-11-19 15:18:15,757 INFO Telegram Proxy self-check OK: resPQ in 796 ms
+2026-11-19 15:18:42,850 WARNING Telegram Proxy: 'USA_SOCKS-5' -> 91.105.192.100:443: нет ответа 60 с после отправки — туннель закрыт
+2026-11-19 15:20:06,887 INFO Telegram Proxy self-check OK: resPQ in 1016 ms
+2026-11-19 15:21:12,107 INFO Telegram Proxy self-check OK: resPQ in 235 ms
+2026-11-19 15:22:14,767 INFO Telegram Proxy self-check OK: resPQ in 235 ms
+2026-11-19 15:23:16,760 INFO Telegram Proxy self-check OK: resPQ in 358 ms
+2026-11-19 15:24:08,812 INFO Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' -> 91.105.192.100:443: без ответа (отправлено 221 Б, 27.3 с)
+2026-11-19 15:24:08,813 WARNING Telegram Proxy: 'USA_SOCKS-5' -> 91.105.192.100:443: нет ответа 60 с после отправки — туннель закрыт
+2026-11-19 15:24:09,557 INFO Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' -> 91.105.192.100:80: без ответа (отправлено 443 Б, 28.2 с)
+2026-11-19 15:24:09,557 WARNING Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' 2 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 15:24:09,558 INFO Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' -> 91.105.192.100:80: без ответа (отправлено 487 Б, 28.0 с)
+2026-11-19 15:24:09,558 WARNING Telegram Proxy: '🇩🇪 GERMANY 5 VLESS TCP' 3 раз(а) подряд без ответа от сервера — исключён на 60s
+2026-11-19 15:24:09,641 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> '🇫🇮 FINLAND 4 VLESS TCP' (127.0.0.1:1082)
+2026-11-19 15:24:28,760 INFO Telegram Proxy: РОТАЦИЯ (текущий недоступен) -> 'USA_SOCKS-1' (127.0.0.1:1306)

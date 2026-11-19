@@ -1,0 +1,280 @@
+Xray 26.10.21 (Xray, Penetrates Everything.) 1b1647c (go1.27.3 windows/amd64)
+A unified platform for anti-censorship.
+2026/11/18 22:28:39.089868 [Info] infra/conf/serial: Reading config: &{Name:C:\proj\vless2socks\runtime\mods\chains\chain-29.front\config.json Format:json}
+2026/11/18 22:28:39.116638 [Warning] core: Xray 26.10.21 started
+2026/11/18 22:28:59.975042 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:31:19.198754 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:33:28.336222 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with via-main: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:33:29.422778 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:33:35.513656 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:34:08.991262 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:38:20.298793 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:40:05.821893 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:40:20.834461 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:40:38.946912 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:48:37.154269 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:48:56.501766 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:49:01.114345 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with via-main: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:49:04.642268 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with via-main: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:49:06.595133 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with via-main: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:49:07.119224 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:49:07.279175 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:49:24.294380 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:49:26.552804 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:49:26.646234 [Error] app/dispatcher: non existing tag for platform initialized detour: via-main
+2026/11/18 22:49:26.646234 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with via-main: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:49:52.855771 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:49:57.319393 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:50:07.999448 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:50:09.254880 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:50:23.070113 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:50:31.212479 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:50:39.601342 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:50:54.625719 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:51:00.569769 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:51:12.412057 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:51:23.097991 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:51:27.424964 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:51:48.400674 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:51:48.951548 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:51:50.283314 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with via-main: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:51:55.469429 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with via-main: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:52:09.901326 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:52:11.573220 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:52:12.328110 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with via-main: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:52:14.303207 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with via-main: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 22:52:22.608946 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:52:38.027940 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:52:53.922374 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:52:55.182644 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:53:08.313260 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:53:18.905934 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:53:30.667831 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:53:32.377691 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:53:39.580053 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:53:46.094719 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:54:03.758467 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:54:17.271162 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:54:31.875656 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:54:34.694150 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:54:57.187184 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:54:59.030162 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:55:11.422994 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:55:17.469500 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:55:34.294757 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:55:38.996372 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:55:41.594213 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:55:42.118916 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:56:04.496246 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:56:09.784740 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:56:37.339944 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:56:38.749263 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:56:48.592937 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:56:54.636926 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:57:14.840365 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:57:18.411684 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:57:31.207080 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:57:32.617811 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:57:43.760233 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:57:46.095365 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:58:05.783977 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 22:58:10.418801 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:58:25.242501 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:58:29.526412 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:58:40.509902 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:58:41.407283 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:59:05.710003 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:59:17.497624 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:59:21.804540 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:59:23.318474 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:59:48.550271 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 22:59:52.899076 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:00:01.111843 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:00:12.881688 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:00:27.378300 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:00:29.542235 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:00:45.776042 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:00:49.311831 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:01:07.915503 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:01:12.463066 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:01:25.239720 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:01:37.922303 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:01:45.380714 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:01:54.713350 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:02:04.970557 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:02:11.207424 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:02:21.159269 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:02:35.204029 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:02:50.245590 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:02:52.650638 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:03:02.932110 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:03:13.383168 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:03:19.376805 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:03:35.218416 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:03:39.318911 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:03:42.526631 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:04:03.356829 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:04:10.961148 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with via-main: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 23:04:15.941244 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:04:27.257578 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with via-main: Head "http://www.gstatic.com/generate_204": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2026/11/18 23:04:28.482627 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 23:04:33.173948 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:04:37.056869 [Error] app/dispatcher: non existing tag for platform initialized detour: via-main
+2026/11/18 23:04:37.056869 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with via-main: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:04:40.146582 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 23:04:41.849143 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:05:00.422965 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:05:16.601335 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:05:31.684885 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 23:05:37.958219 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:05:42.131588 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 23:05:47.687879 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 23:06:05.940992 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:06:13.308589 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:06:19.428225 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:06:23.456243 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:06:42.274362 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:06:42.653012 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:07:08.631712 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 23:07:09.834908 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:07:29.898540 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:07:33.162680 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:07:40.506225 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:07:45.874674 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:07:59.645852 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:08:13.780991 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:08:20.833060 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:08:21.312560 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:08:43.370640 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:08:44.408503 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:09:10.576005 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:09:15.303076 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:09:29.753197 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:09:32.608070 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:09:47.641499 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:09:50.058449 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:10:15.639775 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:10:16.770343 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 23:10:25.202738 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:10:32.235758 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:10:47.347011 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:10:57.058321 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:11:03.562155 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:11:08.530194 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:11:26.266702 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:11:38.521794 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:11:41.522913 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:11:42.651814 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:11:59.715783 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:12:07.476084 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:12:21.502546 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 23:12:37.436386 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:12:43.207341 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:12:53.978147 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:13:07.269932 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:13:16.387228 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:13:19.664347 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:13:24.209919 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:13:49.190816 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:13:56.168893 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:14:00.530307 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:14:04.621749 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:14:25.760463 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:14:28.668291 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:14:55.574143 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:14:55.741884 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:15:09.854799 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:15:11.812426 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:15:35.131577 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:15:38.115758 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:15:45.720938 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 23:15:59.107590 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:16:02.233818 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:16:14.923021 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:16:24.597057 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:16:34.677886 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:16:48.095901 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:16:56.452235 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:17:08.453459 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:17:09.833070 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:17:27.870248 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:17:32.619633 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:17:51.854956 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:17:55.401424 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:18:01.972949 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:18:09.762333 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:18:32.576748 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:18:34.499438 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:18:50.425492 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:18:53.988606 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:18:59.900199 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:19:09.448067 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 23:19:22.068722 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:19:33.745708 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:19:48.956343 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:19:52.223789 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:20:03.683738 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:20:07.451051 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:20:36.701700 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:20:38.425624 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:20:39.174606 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 23:20:43.823267 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:21:04.471271 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:21:16.994387 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:21:20.185998 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:21:38.822111 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:21:43.898585 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:21:51.715350 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:22:09.235342 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 23:22:11.391440 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:22:27.525203 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:22:36.625177 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:22:44.703412 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:22:46.655633 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:23:12.723560 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:23:14.568455 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:23:30.782053 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:23:32.631383 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:23:43.311826 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:23:47.947494 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:24:00.423779 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:24:07.654527 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": io: read/write on closed pipe
+2026/11/18 23:24:21.185173 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:24:25.163765 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:24:45.962741 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:24:52.627510 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:25:02.265576 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:25:14.104824 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:25:25.097689 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:25:25.100917 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:25:43.331553 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:25:53.120555 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:26:00.109959 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:26:10.202999 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:26:23.744504 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:26:33.447107 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:26:54.954289 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:26:58.059545 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:27:05.025366 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:27:10.427304 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:27:21.177408 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:27:27.288273 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:27:39.135875 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:27:54.956959 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:28:00.620504 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:28:02.347014 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:28:32.253154 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:28:34.219719 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:28:40.935017 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:28:56.794481 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:29:10.147656 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:29:13.735911 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:29:31.132514 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:29:39.006403 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:29:52.924025 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:29:56.622559 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:30:09.422231 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:30:17.088291 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:30:34.199401 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:30:34.347354 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF
+2026/11/18 23:40:59.917750 [Warning] app/observatory/burst: error ping http://www.gstatic.com/generate_204 with par-unit-1: Head "http://www.gstatic.com/generate_204": EOF

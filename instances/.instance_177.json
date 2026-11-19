@@ -1,0 +1,32 @@
+{
+  "name": "🇩🇪 GERMANY 5 VLESS MSK BRIDGE",
+  "order": 205,
+  "url": "vless://76906c68-574c-0005-9294-e6220945167f@brumsk.un1.pro:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=brumsk.un1.pro&fp=edge&pbk=e0Qs3ZJ4wbMJm6JwU2MfwTEwUwRjDwEbspsq0taHlhQ#%F0%9F%87%A9%F0%9F%87%AA%20GERMANY%205%20VLESS%20MSK%20BRIDGE",
+  "listen": "127.0.0.1:1280",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": false,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_656892d400",
+  "groups": [
+    "g_2824a36300"
+  ],
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-210",
+  "dnd_pos": 209.0,
+  "sendThrough": "auto"
+}

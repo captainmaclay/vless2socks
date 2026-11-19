@@ -1,0 +1,31 @@
+{
+  "name": "🇱🇻 Latvia",
+  "order": 312,
+  "url": "vless://ee483a33-2c9a-4d4a-8829-a04964551828@194.9.118.65:443?encryption=none&security=reality&type=tcp&headerType=none&flow=xtls-rprx-vision&sni=edge-lv.mirrorgrid.net&fp=firefox&pbk=HVUrZDaHEO1OZbCSj9pa8l6gCdYAXIbUC8xDMGVPxEg&sid=99e4aa1823799a6f&spx=%2FrsKZ4_3zQJ8lRLHK8Ct-FjUGjKqC-tmM#%F0%9F%87%B1%F0%9F%87%BB%20Latvia",
+  "listen": "127.0.0.1:1120",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": false,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_90bf8f93ee",
+  "groups": [
+    "g_184e4a6841"
+  ],
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-317",
+  "sendThrough": "auto"
+}

@@ -1,0 +1,220 @@
+{
+ "hosts": {
+  "at3.un1.pro": [
+   "152.53.51.247"
+  ],
+  "brukzn.un1.pro": [
+   "176.32.32.67"
+  ],
+  "brumsk.un1.pro": [
+   "45.81.33.73",
+   "45.91.52.117",
+   "45.91.53.50",
+   "45.91.53.51"
+  ],
+  "brunsk.un1.pro": [
+   "195.133.53.23"
+  ],
+  "brurst.un1.pro": [
+   "78.153.136.5"
+  ],
+  "bruspb.un1.pro": [
+   "176.57.215.43"
+  ],
+  "by1.un1.pro": [
+   "45.141.78.172"
+  ],
+  "ch1.un1.pro": [
+   "143.246.202.219"
+  ],
+  "ee2.un1.cloud": [
+   "5.181.201.3"
+  ],
+  "fi1.un1.cloud": [
+   "2.26.149.80"
+  ],
+  "fi4.un1.pro": [
+   "144.31.150.233"
+  ],
+  "fi5.un1.cloud": [
+   "2.26.149.90"
+  ],
+  "fi6.un1.cloud": [
+   "66.151.35.204"
+  ],
+  "fi7.un1.pro": [
+   "2.26.149.66"
+  ],
+  "fi8.un1.cloud": [
+   "66.151.34.182"
+  ],
+  "fr2.un1.pro": [
+   "143.246.209.178"
+  ],
+  "ger1.un1.cloud": [
+   "109.66.241.40"
+  ],
+  "ger2.un1.cloud": [
+   "89.144.35.100"
+  ],
+  "ger2.un1.pro": [
+   "89.144.35.153"
+  ],
+  "ger3.un1.pro": [
+   "89.144.35.164"
+  ],
+  "ger4.un1.pro": [
+   "213.179.69.90"
+  ],
+  "ger5.un1.pro": [
+   "45.141.79.191"
+  ],
+  "ger6.un1.pro": [
+   "151.242.147.237"
+  ],
+  "kr1.un1.pro": [
+   "103.218.173.14"
+  ],
+  "kz1.un1.cloud": [
+   "91.224.74.173"
+  ],
+  "kz2.un1.pro": [
+   "91.224.74.70"
+  ],
+  "kz3.un1.cloud": [
+   "2.135.147.39"
+  ],
+  "kz4.un1.pro": [
+   "95.56.251.66"
+  ],
+  "kz5.un1.cloud": [
+   "2.135.147.101",
+   "2.135.147.113"
+  ],
+  "lt1.un1.pro": [
+   "48.103.207.90"
+  ],
+  "lv3.un1.pro": [
+   "72.56.52.67"
+  ],
+  "md1.un1.pro": [
+   "176.125.243.187"
+  ],
+  "nl1.un1.pro": [
+   "132.243.166.9"
+  ],
+  "nl2.un1.pro": [
+   "157.173.30.127"
+  ],
+  "nl4.un1.pro": [
+   "45.141.78.172"
+  ],
+  "office.ed-it.ru": [
+   "217.69.222.86"
+  ],
+  "pl1.un1.pro": [
+   "45.141.79.191"
+  ],
+  "pl2.un1.pro": [
+   "45.141.78.172"
+  ],
+  "ro1.un1.pro": [
+   "80.96.112.125"
+  ],
+  "ru1.un1.pro": [
+   "193.233.48.175"
+  ],
+  "ru3.un1.pro": [
+   "144.31.129.180"
+  ],
+  "sw3.un1.cloud": [
+   "167.104.106.215"
+  ],
+  "tr3.un1.pro": [
+   "91.228.227.34"
+  ],
+  "tr4.un1.pro": [
+   "45.141.79.191"
+  ]
+ },
+ "external-controller": "127.0.0.1:64220",
+ "secret": "7601c9d9e0e5d4bc7aeba38ecbacd136",
+ "allow-lan": false,
+ "mode": "rule",
+ "log-level": "info",
+ "ipv6": false,
+ "find-process-mode": "strict",
+ "geo-auto-update": false,
+ "profile": {
+  "store-selected": false,
+  "store-fake-ip": false
+ },
+ "tun": {
+  "enable": true,
+  "stack": "mixed",
+  "device": "v2s-system",
+  "auto-route": true,
+  "auto-detect-interface": false,
+  "strict-route": false,
+  "dns-hijack": [
+   "any:53",
+   "tcp://any:53"
+  ],
+  "route-address": [
+   "0.0.0.0/1",
+   "128.0.0.0/1"
+  ],
+  "route-exclude-address": [
+   "10.0.0.0/8",
+   "172.16.0.0/12",
+   "192.168.0.0/16",
+   "169.254.0.0/16",
+   "100.64.0.0/10",
+   "224.0.0.0/4",
+   "255.255.255.255/32"
+  ],
+  "mtu": 9000
+ },
+ "dns": {
+  "enable": true,
+  "ipv6": false,
+  "enhanced-mode": "redir-host",
+  "fake-ip-range": "198.19.0.1/16",
+  "use-hosts": true,
+  "use-system-hosts": true,
+  "nameserver": [
+   "https://1.1.1.1/dns-query#v2s-main",
+   "https://8.8.8.8/dns-query#v2s-main"
+  ],
+  "proxy-server-nameserver": [
+   "https://1.1.1.1/dns-query#v2s-direct",
+   "https://77.88.8.8/dns-query#v2s-direct"
+  ]
+ },
+ "proxies": [
+  {
+   "name": "v2s-main",
+   "type": "socks5",
+   "server": "127.0.0.1",
+   "port": 1888,
+   "udp": true
+  },
+  {
+   "name": "v2s-direct",
+   "type": "direct",
+   "udp": true,
+   "interface-name": "Беспроводная сеть"
+  }
+ ],
+ "rules": [
+  "IP-CIDR,10.0.0.0/8,v2s-direct,no-resolve",
+  "IP-CIDR,172.16.0.0/12,v2s-direct,no-resolve",
+  "IP-CIDR,192.168.0.0/16,v2s-direct,no-resolve",
+  "IP-CIDR,169.254.0.0/16,v2s-direct,no-resolve",
+  "IP-CIDR,100.64.0.0/10,v2s-direct,no-resolve",
+  "IP-CIDR,127.0.0.0/8,v2s-direct,no-resolve",
+  "IP-CIDR,224.0.0.0/4,v2s-direct,no-resolve",
+  "IP-CIDR,255.255.255.255/32,v2s-direct,no-resolve",
+  "MATCH,v2s-main"
+ ]
+}

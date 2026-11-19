@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<checkpoint date="17.11.2026" time="13:43" project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_remove_chain25_1326.xml">
+  <task>WorkProxy :1030 split: рабочие ресурсы через WG (Proxy-7), остальной интернет через мост chain-26 (:2005) с IP моста.</task>
+  <steps>
+    <s n="1" done="13:43">Бэкапы: C:\proj\vless2socks_backups\settings_before_workproxy_split_20261117_134249.json, instances_before_workproxy_split_20261117_134249.json, xray-config-1030_before_workproxy_split_20261117_134249.json</s>
+    <s n="2" done="13:47">Причина: в xray-config-1030.json всё вне AllowedIPs (и DNS tcp://8.8.8.8) уходит в outbound fallback = socks 127.0.0.1:1015 (fallbackProxy узла по умолчанию = System Proxy), а :1015 сейчас не пропускает трафик (curl google через :1015 -> 000 2 s). jira 200 1.03 s, google/youtube 000 ~3 s, ipify пусто. :2005 (bridge-in chain-26) по 15.7 открыт только до office.ed-it.ru:51820 и пробы gstatic:80 (ipify через :2005 -> TLS reset). IP моста (hop1 :1124) = 176.125.243.55.</s>
+    <s n="3" done="13:55">Код: vless2socks/xray/config_builder.py _split_tunnel_fallback - при bridge_via (On-Bridge) fallback = порт моста; vless2socks/chain_runtime.py - ANY_DEST, split_tunnel_url(), _bridge_rules/_bridge_dests_of понимают ANY_DEST (bridge-in -> hop целиком); mods/chains/chains_watcher.py - для WG split-tunnel узла bridge_dests += ANY_DEST. Сборка 1030 из .instance_1.json проверена: fallback -> 127.0.0.1:2005.</s>
+    <s n="4" done="13:48">mod_host.py --mod-restart chains --background (rc=0, 13:47:35). 13:48:10 chain-26 started via :1124, bridge :2005 (bridge-in -> hop1 целиком); 13:48:12 NODE_RESTART Proxy-7 :1030 ok; xray-config-1030.json 13:48:13 fallback -> 127.0.0.1:2005.</s>
+    <s n="5a" done="13:48:42">curl :1030: jira 200 0.86 s; google 204 0.55 s; youtube 200 1.15 s; ipify 176.125.243.55 (= :2005 и :1124 мост).</s>
+    <s n="6" done="13:48">Тесты: tests.test_wireguard_support (+проверка On-Bridge fallback) tests.test_chain_runtime (+test_split_tunnel_wireguard_node_bridge_carries_everything) - 60 OK.</s>
+    <s n="5b" done="13:50">Форк Work (fork.mjs headless, 9250, копия профиля): jira "System Dashboard - Ed-IT Jira" без формы входа; google.com "Google". Форк остановлен. Живой Chrome не трогали.</s>
+    <s n="spec" done="13:51">SYSTEM_PROFILE_SPEC.md 15.7: строка-исключение для WireGuard split tunnel.</s>
+    <s n="5c" done="13:51:49">Через 3 мин: jira 200 0.90 s; google 204 0.58 s; youtube 200 1.08 s; ipify :1030 176.125.243.55 (= :2005, :1124).</s>
+  </steps>
+  <state>ГОТОВО 13:52. Остаток: при смене моста hop1 IP выхода меняется вместе с мостом (ожидаемо); :1015 не пропускает трафик (не трогали).</state>
+  <rules>Без коммита/push; не трогать :1015, LeakGuard, set-11; не перезапускать gui.py/main.py; рестарт мода только mod_host.py --mod-restart chains --background.</rules>
+</checkpoint>

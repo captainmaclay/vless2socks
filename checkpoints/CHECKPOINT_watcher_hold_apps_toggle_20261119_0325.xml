@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: Watcher-блок вне пула + toggle "без дубля" в моде Приложения. Остановлено безопасно: 5-часовой лимит 85% 19.11.2026 03:20.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_reserve2_donor_20261118_2340.xml. Сессия b3b02c7b-0d94-466b-941f-5bb79e39a41e. -->
+<checkpoint date="19.11.2026" time="03:25" reason="usage-85" usage_5h="85" resets_at="19.11.2026 04:40"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_reserve2_donor_20261118_2340.xml">
+
+  <environment>
+    <item name="git" checked="03:20">Ветка dev, 48 файлов изменено, ничего не закоммичено и не запушено (ahead 0). Push - только по команде пользователя.</item>
+    <item name="живой vless2socks" checked="03:15">Программу (gui.py) пользователь перезапускал сам около 02:50 (новые pid). Ранее в 02:10 я перезапускал мод цепочек (mod_host.py --mod-restart chains --background) и веб-окна (quit-событие + launch.open_main_webui / open_profiles_webui) после npm run build. Правки Watcher и мода Приложения сделаны ПОСЛЕ той сборки и того перезапуска - до пользователя не дошли.</item>
+    <item name="живые данные" checked="03:00">Резервный узел 2 = chain-35 (включён, 1 звено), donor_nodes true. settings.json/instances.json пользователя только читались.</item>
+    <item name="сабагенты" checked="03:24">Все завершены, процессов и занятых портов (8920-8959) не осталось.</item>
+  </environment>
+
+  <done>
+    <item id="reserve2_donor">Резервный узел 2, донор вне очереди, два резерва на звено - сделано и протестировано (--full ALL GREEN 80 шардов/816 тестов), отчёт пользователю дан. Контракт: webui_proto\docs\RESERVE2_DONOR_CONTRACT.md. Попутно: tests\test_host_web_startup.py (часы в kill_running_bridges), e2e api.systun.spec.ts и api.rsvnode.spec.ts (зависимость от живых настроек).</item>
+    <item id="dpi">Ответ про обход DPI ТСПУ дан в чат (RU VPS первым звеном, Reality, XHTTP+CDN, фрагментация ClientHello, AmneziaWG). Предложено добавить фрагментацию в chain_runtime - ответа пользователя нет.</item>
+    <item id="cpu">Замер CPU: vless2socks около 9% машины (16 потоков), xray 4.5%, gui.py 1.6% (около 26% одного ядра в простое), веб-окна 1.4%.</item>
+    <item id="apps_clone">Мод Приложения: настройка settings apps_chain_clone (bool, деф. false = подключение к обычной цепочке без дубля; служебные On-Bridge копируются всегда). API GET/PUT /api/main/mod/apps/chain_clone, поля copy/clone в пикере, ветка дубля в chain_use (webui_proto\backend\main_ui\mod_apps.py). Фронт: шестерёнка apps-gear в шапке раздела (Popover apps-gear-menu, переключатель apps-gear-clone "Создавать дубль цепочки") в webui_proto\frontend\src\main\mods\apps\index.tsx, api.ts, dialogs.tsx. Тесты: webui_proto\backend\test_mod_apps_clone.py (13), e2e main.modapps.clone.spec.ts (3), шард pytest.test_mod_apps_clone в run_shards.mjs; TESTIDS.md, docs\main\api_mod_apps.md. --affected после этого: всё зелёное, кроме флака main.proxies#2/3 (в одиночку 2/2 OK). tsc чисто.</item>
+    <item id="watcher_hold">Watcher-блок: держанный узел теперь уходит из пула авто-подбора, а не закрепляется. Причины: chains_units.py:983-987 (_keep запускал ref единицы даже на паузе Watcher), chains_units.py:1007-1010 (донор открывал единицу, следующий keep закрывал - цикл), chains_watcher.py:729-740 (_keep_up: авто-звено 1 с held ref продолжало стартовать). Правка: chains_model.picked_hold(hop); chains_units _unit_hold/_donor_open; chains_watcher _hop1_hold (нет другого - стоп цепочки reason=watcher_hold); texts.ts hold_tip. Тест webui_proto\backend\test_watcher_hold_pool.py (8). pytest test_api+test_donor_watcher+test_watcher_hold_pool: 100 passed, tsc чисто. e2e не гонялись. Пробел: авто-звенья 2..N не изменены (живой held-узел там не покидается до отказа).</item>
+    <subagents>Watcher-сабагент остановлен по лимиту, правка цельная, тесты зелёные, e2e не гонял. Сабагент toggle в модальном окне остановлен по лимиту ДО первой правки (ничего не менял).</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Шаг 0 - sync: показать пользователю изменённые файлы репо vless2socks (git status). Push - только по команде пользователя (в этой задаче он так и сказал).</item>
+    <item n="2">Toggle "Подключать к цепочке без дубля" в МОДАЛЬНОМ окне по шестерёнке в Моды - Приложения (запрос пользователя, через сабагента opus фоном). Найдено: своего модального окна у мода нет; есть Popover AppsGear (index.tsx, testid apps-gear*) и общий ModsMenu (main\mods\index.tsx ~136-270). План: AppsGear сделать Dialog (@/components/ui/dialog, как в apps\dialogs.tsx); одна строка-переключатель "Подключать к цепочке без дубля", checked = !apps_chain_clone, PUT enabled: !v (настройку не переименовывать, по умолчанию поведение не меняется); подсказка про оба положения и что служебные On-Bridge копируются всегда; testid apps-settings-dlg / apps-settings-noclone; обновить TESTIDS.md, main.modapps.clone.spec.ts, test_mod_apps_clone.py; tsc, pytest, run_shards --only "modapps" --ports 8940-8959.</item>
+    <item n="3">Watcher: прогнать e2e затронутого (шарды с hold/watcher/stoplist) и по желанию закрыть пробел для авто-звеньев 2..N - сказать пользователю о пробеле.</item>
+    <item n="4">Основной агент: run_shards --affected, затем один --full до ALL GREEN (флаки OK* под нагрузкой - упомянуть, не чинить; падает в одиночку - разобрать).</item>
+    <item n="5">Довести до пользователя: npm run build в webui_proto\frontend, затем перезапуск мода цепочек и веб-окон штатно: скрипт C:\Users\Admin\AppData\Local\Temp\claude\c761ecf202704c8f\b3b02c7b-0d94-466b-941f-5bb79e39a41e\scratchpad\restart_live.py (quit_webui main/profiles/chains, mod_host.restart_command("chains", background=True), открыть окна; печать с sys.stdout.reconfigure(encoding="utf-8")). Перезапуск пользователь ранее разрешил ("сделай сам сборку и перезапусти"); если сомнение - спросить. После - проверить /api/state и /api/main/mod/apps/chain_clone на портах веб-окон (8765/8766).</item>
+    <item n="6">Отчёт пользователю: где toggle и как работает, правка Watcher (причины, что будет при единственном узле в наборе, пробел 2..N), итоги тестов, что перезапущено.</item>
+    <item n="7">Не делать без команды: commit/push, правка Tk-окон, фрагментация ClientHello в chain_runtime, разбор нагрузки gui.py.</item>
+  </remaining>
+
+<sync generated="2026-11-19T03:20:38+03:00" since="2026-11-18T23:45:32+03:00" transcript="C:\Users\Admin\.claude-6\projects\C--Vendor-C-Profiles-Cli-Profile-6\b3b02c7b-0d94-466b-941f-5bb79e39a41e.jsonl">
+  <skills>
+  </skills>
+  <repos>
+    <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="48" ahead="0" commits_in_chat="0" touched="chains_model.py, mods/apps/apps_texts.py, mods/chains/chains_units.py, mods/chains/chains_watcher.py, tests/test_host_web_startup.py, webui_proto/e2e/tests/api.systun.spec.ts"/>
+  </repos>
+  <specs_no_git>
+  </specs_no_git>
+</sync>
+<progress title="сабагенты" stage="2" total="2" elapsed_sec="1067" tokens_new="281034" tokens_out="46976" tokens_cache="12886615">
+  <stage n="1" name="Watcher hold: drop from pick p" min="15" status="done" actual_sec="1047"/>
+  <stage n="2" name="Apps mod: toggle in gear modal" min="15" status="current" actual_sec="20"/>
+</progress>
+
+  <rules>
+    <rule>Сабагенты - model opus, фоном, раздельное владение файлами и портами (основной run_shards - порты по умолчанию; сабагенты - 8920-8939, 8940-8959).</rule>
+    <rule>Процессы убивать только по своему pid, никогда по имени образа (хук kill_guard).</rule>
+    <rule>Тесты - только webui_proto\e2e\run_shards.mjs (+ npx tsc --noEmit, pytest в webui_proto\.venv); Tk-набор не гонять. --affected после правок, один --full до ALL GREEN в конце.</rule>
+    <rule>Рабочую систему (settings.json/instances.json, IPC 10199) не менять; перезапуск только штатно (mod-restart, quit-событие веб-окон).</rule>
+    <rule>Ничего не коммитить и не пушить без команды. Делать ровно сказанное.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks (C:\proj\vless2socks, ветка dev): toggle "без дубля" в модальном окне мода Приложения и правка Watcher-блока.
+Сначала прочитай целиком точку остановки C:\proj\vless2socks\checkpoints\CHECKPOINT_watcher_hold_apps_toggle_20261119_0325.xml и загрузи скиллы claude-subagent-models и vless2socks-tests.
+Затем python -I C:\Users\Admin\.claude-6\skills\progress-status\scripts\progress.py resume <этот XML>.
+Шаг 0 - sync: показать пользователю список изменённых файлов репо vless2socks; push - только по его команде.
+Затем remaining по номерам: 2 - toggle "Подключать к цепочке без дубля" в модальном окне ⚙ мода Приложения (сабагент opus фоном, план в XML); 3 - e2e для правки Watcher; 4 - run_shards --affected и один --full до ALL GREEN; 5 - npm run build и штатный перезапуск мода цепочек и веб-окон (restart_live.py), проверка API; 6 - отчёт.
+Ничего не коммитить и не пушить без команды. В конце коротко отчитайся: toggle (где, как работает), Watcher (причины, правка, пробел для звеньев 2..N), тесты, что перезапущено.
+]]></continue_prompt>
+</checkpoint>

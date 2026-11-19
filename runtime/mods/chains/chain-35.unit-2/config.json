@@ -1,0 +1,97 @@
+{
+ "log": {
+  "loglevel": "warning",
+  "access": "none"
+ },
+ "inbounds": [
+  {
+   "tag": "chain-in",
+   "listen": "127.0.0.1",
+   "port": 1916,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": true,
+    "ip": "127.0.0.1"
+   },
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls",
+     "quic"
+    ],
+    "routeOnly": false
+   }
+  },
+  {
+   "tag": "chain-http",
+   "listen": "127.0.0.1",
+   "port": 11916,
+   "protocol": "http",
+   "settings": {},
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls"
+    ],
+    "routeOnly": false
+   }
+  },
+  {
+   "tag": "probe-1",
+   "listen": "127.0.0.1",
+   "port": 63287,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": false,
+    "ip": "127.0.0.1"
+   },
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls",
+     "quic"
+    ],
+    "routeOnly": false
+   }
+  }
+ ],
+ "outbounds": [
+  {
+   "tag": "hop1",
+   "protocol": "socks",
+   "settings": {
+    "servers": [
+     {
+      "address": "127.0.0.1",
+      "port": 1017
+     }
+    ]
+   }
+  }
+ ],
+ "routing": {
+  "domainStrategy": "AsIs",
+  "rules": [
+   {
+    "type": "field",
+    "inboundTag": [
+     "chain-in",
+     "chain-http"
+    ],
+    "outboundTag": "hop1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "probe-1"
+    ],
+    "outboundTag": "hop1"
+   }
+  ]
+ }
+}

@@ -1,0 +1,33 @@
+{
+  "name": "🇺🇸 USA 3 VLESS TCP",
+  "order": 116,
+  "url": "vless://6b5987ec-5332-4aa8-8ad8-891d41120613@usa3.un1.cloud:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=usa3.un1.cloud&fp=edge&pbk=Ef3MlZmKu6OYxX7EotP_-FJPdfRmhrOZQpqqPAVAzz4&sid=6ba85179e30d4fc2#%F0%9F%87%BA%F0%9F%87%B8%20USA%203%20VLESS%20TCP",
+  "listen": "127.0.0.1:1192",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "",
+  "xrayLegacyConfig": false,
+  "killswitch": false,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_9374a75b39",
+  "groups": [
+    "g_41380bbb81"
+  ],
+  "bridge": true,
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-122",
+  "dnd_pos": 120.0,
+  "sendThrough": "none"
+}

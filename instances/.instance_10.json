@@ -1,0 +1,33 @@
+{
+  "name": "USA_SOCKS-4",
+  "order": 0.09,
+  "url": "socks5://qFEULG:aXD5Uv@72.56.180.46:8000",
+  "listen": "127.0.0.1:1326",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": true,
+  "system_proxy": true,
+  "System_Proxy": true,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-256",
+  "dnd_pos": 9.0,
+  "chain_bridge": {
+    "chain": "chain-16",
+    "port": 2008
+  },
+  "telegram_proxy": true,
+  "TelegramProxy": true,
+  "bridgeVia": "127.0.0.1:2008",
+  "sendThrough": "auto"
+}

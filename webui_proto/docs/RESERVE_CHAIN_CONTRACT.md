@@ -23,7 +23,8 @@
   Цепочка доступна во всех обычных эндпоинтах /api/chains/{cid}/... (звенья, авто, сабцепочки, units, direct и т.д.).
 - Резерв уровня: в `hop.parallel` (и в per-unit списках) допустим спец-id `"@reserve"` = «через Резервный узел»
   (outbound уровня -> SOCKS локального порта резервной цепочки). Остальные id — как сейчас (узлы).
-  Режим как сейчас: только при отказе основного, по приоритету, failover ~2 с.
+  Режим как сейчас: только при отказе основного, по приоритету. Скорость failover задаёт пресет скорости (ниже):
+  отказ с отказом соединения / выход процесса - сразу, молчащий участник - за observatory + 5 с (max: 10 с).
 - `reserve_pool.default_all=true` -> уровни без своих резервов получают `"@reserve"` (а не узлы пула).
 - Миграция: старый `reserve_pool.nodes` (узлы по приоритету) -> звено 1 резервной цепочки (первый узел)
   + сабцепочки по одному узлу на каждый следующий (приоритет сохраняется). `reserve_pool.auto` -> авто звена.
@@ -74,3 +75,15 @@
   звено 1 каждой сабцепочки. Ответ: `{applied:[{hop, unit}], skipped:[{hop, unit, reason}], chain:<Chain>, reserve:<GET
   /api/reserve>}`. 404 — нет цепочки/звена/единицы; 409 (POST) — выключено / это сама резервная цепочка / её нет.
 - Снять с конкретного звена можно и старым `DELETE /api/chains/{cid}/hops/{i}/parallel/@reserve` (`?unit=` для единиц).
+
+## Пресет скорости и observatory уровней (19.11.2026)
+- Лестница уровня с "@reserve" / "@reserve2" / узлами-резервами - observatory xray `probeInterval` из пресета
+  `chains_speed_preset` (`chain_speed.observatory_interval()`): max 5s (было 2s), fast 5s, eco 10s, min 30s. Молчащий
+  участник уходит из лестницы за интервал + таймаут observatory 5 с: max / fast 10 с (было 7), eco 15 с, min 35 с.
+  Front («Главный ∥ мост», burstObservatory): max / fast 10s, eco 20s, min 30s, sampling 2. Таблица пресетов -
+  `vless2socks/chain_speed.py` `_TABLE`, docs/main/api_settings.md; замеры CPU - docs/CPU_PROFILE.md.
+- Интервал пишется в конфиг только при старте xray цепочки; цепочки со старым интервалом - `stale` / `pending_restart`
+  в `GET /api/settings/chains_speed`, «Применить сейчас» (`POST /api/settings/chains_speed/apply`) перезапускает их
+  (разрыв соединений на несколько секунд). max <-> fast цепочки устаревшими не делает (интервалы те же).
+- `chain_speed` не читается -> `chain_runtime.PAR_PROBE_INTERVAL` "5s", `chain_front.PAR_PROBE_INTERVAL` "10s".
+- Интервалы burstObservatory front не меняем (решение 19.11.2026: ~0.13 % на front при 10s, ~0.06 % при 20/30s).

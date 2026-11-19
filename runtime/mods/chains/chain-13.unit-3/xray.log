@@ -1,0 +1,4 @@
+Xray 26.10.21 (Xray, Penetrates Everything.) 1b1647c (go1.27.3 windows/amd64)
+A unified platform for anti-censorship.
+2026/11/19 13:19:46.387361 [Info] infra/conf/serial: Reading config: &{Name:C:\proj\vless2socks\runtime\mods\chains\chain-13.unit-3\config.json Format:json}
+2026/11/19 13:19:46.397461 [Warning] core: Xray 26.10.21 started

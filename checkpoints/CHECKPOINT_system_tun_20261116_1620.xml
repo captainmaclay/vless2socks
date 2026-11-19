@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: vless2socks главный узел + системный TUN - набор "Главный узел - прямые". Остановлено по 5-часовому лимиту 94% 16.11.2026 16:20.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1550.xml (её блоки environment, done, rules остаются в силе - читать обе).
+     Сессия b28a3c1e-e530-4503-916f-d9f8610a4cbd (профиль ~/.claude-6). -->
+<checkpoint date="16.11.2026" time="16:20" reason="usage-85" usage_5h="94" resets_at="16.11.2026 20:50"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1550.xml">
+
+  <environment>
+    <item name="без изменений">Рабочие vless2socks, LeakGuard, Happ не перезапускались; TUN не включался; брандмауэр не трогался; ничего не закоммичено и не запушено. Остальное - как в environment предыдущей точки.</item>
+    <item name="pktmon">pktmon status без прав администратора отвечает "Access is denied" - идёт ли захват от сессии 6248bae6, не проверено. Проверить из админской консоли: pktmon status; если идёт - pktmon stop, pktmon filter remove.</item>
+    <item name="usage-guard">Сигнал в начале чата (15:55, 87%) был ложным: state.json содержал данные другой сессии. Сигнал 16:17 (93-94%, окно до 20:50) - настоящий. Недельный лимит 85%, сброс 18.11.2026 14:00.</item>
+  </environment>
+
+  <done>
+    <item id="leakguard-tests">LeakGuard: сборка тестового проекта Release + tools\test_shards.ps1 - ALL OK 81/81 (16.11 16:00). Код LeakGuard в этом чате не менялся.</item>
+    <item id="A2">Сабагент ядра A2 (остановка запрошена в 16:18, итоговый отчёт на момент записи не получен - состояние проверить по файлам и тестам). По данным других сабагентов и touched.py он успел:
+      - API-файл C:\proj\vless2socks\build\system_tun_direct_api.md (16:17) - публичный API ядра набора прямых, ЧИТАТЬ ПЕРВЫМ;
+      - chains_model.py: SERVICE_DIRECT_SET, DIRECT_SET_NAME, direct_set(data), direct_set_view, функции набора (SYSTEM_TUN_SET = "all:vless" помечена как старая);
+      - новые модули system_tun_direct.py (фасад view / refresh / add / remove / candidates) и vless2socks\direct_probe.py (проба);
+      - gui.py, mods\chains\chains_console.py, chains_texts.py, chains_watcher.py;
+      - host_web\settings.py (16:06): system_tun_snapshot(app), system_tun_set(app, vals), ключ system_tun в snapshot(), ops settings.system_tun.get / .set / .direct_refresh / .direct_add / .direct_remove / .bypass;
+      - MODS_CONTRACT.md (раздел "System TUN / главный узел", строки ~1629-1727) и build\system_tun_brief.md (строки ~125-163) - набор прямых уже описан;
+      - тесты tests\test_system_tun_direct_set.py (в т.ч. класс HostWebTest), tests\test_system_tun_core.py. Результаты прогона неизвестны.</item>
+    <item id="H">Сабагент host_web H остановлен хуком до первой правки (только читал). Выводы - в remaining 2.</item>
+    <item id="D">Сабагент документации D остановлен хуком до первой правки. Выводы - в remaining 4.</item>
+    <subagents>A2 (ядро) и W2 (web UI, webui_proto\**, порты тестов 8781-8789) - остановка запрошена через SendMessage в 16:18, ответы на момент записи не получены. H и D завершены без правок. Что успел W2 - неизвестно: проверить git status / git diff по webui_proto и tsc.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Проверить состояние после остановки A2 и W2: git status; .venv\Scripts\python.exe -m unittest tests.test_system_tun_core tests.test_system_tun_direct_set tests.test_system_tun_runtime tests.test_chains_mod tests.test_app_tun; cd webui_proto\frontend и npx tsc --noEmit. Убедиться, что нет оставшихся тестовых процессов (xray-direct из проб, node/chrome на портах 8781-8789). Сверить код ядра с remaining 1 предыдущей точки: пул hop1 = набор, кто direct в config_builder, перепроверка раз в 30 мин и при смене сети в gui._system_tun_supervise, пустой набор - TUN не поднимается, leakguard_state pool = набор, кнопка в Tk. Недоделанное - доделать (сабагент ядра).</item>
+    <item n="2">host_web: согласовать формат и имена. Сейчас system_tun_snapshot отдаёт direct_set в низкоуровневом виде chains_model.direct_set_view (items, total, manual, problem + отдельные probe, candidates), а web UI (W2) делается по контракту: direct_set = {nodes[{sid,name,host,port,mode,ok,ms,checked}], probing, checked, alive, warning, error} - это вид фасада system_tun_direct.view(app). Имена system_tun_direct_refresh / _add / _remove в host_web\settings.py заняты op-обработчиками (app, args), функции system_tun_direct_view нет; system_tun_direct.remove бросает KeyError (нужен ValueError с русским текстом). Решение по умолчанию: перевести system_tun_snapshot на вид фасада, поправить тесты HostWebTest, веб-бэкенд вызывает ops settings.system_tun.* . Проверить обход tun_bypass для узлов в host_web\overview.py и proxies.py (op .bypass покрывает только цепочки). Свой тест tests\test_host_web_system_tun.py.</item>
+    <item n="3">Web UI (webui_proto\**): довести начатое W2 по HTTP-контракту: GET /api/settings/system_tun с полем direct_set; POST /api/settings/system_tun/direct/refresh; POST /api/settings/system_tun/direct {sid}; DELETE /api/settings/system_tun/direct/{sid}; песочница с имитацией пробы; блок "Работают напрямую (набор главного узла)" в Settings.tsx (список, авто/вручную, результат пробы, кнопка "Обновить прямые", добавить/убрать, предупреждение, ошибка пустого набора); api.ts, типы, mock.ts, gen types, API.md, docs\main; e2e ui.systun / api.systun. Связать реальный бэкенд с host_web по итогам п.2.</item>
+    <item n="4">Документация (после п.2): в build\system_tun_brief.md пометить строки 17-18 (пул all:vless) как заменённые дополнением; описать фасад system_tun_direct и REST-эндпоинты web UI в MODS_CONTRACT.md и brief; в MODS_CONTRACT.md: формат direct_set в settings.system_tun.get привести к выбранному, system_tun_problem - третье значение "главный узел ещё не создан", direct_remove убирает и auto-узел.</item>
+    <item n="5">Полная проверка: python unittest (как в п.1 + tests.test_host_web_*), npx tsc --noEmit, node webui_proto\e2e\run_shards.mjs --full два раза до ALL GREEN, LeakGuard tools\test_shards.ps1 (было 81/81).</item>
+    <item n="6">Отчёт пользователю и вопрос о живой проверке - как remaining 5 предыдущей точки (npm run build, перезапуск vless2socks, build.bat LeakGuard, включение system_tun - только по явному "да"). После проверки перечислить изменённое в vless2socks и leakGuard и спросить про коммит/push.</item>
+    <item n="7">Не делать без явной команды: коммит/push vless2socks и leakGuard, перезапуск рабочих программ, включение TUN, lg apply/revert/strict, правила брандмауэра, auditpol.</item>
+  </remaining>
+
+  <sync generated="2026-11-16T16:18:02+03:00" since="2026-11-16T15:55:36+03:00" transcript="C:\Users\Admin\.claude-6\projects\C--Vendor-C-Profiles-Cli-Profile-6\b28a3c1e-e530-4503-916f-d9f8610a4cbd.jsonl">
+    <skills>
+    </skills>
+    <repos>
+      <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="229" ahead="0" commits_in_chat="0" touched="MODS_CONTRACT.md, chains_model.py, gui.py, host_web/settings.py, mods/chains/chains_console.py, mods/chains/chains_texts.py, mods/chains/chains_watcher.py, system_tun_direct.py, tests/test_system_tun_core.py, tests/test_system_tun_direct_set.py, vless2socks/direct_probe.py"/>
+    </repos>
+    <specs_no_git>
+    </specs_no_git>
+  </sync>
+
+  <progress title="v2s: набор прямых" stage="1" total="5" elapsed_sec="1237" tokens_new="488334" tokens_out="114765" tokens_cache="10968161">
+    <stage n="1" name="ядро+host_web" min="25" status="current" actual_sec="1237"/>
+    <stage n="2" name="web UI" min="15" status="pending" actual_sec="0"/>
+    <stage n="3" name="доки" min="5" status="pending" actual_sec="0"/>
+    <stage n="4" name="тесты" min="20" status="pending" actual_sec="0"/>
+    <stage n="5" name="отчёт" min="3" status="pending" actual_sec="0"/>
+  </progress>
+
+  <rules>
+    <rule>Сабагентов запускать на последнем Fable (model: fable), работу разбивать на сабагентов максимально, делать быстро (указания пользователя 16.11.2026). Учитывать расход: 4 параллельных сабагента на Fable съели около 90% 5-часового окна за 20 минут - запускать после сброса окна и следить за лимитом.</rule>
+    <rule>Раздельное владение файлами: ядро / host_web / web UI (webui_proto\**) / документация / LeakGuard. Контракт - build\system_tun_brief.md и build\system_tun_direct_api.md.</rule>
+    <rule>vless2socks: коммит, push, перезапуск рабочей программы, живая проверка TUN/UAC - только по команде пользователя. LeakGuard: apply/revert, strict, брандмауэр, build.bat поверх работающего GUI - только с явным да.</rule>
+    <rule>Проверки curl: env без *_PROXY и --socks5-hostname; НЕ --noproxy '*'.</rule>
+    <rule>Тесты vless2socks - скилл vless2socks-tests; python - .venv\Scripts\python.exe -m unittest. Падение test_needed_nodes_reads_the_settings - чужая регрессия.</rule>
+    <rule>Типографика: прямые кавычки, дефис, без ёлочек.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks: главный узел + системный TUN, набор "Главный узел - прямые" (C:\proj\vless2socks, C:\myFiles\leakGuard).
+Сначала прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1620.xml, предыдущую точку C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1550.xml, контракт C:\proj\vless2socks\build\system_tun_brief.md и API ядра C:\proj\vless2socks\build\system_tun_direct_api.md; загрузи скиллы vless2socks-tests, progress-status.
+Затем python -I C:\Users\Admin\.claude-6\skills\progress-status\scripts\progress.py resume C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1620.xml.
+Шаг 0 - синхронизация: блок skills пуст - пропустить. Репо vless2socks в sync - функция недоделана, коммит/push только по команде пользователя: НЕ коммитить и НЕ пушить, перечислить и спросить после remaining 5.
+Затем remaining 1 (проверка состояния после остановленных сабагентов) сам, remaining 2-4 через сабагентов на Fable (model: fable) с раздельным владением файлами, remaining 5 (полная проверка) сам, remaining 6 - короткий отчёт и вопрос о живой проверке.
+Ограничения: не перезапускать vless2socks/LeakGuard/Happ, не включать TUN, не трогать брандмауэр, не коммитить/пушить без явной команды. curl-проверки без --noproxy, env без *_PROXY.
+В конце коротко отчитайся: что сделано по набору прямых, результаты тестов (unittest, tsc, run_shards --full x2, LeakGuard tests), что нужно для живой проверки.
+]]></continue_prompt>
+</checkpoint>

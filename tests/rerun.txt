@@ -1,0 +1,3 @@
+test_globe_click: rc=0 8s Ran 16 tests in 6.763s OK
+test_conf_batch_gui: rc=0 44s Ran 49 tests in 43.738s OK
+DONE

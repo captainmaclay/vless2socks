@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: цепочки vless2socks - "Избранное" (наборы), быстрейший по пингу (fast), резерв WG/AmneziaWG с приватными копиями и блокировкой оригиналов. Остановлено безопасно по просьбе пользователя 09.11.2026 08:40.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_onbridge_chains_20261108_1552.xml. Сессия e912e214-27ad-4d5c-8740-b3fc953c63c2 (профиль ~/.claude-6). Продолжать в новом чате по промпту в continue_prompt. -->
+<checkpoint date="09.11.2026" time="08:40" reason="user" usage_5h="54" resets_at="09.11.2026 12:20" usage_7d="97" resets_at_7d="11.11.2026 14:00"
+            project="C:\proj\vless2socks (= C:\myFiles\vless2socks, junction)" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_onbridge_chains_20261108_1552.xml">
+
+  <environment>
+    <item name="git vless2socks" checked="08:36">Ветка feature/apps-mod, БЕЗ коммитов: незакоммичено всё (моды Приложения и Цепочки и всё этого чата). proxys/Chrome_Socket_13xx и proxys/ink/* созданы действиями пользователя - не трогать.</item>
+    <item name="рабочая программа" checked="02:12">Моды chains и apps перезапущены мной в 02:11 по команде пользователя (на коде до копий/сокета? НЕТ - на коде с правилом "одно приложение на служебную цепочку"; позже пользователь, судя по скриншоту 07:48 с кнопкой "Копия" и пунктом "Через свой сокет узла", перезапускал моды сам). Код ПОСЛЕ этого (merge-исправление, fast, reserve, NODE_RESERVE хоста) в рабочей программе НЕ работает: нужен перезапуск GUI vless2socks (gui.py изменён) и модов - только по команде пользователя.</item>
+    <item name="данные пользователя" checked="07:32">Цепочка chain-2 "ARGENTINA 1 VLESS TCP.vless": правка пользователя (другой прокси + 🔒) была потеряна багом перезаписи сторожем - пользователь должен повторить после перезапуска. Discord (discord4) держит служебную chain-6 напрямую - после перезапуска мода apps должен сам перейти на копию (migrate_service_chains).</item>
+    <item name="процессы" checked="08:36">Фоновый полный прогон тестов сабагента хоста (run_tests.py --all, лог C:\Users\Admin\AppData\Local\Temp\claude\4a4c01060af6817b\e912e214-27ad-4d5c-8740-b3fc953c63c2\scratchpad\H\all2.log) может ещё идти - результат не известен; других своих процессов нет.</item>
+    <item name="живые замеры" checked="00:40">Потери пакетов на VLESS-узлах: 36 из 177 узлов 4 отказа из 4, у живых повторы TCP 1,2/3,2/7,2 с. Вопрос пользователю про увеличение таймаутов проверки (VIA_PROBE_S 5, PROBE_S 8) остался без ответа.</item>
+  </environment>
+
+  <done>
+    <item id="lock-sets">Звено: служебный id hop-N (выдаётся при открытии меню), тип звена, 🔒 закрепление (без автоподбора), наборы прокси (sets, all:type). chains_model, chain_strip, chains_console, chains_picker. MODS_CONTRACT "Hop service id, hop type, 🔒 lock and proxy sets".</item>
+    <item id="views">Мод chains отдаёт вид карточек по IPC VIEWS / VIEW (chain_strip.view_to_dict/view_from_dict); мод apps рисует цепочку видом из мода chains; окно выбора собранной цепочки с картинками (mods/apps/apps_chain_chooser.py). MODS_CONTRACT "The mod apps shows a chain as the mod chains draws it".</item>
+    <item id="clones-socket">Служебные цепочки приложениям даются только как КОПИЯ (clone_chain, clone_of), оригинал заблокирован для приложений; звено "🔌 Через свой сокет узла" (hop "socket": true) - узел используется через свой локальный порт, автоподбор может брать разные типы. Перевод старых данных (migrate_service_chains в apps). Кнопка "⧉ Копия". MODS_CONTRACT "Copies of chains and a hop via the node's own socket".</item>
+    <item id="merge-fix">Баг "звено возвращается к старому прокси и теряет 🔒": сторож сохранял снимок начала прохода поверх всего ключа. Исправлено: chains_model.merge3 / save_merged; сторож _save_data (слияние, приоритет сохранённого), _set_hop_ref не трогает закреплённое/изменённое звено; окно chains commit со слиянием (приоритет своей правки). tests/test_chains_merge.py (регрессия ловит баг на старом коде). MODS_CONTRACT "Storing chains never reverts another writer".</item>
+    <item id="core-fast-reserve">Ядро (сабагент A, завершён): наборы multi-type (types), без from_app (уточнение пользователя: Избранное = свои наборы, диапазон автоподбора звена); fast (быстрейший по пингу, FAST_GAIN 30 % и 100 мс, FAST_HOLD_S 300); reserve (звенья 2..N, WG/AmneziaWG, NODE_RESERVE, приватные копии: WG - xray outbounds, AmneziaWG - vless2socks/chain_awg.py PrivateAWG mihomo через bridge-in цепочки); reserve_problem, reserved_sids, nodes_to_stop, состояние "reserved" и "cands". Файлы: chains_model.py, mods\chains\chains_watcher.py, vless2socks\chain_runtime.py, vless2socks\chain_awg.py (новый), mods\chains\chains_host.py, tests\test_chains_fast.py (новый), tests\test_chains_model.py, tests\test_chain_runtime.py. 353 теста OK. vless2socks.spec: добавлен vless2socks.chain_awg в MOD_IMPORTS.</item>
+    <item id="host-reserve">Хост (сабагент H): NODE_RESERVE sid chain [имя] / NODE_RESERVE sid - 0; ответ {"ok", "sid", "stopped"} / {"ok": false, "error"}; хранение cfg["chain_reserve"] (instances.json, переживает перезапуск); NODE_LIST "reserved"; NODE_START/NODE_RESTART отказ "зарезервирован цепочкой имя"; блок в start_async и _start_internal (все пути старта), start_proxies_throttled, watcher; бейдж "🔒 резерв цепочки" в Обзоре; apps_watcher не стартует и не берёт в правила. Файлы: gui.py, vless2socks\ipc_server.py, mod_host.py, mods\apps\apps_watcher.py, tests\test_node_reserve.py (20 тестов). Набор 190 тестов OK; первый полный прогон 2047, падения: 3 его (исправлены), test_chain_runtime (был сломан посреди правки A - сейчас файл компилируется), test_app_tun.test_mihomo_of_the_program_is_compared (не связан). Второй полный прогон - результат не известен.</item>
+    <item id="specs">MODS_CONTRACT.md: раздел "Fastest favorites with reserved exits" (цель пользователя, Избранное, fast, reserve, хост).</item>
+    <subagents>A (ядро) - завершён полностью. H (хост) - остановлен безопасно, правки целые (py_compile OK), его второй полный прогон может ещё идти. C (окна) - остановлен до правок: файлы не менял; его план в remaining 3.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Сделано (08:45): второй полный прогон хоста run_tests.py --all - 2100 тестов OK, 2 пропущено (после окон прогнать снова).</item>
+    <item n="2">Решения хоста на обсуждение с пользователем: запрещать ли резерв узла, который едет по цепочке как выход (chain_bridge); метка резерва в закладке самого прокси (сейчас только бейдж в Обзоре). Решения ядра: владелец прокси при конфликте - более ранняя по порядку цепочка; у reserve-звена с 🔒 резервируется только текущий; копия цепочки теряет reserve.</item>
+    <item n="3">Окна (сабагент C не начал; файлы: mods\chains\chains_console.py, chains_picker.py (CRLF), chains_texts.py (CRLF), chain_strip.py, mods\apps\apps_console.py, apps_texts.py, apps_chain_chooser.py, tests test_chains_mod/test_chain_strip/test_apps_mod):
+      a) "Набор" -> "Избранное" (ru/en); подменю звена через sets_for(data, type_, hop_=h, nodes) с числом прокси; "Без избранного", "＋ Новое избранное тип" (для reserve "WireGuard + AmneziaWG"), изменить, удалить; окно "Управление избранным…" (имя, типы, число, set_users, изменить/удалить).
+      b) SetPicker с несколькими типами (types) и серыми строками по reserve_problem; new_set/edit_set передают types.
+      c) Флажки "⚡ Самый быстрый (по пингу)" (set_hop_fast) и "🛡 Резерв" (set_hop_reserve) с подтверждением списка nodes_to_stop; взаимоисключение с "🔌 Через свой сокет узла".
+      d) chain_strip: примечания "⚡ быстрейший · N мс", "🛡 резерв N (подтверждено M)", "⭐ имя · N"; подсказка звена со списком cands; HopView нужны поля (cands, fast, reserve) + _HOP_KEYS и view_from_dict (для VIEWS); серые зарезервированные узлы в HopPicker (hop_problem резерв не проверяет - проверять в окне по NODE reserved).
+      e) Мод apps: мастер "⚡ Цепочка из избранного…" (избранное для bridge1 VLESS и для выхода WG+AmneziaWG, создание через SetPicker, подтверждение nodes_to_stop, цепочка [bridge1 fast + набор, выход fast + reserve + набор], owner = приложение, первой в подгруппу цепочек) и те же пункты меню звена в мини-редакторе.
+      f) Тесты, скриншоты в фоне (tools\ui_shot.py), раздел реализации окон в MODS_CONTRACT.md. Делать сабагентами (пользователь просил), model opus, файлы без пересечений.</item>
+    <item n="4">Прогон: tests.test_chains_mod tests.test_chain_strip tests.test_chains_model tests.test_chains_fast tests.test_chains_socket tests.test_chains_merge tests.test_chain_runtime tests.test_chain_bridge tests.test_onbridge_host tests.test_node_reserve tests.test_apps_mod tests.test_apps_model tests.test_apps_host - зелёное.</item>
+    <item n="5">Коротко отчитаться и СПРОСИТЬ разрешения перезапустить GUI vless2socks (gui.py изменён) и моды chains/apps. После перезапуска (только чтение): VIEWS мода chains, NODE_LIST reserved, что Discord перешёл на копию chain-6, что цепочки работают; напомнить пользователю повторить правку chain-2 (другой прокси + 🔒) и показать, как собрать цепочку Discord из Избранного.</item>
+    <item n="6">Открытые вопросы пользователю: таймауты проверки (VIA_PROBE_S/PROBE_S) и ещё одна попытка при потерях пакетов; флажок "через сокет" в мини-редакторе apps.</item>
+    <item n="7">Не делать без команды пользователя: коммит и push feature/apps-mod, слияние в main, перезапуск рабочей программы и модов, TUN/UAC, правка или остановка узлов пользователя, резерв реальных узлов.</item>
+  </remaining>
+
+  <!-- Блок sync по repos сознательно пуст: правило проекта - коммит и push vless2socks только по команде пользователя (touched этого чата: MODS_CONTRACT.md, chain_strip.py, chains_model.py, gui.py, mod_host.py, mods/apps/*, mods/chains/*, tests/*; proxys/* - действия пользователя). Скиллы не менялись. -->
+  <sync generated="2026-11-09T08:34:59+03:00" since="2026-11-09T00:30:35+03:00" transcript="C:\Users\Admin\.claude-6\projects\C--Users-Admin-Downloads-Cli-Profile-6\e912e214-27ad-4d5c-8740-b3fc953c63c2.jsonl">
+    <skills/>
+    <repos/>
+    <specs_no_git/>
+  </sync>
+  <progress/>
+
+  <rules>
+    <rule>Коммит, push, слияние, перезапуск рабочей программы vless2socks и модов, TUN/UAC, правка и остановка узлов пользователя, резерв реальных узлов - только по команде пользователя. Коммиты без соавторства Claude, push по скиллу github-push (captainmaclay).</rule>
+    <rule>Тесты - .venv\Scripts\python.exe -X utf8 (у системного Python нет cryptography). GUI-проверки только в фоне (скилл gui-background-tests), скриншоты через tools\ui_shot.py, никогда снимок экрана.</rule>
+    <rule>Окончания строк: CRLF - chains_watcher.py, chains_texts.py, chains_picker.py, test_chain_strip? (проверять file), SYSTEM_PROFILE_SPEC.md, README.md; остальные LF. Не sed -i (ломает CRLF), heredoc в bash ненадёжен - патчи python-скриптами с newline="" из scratchpad.</rule>
+    <rule>Перезапуск мода: QUIT на его порт (chains 10196, apps 10197), дождаться, что PING не отвечает, затем mod_host.ensure_running(m) (первая попытка chains может не подняться, пока старый процесс останавливает xray - повторить). Длинные ответы порта мода читать mod_host.request_control (send_control режет 256 байт).</rule>
+    <rule>Сабагенты - model opus, параллельно с непересекающимися файлами; пользователь просит делать через сабагентов. Не импортировать классы TestCase по имени в другие тест-модули (прогоняются дважды).</rule>
+    <rule>Ключи WG и URL прокси в логах и отчётах не печатать. Тексты по-русски, прямые кавычки, дефис, без ёлочек и длинных тире.</rule>
+    <rule>Решения пользователя 09.11.2026: Избранное = свои наборы прокси (несколько, для звеньев каждого типа; выбор набора для звена = диапазон автоподбора); цель - discord.exe -> быстрейший рабочий VLESS из Избранного -> быстрейший рабочий WG/AmneziaWG из Избранного -> интернет; WG/AmneziaWG - приватные копии цепочки с блокировкой оригиналов (резерв); служебные On-Bridge цепочки приложениям только копией.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу над цепочками vless2socks: Избранное, быстрейший по пингу, резерв WG/AmneziaWG (C:\proj\vless2socks, ветка feature/apps-mod).
+Сначала прочитай целиком точку остановки C:\proj\vless2socks\checkpoints\CHECKPOINT_favorites_reserve_20261109_0840.xml (что сделано, состояние, правила) и в MODS_CONTRACT.md разделы в конце файла от "Hop service id, hop type" до "Fastest favorites with reserved exits"; загрузи скиллы progress-status и gui-background-tests.
+Затем progress.py resume C:\proj\vless2socks\checkpoints\CHECKPOINT_favorites_reserve_20261109_0840.xml (python -I C:\Users\Admin\.claude-6\skills\progress-status\scripts\progress.py): плана нет - просто продолжить.
+Шаг 0 - синхронизация: блок sync пуст (vless2socks коммитится только по команде пользователя, скиллы не менялись) - пропустить.
+Затем remaining 3 (окна - сабагентами opus с непересекающимися файлами), 4 (прогон тестов). Потом remaining 5: коротко отчитайся и СПРОСИ разрешения перезапустить GUI vless2socks и моды chains/apps; после команды - проверки только чтением и подсказка пользователю, как собрать цепочку Discord из Избранного. Вопросы remaining 2 и 6 задать пользователю коротко.
+Не делать без команды пользователя: коммит и push, слияние в main, перезапуск рабочей программы и модов, TUN/UAC, правка, остановка или резерв реальных узлов.
+В конце коротко отчитайся: что сделано в окнах, результаты тестов, что ждёт команды.
+]]></continue_prompt>
+</checkpoint>

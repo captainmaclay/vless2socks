@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки по просьбе пользователя: Auto-Rotation vless2socks + leakGuard StrictFirewall. 12.11.2026 14:00, 5h 81%.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_autorotation_leakguard_20261112_1245.xml. Сессия d3b645d0-e1ea-4f89-b289-d9a9e2016c5d (профиль ~/.claude-6). -->
+<checkpoint date="12.11.2026" time="14:00" reason="user-request" usage_5h="81" resets_at="12.11.2026 15:00"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_autorotation_leakguard_20261112_1245.xml">
+
+  <environment>
+    <item name="firewall" checked="13:30">StrictFirewall выключен (автооткат 13:12:15). DefaultOutboundAction=Allow, правила L1.allow LeakGuard остались включены (безвредно при Allow).</item>
+    <item name="audit" checked="13:10">Аудит WFP "Filtering Platform Connection" = Failure (было No Auditing; снимок scratchpad auditpol_before.txt). Откат: auditpol /set /subcategory:"Filtering Platform Connection" /failure:disable. Packet Drop = No Auditing.</item>
+    <item name="security-log" checked="13:30">Журнал Security увеличен 20 МБ -> 100 МБ (Circular). Откат: wevtutil sl Security /ms:20971520.</item>
+    <item name="elevation">ConsentPromptBehaviorAdmin=0: Start-Process powershell -Verb RunAs -WindowStyle Hidden выполняется с правами админа без запроса UAC (так делали аудит и выгрузку 5157; результат писать в файл с маркером DONE).</item>
+    <item name="vless2socks git" checked="13:50">dev = main = origin/dev = origin/main = 65bc8e1. Коммиты чата: 1055c91 (мосты цепочек), 0116db7 (server_health пинг), 65bc8e1 (updater окно cmd). Незакоммичено только чужое: proxys/*, checkout.xml, *_1099.bat, rerun.txt/res1.txt/shard_rerun.txt - не коммитить.</item>
+    <item name="vless2socks app">Работает, НЕ перезапускалось - новые фиксы (мосты цепочек, пинг) вступят в силу после перезапуска приложения (только по команде пользователя).</item>
+    <item name="leakGuard" checked="14:00">C:\myFiles\leakGuard: HEAD 1ed65ba. Незакоммичено: чужие правки до чата (Awg.cs, ExtraTunInterfaces, GUI tabs: Backup.cs, MainForm.Backup/Tray, Theme.cs, Detect.cs, Store.cs и др.) + правки этого чата (Probe.cs, Runner.cs, Steps.cs, StrictCheck.cs, lg/Program.cs, новые Guard.cs, Servers.cs, GuiSettings.cs, MainForm.Watcher.cs, tests/LeakGuard.Tests, SPEC.md, README.md). Собрано Release без ошибок, тесты 51/51. Новый билд НЕ развёрнут (нужно выйти из GUI через трей и build.bat).</item>
+    <item name="skills" checked="13:45">mainSkill-claude v1.9.2 запушен (progress-status: хук учитывает только свои и финальные SubagentStop), verify: all vendor profiles = repo (12 профилей).</item>
+  </environment>
+
+  <done>
+    <item id="strict-analysis-1">Почему StrictFirewall клал сеть 11.11: mihomo app-TUN v2s-apps (C:\ProgramData\vless2socks\app-tun\mihomo.exe, маршруты 0/2..192/2 = весь IPv4 ПК) выходит через egress из request.json; при egress=Wi-Fi он не в AllowPrograms и режется -> сеть всего ПК. 4 отката 11.11 13:59-14:22 при request.json.bak-wifi. DHCP/ND/DNS разрешены Core Networking - гипотеза DHCP/ICMPv6 опровергнута.</item>
+    <item id="strict-analysis-2">Попытка 13:11:53 -> автооткат 13:12:15: egress=happ-xray, цепочку VPN брандмауэр не резал (5157 нет для mihomo/xray/happd); провалилась только Probe.DirectIp (таймаут 15 с без ретрая). Выгрузки: scratchpad wfp5157.txt, wfp_summary.txt, wfp_filters.xml, mihomo.log. Путь xray Happ: C:\Program Files\FlyFrogLLC\Happ\core\xray.exe (в AllowPrograms).</item>
+    <item id="chain-bridges">vless2socks 1055c91: узлы цепочек при Auto-Rotation наблюдаются/стартуют и закреплены (chains_model.start_tiers/needed_nodes, proxy_watcher.is_watched, auto_rotation.is_pinned/snapshot/outside_pool), 11 тестов, спека §27.</item>
+    <item id="probe-ping">vless2socks 0116db7: server_health - пинг через SOCKS запущенного прокси, TLS-handshake для idle, отбраковка меньше 2 мс до не-LAN, источник замера, в score только доверенные. Тесты 26->41, спека §27.3/§27.5/§28.</item>
+    <item id="cmd-window">vless2socks 65bc8e1: updater окно cmd.</item>
+    <item id="tests">Полный par: 138 модулей, 2552 теста, ALL OK (flaky под нагрузкой: test_conf_batch_gui, test_globe_click, test_updater_responsiveness, test_watcher_gui - поодиночке OK).</item>
+    <item id="progress-hook">progress-status agent_hook.py: чужие стопы (по tool_use_id из agent-*.meta.json / времени транскрипта) и промежуточные (background_tasks в транскрипте) не закрывают авто-план. 77 тестов. v1.9.2.</item>
+    <item id="leakguard-fixes">leakGuard (код, не закоммичено, не применено): DirectIp 3 попытки, классификация ошибок, log.txt; Guard.cs ChainCheck (код 6 если egress не туннель), NetHealth (отказ при сбоях WLAN/NCSI 10 мин), Observation 120 с, LeakTest (bind на IP Wi-Fi -> 1.1.1.1:443 должен падать, ALARM + lg harden), Audit; Servers.cs (адреса серверов из instances.json 117 шт, кэш 14 дн, ServerAddresses, компоненты Happ, запрет mihomo/интерпретаторов); Steps.cs - allow программ только к адресам серверов, LAN без 53 (DNS только Dnscache), явный Block на физических адаптерах для публичных IPv4/2000::/3 кроме серверов (найдено 107 сторонних allow-all правил, которые default block не закрывает); команды lg plan, lg harden, --observe, --audit, --no-precheck; BackupPassword только DPAPI; dead-man по умолчанию.</item>
+    <subagents>Все сабагенты чата завершились, фоновых нет.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">По команде: закоммитить leakGuard. Правки чата перемешаны с чужими незакоммиченными правками в тех же файлах (Steps.cs, Runner.cs, StrictCheck.cs, lg/Program.cs, SPEC.md) - спросить пользователя: коммитить всё вместе или отделить (git apply --cached по ханкам). Remote leakGuard - проверить git remote -v; push только по команде.</item>
+    <item n="2">По команде ("да" на живую проверку): развернуть и проверить leakGuard через сабагента: выйти из GUI через трей, build.bat; lg plan; lg strict on --audit (dead-man включён); проверить, что у ядра Happ есть адреса и создан явный запрет (иначе ServerAddresses: ["188.239.191.242"]); после наблюдения lg check (без X) и lg confirm; log.txt строки probe/observe и сводка 5157. Откат: lg strict off / REVERT-ALL.bat; dead-man сам снимет через 5 мин.</item>
+    <item n="3">Нерешённое: ядро Happ (процесс SYSTEM) без прав не видно -> в lg plan оно "без ограничения" и явный запрет в режиме Auto не создаётся. Проверить под strict on с правами админа.</item>
+    <item n="4">vless2socks: в будущем не поднимать app-TUN с egress=Wi-Fi при работающем Happ и перезапускать его при появлении happ-xray (SPEC leakGuard §11 п.6/п.10) - не делалось, предложить.</item>
+    <item n="5">Опционально (из отчёта probe): auto_rotation.py docstring Health.probe ("Economical TCP check") устарел; gui.py _start_status_sweep ~:14204 пишет latency без источника - можно не передавать.</item>
+    <item n="6">Опционально: вернуть аудит WFP и размер журнала (команды отката в environment), когда отладка strict закончится - только по команде.</item>
+    <item n="7">Не делать без явной команды: strict on/apply/revert, перезапуск vless2socks/Happ/Throne, push, auditpol/wevtutil.</item>
+  </remaining>
+
+  <sync generated="2026-11-12T13:59:34+03:00" since="2026-11-12T12:46:42+03:00" transcript="C:\Users\Admin\.claude-6\projects\C--Vendor-C-Profiles-Cli-Profile-6\d3b645d0-e1ea-4f89-b289-d9a9e2016c5d.jsonl">
+    <skills>
+      <!-- progress-status уже запушен v1.9.2 и разнесён во все 12 профилей (status new в других профилях - результат deploy); шаг skills - только sync_all.py с ключом dry-run для проверки -->
+      <skill name="progress-status" path="C:\Users\Admin\.claude-1\skills\progress-status" profile="~/.claude-1" status="new" files="SKILL.md, scripts/agent_hook.py"/>
+      <skill name="progress-status" path="C:\Users\Admin\.claude-2\skills\progress-status" profile="~/.claude-2" status="new" files="SKILL.md, scripts/agent_hook.py"/>
+      <skill name="progress-status" path="C:\Users\Admin\.claude-3\skills\progress-status" profile="~/.claude-3" status="new" files="SKILL.md, scripts/agent_hook.py"/>
+      <skill name="progress-status" path="C:\Users\Admin\.claude-5\skills\progress-status" profile="~/.claude-5" status="new" files="SKILL.md, scripts/agent_hook.py"/>
+      <skill name="progress-status" path="C:\Users\Admin\.claude-6\skills\progress-status" profile="~/.claude-6" status="modified" files="SKILL.md, scripts/agent_hook.py"/>
+      <skill name="progress-status" path="C:\Users\Admin\.claude-7\skills\progress-status" profile="~/.claude-7" status="new" files="SKILL.md, scripts/agent_hook.py"/>
+    </skills>
+    <repos>
+      <repo path="C:\myFiles\mainSkill-claude" remote="https://github.com/rollexpollex-hash/mainSkill-claude.git" branch="main" dirty="0" ahead="0" commits_in_chat="1" touched=""/>
+      <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="21" ahead="0" commits_in_chat="3" touched=""/>
+      <!-- C:\myFiles\leakGuard изменён сабагентом, но не коммитить/не пушить в Шаге 0 - только remaining 1 по команде -->
+    </repos>
+    <specs_no_git>
+    </specs_no_git>
+  </sync>
+
+  <progress/>
+
+  <rules>
+    <rule>Задачи выполнять через сабагентов (просьба пользователя); статус-бар progress-status поднимается хуком сам.</rule>
+    <rule>vless2socks тесты: .venv\Scripts\python.exe tools/test_shards.py affected/par (скилл vless2socks-tests). Системный python без cryptography.</rule>
+    <rule>Коммиты captainmaclay/rollexpollex без строк соавторства Claude (github-push), токены через kb run --id; никаких git add -A.</rule>
+    <rule>leakGuard: apply/revert, strict on, изменение правил брандмауэра, перезапуск vless2socks/Happ/Throne - только с явным да. mihomo app-TUN в AllowPrograms не добавлять (утечка).</rule>
+    <rule>Повышенные действия: Start-Process -Verb RunAs -WindowStyle Hidden (без UAC), только по явной команде.</rule>
+    <rule>GUI-проверки только в фоне (gui-background-tests), окна не поверх.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks Auto-Rotation и leakGuard StrictFirewall (C:\proj\vless2socks, C:\myFiles\leakGuard).
+Сначала прочитай целиком точку остановки C:\proj\vless2socks\checkpoints\CHECKPOINT_autorotation_leakguard_20261112_1400.xml и загрузи скиллы github-push, progress-status, vless2socks-tests.
+Затем python -I <config>\skills\progress-status\scripts\progress.py resume C:\proj\vless2socks\checkpoints\CHECKPOINT_autorotation_leakguard_20261112_1400.xml (плана нет - просто продолжить).
+Шаг 0 - синхронизация по блоку sync: progress-status уже запушен v1.9.2 - только python C:\myFiles\mainSkill-claude\tools\sync_all.py --dry-run для проверки; vless2socks ahead=0 - ничего; mainSkill-claude ahead=0 - ничего. leakGuard в Шаге 0 не коммитить.
+Затем спроси пользователя по remaining 1 (коммит leakGuard: вместе с чужими правками или отделить) и remaining 2 (живая проверка нового leakGuard: build, lg plan, lg strict on --audit с dead-man). Всё делать через сабагентов. strict on, apply/revert, перезапуски программ, push, auditpol/wevtutil - только с явного да.
+В конце коротко: что закоммичено, результат живой проверки (держится ли strict, тест утечки через Wi-Fi, 5157), что осталось.
+]]></continue_prompt>
+</checkpoint>

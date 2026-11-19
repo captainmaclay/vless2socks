@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<checkpoint date="17.11.2026" time="10:50" reason="intermediate (parent session restarts)"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_mainnode_fallback_20261117_0500.xml">
+  <environment>
+    <item name="mod chains">instance.lock pid 17560 (after restart 10:35); webui backend :8765 live.</item>
+    <item name="backups">C:\proj\vless2socks_backups\settings_before_workproxy_fix_20261117_103159.json, instances_before_workproxy_fix_20261117_103159.json</item>
+    <item name="chain-24">Does NOT exist: service On-Bridge chain of Proxy-7 was removed 04:56:48 (chains.log.1:12059 "NODE_CHAIN_BRIDGE Proxy-7 - 0", 12102 KeyError 'chain-24'), via the On-Bridge OFF path (gui.py:7926 remove_onbridge_chain). Nothing to disable.</item>
+  </environment>
+  <findings>
+    <f id="root1">Proxy-7 WorkProxy (:1030, WireGuard office.ed-it.ru:51820) went direct after chain-24 removal; direct WG handshake never completes (temp xray test 10:28: "Handshake did not complete after 5 seconds" repeatedly) - UDP to the work server is blocked direct. Via a live VLESS bridge (temp xray dialerProxy -> :1229 and :1124) handshake OK, 192.168.1.138 / 192.168.1.136:81 -> 200. So :1030 work network was down since 04:56.</f>
+    <f id="root2">chain-25 (clone of chain-24, socket hop2 -> :1030) has hop1 auto from favorites sets; set-2 bridges all dead (:1122 etc.), all 12 live set-11 bridges are held exclusively by other chains/units (chains_model.bridge_holders/bridge_taken: main node 7 units + On-Bridge chains). Hence "bridge1 ... не пропускает трафик" although for a chain whose LAST hop is a socket hop the traffic never touches hop1 (chain_runtime.build_chain_config: chain-in -> hop{n} socket outbound).</f>
+    <f id="fallback">Non-work traffic of Proxy-7 goes to fallbackProxy 127.0.0.1:1015 (SystemProfile) which does not answer (curl 000) - gstatic checks through :1030/:1905 fail because of that; :1015 not touched (user-only).</f>
+    <f id="dup">No duplicate WG session: only runtime\xray-config-1030.json carries the WorkProxy key (grep).</f>
+  </findings>
+  <done>
+    <item>POST /api/main/proxies/Proxy-7/onbridge {on:true} -> new service chain chain-26 "On-Bridge · WorkProxy" :1910, bridge :2005; source then switched to group (set-11 bridges all taken).</item>
+    <item>chain-25: hop2 socket=true restored (PATCH), hop1 sets ["set-11","set-2"] (first POST lost to a concurrent save, repeated).</item>
+    <item>10:45 chain-26 started via :1124 (Proxy-52), NODE_RESTART Proxy-7; at 10:47 :1030 and :1910 still 000 to 192.168.1.138 - investigating.</item>
+  </done>
+  <remaining>
+    <item>Get :1030 passing work traffic through chain-26; verify curl :1030/:1910/:1905.</item>
+    <item>Decide code fix for socket-last-hop chains needing hop1 (watcher) or data fix for chain-25.</item>
+    <item>Tests, final checkpoint, report.</item>
+  </remaining>
+</checkpoint>

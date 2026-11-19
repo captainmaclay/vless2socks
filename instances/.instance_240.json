@@ -1,0 +1,31 @@
+{
+  "name": "🇪🇺 EU #3 | LTE",
+  "order": 303,
+  "url": "vless://ee483a33-2c9a-4d4a-8829-a04964551828@188.225.78.113:443?encryption=none&security=tls&type=xhttp&headerType=none&path=%2Fapi%2Fv3%2Fobjects%2Fsession%2F&host=download.repodelivery.com&mode=packet-up&extra=%7B%22scMaxEachPostBytes%22%3A%221536-6144%22%2C%22scMinPostsIntervalMs%22%3A%2210-20%22%2C%22xPaddingBytes%22%3A%2296-512%22%2C%22xPaddingObfsMode%22%3Atrue%2C%22xPaddingKey%22%3A%22_%22%2C%22xPaddingHeader%22%3A%22Referer%22%2C%22xPaddingPlacement%22%3A%22queryInHeader%22%2C%22xPaddingMethod%22%3A%22tokenish%22%2C%22uplinkHTTPMethod%22%3A%22GET%22%2C%22sessionIDPlacement%22%3A%22cookie%22%2C%22sessionIDKey%22%3A%22upload_sid%22%2C%22sessionIDTable%22%3A%22Base62%22%2C%22sessionIDLength%22%3A%2220-28%22%2C%22seqPlacement%22%3A%22header%22%2C%22seqKey%22%3A%22Last-Event-ID%22%2C%22uplinkDataPlacement%22%3A%22header%22%2C%22uplinkDataKey%22%3A%22X-Event-Data%22%2C%22xmux%22%3A%7B%22maxConnections%22%3A%221%22%2C%22cMaxReuseTimes%22%3A%220%22%2C%22hMaxReusableSecs%22%3A%221800-3000%22%2C%22hMaxRequestTimes%22%3A%22600-900%22%7D%2C%22headers%22%3A%7B%22Accept%22%3A%22text%2Fevent-stream%2C%20application%2Fjson%3Bq%3D0.9%2C%20%2A%2F%2A%3Bq%3D0.8%22%2C%22Pragma%22%3A%22no-cache%22%2C%22Cache-Control%22%3A%22no-cache%22%2C%22Accept-Language%22%3A%22ru-RU%2Cru%3Bq%3D0.9%2Cen-US%3Bq%3D0.8%2Cen%3Bq%3D0.7%22%7D%7D&sni=download.repodelivery.com&fp=firefox&alpn=h2#%F0%9F%87%AA%F0%9F%87%BA%20EU%20%233%20%7C%20LTE",
+  "listen": "127.0.0.1:1104",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "",
+  "xrayLegacyConfig": false,
+  "killswitch": false,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_90bf8f93ee",
+  "groups": [
+    "g_184e4a6841"
+  ],
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-308",
+  "sendThrough": "none"
+}

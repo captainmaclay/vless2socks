@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<checkpoint date="17.11.2026" time="13:27" project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_workproxy_fix3_1231.xml">
+  <task>Удалить chain-25 "Ktalk · WorkProxy" (:1905, owner ktalk1) через API :8765, Ktalk на :1030, проверить curl :1030 x2 и браузер Work (headless-форк).</task>
+  <steps>
+    <s n="1" done="13:27">Бэкапы: C:\proj\vless2socks_backups\settings_before_remove_chain25_20261117_132651.json, instances_before_remove_chain25_20261117_132651.json</s>
+    <s n="2" done="13:28">Ktalk (apps: Приложение1 > ktalk1, ktalk.exe запущен) шёл через chain [chain-25, chain-8(не существует)]. Перенаправлен скриптом на apps_model (set_proxies wireguard Proxy-7 первым, detach_chain chain-25, apps_model.save через settings_manager.set_setting - как webui ctx.save_apps; web-эндпоинта для подгрупп приложений нет). Стало: [wireguard: Proxy-7 (:1030)], [chain: chain-8 (висячая, пропускается rules)]. Скрипт: scratchpad ktalk_redirect.py</s>
+    <s n="3" done="13:29">DELETE /api/chains/chain-25 -> 200 {"ok":true} (с --noproxy '*'). settings.json: chain-25 нет, chain-26 побайтно та же (сравнение JSON). chains.log 13:29:30 chain-25 stopped; :1905 не слушает с ~13:29:40. Рестарт мода не понадобился. Внимание: chain-26 13:29:26 ok True->False "нет живого моста" (статус пробы; :1910/:2005 слушают).</s>
+    <s n="4a" done="13:30:09">curl :1030 jira -> 200 1.17 s</s>
+    <s n="4b" done="13:31:57">Живой Chrome Work pid 23448 (--proxy-server=socks5://127.0.0.1:1030, профиль Proxy1030, без CDP-порта): 2 ESTABLISHED на 127.0.0.1:1030 (network-процесс 30376). Форк fork.mjs (headless, 9250): https://jira.ed-it.ru/ -> "System Dashboard - Ed-IT Jira", status 200, пользователь a.mazitov, без формы входа; форк остановлен.</s>
+    <s n="5a" done="13:32:22">curl :1030 jira -> 200 1.41 s; :1905 не слушает.</s>
+    <s n="3b" done="13:32:38">Мод держал chain-25 в памяти (13:31:39 "starting on demand", 13:31:52 retry in 30 s) хотя в settings/state её нет -> mod_host.py --mod-restart chains --background (rc=0) 13:32:38. Ждём chain-26 started, затем curl :1030 ещё раз.</s>
+    <s n="3c" done="13:33:17">Мод перезапущен: старый pid 11904 убит самим модом по instance lock 13:33:12; chain-26 started 13:33:16 via :1124 on :1910, bridge :2005, NODE_RESTART Proxy-7 :1030. chain-25 после рестарта в логе не появляется.</s>
+    <s n="4c" done="13:34:11">Повтор форка после рестарта: jira "System Dashboard - Ed-IT Jira", 200, a.mazitov.</s>
+    <s n="5b" done="13:35:38">curl :1030 jira -> 200 0.90 s (13:33:33 тоже 200 1.09 s); :1905 не слушает.</s>
+    <s n="code">Код прошлого сабагента (chains_model.py, mods/chains/chains_watcher.py, server.py, chains_failover.py) компилируется; явной поломки нет. В дереве много незакоммиченных правок (в т.ч. параллельная сессия).</s>
+  </steps>
+  <state>ГОТОВО 13:36. Остаток: висячая ссылка chain-8 в подгруппе chain у ktalk1 (цепочки нет, rules её пропускает).</state>
+  <rules>Без коммита/push; не трогать chain-26, :1015, LeakGuard, set-11; не перезапускать gui.py/main.py/узлы; рестарт мода только mod_host.py --mod-restart chains --background.</rules>
+</checkpoint>

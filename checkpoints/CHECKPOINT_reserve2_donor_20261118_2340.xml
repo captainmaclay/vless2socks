@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<checkpoint topic="reserve2_donor" created="2026-11-18T23:42:00+03:00" reason="usage-85" usage_5h="86" resets_at="2026-11-19T00:20:00+03:00">
+  <task>
+    Проект C:\proj\vless2socks (ветка dev). Три запроса пользователя:
+    1) "Резервный узел 2" - вторая служебная резервная цепочка, ровно такой же функционал и вид, как у Резервного узла 1; протестировать; делать через сабагентов.
+    2) "Донор прокси вне очереди": если у Главного узла или резервных узлов обрывается прокси, а у других цепочек есть рабочий - передать его вне очереди, не конфликтуя с существующим резервированием.
+    3) "+ резерв" на звене: до двух резервных узлов на одно звено ("@reserve" и "@reserve2"), а не один (уточнено пользователем через вопрос).
+    Контракт всех трёх: webui_proto\docs\RESERVE2_DONOR_CONTRACT.md (части A-E, владение файлами, риски).
+  </task>
+  <done>
+    <item>Контракт RESERVE2_DONOR_CONTRACT.md написан (Plan-сабагент), п.3 дописан в §1.1.</item>
+    <item>A (chains_model.py, chains_failover.py, webui_proto\backend\test_reserve2_donor_model.py) - сделано, 13 юнит-тестов зелёные. Отклонения: rsvs_of(data, on=None) + RSV_OFF; pool["reserve2"]; reserve_loop без рёбер default_all (их отсекает pool_levels); DONOR_SPECIAL; donor_pick отдаёт from_unit, country. Оригиналы: scratchpad\chains_model.orig.py, chains_failover.orig.py.</item>
+    <item>C (chains_watcher.py, chains_units.py, chain_runtime.py) - код §1.3 и §2.3 написан, компилируется; режим донора задаётся точкой детекта ((в) via, иначе member); в (г) у основной единицы снимается killswitch при доноре. test_donor_watcher.py НЕ создан, тесты не гонялись.</item>
+    <item>B (server.py, runtime.py, test_api.py) - API Р2, донора, ?n=, sandbox/donor, mock по слотам написаны; в mock атрибуты reserve_cids/reserve_ons. Последний pytest: 42/43 (падал test_reserve_no_cycle_through_the_main_node из-за @reserve на chain-22 в копии settings - тест поправлен, не перепрогнан). Последние 2 правки server.py не прогнаны.</item>
+    <item>D (фронт) - §1.4, §2.5 и п.3 сделаны (пикер: по одному узлу каждого слота на звено и мост единицы), mock по контракту, npx tsc --noEmit чисто. Не сделано: TESTIDS.md, e2e не гонялись. Риск: Р1 и Р2 теперь можно явно ставить резервом друг другу (в одну сторону).</item>
+    <item>E - 4 спеки (29 тестов: api.reserve2 11, ui.reserve2 7, api.donor 7, ui.donor 4) + ключи TID в helpers.ts. Прогон --only "reserve2|donor" --ports 8920-8939 шёл до окончания B/D: FAILED (ui.reserve2 7/7, ui.donor 4/4, api.donor mods-donor, api.reserve2 mods-rsv2). Лог: scratchpadun1.txt. Подозрения на ошибки спек: тексты отказа пикера, регулярка 409 Прямого режима, aria-disabled у picker-node; часть api-тестов могла уйти в test.skip.</item>
+  </done>
+  <remaining>
+    <step n="1">Шаг 0 - sync (ниже). Push - только по команде пользователя.</step>
+    <step n="2">Проверить отчёты D и E (если пришли) либо осмотреть их файлы: npx tsc --noEmit в webui_proto\frontend; дописать недостающее по §1.4/§2.5 и п.3 (пикер после "@reserve" даёт picker-node[data-reserve-chain="2"], обе rsv-node видны).</step>
+    <step n="3">B: тесты Р2/донора/двух резервов на звене в test_api.py; в конце test_api.py try/except-импорты test_reserve2_donor_model и test_donor_watcher; API.md, ссылка в RESERVE_CHAIN_CONTRACT.md; tools\gen_types.py и --check. pytest: webui_proto\.venv\Scripts\python.exe -m pytest webui_proto\backend\test_api.py -q.</step>
+    <step n="4">C: написать webui_proto\backend\test_donor_watcher.py (Р2 член уровня; донор после HOLD при мёртвом уровне; не назначается, пока жив резерв; стоит последним; снятие через RELEASE; ротация плохого; donor_nodes=false снимает; не для обычных цепочек) и прогнать тем же venv.</step>
+    <step n="5">Разобрать test_watcher_stoplist_and_pauses_in_the_chains (A видел стабильный провал, B - разовый флак).</step>
+    <step n="6">E: node run_shards.mjs --only "reserve2|donor" --ports 8920-8939, затем основной агент: --affected и один --full до ALL GREEN.</step>
+    <step n="7">Отчёт пользователю: что сделано по трём пунктам, результаты тестов, отклонения от контракта.</step>
+  </remaining>
+  <subagents>
+    <agent part="A" status="завершён, отчёт получен"/>
+    <agent part="B" status="остановлен по лимиту, отчёт получен"/>
+    <agent part="C" status="остановлен по лимиту, отчёт получен"/>
+    <agent part="D" status="остановлен по лимиту, отчёт получен"/>
+    <agent part="E" status="остановлен по лимиту, отчёт получен, процессов не осталось"/>
+  </subagents>
+  <environment>
+    Рабочий vless2socks, settings.json/instances.json пользователя, IPC 10199 не трогались. pytest есть только в webui_proto\.venv. Ничего не закоммичено.
+  </environment>
+<sync generated="2026-11-18T23:40:44+03:00" since="2026-11-18T23:14:09+03:00">
+  <skills>
+  </skills>
+  <repos>
+    <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="29" ahead="0" commits_in_chat="0" touched="chains_failover.py, chains_model.py, mods/chains/chains_units.py, mods/chains/chains_watcher.py, vless2socks/chain_runtime.py, webui_proto/backend/runtime.py, webui_proto/backend/server.py, webui_proto/backend/test_api.py, webui_proto/backend/test_reserve2_donor_model.py, webui_proto/docs/RESERVE2_DONOR_CONTRACT.md, webui_proto/e2e/tests/api.donor.spec.ts, webui_proto/e2e/tests/api.reserve2.spec.ts, webui_proto/e2e/tests/helpers.ts, webui_proto/e2e/tests/ui.donor.spec.ts, webui_proto/e2e/tests/ui.reserve2.spec.ts, webui_proto/frontend/src/App.tsx, webui_proto/frontend/src/api.ts, webui_proto/frontend/src/components/ChainDetail.tsx, webui_proto/frontend/src/components/ChainGraph.tsx, webui_proto/frontend/src/components/ChainList.tsx, webui_proto/frontend/src/components/Dialogs.tsx, webui_proto/frontend/src/components/ReserveChain.tsx, webui_proto/frontend/src/components/Settings.tsx, webui_proto/frontend/src/components/Units.tsx, webui_proto/frontend/src/hooks.ts, webui_proto/frontend/src/main/mods/index.tsx, webui_proto/frontend/src/mock.ts, webui_proto/frontend/src/texts.ts, webui_proto/frontend/src/types.ts"/>
+  </repos>
+  <specs_no_git>
+  </specs_no_git>
+</sync>
+<progress title="сабагенты" stage="4" total="5" elapsed_sec="791">
+  <stage n="1" name="Part A" status="done"/>
+  <stage n="2" name="Part B" status="done"/>
+  <stage n="3" name="Part C" status="done"/>
+  <stage n="4" name="Part D" status="current"/>
+  <stage n="5" name="Part E" status="pending"/>
+</progress>
+  <rules>
+    Сабагенты - model opus, фоном, раздельное владение файлами по §3 контракта. Процессы убивать только по своему pid, никогда по имени образа. Тесты - только run_shards.mjs (Tk-набор не гонять) + tsc. Рабочую систему не трогать. Ничего не коммитить и не пушить без команды.
+  </rules>
+  <continue_prompt><![CDATA[
+Продолжи работу по чекпоинту C:\proj\vless2socks\checkpoints\CHECKPOINT_reserve2_donor_20261118_2340.xml - прочитай его целиком и контракт C:\proj\vless2socks\webui_proto\docs\RESERVE2_DONOR_CONTRACT.md. Загрузи скиллы claude-subagent-models и vless2socks-tests. Сначала: python -I <config>\skills\progress-status\scripts\progress.py resume <этот XML>.
+Шаг 0 - синхронизация по блоку sync: показать пользователю список изменённых файлов репо vless2socks; push - только по его команде.
+Затем пункты remaining по номерам: доделать D/E (проверить их файлы и tsc), B (тесты, API.md, gen_types), C (test_donor_watcher.py), разобрать флак stoplist, прогнать свои e2e, затем run_shards --affected и один --full до ALL GREEN. Части - сабагентам opus фоном с раздельными файлами. В конце отчитать: Резервный узел 2, донор вне очереди, два резервных узла на звено через "+ резерв", результаты тестов и отклонения от контракта.
+]]></continue_prompt>
+</checkpoint>

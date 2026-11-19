@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: мод "Цепочки" (chains), выходной узел, вложенные цепочки, ручная проверка по глобусу в vless2socks. Остановлено безопасно: 5-часовой лимит 85% 08.11.2026 04:25.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_apps_mod_20261106_1815.xml. Сессия bcaeac6d-9699-4530-aeac-0a143824e598 (профиль ~/.claude-6). Продолжать в новом чате по промпту в continue_prompt. -->
+<checkpoint date="08.11.2026" time="04:25" reason="usage-85" usage_5h="85" resets_at="08.11.2026 07:40"
+            project="C:\proj\vless2socks (= C:\myFiles\vless2socks, junction)" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_apps_mod_20261106_1815.xml">
+
+  <environment>
+    <item name="git vless2socks" checked="04:24">Ветка feature/apps-mod от main f9eaedf, БЕЗ коммитов: незакоммичены и мод "Приложения" (прошлый чат), и вся работа этого чата. Неотслеживаемые proxys/Chrome_Socket_13xx (.bat, .lnk), conf_batch*.py, win_files.py, SYSTEM_PROFILE_SPEC.md правки - не из этого чата, не трогать.</item>
+    <item name="рабочая программа" checked="04:00">vless2socks пользователя перезапущена (пользователем, ~03:00 и позже) - работает на коде этого чата ДО правок S1/S2 по глобусам (окно gui.py и моды chains/apps надо перезапустить, чтобы увидеть глобусы, исправление мигания и NODE_RESTART). Мод chains (порт 10196) работает.</item>
+    <item name="живая цепочка" checked="04:00">settings.json "chains": chain-2 "discord.wireguard" (owner discord1), hops Proxy-11 (ARGENTINA 1 VLESS TCP, :1080) -> Proxy-241 (wg-NL-FREE-48, узел :1311), exit_node=true, bridge_port=2000, порт цепочки 1901. Узел :1311 имеет chain_bridge (chain-2, 2000). В 04:00 после перезапуска узла :1311 цепочка :1901 отвечала 204 (но https ipify через неё таймаутил - проверить заново после перезапуска с NODE_RESTART). wg-NL-FREE-257 (:1310) в 03:20 не отвечал вообще.</item>
+    <item name="процессы" checked="04:24">Сабагенты этого чата (A, B, C, H, M, S1, S2) завершились сами, своих процессов не оставили. Около 184 xray узлов vless2socks висели до перезапуска - после перезапуска не проверялось.</item>
+  </environment>
+
+  <done>
+    <item id="wg-on-bridge">vless2socks/xray/config_builder.py: On-Bridge для WireGuardServer (dialerProxy bridge-hop), AmneziaWG - нет. Живьём: узлы :1311 :1312 заработали через мост.</item>
+    <item id="spec">MODS_CONTRACT.md: раздел "# Mod chains (Chains)" (данные, имена, рантайм, Watcher, протокол, окно, Apps, Host, решения 08.11), "Implementation notes 08.11.2026", "Exit node ..." (выходной узел, NODE_CHAIN_BRIDGE, вложенность). README.md: разделы "Chains" / "Цепочки" (en/ru). Бриф build/chains_mod_brief.md.</item>
+    <item id="model-runtime">chains_model.py (модель, named + retitle/refresh, wg_conflicts, conflict_text, hop1_problem, decide_exit_mode, bridge_port, nested_of), vless2socks/chain_runtime.py (xray-конфиг цепочки, probe-порты, exit_port/bridge_port, ChainProcess, kill_orphans), IPC NODE_CONF, NODE_CHAIN_BRIDGE (gui.py, ipc_server.py, mod_host.py).</item>
+    <item id="mods">mods/chains (manifest порт 10196, console, watcher, host, picker, texts), chain_strip.py (визуализация, nested-мини-строка, GlobeCanvas-глобусы, обновление на месте без мигания), mods/apps: кнопка "Цепочка", мини-редактор, подгруппа chain, "Расширенно..." -> FOCUS.</item>
+    <item id="globes">globe_check.py (run_check, GlobeCanvas, CanvasSpinner; колесо, красный 2 с, зелёный). S2: глобусы хоста (карточки Обзора, карточки модов, вкладка прокси) - щелчок = проба generate_204, overview_view.py CardModel on_globe_click/globe_spin. S1: глобусы в chain_strip/модах, watcher.check_hop, команда мода CHECK cid k, NODE_RESTART узла выхода после каждого (пере)старта цепочки, повтор полной пробы, исправление мигания звена "выход".</item>
+    <item id="tests">Полный run_tests.py --all после M+H: 1829 OK. После S1+S2 полный прогон НЕ делался: S1 - 280 OK (его набор), S2 - 154 OK; S2 видел 1 падение test_chains_mod.ExitNodeWatcherTest.test_stopped_exit_node_is_not_restarted только в общем прогоне (отдельно OK).</item>
+    <item id="shots">scratchpad сессии shot\: apps_chain.png, chains_main.png, chains_nested.png, globe_check_overview.png, globe_check_chains.png (колесо в chain_strip после съёмки увеличено - не переснято; скрипт scratchpad\shot_globe_check.py).</item>
+    <subagents>Все завершены с отчётами; S1 остановился по [usage-guard][subagent] после выполнения задач 1-4.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Полный прогон: cd C:\proj\vless2socks; .venv\Scripts\python.exe -X utf8 run_tests.py --all (в фоне, ~8 мин). Разобрать падения, особенно test_chains_mod.ExitNodeWatcherTest.test_stopped_exit_node_is_not_restarted (порядок тестов/состояние).</item>
+    <item n="2">Хвосты от S1: дописать в MODS_CONTRACT.md команду мода chains "CHECK cid k" и ручную проверку по глобусу (раздел о globe_check, хост и моды); vless2socks.spec MOD_IMPORTS += 'globe_check'; переснять globe_check_chains.png (скрипт в scratchpad) и посмотреть.</item>
+    <item n="3">Показать пользователю итог и спросить разрешения перезапустить программу vless2socks (окно + моды chains, apps) для живой проверки: глобусы по щелчку, нет мигания выхода, цепочка discord.wireguard :1901 (через ARGENTINA 1 -> wg-NL-FREE-48 узлом :1311) - generate_204 и https://api.ipify.org (ожидаемо 169.150.196.x), NODE_RESTART узла после рестарта цепочки. Перезапуск штатно: выход из трея, или (как в этом чате) остановить gui.py, моды, main.py-узлы и xray из C:\proj\vless2socks\bin, затем из C:\proj\vless2socks запустить .venv\Scripts\pythonw.exe gui.py. Только по команде пользователя.</item>
+    <item n="4">Мелкое на потом (предлагалось пользователю): скрыть пункт "Настройка моста" у узла с chain_bridge; меню "Обзор" показывает подгруппу цепочки как "Цепочка (N)" вместо имён; диапазон портов моста в gui.py взять из chains_model.BRIDGE_PORTS; "Остановить узел" в мини-редакторе Приложений; orphan-процессы xray узлов (сотни висящих).</item>
+    <item n="5">Не делать без команды пользователя: коммит и push feature/apps-mod, слияние в main, перезапуск рабочей программы, настоящий TUN / UAC / задача планировщика, остановка или правка узлов пользователя.</item>
+  </remaining>
+
+  <!-- Блок sync сознательно пуст по repos: правило проекта - коммит и push vless2socks только по команде пользователя; touched включал и чужие файлы (proxys, conf_batch, win_files). Скиллы не менялись. -->
+  <sync generated="2026-11-08T04:24:32+03:00" since="2026-11-07T21:44:21+03:00" transcript="C:\Users\Admin\.claude-6\projects\C--Users-Admin-Downloads-Cli-Profile-6\bcaeac6d-9699-4530-aeac-0a143824e598.jsonl">
+    <skills/>
+    <repos/>
+    <specs_no_git>
+      <file path="C:\Users\Admin\AppData\Local\Temp\claude\4a4c01060af6817b\bcaeac6d-9699-4530-aeac-0a143824e598\scratchpad\spec_chains.md"/>
+    </specs_no_git>
+  </sync>
+  <progress title="v2s: выходной узел цепочки" stage="3" total="4" elapsed_sec="3271" tokens_new="736371" tokens_out="261837" tokens_cache="39434162">
+    <stage n="1" name="спека" min="5" status="done" actual_sec="0"/>
+    <stage n="2" name="хост+мод" min="40" status="done" actual_sec="924"/>
+    <stage n="3" name="сведение+тесты" min="15" status="current" actual_sec="2346"/>
+    <stage n="4" name="живая проверка" min="10" status="pending" actual_sec="0"/>
+  </progress>
+
+  <rules>
+    <rule>Коммит, push, слияние, перезапуск рабочей программы vless2socks, TUN/UAC - только по команде пользователя. Коммиты без соавторства Claude, push по скиллу github-push (captainmaclay).</rule>
+    <rule>Тесты - .venv\Scripts\python.exe -X utf8 (у системного Python нет cryptography). GUI-проверки только в фоне (скилл gui-background-tests), скриншоты рендером окна. Модули модов с префиксом мода.</rule>
+    <rule>Рабочая копия частично CRLF: писать в текстовом режиме, не смешивать окончания строк. Ключи WG и URL прокси в логах и отчётах не печатать.</rule>
+    <rule>Один WireGuard-ключ = одна сессия: узел и цепочка с тем же ключом выбивают друг друга (проверено 08.11) - поэтому режим exit_node.</rule>
+    <rule>Тексты по-русски, прямые кавычки, дефис, без ёлочек и длинных тире.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу над модом "Цепочки" в vless2socks (C:\proj\vless2socks, ветка feature/apps-mod).
+Сначала прочитай целиком точку остановки C:\proj\vless2socks\checkpoints\CHECKPOINT_chains_mod_20261108_0425.xml (что сделано, состояние, правила), раздел "# Mod chains (Chains)" в C:\proj\vless2socks\MODS_CONTRACT.md и бриф C:\proj\vless2socks\build\chains_mod_brief.md; загрузи скиллы progress-status и gui-background-tests.
+Затем progress.py resume C:\proj\vless2socks\checkpoints\CHECKPOINT_chains_mod_20261108_0425.xml (python -I C:\Users\Admin\.claude-6\skills\progress-status\scripts\progress.py).
+Шаг 0 - синхронизация: блок sync пуст по repos и skills (vless2socks коммитится только по команде пользователя) - пропустить; specs_no_git только перечислить в отчёте.
+Затем сделай пункты remaining 1-2: полный прогон run_tests.py --all и разбор падений; хвосты S1 (CHECK и globe_check в MODS_CONTRACT, 'globe_check' в vless2socks.spec MOD_IMPORTS, переснять globe_check_chains.png в фоне).
+Потом remaining 3: коротко отчитайся пользователю и СПРОСИ разрешения перезапустить программу для живой проверки цепочки discord.wireguard и глобусов - без его команды не перезапускать.
+Не делать без команды пользователя: коммит и push, слияние в main, перезапуск рабочей программы, TUN/UAC, остановка или правка узлов пользователя.
+В конце коротко отчитайся: результат полного прогона, что исправлено, что ждёт команды.
+]]></continue_prompt>
+</checkpoint>

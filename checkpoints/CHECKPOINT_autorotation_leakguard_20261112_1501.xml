@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: vless2socks app-TUN + leakGuard StrictFirewall (живая проверка 2 сделана) + задача оркестратора. 12.11.2026 15:01.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_autorotation_leakguard_20261112_1437.xml. Сессия 62e745a6-d5b4-476c-986c-0b23573ab5b9 (профиль ~/.claude-3). -->
+<checkpoint date="12.11.2026" time="15:01" reason="user-request" usage_5h="" resets_at=""
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_autorotation_leakguard_20261112_1437.xml">
+
+  <environment>
+    <item name="firewall" checked="14:59">StrictFirewall ВКЛЮЧЁН (L1.allow + L1.block, Block на всех профилях); включил Watcher GUI leakGuard в 14:52, пользователь подтвердил вручную; задачи dead-man нет. Откат - lg strict off / REVERT-ALL.bat (только по команде).</item>
+    <item name="audit" checked="14:59">Откачено: Filtering Platform Connection = No Auditing, журнал Security 20 МБ.</item>
+    <item name="elevation">ConsentPromptBehaviorAdmin=0: Start-Process powershell -Verb RunAs -WindowStyle Hidden - админ без UAC; вывод в файл с маркером DONE.</item>
+    <item name="leakGuard git" checked="15:01">C:\myFiles\leakGuard main = origin/main = 3a7f2e1 (rollexpollex-hash/leakGuard). Коммиты чата: cbbd49a, 40d978e, c9f0a12 (шарды тестов, SPEC §7а), 3a7f2e1 (Shell.cs через временный .ps1 - фикс ошибки 206; адреса Happ по семейству, порты 5228-5230 не сервер). Тесты tools\test_shards.ps1 58/58.</item>
+    <item name="leakGuard GUI">PID 41128, окно видно (после подтверждения пользователем). WatcherEnabled=true.</item>
+    <item name="vless2socks git" checked="15:01">dev = main = origin/dev = origin/main = bf6eb0d. Чужое незакоммиченное (proxys/*, checkout.xml, *_1099.bat, rerun.txt/res1.txt/shard_rerun.txt и их копии в tests\) не коммитить.</item>
+    <item name="vless2socks app">Работает, НЕ перезапускалось - 1055c91, 0116db7, bf6eb0d вступят в силу после перезапуска (по команде).</item>
+  </environment>
+
+  <done>
+    <item id="lg-commits">leakGuard: 4 коммита запушены (см. environment).</item>
+    <item id="lg-shards">Тесты leakGuard параллельные шарды, SPEC §7а "Тестирование" (решение пользователя 12.11.2026).</item>
+    <item id="v2s-apptun">vless2socks bf6eb0d: таблица VPN_CLIENTS (Happ happ-xray prio 10; Throne throne-tun prio 20 - имя из строк Throne.exe, вживую не проверено), переопределение settings.json app_tun_vpn_clients; отказ старта app-TUN через физический адаптер при запущенном клиенте без TUN; Watcher раз в 10 с перезапускает app-TUN на туннель клиента / останавливает Wi-Fi app-TUN; фикс кэша _same_mihomo; docstring Health.probe; _start_status_sweep без latency. Тесты affected 123 модуля / 2209 ALL OK. Документация MODS_CONTRACT.md "Egress", SYSTEM_PROFILE_SPEC §28.1/28.2.</item>
+    <item id="live1">Живая проверка 1 (14:25) - ошибка 206, исправлено в 3a7f2e1. Улики scratchpad\live.</item>
+    <item id="live2">Живая проверка 2: build OK, тесты 58/58; lg plan - 6 программ Happ только к 188.239.191.242, Block на Wi-Fi 124 диапазона; strict on --audit 14:40:32 OK, probe до/после OK, LeakTest Blocked 10013, observe #1-#6 ok (2 таймаута туннеля, восстановился), lg check без X. 5157 (14:41-14:44, 342 шт): ядро Happ xray 145 блоков Wi-Fi к не-серверам (142.250.102.188:5228/443, 89.169.16.1, 77.88.21.37 и др.), svchost DNS, python :80, сами тесты утечки; по happd/Happ.exe/mihomo/vless2socks/Throne - ничего. Сабагент не подтвердил (правило "нет 5157 по цепочке") - dead-man откатил 14:46. Потом GUI Watcher сам включил strict 14:52, пользователь подтвердил. 14:59: Block на всех профилях, туннель 4/4, утечка через Wi-Fi 10013, DNS ok, lg check без X. Улики: C:\Users\Admin\AppData\Local\Temp\claude\6477a6ba30c754fc\62e745a6-d5b4-476c-986c-0b23573ab5b9\scratchpad\live2 (5157-summary.txt, check2.txt, confirmed-strict.txt и др.).</item>
+    <item id="prompt-orch">Промпт задачи оркестратора: C:\proj\vless2socks\checkpoints\PROMPT_orchestrator_watcher_20261112.txt</item>
+    <subagents>Все сабагенты завершились, фоновых нет.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Задача оркестратора и вотчера (этап 1 - исследование и схема, без изменений системы) по C:\proj\vless2socks\checkpoints\PROMPT_orchestrator_watcher_20261112.txt: сабагенты A Happ, B Throne, C leakGuard, D vless2socks параллельно (только чтение), схема в SPEC vless2socks + ссылка в SPEC leakGuard §11, показать пользователю и спросить про этап 2. Учесть баги из п.2 (особенно c - вотчер GUI leakGuard сам включает strict).</item>
+    <item n="2">Баги leakGuard из live2 (фикс через сабагента с тестами; коммит/push по команде): (a) dead-man не пишет строки [autorevert] в log.txt (Add-Content молча падает); (b) dead-man не обновляет state.json - после отката и после ручного confirm остаётся Pending Confirmed:false; (c) GUI Watcher включает strict при старте GUI сразу после неподтверждённого автоотката, хотя README говорит, что Watcher в этом случае выключается; (d) --audit не печатает сводку 5157, если аудит уже был включён; (e) lg check пишет [!] DNS LanDns=All, хотя созданы правила только Dnscache.</item>
+    <item n="3">Решение пользователя: прямые соединения ядра Happ к не-серверам (Google 5228/443, 89.169.16.1, 77.88.21.37) режутся strict по задумке - считать ли такие 5157 нормой при самопроверке перед confirm.</item>
+    <item n="4">Перезапуск vless2socks для новых коммитов - по команде пользователя.</item>
+    <item n="5">Не делать без явной команды: strict on/off/apply/revert, правила брандмауэра, перезапуск vless2socks/Happ/Throne/leakGuard GUI, auditpol/wevtutil, коммиты/push.</item>
+  </remaining>
+
+  <sync generated="2026-11-12T15:01:00+03:00" since="2026-11-12T14:00:01+03:00" transcript="C:\Users\Admin\.claude-3\projects\C--Vendor-C-Profiles-Cli-Profile-3\62e745a6-d5b4-476c-986c-0b23573ab5b9.jsonl">
+    <skills>
+    </skills>
+    <repos>
+      <!-- всё запушено: vless2socks bf6eb0d, leakGuard 3a7f2e1; Шаг 0 - только проверить ahead/status -->
+      <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" ahead="0" commits_in_chat="1" touched=""/>
+      <repo path="C:\myFiles\leakGuard" remote="https://github.com/rollexpollex-hash/leakGuard.git" branch="main" ahead="0" commits_in_chat="4" touched=""/>
+    </repos>
+    <specs_no_git>
+    </specs_no_git>
+  </sync>
+
+  <progress/>
+
+  <rules>
+    <rule>Задачи выполнять через сабагентов (model opus), независимые - параллельно, максимально быстро.</rule>
+    <rule>vless2socks тесты: .venv\Scripts\python.exe tools/test_shards.py affected/par (скилл vless2socks-tests). leakGuard тесты: powershell -NoProfile -ExecutionPolicy Bypass -File tools\test_shards.ps1 (SPEC §7а).</rule>
+    <rule>Коммиты без строк соавторства Claude (github-push), токены только через kb run --id (captainmaclay b796-49aa - vless2socks; rollexpollex-hash 3b50-052c - leakGuard), без git add -A.</rule>
+    <rule>leakGuard: mihomo app-TUN в AllowPrograms не добавлять (утечка). strict on/off/apply/revert, правила брандмауэра, перезапуски программ, auditpol/wevtutil - только с явного да.</rule>
+    <rule>GUI-проверки только в фоне (gui-background-tests).</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks + leakGuard StrictFirewall и оркестратору защищённого старта (C:\proj\vless2socks, C:\myFiles\leakGuard).
+Прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_autorotation_leakguard_20261112_1501.xml (если в C:\proj\vless2socks\checkpoints есть более свежий CHECKPOINT_autorotation_leakguard_* - бери его) и загрузи скиллы progress-status, vless2socks-tests, github-push, gui-background-tests.
+Затем python -I <config>\skills\progress-status\scripts\progress.py resume <XML> (плана нет - просто продолжить).
+Шаг 0 - синхронизация по блоку sync: всё запушено (vless2socks bf6eb0d, leakGuard 3a7f2e1) - только проверить ahead/status, чужое не коммитить.
+Затем remaining 1: задача оркестратора и вотчера по C:\proj\vless2socks\checkpoints\PROMPT_orchestrator_watcher_20261112.txt - всё через сабагентов (opus) параллельно, этап 1 только исследование и схема без изменения системы; учесть баги remaining 2. Затем показать схему и спросить: этап 2, фикс багов remaining 2, решение remaining 3.
+strict on/off, apply/revert, перезапуски программ, auditpol/wevtutil, коммиты и push - только с явного да.
+В конце коротко: что выяснено по Happ/Throne/lg, схема, открытые вопросы, что дальше.
+]]></continue_prompt>
+</checkpoint>

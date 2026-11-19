@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки по просьбе пользователя. Веб-UI основного окна vless2socks: фаза D закончена, затем веб-разделы модов "Профиль" и "Приложения" (#/mods/profiles, #/mods/apps), идёт интеграция и полный прогон.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_main_20261114_1459.xml -->
+<checkpoint date="14.11.2026" time="21:15" reason="user" project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_main_20261114_1459.xml">
+
+  <environment>
+    <item name="хост gui.py" checked="21:12">Перезапущен по команде пользователя в ~20:20 (только процесс GUI, прокси main.py/xray подхвачены: 238 узлов, 100 работают). Новый хост знает WEB (web.hello: api 1, 130 ops). После этого host_web\mods.py менялся (WEB_SECTIONS += profiles, apps) - живой хост этого ещё не знает: в живом окне "Профиль"/"Приложения" пока страница "Открыть окно". Перезапуск хоста - только по команде пользователя.</item>
+    <item name="моды" checked="21:12">chains, apps, profiles работают, НЕ перезапускались. В profiles_console.py и apps_console.py добавлена команда WEB (3 строки в control_reply) - живые моды её не знают: веб-раздел "Профиль" на живых данных даст 501 mod_old до перезапуска мода profiles; "Приложения" - редактирование работает без перезапуска, состояние TUN/Watcher/права/журнал - после перезапуска мода apps (держит трафик - решать пользователю). Перезапуск модов - только по команде.</item>
+    <item name="git" checked="21:12">vless2socks dev = origin/dev, ahead 0, грязных 181 (наши + чужие). Ничего не закоммичено (намеренно). Чужие правки (chains_*, proxys\..., logs\..., mods\profiles\agy_launch.py, mods\chains\*) не трогать.</item>
+    <item name="процессы" checked="21:12">Полный прогон run_shards --full остановлен (TaskStop) на середине по просьбе пользователя; осиротевших процессов playwright/vite/uvicorn нет, порты 8781-8879 свободны. Остались временные папки %TEMP%\v2s_shards_zz6J4a (прерванный прогон, можно удалить) и %TEMP%\v2s_shards_dist (общая сборка раннера). Сабагентов нет (оба закончили).</item>
+    <item name="скиллы" checked="21:12">vless2socks-tests обновлён (раздел про webui_proto run_shards.mjs) и уже запушен: mainSkill-claude v1.11.8, все профили = репо.</item>
+  </environment>
+
+  <done>
+    <item id="phaseD">Фаза D: 3 сабагента доделали раннер (--affected по sha1, --ports, pytest.test_parity) и тесты (overview2, proxies2, proxies.api, settings2, backup/wsl/update.api, mods.api, mods2, settings.api, test_host_web_overview2/proxies2). Исправлены: гонка портов в run_shards.mjs takeSlot (резерв до проверки, round-robin), main.settings2 (ждать закрытия меню трея), песочница nodes.delete отказывает защищённому узлу, api_proxies.md ws_remove 422, test_host_web_proxies.py не трогает живой web_token. Два --full ALL GREEN: 42 шарда, 383 теста, 2:22-3:11 (OK* под нагрузкой - разные тесты каждый раз). --affected без изменений = 0 шардов.</item>
+    <item id="skill">Скилл vless2socks-tests обновлён и запушен (v1.11.8).</item>
+    <item id="host">Хост gui.py перезапущен (см. environment); память vless2socks-gui-restart.md дополнена.</item>
+    <item id="mods-web-skeleton">Каркас (основной агент): main_ui\__init__.py TABS += mod_profiles, mod_apps; host_web\mods.py WEB_SECTIONS = chains, profiles, apps; sandbox\mods.py web-флаг для трёх; frontend\src\main\mods\index.tsx рендерит ProfilesSection / AppsSection (src\main\mods\profiles|apps\index.tsx).</item>
+    <item id="mod-profiles">Сабагент: веб-раздел "Профиль" - фронт src\main\mods\profiles\ (index.tsx, Card.tsx, dialogs.tsx, flows.ts, api.ts), backend\main_ui\mod_profiles.py + sandbox\mod_profiles.py, мод mods\profiles\web_api.py + WEB в profiles_console.py, tests\test_profiles_web_api.py 13/13, e2e main.modprofiles.spec.ts + .api.spec.ts 16/16, docs api_mod_profiles.md. Не перенесено: трей, геометрия окна, touch-drag и т.п. (список в отчёте агента).</item>
+    <item id="mod-apps">Сабагент: веб-раздел "Приложения" - фронт src\main\mods\apps\ (index.tsx, api.ts, Instance.tsx, ChainEditor.tsx, ChainBits.tsx, dialogs.tsx, CappsPage.tsx), backend\main_ui\mod_apps.py + sandbox\mod_apps.py + backend\apps_client.py, мод mods\apps\apps_web.py + WEB в apps_console.py, tests\test_apps_web.py 11/11, e2e main.modapps.spec.ts + .api.spec.ts 18/18, docs api_mod_apps.md.</item>
+    <item id="integration">Основной агент после агентов: test_parity.py - MOD_TABS вне сверки хост/песочница; mod_apps.py добавляет корень репо в sys.path (apps_model/chains_model) - test_parity 35/35; main.mods.spec.ts и main.mods2.spec.ts переведены на раздел профилей (mods-section-profiles, prof-gear, prof-gear-autostart, prof-gear-window) - НЕ прогнаны; run_shards.mjs: PY_WEB-маска (test_profiles_web_api, test_apps_web), хэш mods\profiles\web_api.py и mods\apps\apps_web.py, карта --affected для src\main\mods\profiles|apps и main_ui\mod_*.py -> main.modprofiles / main.modapps; --list = 50 шардов; API_MAIN.md - ссылки на api_mod_profiles.md / api_mod_apps.md.</item>
+    <in_progress>
+      <item>node run_shards.mjs --full (первый после модов) остановлен на середине - результат неизвестен, манифест не обновлён.</item>
+    </in_progress>
+  </done>
+
+  <remaining>
+    <item n="1">В C:\proj\vless2socks\webui_proto\e2e: `node run_shards.mjs --only "^main\.mods" --ports 8781-8789` - проверить правленые main.mods / main.mods2 (переход на раздел профилей); упавшее чинить в спеках (testid профилей: mods-section-profiles, mod-status-profiles внутри раздела, prof-gear, prof-gear-autostart - DropdownMenuCheckboxItem, prof-gear-window).</item>
+    <item n="2">`node run_shards.mjs --full` дважды до ALL GREEN (50 шардов); OK* под нагрузкой - упомянуть, не чинить; FAIL в одиночку - чинить (сабагентами opus, если много). Затем `--affected` без изменений = 0 шардов. tsc --noEmit во frontend.</item>
+    <item n="3">Скриншоты разделов (по желанию): %TEMP%\v2s_shots_prof, %TEMP%\v2s_shots_apps - агенты уже смотрели; основной может глянуть 1-2.</item>
+    <item n="4">Отчёт пользователю; решения за ним: (a) перезапуск хоста gui.py (WEB_SECTIONS - чтобы в живом окне появились разделы); (b) перезапуск мода profiles (команда WEB); (c) перезапуск мода apps (держит трафик) - для TUN/Watcher/журнала в вебе; (d) коммит; (e) удалить %TEMP%\v2s_shards_zz6J4a.</item>
+    <item n="5">Без явной команды не делать: коммит и push, перезапуск хоста и модов, правки живых settings.json/instances.json/system_profiles.json, START/STOP узлов и цепочек, WSL/реестр/TUN.</item>
+  </remaining>
+
+<sync generated="2026-11-14T21:12:18+03:00" since="2026-11-14T14:54:12+03:00" transcript="C:\Users\Admin\.claude-3\projects\C--Vendor-C-Profiles-Cli-Profile-3\38d8b89d-f95d-49ff-99ed-f413b6693d33.jsonl">
+  <skills>
+    <!-- vless2socks-tests уже запушен в mainSkill-claude v1.11.8, все профили = репо: пушить нечего -->
+  </skills>
+  <repos>
+    <repo path="C:\myFiles\mainSkill-claude" remote="https://github.com/rollexpollex-hash/mainSkill-claude.git" branch="main" dirty="0" ahead="0" commits_in_chat="1" touched=""/>
+    <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="181" ahead="0" commits_in_chat="0" touched="host_web/mods.py, mods/apps/apps_console.py, mods/apps/apps_web.py, mods/profiles/profiles_console.py, mods/profiles/web_api.py, tests/test_apps_web.py, tests/test_host_web_overview2.py, tests/test_host_web_proxies.py, tests/test_host_web_proxies2.py, tests/test_profiles_web_api.py, webui_proto/backend/apps_client.py, webui_proto/backend/main_ui/__init__.py, webui_proto/backend/main_ui/mod_apps.py, webui_proto/backend/main_ui/mod_profiles.py, webui_proto/backend/main_ui/sandbox/app.py, webui_proto/backend/main_ui/sandbox/mod_apps.py, webui_proto/backend/main_ui/sandbox/mod_profiles.py, webui_proto/backend/main_ui/sandbox/mods.py, webui_proto/backend/main_ui/sandbox/nodes.py, webui_proto/backend/test_parity.py, webui_proto/docs/main/API_MAIN.md, webui_proto/docs/main/WORKFLOW.md, webui_proto/docs/main/api_mod_apps.md, webui_proto/docs/main/api_mod_profiles.md, webui_proto/docs/main/api_proxies.md, webui_proto/e2e/run_shards.mjs, webui_proto/e2e/tests/main.settings2.spec.ts, webui_proto/e2e/tests/main.mods.spec.ts, webui_proto/e2e/tests/main.mods2.spec.ts, webui_proto/frontend/src/main/mods/index.tsx, webui_proto/frontend/src/main/mods/profiles/*, webui_proto/frontend/src/main/mods/apps/*, webui_proto/e2e/tests/main.modprofiles*.spec.ts, webui_proto/e2e/tests/main.modapps*.spec.ts"/>
+  </repos>
+  <specs_no_git>
+  </specs_no_git>
+</sync>
+<progress/>
+
+  <rules>
+    <rule>Сабагенты только opus; у каждого свои файлы и порты (серверы 8781-8879 поделить, Chrome 9260-9279); общие файлы каркаса правит только основной агент.</rule>
+    <rule>Тесты веб-UI - webui_proto\e2e\run_shards.mjs (+ test_host_web_*, test_profiles_web_api, test_apps_web в нём же); Tk tools\test_shards.py для веб-UI не гонять (скилл vless2socks-tests).</rule>
+    <rule>GUI-проверки в фоне: headless Chrome, без окон и фокуса; свои процессы закрывать по PID.</rule>
+    <rule>Живой vless2socks, IPC 10199 (только чтение), порты модов 10196-10198, живые settings.json/instances.json/system_profiles.json/.env, WSL, реестр, TUN в тестах не трогать.</rule>
+    <rule>Чужие незакоммиченные правки: не checkout/stash/reset; git add только своих файлов.</rule>
+    <rule>Коммиты без соавторства Claude (скилл github-push), только по команде.</rule>
+    <rule>curl к локальным серверам с --noproxy '*'. В bash не оставлять голый cat без heredoc (висит на stdin).</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу: веб-UI основного окна vless2socks (C:\proj\vless2socks, webui_proto) - веб-разделы модов "Профиль" и "Приложения" (#/mods/profiles, #/mods/apps) готовы сабагентами, осталась интеграция и полный прогон.
+Прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_main_20261114_2115.xml (если есть более свежий CHECKPOINT_webui_main_*.xml - его). Скилл vless2socks-tests (раздел про run_shards.mjs).
+Шаг 0 - синхронизация: скиллы уже запушены (v1.11.8), репо vless2socks ahead=0 - пушить нечего; коммит только по команде пользователя.
+Затем remaining 1-4: прогнать main.mods* (--only, --ports 8781-8789), починить; node run_shards.mjs --full дважды до ALL GREEN (50 шардов), --affected без изменений = 0, tsc --noEmit; отчёт и список решений пользователя (перезапуск хоста gui.py, модов profiles и apps, коммит). Падения - чинить параллельными сабагентами opus. Tk-тесты (tools\test_shards.py) не гонять. Работать быстро.
+Без команды пользователя: не коммитить, не пушить, не перезапускать хост gui.py и моды, не трогать живые узлы/цепочки/настройки, WSL, реестр, TUN.
+]]></continue_prompt>
+</checkpoint>

@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: vless2socks главный узел + системный TUN. Живая проверка пройдена частично: главный узел и TUN работают, под StrictFirewall туннель замолкает. Остановлено по 5-часовому лимиту 86% 16.11.2026 18:30.
+     Предыдущие точки (их done и rules в силе): CHECKPOINT_system_tun_20261116_1628.xml, CHECKPOINT_system_tun_20261116_1550.xml.
+     Сессия 51137ccd-40b0-4a44-8815-44b5f5d501e3 (профиль ~/.claude-3). -->
+<checkpoint date="16.11.2026" time="18:30" reason="usage-85" usage_5h="86" resets_at="16.11.2026 21:30"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1628.xml">
+
+  <environment>
+    <item name="главный узел" checked="18:28">ВКЛЮЧЁН (settings.json system_tun enabled=true, порт 1888). Цепочка chain-22, адаптер v2s-system 198.19.0.1/30 поднят (помощник pid 68816, runtime\system-tun\status.json state=running), системный трафик выходит через главный узел. Набор прямых set-5: 76 узлов. Узлы профилей 1326, 1099, 1327, 1308 отвечали в 18:01; цепочки 13/14/16/17/19/20/21/22 ok, chain-8 лежала.</item>
+    <item name="StrictFirewall" checked="18:28">В 18:27 запущена проверка: scratchpad\dns_probe.ps1 выполняет lg strict on (с dead-man и автооткатом) и опрашивает DNS. В 18:28 lg status показывал L1.allow ON и L1.block ON. Результат на момент записи НЕ ИЗВЕСТЕН: вывод C:\Users\Admin\AppData\Local\Temp\claude\6477a6ba30c754fc\82fdc50f-73f9-41e6-b6a7-18a5222e357e\tasks\b57yu827w.output и ...\51137ccd-40b0-4a44-8815-44b5f5d501e3\scratchpad\lg_strict.out. Без lg confirm запрет снимается сам через 5 минут (или раньше, если туннель не отвечает). В новом чате ПЕРВЫМ ДЕЛОМ: lg status и хвост C:\ProgramData\LeakGuard\log.txt; если L1.block ON и связь есть - спросить пользователя, оставить или lg strict off.</item>
+    <item name="перезапущено в этом чате">GUI vless2socks (несколько раз, xray-процессы не останавливались; работает код с диска на момент 17:53, т.е. БЕЗ правок сабагента T после 18:20), моды chains и apps (17:12), LeakGuard GUI на новой сборке (build.bat 17:03), frontend\dist пересобран (16:57). Happ не трогался.</item>
+    <item name="не моё">В 17:06 кто-то перезапускал GUI vless2socks и включал lg apply L1.block (откатился сам) - видимо, пользователь. Число dirty в git vless2socks менялось 230 - 152 - 231: возможно, работает другая сессия. В sync попали webui_proto\frontend\src\components\Dialogs.tsx и texts.ts - этот чат их не правил.</item>
+    <item name="сторож">scratchpad\watchdog.py завершился сам в 18:16 без отката. Вспомогательные скрипты в scratchpad сессии (могут быть стёрты): restart_gui.py (перезапуск GUI без остановки прокси), web_op.py (op хоста: python web_op.py settings.system_tun_get; формат IPC - {"op":..., "args":{...}}), dns_probe.ps1, shot_set.cjs.</item>
+    <item name="pktmon">Как в прошлых точках: проверить из админской консоли pktmon status; если идёт - pktmon stop, pktmon filter remove.</item>
+  </environment>
+
+  <done>
+    <item id="tests">До живой проверки: unittest 11 модулей 366 OK (до переименования ops), после переименования 56 OK по трём модулям; tsc --noEmit чисто; run_shards --full два раза ALL GREEN (61 шард, 637 тестов; main.proxies#2/3 падал под нагрузкой и проходил в одиночку); LeakGuard tools\test_shards.ps1 87/87. Блок набора прямых на 150 строках проверен headless (ширина 1280).</item>
+    <item id="rename">Имена ops хоста приведены к виду с одной точкой: settings.system_tun_get / _set / _bypass / _direct_refresh / _direct_add / _direct_remove (host_web\settings.py, webui_proto\backend\server.py, тесты, MODS_CONTRACT.md, build\system_tun_brief.md, build\system_tun_direct_api.md, webui_proto\API.md, docs\main\api_settings.md, gen\api-types.ts, gen\openapi.json). В webui_proto\backend\test_parity.py добавлено исключение SERVER_ROUTED (эти ops обслуживает server.py).</item>
+    <item id="tun-address">vless2socks\system_tun.py: адрес адаптера TUN. mihomo 1.19.33 ключ tun.inet4-address НЕ читает (в config.go он закомментирован), адрес берётся из dns.fake-ip-range; по умолчанию 198.18.0.1/30 занят v2s-apps - ошибка "set ipv4 address: The object already exists". Исправлено: TUN_FAKE_RANGE = "198.19.0.1/16", dns "fake-ip-range". tests.test_system_tun_runtime 23/23 (на 17:53).</item>
+    <item id="live">Живая проверка: проба прямых вживую (76 из 196), главный узел поднялся, TUN поднялся после исправления адреса, автосмена звена 1 сработала (Proxy-3 - Proxy-163 - Proxy-215), lg plan верный (xray.exe [нет правила], xray-direct.exe белый список 80 адр., из probe добавлено 61, v2s-system - туннель). lg strict on 17:55: тест утечки прошёл, две пробы ок, затем три таймаута и автооткат в 17:57 (L1.allow остался ON).</item>
+    <item id="decisions">Решения пользователя 16.11 (согласен на всё): 1) DNS под StrictFirewall - вариант hosts в конфиге TUN, без расширения брандмауэра; 2) probe в LeakGuard оставить; 3) главный узел оставить включённым, StrictFirewall до исправления не включать (кроме проверочных включений с автооткатом); 4) ограничить повторы запуска TUN (2 попытки); порядок: тесты, предел UAC, проверка версии DNS, hosts, повторный strict, коммит по команде.</item>
+    <subagents>G (gui.py, предел UAC, direct_hosts, reload, документация) остановлен хуком до первой правки - файлы не тронуты, готовый план в remaining 3. T (vless2socks\system_tun.py) завершён с отчётом: код написан полностью, модуль импортируется, прежние 23 теста OK, НОВЫХ ТЕСТОВ НЕТ (tests\test_system_tun_runtime.py не тронут). Сделано: SystemTunSpec.direct_hosts / controller_port / controller_secret; build_config пишет верхнеуровневый hosts (имя в нижнем регистре, строгие IPv4 по возрастанию, имя-IP и мусор пропускаются; пустой direct_hosts - ключа hosts нет), nameserver-policy только для имён из direct_domains без hosts; external-controller 127.0.0.1:порт + secret только при controller_port > 0 и непустом секрете (start сам берёт свободный порт и secrets.token_hex(16), пишет в spec.json); reload(spec) -> bool (модульная и метод менеджера, подмена SystemTunManager.http_put (url, body, headers, timeout) -> (код, текст), RELOAD_TIMEOUT = 5.0): PUT http://127.0.0.1:порт/configs?force=true с payload (текст конфига, не path - путь вне рабочей папки mihomo отклоняет IsSafePath), Authorization: Bearer секрет; config.yaml пишется ПОСЛЕ удачного PUT; совпал с файлом - True без запроса; False при смене socks_port / tun_name / egress. По исходникам mihomo 1.19.33 (hub/route/configs.go updateConfigs, hub/executor ApplyConfig - updateTun - listener ReCreateTun: при равном разделе tun только OnReload, адаптер и маршруты не пересоздаются; dns/middleware.go withHosts первым при use-hosts, TTL ответа 10 с) перезагрузка TUN не рвёт. Вживую не проверено ничего. Живой TUN запущен старым кодом: в его spec.json нет контроллера, reload вернёт False до следующего обычного перезапуска TUN (один UAC). Исходники mihomo: %TEMP%\v2s_subT_mihomo_src.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Сразу: lg status, хвост C:\ProgramData\LeakGuard\log.txt, runtime\system-tun\status.json, проверка связи (curl без прокси и через --socks5-hostname 127.0.0.1:1888, env без *_PROXY, без --noproxy). Прочитать вывод проверки DNS (пути в environment). Замечание: в dns_probe.ps1 прямые запросы Resolve-DnsName к 198.19.0.2 и к 192.168.1.1 не отвечали и ДО запрета (при этом сайты открывались) - метод проверки негоден, версия "DoH напрямую от mihomo.exe блокируется" остаётся НЕ подтверждённой. Выяснить, каким DNS реально пользуется система (happ-xray 172.19.0.2?) и что именно ломается под запретом: посмотреть mihomo.log и логи узла звена 1 за окно 17:56-17:58 и за окно проверки 18:28+, chains.log.</item>
+    <item n="2">Дописать тесты к коду сабагента T в tests\test_system_tun_runtime.py (код готов, см. subagents): hosts из direct_hosts; имя с hosts не попадает в nameserver-policy; имя без адресов остаётся в policy; нормализация и мусор; пустой direct_hosts - ключа hosts нет; контроллер в конфиге только с портом и секретом; reload через подмену http_put: TUN не работает - False, работает (поддельные status.json / spec.json во временной папке) - PUT с верным URL и секретом и запись config.yaml после успеха, отказ контроллера - False, смена порта - False. Просмотреть сам код reload. Запуск: .venv\Scripts\python.exe -m unittest tests.test_system_tun_runtime.
+      Дополнение к 18:30: проверочный lg strict on (старт 18:28) в 18:30:07 всё ещё держался - 7 наблюдений подряд "туннель отвечает" (в 17:56 падал на третьем). То есть отказ под запретом НЕ воспроизводится стабильно - выяснить разницу между запусками до того, как считать hosts исправлением.</item>
+    <item n="3">Сабагент G (gui.py, только методы _system_tun_*; tests\test_system_tun_core.py, tests\test_system_tun_direct_set.py; MODS_CONTRACT.md; build\system_tun_brief.md). План готов:
+      - предел запусков: SYSTEM_TUN_START_TRIES = 2, счётчик _system_tun_tries, после start() == True звать wait_started(); неудача - start False или итог stopped; при 2 подряд - self._system_tun_start_blocked = текст ошибки, одна строка в журнал; сброс по подписи пользовательской настройки (enabled or wanted, port, tun_name), по system_tun_retry(), при running; счётчик поколений _system_tun_epoch;
+      - адреса: в _system_tun_state после leakguard_state собрать имя - ips (pool / direct / probe / current) в self._system_tun_ips (новый dict целиком; пустой новый ответ не затирает старые адреса); _system_tun_spec передаёт direct_hosts (проверка dataclasses.fields, запасной except TypeError); имя-IP отсеивать;
+      - первый запуск: не стартовать TUN, пока нет адреса сервера звена 1, но не дольше SYSTEM_TUN_IPS_WAIT_S = 20 с; ожидание не считается попыткой;
+      - обновление: при работающем TUN и изменившейся подписи (домены + hosts) - mod.reload(spec) в фоне; SYSTEM_TUN_RELOAD_GAP_S = 30, SYSTEM_TUN_RELOAD_RETRY_S = 300; False - без start / stop, одна строка в журнал;
+      - тесты: существующим HostTickTest нужен второй тик перед проверкой start; проверить tests\test_host_web_system_tun.py (наследует HostTickTest);
+      - строка gui.py ~14521 (elif с лишними пробелами в одну строку) - привести к нормальному виду;
+      - документация: адрес TUN из dns.fake-ip-range, hosts вместо DoH напрямую, reload, предел 2 попыток и system_tun_retry().</item>
+    <item n="4">Тесты: .venv\Scripts\python.exe -m unittest tests.test_system_tun_core tests.test_system_tun_direct_set tests.test_system_tun_runtime tests.test_chains_mod tests.test_app_tun tests.test_host_web_system_tun tests.test_host_web_settings tests.test_host_web_overview tests.test_host_web_overview2 tests.test_host_web_proxies tests.test_host_web_proxies2; npx tsc --noEmit во frontend; node webui_proto\e2e\run_shards.mjs --full два раза до ALL GREEN; LeakGuard tools\test_shards.ps1.</item>
+    <item n="5">Живая проверка, по явному "да" пользователя: перезапуск GUI vless2socks (способ - память vless2socks-gui-restart; мод цепочек перезапускать через .venv\Scripts\python.exe mod_host.py --mod-restart chains --background и затем проверить PING на 10196 - 16.11 новая копия не поднялась, пришлось звать mod_host.ensure_running), UAC для TUN, lg strict on, наблюдение не меньше 3 минут, строка автопереприменения белого списка в log.txt (не проверена), lg check.</item>
+    <item n="6">Мелочи ядра: в виде набора нет текста ошибки пробы по узлу; system_tun_direct._edit молча глотает исключение тика. Узкий экран (760) для блока набора не смотрели. Проверить долгую совместную работу v2s-system, v2s-apps и happ-xray.</item>
+    <item n="7">Отчёт пользователю; перечислить изменённое в vless2socks и leakGuard и спросить про коммит и push.</item>
+    <item n="8">Не делать без явной команды: коммит и push vless2socks и leakGuard, перезапуск рабочих программ, выключение главного узла, lg apply / revert / strict (кроме согласованных проверок), правила брандмауэра, build.bat, auditpol.</item>
+  </remaining>
+
+  <sync generated="2026-11-16T18:29:02+03:00" since="2026-11-16T16:33:43+03:00" transcript="C:\Users\Admin\.claude-3\projects\C--Vendor-C-Profiles-Cli-Profile-3\51137ccd-40b0-4a44-8815-44b5f5d501e3.jsonl">
+    <skills>
+    </skills>
+    <repos>
+      <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="231" ahead="0" commits_in_chat="0" touched="MODS_CONTRACT.md, build/system_tun_brief.md, build/system_tun_direct_api.md, host_web/settings.py, tests/test_host_web_system_tun.py, tests/test_system_tun_direct_set.py, tests/test_system_tun_runtime.py, vless2socks/system_tun.py, webui_proto/API.md, webui_proto/backend/server.py, webui_proto/backend/test_parity.py, webui_proto/docs/main/api_settings.md, webui_proto/frontend/src/gen/api-types.ts, webui_proto/frontend/src/gen/openapi.json"/>
+      <repo path="C:\myFiles\leakGuard" commits_in_chat="0" touched="bin (build.bat: lg.exe, LeakGuard.exe), исходники в этом чате не менялись"/>
+    </repos>
+    <specs_no_git>
+    </specs_no_git>
+  </sync>
+
+  <progress title="v2s: TUN под запретом" stage="2" total="5" elapsed_sec="220" tokens_new="187754" tokens_out="33222" tokens_cache="2916676">
+    <stage n="1" name="код hosts+UAC" min="20" status="done" actual_sec="97"/>
+    <stage n="2" name="проверка DNS" min="6" status="current" actual_sec="123"/>
+    <stage n="3" name="тесты" min="15" status="pending" actual_sec="0"/>
+    <stage n="4" name="живой strict" min="10" status="pending" actual_sec="0"/>
+    <stage n="5" name="отчёт" min="3" status="pending" actual_sec="0"/>
+  </progress>
+
+  <rules>
+    <rule>Сабагентов запускать только на Fable (model: fable) - указание пользователя для этой работы. Расход: два сабагента на Fable за 2 минуты подняли 5-часовой лимит до порога - запускать после сброса окна (21:30) и по одному.</rule>
+    <rule>Раздельное владение файлами: модуль TUN (vless2socks\system_tun.py + tests\test_system_tun_runtime.py) / хост (gui.py методы _system_tun_*, tests\test_system_tun_core.py, test_system_tun_direct_set.py, документация) / web UI (webui_proto) / LeakGuard.</rule>
+    <rule>vless2socks: коммит, push, перезапуск рабочей программы, живая проверка TUN и UAC - только по команде пользователя. LeakGuard: apply / revert, strict, брандмауэр, build.bat - только с явным да.</rule>
+    <rule>Перед живым включением опасного: сторож автоотката (образец scratchpad\watchdog.py) - сессия сама ходит через узел 127.0.0.1:1327.</rule>
+    <rule>Проверки curl: env без *_PROXY и --socks5-hostname; НЕ --noproxy. PowerShell-скрипты с кириллицей - с BOM или без кириллицы. Относительные пути в [IO.File] не использовать.</rule>
+    <rule>Тесты vless2socks - скилл vless2socks-tests; python - .venv\Scripts\python.exe -m unittest. Пользователь 16.11 просил во время живой проверки юнит-тесты не гонять ("пока").</rule>
+    <rule>Типографика: прямые кавычки, дефис, без ёлочек.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks: главный узел + системный TUN, работа туннеля под StrictFirewall LeakGuard (C:\proj\vless2socks, C:\myFiles\leakGuard).
+Сначала прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1830.xml (при необходимости предыдущие точки 1628 и 1550, контракт build\system_tun_brief.md, API build\system_tun_direct_api.md); загрузи скиллы vless2socks-tests, progress-status.
+Затем python -I C:\Users\Admin\.claude-3\skills\progress-status\scripts\progress.py resume C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1830.xml.
+Шаг 0 - синхронизация: блок skills пуст - пропустить. Репо vless2socks и leakGuard: коммит и push только по команде пользователя - НЕ коммитить и НЕ пушить, перечислить и спросить в отчёте.
+Затем remaining 1 сам (состояние LeakGuard и TUN, результат проверки DNS, настоящая причина отказа под запретом), remaining 2-3 через сабагентов на Fable (model: fable) по одному, с раздельным владением файлами, remaining 4 сам, remaining 5 только по явному "да", remaining 7 - отчёт.
+Ограничения: главный узел сейчас включён и несёт весь трафик ПК - не выключать и не перезапускать vless2socks / моды / LeakGuard / Happ без команды; не трогать брандмауэр; не коммитить и не пушить. curl-проверки без --noproxy, env без *_PROXY.
+В конце коротко отчитайся: причина отказа под StrictFirewall, что сделано (hosts, reload, предел UAC), результаты тестов, что нужно для повторной живой проверки.
+]]></continue_prompt>
+</checkpoint>

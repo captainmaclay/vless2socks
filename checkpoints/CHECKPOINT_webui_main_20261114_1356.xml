@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: веб-вид основного окна vless2socks, фаза C (вкладки сабагентами) на середине. Сигнал usage-guard 5h 87% 14.11.2026 13:54.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_main_20261114_0333.xml -->
+<checkpoint date="14.11.2026" time="13:56" reason="usage-85" usage_5h="87" resets_at="14.11.2026 18:30"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_main_20261114_0333.xml">
+
+  <environment>
+    <item name="хост gui.py" checked="13:56">Не перезапускался. Новая IPC-команда WEB есть только в коде - живой хост её не знает (ответит UNKNOWN, бэкенд вернёт 501). Перезапуск хоста - только по команде пользователя.</item>
+    <item name="git" checked="13:56">Ветка dev = origin/dev (запушены 86446d2 и 6c7ff03 docs в Шаге 0). Вся работа фаз B и C НЕ закоммичена. В рабочей копии и чужие незакоммиченные правки (chains_watcher.py, chain_runtime.py, chains_units.py, proxys\..., тесты, куски chains_console.py/chains_texts.py, logs\...) - не трогать.</item>
+    <item name="процессы" checked="13:56">Сабагенты фазы C своих серверов/Chrome не оставили (по их отчётам). Все пять агентов остановились штатно, своих процессов не оставили.</item>
+    <item name="сборка" checked="13:56">frontend\dist пересобран агентом mods (с правкой App.tsx embedded). Временные сборки агентов: %TEMP%\v2s_dist_overview|proxies|mods|settings|bwu (можно удалить).</item>
+  </environment>
+
+  <done>
+    <item id="step0">Шаг 0: закоммичены и запушены docs\main (6c7ff03) вместе с 86446d2.</item>
+    <item id="phaseB">Фаза B. docs\main\SPEC.md (каркас + 13 решений по неясностям), API_MAIN.md (общий раздел; агенты пишут api_TAB.md). Хост: IPC WEB (vless2socks\ipc_server.py COMMANDS_WITH_ARGS/REST_OF_LINE/QUIET, mod_host.HOST_IPC_COMMANDS, gui.py _ipc_on_command 3 строки) -> пакет host_web\ (__init__.py: @op, handle, call, WebError, токен runtime\web_token для danger; nodes.py общие узлы; app.py). Бэкенд: webui_proto\backend\main_ui\ (ctx.py IpcHost/SandboxHost/call/poller/emit, __init__.py роутер /api/main + meta/events/sandbox reset, nodes.py, sandbox\__init__.py + sandbox\nodes.py 8 демо-узлов), server.py: include_router + env WEBUI_DIST. Фронт: src\main\ (MainApp.tsx оболочка, api.ts mreq/useMainEvent, store.ts hash-маршрут, tabs.tsx, заглушки вкладок, shared\HeaderBar.tsx), main.tsx: /main или ?app=main -> MainApp. e2e: проект main (playwright.config.ts, E2E_API_PORT/E2E_UI_PORT/WEBUI_DIST), tests\main.shell.spec.ts 2/2 зелёные.</item>
+    <item id="integration">main.py WEBUI_TABS += main, app_window.py --app chains|main (set_app: заголовок, стартовый путь /main#/overview, мьютекс на app), vless2socks.spec: main_ui и host_web в hiddenimports (_pkg_modules), tests\test_webui_embed.py обновлён (28/28 OK).</item>
+    <item id="mods">Агент mods - ГОТОВО: host_web\mods.py, main_ui\mods.py, sandbox\mods.py, src\main\mods\ (index, ModPage, ChainsSection, api.ts), App.tsx проп embedded, e2e main.mods.spec.ts 9/9, ui-проект 26/26, tests\test_host_web_mods.py 20/20, docs\main\api_mods.md, скриншоты %TEMP%\v2s_shots_mods.</item>
+    <item id="settings">Агент settings - частично: host_web\app.py (дополнен: app.state/refresh/show/hide/exit danger/log_tail кольцо через обёртку app._log/services_flags/services_restart/workspace_*), host_web\settings.py (settings.*, localization.*, tray.*), main_ui\app.py, main_ui\settings.py, sandbox\app.py, sandbox\settings.py, src\main\settings\ (index, api, tray, confirm), shared\HeaderBar.tsx, shared\LogPanel.tsx, tests\test_host_web_settings.py 19/19, tsc чисто.</item>
+    <item id="bwu">Агент backup-wsl-update - частично: host_web\backup.py, wsl.py, update.py; main_ui\backup.py, wsl.py, update.py; sandbox\backup.py, wsl.py, update.py; src\main\backup\ (index, ui.tsx общие Card/Field), src\main\wsl\index.tsx, src\main\update\index.tsx; tsc и vite build чисто; бэкенд проверен вручную TestClient.</item>
+    <item id="proxies">Агент proxies - частично (остановлен, мог продолжить ещё шаг после приказа): host_web\proxies.py, host_web\proxies_extra.py, main_ui\proxies.py, sandbox\proxies.py - бэкенд проверен вручную TestClient. Фронтенд НЕ начат (заглушка).</item>
+    <item id="overview">Агент overview - частично (остановился штатно, процессов нет): host_web\overview.py (операции overview.*, groups.*, watcher.*; WorkSpace - overview.ws_*; вид веба в ключе webui_main.overview, sort_default общий), main_ui\overview.py (роутер /overview..., /groups..., /watcher..., SSE overview.changed {rev}), sandbox\overview.py, tests	est_host_web_overview.py 15/15. Бэкенд и песочница ни разу не запускались. Фронтенд НЕ начат (заглушка), нет e2e и api_overview.md. Ограничение: действия мода в меню уходят моду с координатами 0,0.</item>
+  </done>
+
+  <remaining>
+    <item n="1">Все агенты завершились штатно. Проверить импорт всего host_web (python -c "import host_web; print(host_web.ops())") и импорт main_ui в песочнице (TestClient: /api/main/meta, все вкладки в tabs) - бэкенд overview ни разу не запускался.</item>
+    <item n="2">Исправить в webui_proto\backend\app_window.py set_app: f"Local\\vless2socks-webui-{app}" записалось с \v (вертикальная табуляция) - нужна строка "Local\\\\vless2socks-webui-" в исходнике (то есть один обратный слэш в итоге). Проверить: python -c "import app_window as a; a.set_app('main'); print(repr(a.MUTEX_NAME))".</item>
+    <item n="3">Исправить main_ui\__init__.py _run_pollers: один общий next на все SSE-потоки -> события из return получает только один поток. Сделать: один фоновый цикл поллеров (поток), рассылающий результаты через ctx.emit во все очереди; events() только читает очередь.</item>
+    <item n="4">MainApp.tsx: useMainEvent("navigate", d => go(d.tab, ...(d.sub ?? []))) (просьба агента mods). api.ts mreq: сохранять code из {detail:{detail,code}} в ApiError (нужно proxies: pinned/no_url/locked).</item>
+    <item n="5">Доделать вкладки сабагентами opus параллельно (свои файлы, порты как раньше: overview 8781/8791/9261, proxies 8782/8792/9262, settings 8784/8794/9264, bwu 8785/8795/9265):
+      overview - sandbox\overview.py, фронтенд src\main\overview\**, e2e main.overview.spec.ts, проверить свой unittest, api_overview.md;
+      proxies - фронтенд src\main\proxies\** (план из отчёта: сайдбар с поиском, панель узла, SecretField, диалоги SOCKS/WG/AWG/OpenVPN, история IP, On-Bridge, пакет .conf, подписка, перенос, удаление), e2e, tests\test_host_web_proxies.py (на tests.gui_base._Base), api_proxies.md;
+      settings - src\main\localization\index.tsx (радио lang-en/lang-ru), e2e main.settings.spec.ts (имя с "settings"), api_settings.md, build, скриншоты;
+      bwu - e2e main.backup/wsl/update (testid уже в коде; демо-пароль demo, POST /api/main/update/sandbox), tests\test_host_web_backup.py (host_web.wsl.modules()/reset()), api_backup.md, скриншоты.
+      Передать агентам: SPEC.md, их отчёты (кратко выше), правила ниже.</item>
+    <item n="6">Фаза D (основной агент): свести api_*.md в API_MAIN.md; npm run build в frontend\dist; gen_types --check (перегенерировать); e2e --project ui,api,main целиком; backend pytest; визуальная проверка headless; кнопка "Новый интерфейс" в Tk основного окна (одна правка gui.py или через mod/tray - решить) и пункт трея; test_shards.py affected по всем изменённым файлам проекта (gui.py, ipc_server.py, mod_host.py, main.py, host_web\*).</item>
+    <item n="7">Решение пользователя для живого режима: перезапуск хоста gui.py (новая команда WEB) - только по его команде; затем проверка окна "vless2socks" (main.py --webui main) на живых данных; коммит по команде.</item>
+    <item n="8">Без явной команды не делать: коммит и push (кроме Шага 0 продолжения), жёсткий перезапуск хоста, правки живых settings.json/instances.json, START/STOP живых узлов и цепочек, реальные WSL/реестр/обновление.</item>
+  </remaining>
+
+  <sync generated="2026-11-14T13:54:53+03:00" since="2026-11-14T02:00:44+03:00" transcript="C:\Users\Admin\.claude-6\projects\C--Vendor-C-Profiles-Cli-Profile-6\840e5c3b-d3ba-43c5-a2bf-4c37be13c303.jsonl">
+    <skills>
+    </skills>
+    <repos>
+      <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="106" ahead="0" commits_in_chat="3" touched=""/>
+    </repos>
+    <specs_no_git>
+    </specs_no_git>
+  </sync>
+  <progress title="web UI основного окна" stage="2" total="4" elapsed_sec="1075" tokens_new="1184217" tokens_out="398914" tokens_cache="46365005">
+    <stage n="1" name="каркас" min="15" status="done" actual_sec="178"/>
+    <stage n="2" name="вкладки сабагентами" min="60" status="current" actual_sec="897"/>
+    <stage n="3" name="интеграция и тесты" min="30" status="pending" actual_sec="0"/>
+    <stage n="4" name="проверка пользователем" min="10" status="pending" actual_sec="0"/>
+  </progress>
+
+  <rules>
+    <rule>Сабагенты только на модели opus; у каждого свои файлы, свой порт, своя папка сборки (WEBUI_DIST в %TEMP%); общие файлы каркаса правит только основной агент.</rule>
+    <rule>Тесты vless2socks: tools\test_shards.py affected (скилл vless2socks-tests), гоняет основной агент; сабагенты - только свой новый модуль.</rule>
+    <rule>GUI-проверки в фоне: headless Chrome на 9260-9279, без окон и фокуса; закрывать по PID.</rule>
+    <rule>Живой vless2socks, IPC 10199, порты модов, живые settings.json/instances.json/.env, WSL, реестр, сеть в тестах не трогать.</rule>
+    <rule>Чужие незакоммиченные правки: не checkout/stash/reset, git add только своих файлов (смешанные - git apply --cached своих кусков).</rule>
+    <rule>Коммиты без соавторства Claude (скилл github-push), push через kb run --id b796-49aa.</rule>
+    <rule>curl к локальным серверам с --noproxy '*'.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу: веб-вид основного окна vless2socks (C:\proj\vless2socks, webui_proto), фаза C на середине.
+Сначала прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_main_20261114_1356.xml, затем C:\proj\vless2socks\webui_proto\docs\main\SPEC.md и WORKFLOW.md (req_*.md - по мере надобности, их читают сабагенты). Загрузи скиллы vless2socks-tests и gui-background-tests.
+Затем python C:\Users\Admin\.claude-6\skills\progress-status\scripts\progress.py resume этого XML - статус-бар плана "web UI основного окна" должен продолжиться с этапа 2.
+Шаг 0 - синхронизация: блок skills пуст, в repos touched пуст и ahead=0 - пушить нечего, шаг пропустить (вся работа фаз B/C не закоммичена намеренно - коммит только по команде пользователя).
+Затем пункты remaining 1-6 по порядку: проверить импорт host_web и main_ui; исправить мьютекс set_app и общий цикл SSE-поллеров; navigate в MainApp и code в mreq; запустить сабагентов opus параллельно доделывать overview, proxies, settings, bwu (по remaining 5, работать быстро); затем фаза D (сводка API, сборка, типы, e2e ui+api+main, pytest, визуальная проверка, affected).
+Без команды пользователя: не коммитить, не пушить, не перезапускать хост gui.py, не трогать живые узлы/цепочки/настройки, WSL, реестр. В конце коротко отчитайся: что сделано по вкладкам, результаты тестов, что ждёт решения (перезапуск хоста для живого режима, коммит).
+]]></continue_prompt>
+</checkpoint>

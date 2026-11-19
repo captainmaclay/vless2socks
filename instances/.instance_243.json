@@ -1,0 +1,31 @@
+{
+  "name": "🇳🇱 Netherlands",
+  "order": 306,
+  "url": "vless://ee483a33-2c9a-4d4a-8829-a04964551828@89.105.212.174:443?encryption=none&security=reality&type=tcp&headerType=none&flow=xtls-rprx-vision&sni=edge-nl.mirrorgrid.net&fp=firefox&pbk=WZdnMH3VO9HD1dpIoMLWLQ7FZUtIKU27YAw8uFMxxlo&sid=901e366f3782ea84&spx=%2Flv_p9P2QHgC_LjWl#%F0%9F%87%B3%F0%9F%87%B1%20Netherlands",
+  "listen": "127.0.0.1:1108",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": false,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_90bf8f93ee",
+  "groups": [
+    "g_184e4a6841"
+  ],
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-311",
+  "sendThrough": "auto"
+}

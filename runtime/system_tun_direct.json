@@ -1,0 +1,1393 @@
+{
+ "at": 1795090044.109676,
+ "reason": "period",
+ "net": [
+  "192.168.1.199",
+  "192.168.1.1"
+ ],
+ "results": {
+  "Proxy-1": {
+   "ok": true,
+   "ms": 2250,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-2": {
+   "ok": false,
+   "ms": null,
+   "error": "An existing connection was forcibly closed by the remote host",
+   "at": 1795090044.109676
+  },
+  "Proxy-3": {
+   "ok": true,
+   "ms": 2953,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-4": {
+   "ok": true,
+   "ms": 1594,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-5": {
+   "ok": false,
+   "ms": null,
+   "error": "An existing connection was forcibly closed by the remote host",
+   "at": 1795090044.109676
+  },
+  "Proxy-8": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-9": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-11": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-12": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-13": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-14": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-15": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-16": {
+   "ok": true,
+   "ms": 1937,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-17": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-18": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-22": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-23": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-24": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-25": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-27": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-28": {
+   "ok": true,
+   "ms": 1312,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-29": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-30": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-33": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-10": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-20": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-44": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-77": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-41": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-42": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-43": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-45": {
+   "ok": true,
+   "ms": 3078,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-46": {
+   "ok": false,
+   "ms": null,
+   "error": "An existing connection was forcibly closed by the remote host",
+   "at": 1795090044.109676
+  },
+  "Proxy-47": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-49": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-50": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-51": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-52": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-53": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-54": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-55": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-56": {
+   "ok": true,
+   "ms": 1860,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-59": {
+   "ok": true,
+   "ms": 2047,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-60": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-61": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-62": {
+   "ok": true,
+   "ms": 1688,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-63": {
+   "ok": true,
+   "ms": 1750,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-65": {
+   "ok": true,
+   "ms": 2407,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-68": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-69": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-72": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-73": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-79": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-80": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-81": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-82": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-83": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-84": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-85": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-86": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-87": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-88": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-89": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-91": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-92": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-93": {
+   "ok": true,
+   "ms": 4515,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-94": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-95": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-96": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-97": {
+   "ok": true,
+   "ms": 4485,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-98": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-99": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-100": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-101": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-103": {
+   "ok": true,
+   "ms": 4844,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-104": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-105": {
+   "ok": true,
+   "ms": 4844,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-106": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-107": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-108": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-109": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-116": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-117": {
+   "ok": true,
+   "ms": 4938,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-118": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-119": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-120": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-121": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-122": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-123": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-124": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-125": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-126": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-127": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-128": {
+   "ok": true,
+   "ms": 906,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-129": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-131": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-132": {
+   "ok": false,
+   "ms": null,
+   "error": "An existing connection was forcibly closed by the remote host",
+   "at": 1795090044.109676
+  },
+  "Proxy-133": {
+   "ok": false,
+   "ms": null,
+   "error": "An existing connection was forcibly closed by the remote host",
+   "at": 1795090044.109676
+  },
+  "Proxy-134": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-135": {
+   "ok": false,
+   "ms": null,
+   "error": "No connection could be made because the target machine actively refused it",
+   "at": 1795090044.109676
+  },
+  "Proxy-136": {
+   "ok": false,
+   "ms": null,
+   "error": "No connection could be made because the target machine actively refused it",
+   "at": 1795090044.109676
+  },
+  "Proxy-137": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-139": {
+   "ok": false,
+   "ms": null,
+   "error": "An existing connection was forcibly closed by the remote host",
+   "at": 1795090044.109676
+  },
+  "Proxy-140": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-141": {
+   "ok": false,
+   "ms": null,
+   "error": "An existing connection was forcibly closed by the remote host",
+   "at": 1795090044.109676
+  },
+  "Proxy-142": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-143": {
+   "ok": false,
+   "ms": null,
+   "error": "No connection could be made because the target machine actively refused it",
+   "at": 1795090044.109676
+  },
+  "Proxy-144": {
+   "ok": false,
+   "ms": null,
+   "error": "TLS: UNEXPECTED_EOF_WHILE_READING",
+   "at": 1795090044.109676
+  },
+  "Proxy-145": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-146": {
+   "ok": false,
+   "ms": null,
+   "error": "No connection could be made because the target machine actively refused it",
+   "at": 1795090044.109676
+  },
+  "Proxy-147": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-148": {
+   "ok": true,
+   "ms": 3078,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-149": {
+   "ok": true,
+   "ms": 3172,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-150": {
+   "ok": true,
+   "ms": 3078,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-151": {
+   "ok": true,
+   "ms": 2859,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-152": {
+   "ok": false,
+   "ms": null,
+   "error": "No connection could be made because the target machine actively refused it",
+   "at": 1795090044.109676
+  },
+  "Proxy-153": {
+   "ok": false,
+   "ms": null,
+   "error": "No connection could be made because the target machine actively refused it",
+   "at": 1795090044.109676
+  },
+  "Proxy-154": {
+   "ok": true,
+   "ms": 2562,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-155": {
+   "ok": true,
+   "ms": 2828,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-156": {
+   "ok": true,
+   "ms": 2828,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-157": {
+   "ok": true,
+   "ms": 1453,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-158": {
+   "ok": true,
+   "ms": 1640,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-159": {
+   "ok": true,
+   "ms": 2719,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-160": {
+   "ok": true,
+   "ms": 1500,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-161": {
+   "ok": true,
+   "ms": 1391,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-162": {
+   "ok": true,
+   "ms": 1344,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-163": {
+   "ok": true,
+   "ms": 1282,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-164": {
+   "ok": true,
+   "ms": 1235,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-165": {
+   "ok": true,
+   "ms": 2953,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-166": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-167": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-168": {
+   "ok": true,
+   "ms": 2875,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-169": {
+   "ok": true,
+   "ms": 2500,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-170": {
+   "ok": true,
+   "ms": 2266,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-171": {
+   "ok": true,
+   "ms": 3750,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-172": {
+   "ok": true,
+   "ms": 3156,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-173": {
+   "ok": true,
+   "ms": 3969,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-174": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-175": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-176": {
+   "ok": true,
+   "ms": 3891,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-177": {
+   "ok": true,
+   "ms": 3656,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-178": {
+   "ok": true,
+   "ms": 3453,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-179": {
+   "ok": true,
+   "ms": 4312,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-180": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-181": {
+   "ok": true,
+   "ms": 4219,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-182": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-183": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-184": {
+   "ok": true,
+   "ms": 3891,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-185": {
+   "ok": true,
+   "ms": 4094,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-186": {
+   "ok": true,
+   "ms": 3969,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-187": {
+   "ok": true,
+   "ms": 4922,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-188": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-189": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-190": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-191": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-192": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-193": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-194": {
+   "ok": false,
+   "ms": null,
+   "error": "An existing connection was forcibly closed by the remote host",
+   "at": 1795090044.109676
+  },
+  "Proxy-195": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-198": {
+   "ok": false,
+   "ms": null,
+   "error": "An existing connection was forcibly closed by the remote host",
+   "at": 1795090044.109676
+  },
+  "Proxy-200": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-201": {
+   "ok": false,
+   "ms": null,
+   "error": "An established connection was aborted by the software in your host machine",
+   "at": 1795090044.109676
+  },
+  "Proxy-202": {
+   "ok": false,
+   "ms": null,
+   "error": "An existing connection was forcibly closed by the remote host",
+   "at": 1795090044.109676
+  },
+  "Proxy-203": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-204": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-205": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-206": {
+   "ok": true,
+   "ms": 2703,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-207": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-208": {
+   "ok": true,
+   "ms": 1953,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-209": {
+   "ok": true,
+   "ms": 1953,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-210": {
+   "ok": true,
+   "ms": 2735,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-211": {
+   "ok": true,
+   "ms": 2125,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-212": {
+   "ok": true,
+   "ms": 2360,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-213": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-214": {
+   "ok": true,
+   "ms": 5344,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-215": {
+   "ok": true,
+   "ms": 2250,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-216": {
+   "ok": true,
+   "ms": 2750,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-217": {
+   "ok": true,
+   "ms": 2563,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-218": {
+   "ok": true,
+   "ms": 2781,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-219": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-220": {
+   "ok": true,
+   "ms": 2359,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-221": {
+   "ok": true,
+   "ms": 2344,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-222": {
+   "ok": true,
+   "ms": 2797,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-223": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-224": {
+   "ok": true,
+   "ms": 1890,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-225": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-226": {
+   "ok": true,
+   "ms": 1703,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-227": {
+   "ok": true,
+   "ms": 1719,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-228": {
+   "ok": true,
+   "ms": 1141,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-229": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-230": {
+   "ok": true,
+   "ms": 7031,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-231": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-232": {
+   "ok": true,
+   "ms": 2484,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-233": {
+   "ok": true,
+   "ms": 1765,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-234": {
+   "ok": true,
+   "ms": 3875,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-235": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-306": {
+   "ok": false,
+   "ms": null,
+   "error": "An established connection was aborted by the software in your host machine",
+   "at": 1795090044.109676
+  },
+  "Proxy-307": {
+   "ok": false,
+   "ms": null,
+   "error": "An established connection was aborted by the software in your host machine",
+   "at": 1795090044.109676
+  },
+  "Proxy-308": {
+   "ok": false,
+   "ms": null,
+   "error": "An established connection was aborted by the software in your host machine",
+   "at": 1795090044.109676
+  },
+  "Proxy-309": {
+   "ok": false,
+   "ms": null,
+   "error": "An established connection was aborted by the software in your host machine",
+   "at": 1795090044.109676
+  },
+  "Proxy-310": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-311": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-312": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-313": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-314": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-315": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-316": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-317": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-318": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-319": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-320": {
+   "ok": true,
+   "ms": 2672,
+   "error": "",
+   "at": 1795090044.109676
+  },
+  "Proxy-321": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-322": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-323": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-324": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-325": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-326": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-327": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-328": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-329": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-330": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-331": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-332": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-333": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-334": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-335": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-336": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-337": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-338": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  },
+  "Proxy-339": {
+   "ok": false,
+   "ms": null,
+   "error": "таймаут",
+   "at": 1795090044.109676
+  }
+ },
+ "asked": 230,
+ "alive": 71,
+ "error": ""
+}

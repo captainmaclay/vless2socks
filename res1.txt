@@ -1,0 +1,85 @@
+test_updater: rc=0 47s Ran 18 tests in 45.987s OK
+test_menu_no_flash: rc=0 78s Ran 7 tests in 76.965s OK
+test_mod_cards_gui: rc=0 86s Ran 32 tests in 84.131s OK
+test_proxy_groups: rc=0 86s Ran 57 tests in 84.287s OK
+test_updater_responsiveness: rc=1 48s Ran 5 tests in 47.528s FAILED (failures=3)
+    FAIL: test_long_download_with_progress_does_not_block (tests.test_updater_responsiveness.ResponsivenessTest.test_long_download_with_progress_does_not_block)
+    FAIL: test_showing_and_hiding_the_buttons_is_cheap (tests.test_updater_responsiveness.ResponsivenessTest.test_showing_and_hiding_the_buttons_is_cheap)
+    FAIL: test_slow_check_does_not_block (tests.test_updater_responsiveness.ResponsivenessTest.test_slow_check_does_not_block)
+test_watcher_gui: rc=0 110s Ran 14 tests in 108.355s OK
+test_live_settings: rc=0 44s Ran 10 tests in 42.862s OK
+test_sp_upkeep: rc=0 30s Ran 65 tests in 28.615s OK
+test_restart_telegram: rc=0 40s Ran 10 tests in 39.437s OK
+test_profiles_console: rc=0 45s Ran 49 tests in 43.799s OK
+test_process_storm: rc=0 21s Ran 23 tests in 19.705s OK
+test_onbridge_host: rc=0 29s Ran 27 tests in 27.547s OK
+test_profiles_order: rc=0 47s Ran 25 tests in 46.429s OK
+test_startup_flags: rc=0 29s Ran 11 tests in 27.726s OK
+test_socks_link_paste: rc=0 39s Ran 10 tests in 37.841s OK
+test_workspaces: rc=0 25s Ran 20 tests in 23.939s OK
+test_mod_relay: rc=0 23s Ran 18 tests in 21.975s OK
+test_apps_host: rc=0 21s Ran 27 tests in 19.850s OK
+test_profile_delete: rc=0 23s Ran 21 tests in 22.062s OK
+test_main_proxy_bridge: rc=0 15s Ran 34 tests in 14.216s OK
+test_telegram_rotation: rc=0 11s Ran 14 tests in 9.898s OK
+test_node_tags_gui: rc=0 24s Ran 16 tests in 23.188s OK
+test_subscriptions: rc=0 12s Ran 19 tests in 11.000s OK
+test_onbridge_favorites: rc=0 14s Ran 20 tests in 12.951s OK
+test_isolation: rc=0 9s Ran 14 tests in 8.127s OK
+test_bridge_setup: rc=0 12s Ran 19 tests in 11.219s OK
+test_globe_click: rc=1 24s Ran 16 tests in 23.160s FAILED (failures=3)
+    FAIL: test_node_part_of_a_mod_card_checks_its_node (tests.test_globe_click.ModCardGlobeTest.test_node_part_of_a_mod_card_checks_its_node)
+    FAIL: test_a_probe_exception_is_a_failure (tests.test_globe_click.OverviewCardGlobeTest.test_a_probe_exception_is_a_failure)
+    FAIL: test_tab_globe_failure_red_then_gray (tests.test_globe_click.ProxyTabGlobeTest.test_tab_globe_failure_red_then_gray)
+test_mod_section_view: rc=0 11s Ran 8 tests in 10.060s OK
+test_gui_launchers_modal: rc=0 11s Ran 3 tests in 10.526s OK
+test_service_names_order: rc=0 10s Ran 14 tests in 9.015s OK
+test_amneziawg_support: rc=0 11s Ran 16 tests in 10.200s OK
+test_node_reserve: rc=0 11s Ran 20 tests in 9.885s OK
+test_restart_services: rc=0 6s Ran 14 tests in 5.260s OK
+test_ip_history: rc=0 8s Ran 12 tests in 6.455s OK
+test_telegram_proxy_dispatcher: rc=0 9s Ran 13 tests in 7.830s OK
+test_node_delete: rc=0 6s Ran 11 tests in 4.676s OK
+test_chain_bridge: rc=0 8s Ran 14 tests in 6.697s OK
+test_killswitch: rc=0 6s Ran 10 tests in 5.443s OK
+test_profiles_repin_window: rc=0 9s Ran 5 tests in 8.008s OK
+test_socks_support: rc=0 7s Ran 12 tests in 5.951s OK
+test_external_scripts: rc=0 7s Ran 10 tests in 6.230s OK
+test_profile_tails: rc=0 7s Ran 13 tests in 5.074s OK
+test_autostart_order: rc=0 7s Ran 7 tests in 5.955s OK
+test_group_start_stop: rc=0 6s Ran 4 tests in 4.472s OK
+test_openvpn_support: rc=0 11s Ran 17 tests in 10.268s OK
+test_host_decoupling: rc=0 4s Ran 10 tests in 2.676s OK
+test_async_gui_operations: rc=0 3s Ran 6 tests in 1.680s OK
+test_wslcli: rc=0 3s Ran 7 tests in 1.585s OK
+test_tab_drag: rc=0 3s Ran 4 tests in 2.121s OK
+test_network_heal: rc=0 4s Ran 9 tests in 3.387s OK
+test_ipc_commands: rc=0 2s Ran 6 tests in 1.057s OK
+test_vendor_c_line: rc=0 2s Ran 3 tests in 1.306s OK
+test_force_restart: rc=0 2s Ran 8 tests in 0.591s OK
+test_node_conf: rc=0 2s Ran 3 tests in 0.660s OK
+test_proxy_log_widget: rc=0 2s Ran 3 tests in 0.757s OK
+test_sleep_recovery: rc=0 2s Ran 12 tests in 0.831s OK
+test_proxy_flags_persistence: rc=0 2s Ran 5 tests in 0.611s OK
+test_reconnect_socks5_vless: rc=0 1s Ran 8 tests in 0.283s OK
+test_backup_name_order_persistence: rc=0 2s Ran 1 test in 0.556s OK
+test_system_profiles: rc=0 1s Ran 27 tests in 0.387s OK
+test_profiles_cards: rc=0 1s Ran 29 tests in 0.375s OK
+test_throne_compatibility: rc=0 1s Ran 4 tests in 0.149s OK
+test_adopted_instance_recovery: rc=0 1s Ran 11 tests in 0.022s OK
+test_wsl_gui_update: rc=0 1s Ran 7 tests in 0.110s OK
+test_vendor_c_accounts: rc=0 1s Ran 11 tests in 0.191s OK
+test_instances_dir: rc=0 1s Ran 4 tests in 0.062s OK
+test_stop_and_indication: rc=0 1s Ran 7 tests in 0.054s OK
+test_system_proxy_1015: rc=0 1s Ran 5 tests in 0.053s OK
+test_edit_icon: rc=0 1s Ran 3 tests in 0.051s OK
+test_overview_filter: rc=0 1s Ran 20 tests in 0.010s OK
+test_proxy_naming: rc=0 1s Ran 3 tests in 0.003s OK
+test_proxy_order_ranking: rc=0 1s Ran 5 tests in 0.005s OK
+test_wsl_isolation_gui: rc=0 1s Ran 2 tests in 0.024s OK
+test_wsl_watchdog: rc=0 1s Ran 18 tests in 0.012s OK
+test_session_env: rc=0 7s Ran 7 tests in 6.191s OK
+test_conf_batch_gui: rc=0 277s Ran 49 tests in 275.554s OK
+test_chains_failover_ui: rc=0 304s Ran 23 tests in 302.157s OK
+test_layouts: rc=0 355s Ran 13 tests in 353.102s OK
+DONE

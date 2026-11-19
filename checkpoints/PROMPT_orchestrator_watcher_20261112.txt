@@ -1,0 +1,22 @@
+Задача: исследование и схема оркестратора "защищённого старта" vless2socks + Happ/Throne + leakGuard StrictFirewall и вотчера, который держит эту композицию в правильной последовательности (C:\proj\vless2socks, C:\myFiles\leakGuard).
+Всё делать через сабагентов (model opus), независимые части - параллельно. Загрузи скиллы progress-status, vless2socks-tests, github-push, gui-background-tests.
+
+Контекст (12.11.2026):
+- leakGuard (rollexpollex-hash/leakGuard, main 3a7f2e1+): StrictFirewall = L1.allow (программы только к адресам своих серверов, явный Block публичных адресов на физических адаптерах) + L1.block (DefaultOutbound Block). CLI lg: plan, check, quick, strict on [--audit --observe --no-precheck], confirm, strict off, harden; dead-man по умолчанию (автооткат через 5 мин без confirm); код 6 = egress не туннель. Нужны права админа (на этой машине ConsentPromptBehaviorAdmin=0, Start-Process -Verb RunAs -WindowStyle Hidden без UAC). GUI-вотчер уже есть: src\LeakGuard.Gui\MainForm.Watcher.cs. Спека SPEC.md §3-4, §9-11 (инциденты 11.11/12.11, пути улучшения).
+- vless2socks (captainmaclay/vless2socks, dev=main): app-TUN mihomo v2s-apps (C:\ProgramData\vless2socks\app-tun\, request.json egress) заворачивает весь IPv4 ПК; 12.11 добавлена таблица VPN-клиентов (Happ, Throne): при поднятом клиенте app-TUN выходит только через его туннель, при появлении туннеля - перезапуск app-TUN на него. Есть proxy_watcher, auto_rotation, server_health.
+- Happ: C:\Program Files\FlyFrogLLC\Happ (core\xray.exe под SYSTEM, служба happd, интерфейс happ-xray). Throne: Throne.exe / ThroneCore.exe (sing-box).
+- Известно: без strict запросы через туннель нестабильны (12.11 api.ipify.org 2/5) - probe strict может откатывать.
+
+Что сделать (этап 1 - исследование и схема, БЕЗ изменения рабочей системы):
+1. Сабагент A (Happ): как программно проверить и включить подключение Happ - CLI, служба happd, IPC/локальный API, конфиг автоподключения, аргументы exe; как понять "туннель поднят и трафик идёт". Только чтение: файлы, конфиги, sc qc, Get-NetAdapter, процессы; Happ не запускать/не останавливать.
+2. Сабагент B (Throne): то же для Throne (CLI ThroneCore/sing-box, конфиг, автоподключение, имя TUN-интерфейса). Только чтение.
+3. Сабагент C (leakGuard): какие команды/коды выхода lg нужны оркестратору, нужен ли машиночитаемый вывод (lg check --json / lg status), как вызывать с правами без UAC на чужой машине (задача Планировщика / служба leakGuard), как совместить с GUI-вотчером leakGuard (кто главный, чтобы не драться).
+4. Сабагент D (vless2socks): где встроить оркестратор (мод / proxy_watcher / автостарт), кнопка/команда "Запустить защищённо", состояние и логи; как сделать probe терпимым к нестабильному туннелю (повторы, порог).
+5. Основной агент по отчётам: написать схему в SPEC vless2socks (новый раздел) и ссылку в SPEC leakGuard §11:
+   - старт: VPN-клиент (по таблице, приоритет) -> ждать туннель и трафик -> прокси + app-TUN с egress = туннель -> lg check -> lg strict on (dead-man) -> наблюдение + тест утечки -> lg confirm;
+   - остановка в обратном порядке (strict off раньше VPN);
+   - вотчер: упал VPN-клиент -> strict остаётся (kill switch), перезапуск клиента; туннель вернулся -> перезапуск app-TUN; egress стал физическим -> strict не включать, предупреждение; таймауты, лимиты перезапусков, что показывать пользователю;
+   - открытые вопросы и риски.
+6. Показать схему пользователю и спросить, строить ли (этап 2 - реализация с тестами по vless2socks-tests и leakGuard tools\test_shards.ps1).
+
+Правила: strict on/apply/revert, изменение правил брандмауэра, запуск/остановка/перезапуск vless2socks/Happ/Throne/leakGuard GUI, auditpol/wevtutil, коммит и push - только с явного "да" пользователя. mihomo app-TUN в AllowPrograms leakGuard не добавлять. Коммиты без строк соавторства Claude, без git add -A, токены только через kb run --id. GUI-проверки только в фоне. В конце коротко: что выяснено по Happ/Throne/lg, схема, открытые вопросы, что дальше.

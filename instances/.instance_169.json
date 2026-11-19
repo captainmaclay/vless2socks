@@ -1,0 +1,29 @@
+{
+  "name": "🇩🇪 GERMANY 3 VLESS XHTTP",
+  "order": 197,
+  "url": "vless://76906c68-574c-4f1c-9294-e6220945167f@ger3.un1.pro:443?encryption=none&type=xhttp&path=%2Fupload&mode=auto&extra=%7B%22xmux%22%3A%7B%22cMaxReuseTimes%22%3A0%2C%22maxConcurrency%22%3A%2232-64%22%2C%22maxConnections%22%3A0%2C%22hKeepAlivePeriod%22%3A0%2C%22hMaxRequestTimes%22%3A%22600-900%22%2C%22hMaxReusableSecs%22%3A%221800-3000%22%7D%2C%22headers%22%3A%7B%7D%2C%22noGRPCHeader%22%3Afalse%2C%22xPaddingBytes%22%3A%22100-1000%22%2C%22scMaxEachPostBytes%22%3A8000000%2C%22scMinPostsIntervalMs%22%3A30%2C%22scStreamUpServerSecs%22%3A%22120-300%22%7D&security=reality&sni=ger3.un1.pro&fp=edge&pbk=h3WdUUyJJ49jMSt2IsuFAI_OSUd2wb2wN_IYOk7IMTc&sid=6ba85179e30d4fc2#%F0%9F%87%A9%F0%9F%87%AA%20GERMANY%203%20VLESS%20XHTTP",
+  "listen": "127.0.0.1:1272",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": false,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_656892d400",
+  "groups": [
+    "g_2824a36300"
+  ],
+  "sid": "Proxy-202",
+  "dnd_pos": 201.0,
+  "sendThrough": "auto"
+}

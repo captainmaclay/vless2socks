@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: мод "Приложения" (TUN для приложений) в vless2socks. Остановлено по просьбе пользователя после полного прогона тестов 06.11.2026 18:15.
+     Предыдущая точка по vless2socks: C:\proj\vless2socks\checkpoints\CHECKPOINT_mods_stage4_20261106_0050.xml. Сессия 1155f078-ab9b-4ed8-9c72-69bb57b3892e (профиль ~/.claude-6). -->
+<checkpoint date="06.11.2026" time="18:15" reason="user" resets_at="06.11.2026 19:50" resets_at_7d="11.11.2026 14:00"
+            project="C:\proj\vless2socks (= C:\myFiles\vless2socks, junction)" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_mods_stage4_20261106_0050.xml">
+
+  <environment>
+    <item name="git vless2socks" checked="18:15">Ветка feature/apps-mod от main f9eaedf, без коммитов, без upstream. Изменено и не закоммичено: apps_model.py (новый), mods/apps/ (новый мод), gui.py, proxy_groups.py, i18n.py, settings_manager.py, vless2socks/app_tun.py, vless2socks.spec, MODS_CONTRACT.md, tests/__init__.py, tests/test_app_tun.py, tests/test_isolation.py, tests/test_proxy_groups.py, новые tests/test_apps_model.py, test_apps_host.py, test_apps_mod.py; бриф build/apps_mod_brief.md. Неотслеживаемые proxys/Chrome_Socket_1310/1311 (.bat, .lnk) - не из этой задачи, не трогать. Временный worktree main удалён.</item>
+    <item name="рабочая программа" checked="18:15">Работающий vless2socks пользователя не перезапускался, его данные не трогались. Код на диске уже новый (gui.py без старого TUN): при следующем перезапуске программы сработает миграция appTun в settings.json "apps", а мод apps появится во вкладке "Моды". Настоящий TUN, UAC, задача планировщика не создавались.</item>
+    <item name="git другие" checked="18:15">mainSkill-claude 4902929 (v1.8.2) = origin, ahead 0. html_page_template: незакоммичены spec/steward/contradictions.xml и audits.xml (ревизия, C-0046..C-0092; не коммитить без команды). Roles_proj и jiraMpc меняет другой чат - не трогать.</item>
+  </environment>
+
+  <done>
+    <item id="revision">Ревизия спек после главы 12 ROLES_135: 47 пунктов C-0046..C-0092 (A-0004) в реестре html_page_template. По "да" пользователя внесены и fixed: C-0046 (вариант 1: dry-run и сверка со списком sync), C-0050, C-0051, C-0052, C-0053, C-0056, C-0057. Остальные 40 и C-0012..C-0045 - proposed, "остальные потом". Вопрос пользователю ещё открыт: общее описание 30153 символа (не 48820 - это байты), деление на части оставляем ради карточек - подтвердить.</item>
+    <item id="skills">Скиллы v1.8.2 (4902929) запушены и разложены во все 14 профилей (verify ok). Хук и статус-бар progress-status уже стояли во всех профилях (v1.8.0-1.8.1).</item>
+    <item id="apps-model">apps_model.py (корень, без tkinter): settings.json "apps" - инстансы (имя, флаг auto), приложения (.exe, служебное имя stemN по счётчику без переиспользования, пользовательское имя), подгруппы по типу (vless, wireguard, amneziawg, socks5, openvpn) со списком sid прокси; memberships, subgroups, rules (fallback-порты по порядку), migrate_legacy (appTun -> инстанс "TUN: имя прокси").</item>
+    <item id="app-tun">vless2socks/app_tun.py: AppRule(ports=[...], group) -> группа mihomo fallback app-group (url generate_204, 30 с); режим задачи планировщика: install_task/uninstall_task (UAC один раз; %ProgramData%\vless2socks\app-tun с ACL только админы и SYSTEM; задача \vless2socks\AppTun, RunLevel Highest), task_state ok/outdated/missing, AppTunManager(use_task=True) - config.yaml и request.json в %LOCALAPPDATA%\vless2socks\app-tun, schtasks /Run. task.ps1 проверяет конфиг (только socks5 127.0.0.1, direct out, fallback-группы, правила PROCESS-NAME/MATCH) - проверено вживую без mihomo: свой конфиг VALID, лишний ключ / чужой сервер / чужое правило отклонены. stop() и в состоянии starting; при живом прежнем помощнике start - ошибка (IgnoreNew).</item>
+    <item id="mod">mods/apps (сабагент B): manifest (id apps, порт 10197, service), apps_console (окно: кнопка Watcher нажата/отжата, статус TUN, блок прав с установкой задачи, инстансы, приложения со служебным именем чипом, подгруппы, "+ подгруппа" -> тип -> "Выбрать…", трей, --background, протокол PING SHOW VERSION QUIT REFRESH EVENT FOCUS), apps_watcher (step: только при data watcher, NODE_START остановленных не чаще 60 с, перезапуск по сигнатуре, backoff), apps_picker (поиск с автокомплитом, фильтры WorkSpace и группа, выбранные сверху, ↑↓), apps_host, apps_texts; vless2socks.spec MOD_IMPORTS. Скриншоты (фон): scratchpad сессии shot\apps_main.png, apps_picker.png, apps_picker2.png - просмотрены, вид аккуратный.</item>
+    <item id="host">Хост (сабагент A): категория обзора "📦 Приложения" (sys:apps) - вкладка по подгруппам, секции в виде "Группы", счётчик в пикере; каскад "📦 Приложения ›" в меню карточки прокси, на чипе и в пикере; open_apps_mod (фон: open_mod + FOCUS); NODE_LIST поля proto, groups, workspaces; старый "TUN для приложений" убран из вкладки прокси и обзора; миграция appTun при старте (идемпотентно); атомарная запись settings.json; i18n.</item>
+    <item id="tests">Тесты (сабагенты C, B, A + основной): test_apps_model 25, test_app_tun обновлён (fallback, задача, синтаксис PS1 парсером), test_isolation (TUN только в Watcher.step мода при data watcher), test_apps_mod 34, test_apps_host 26 - все OK. tests/__init__.py: порт 10197 и V2S_MOD_PORT_APPS изолированы, mods/apps в sys.path. MODS_CONTRACT.md: раздел "Mod apps". Полный run_tests.py --all 18:06: 1500 тестов, 5 падений, все вне мода: test_bridge_setup (метка меню ru/en), test_ports_env (DEFAULT_IPC_PORT = 10199 - см. remaining 1), test_updater и test_updater_responsiveness (ширина/время), test_watcher_gui (меню) - по отдельности проходят; test_process_storm нестабилен и на чистом main (1 из 3).</item>
+    <subagents>Все три сабагента (A хост, B мод, C тесты и спека) завершились сами, отчёты получены, процессов не оставили.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Изоляция портов в полном прогоне: run_tests.py --all подключает тесты discover-ом как модули верхнего уровня (test_x, не tests.test_x), поэтому tests/__init__.py (_private_ports) выполняется поздно и часть тестов видит настоящие 10199/10197 (в логе "apps: Приложения не отвечает", test_ports_env падает). Было до задачи (с f9eaedf). Правка: в run_tests.py до discover выполнить import tests (или top_level_dir=ROOT_DIR). Потом снова run_tests.py --all (.venv\Scripts\python.exe -X utf8 run_tests.py --all, ~6 мин, в фоне).</item>
+    <item n="2">Разобрать 4 падения, проходящих по отдельности (bridge_setup ru/en, updater x2, watcher_gui): вероятно, влияние порядка тестов; сравнить с прогоном --all на main (worktree в scratchpad, потом удалить).</item>
+    <item n="3">Хвосты из отчётов: старые ключи i18n *app_tun* удалить, если на них больше нет ссылок (grep по repo, tests); task_state не сравнивает mihomo.exe (обновлённый mihomo не даёт outdated); проверка task_state в окне мода только при старте и после установки; перетаскивание порядка в моде нет (только ↑↓); в обзоре перетаскивание карточек игнорируется, если набор совпал с секцией приложения.</item>
+    <item n="4">Живая проверка с пользователем (только по его команде, он подтверждает UAC): перезапуск vless2socks (миграция appTun), открыть мод "Приложения", установить задачу планировщика, проверить schtasks /Run без UAC от обычного процесса, включить Watcher с Discord, отчёт трафика, выключение.</item>
+    <item n="5">Коммит ветки feature/apps-mod и push (captainmaclay, github-push, без соавторства Claude) - только по команде пользователя. Слияние в main - отдельно по команде.</item>
+    <item n="6">Ревизия спек: 40 пунктов proposed (C-0047..C-0092 кроме внесённых) и вопрос про 30153 символа - ждут пользователя ("остальные потом").</item>
+  </remaining>
+
+  <sync generated="2026-11-06T18:08:00+03:00" transcript="C:\Users\Admin\.claude-6\projects\C--Users-Admin-Downloads-Cli-Profile-6\1155f078-ab9b-4ed8-9c72-69bb57b3892e.jsonl">
+    <skills/>
+    <repos>
+      <repo path="C:\myFiles\mainSkill-claude" remote="https://github.com/rollexpollex-hash/mainSkill-claude.git" branch="main" dirty="0" ahead="0" commits_in_chat="1" touched=""/>
+    </repos>
+    <specs_no_git/>
+  </sync>
+  <progress title="v2s: мод Приложения" stage="5" total="5" elapsed_sec="1611" tokens_new="721259" tokens_out="219372" tokens_cache="27152251">
+    <stage n="1" name="разведка" min="10" status="done" actual_sec="0"/>
+    <stage n="2" name="модель+TUN" min="30" status="done" actual_sec="319"/>
+    <stage n="3" name="мод: окно, watcher, выбор" min="45" status="done" actual_sec="1059"/>
+    <stage n="4" name="хост: обзор, меню, миграция" min="35" status="done" actual_sec="0"/>
+    <stage n="5" name="тесты, спека" min="25" status="current" actual_sec="232"/>
+  </progress>
+
+  <rules>
+    <rule>Блок sync сознательно сокращён: копии скиллов в профилях уже запушены (v1.8.2, verify ok); vless2socks (feature/apps-mod) и html_page_template (реестр ревизии) - коммит и push только по команде пользователя; Roles_proj и jiraMpc меняет другой чат.</rule>
+    <rule>Рабочую программу vless2socks не перезапускать и её данные не трогать без команды; настоящий TUN, UAC, задачу планировщика не трогать без команды (пользователь сам подтверждает UAC).</rule>
+    <rule>Тесты - .venv\Scripts\python.exe -X utf8 (у системного Python нет cryptography). GUI-проверки только в фоне (скилл gui-background-tests). Модули модов с префиксом своего мода (общее пространство имён в exe).</rule>
+    <rule>Рабочая копия vless2socks с CRLF (autocrlf=true), часть файлов LF: писать в текстовом режиме, патчи - отдельным файлом через Write (heredoc с кавычками ломается).</rule>
+    <rule>Коммиты без соавторства Claude, push только токеном keyHolder через kb run --id (captainmaclay b796-49aa для vless2socks). Тексты по-русски, прямые кавычки, дефис, без ёлочек и длинных тире.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу над модом "Приложения" (TUN для приложений) в vless2socks (C:\proj\vless2socks, ветка feature/apps-mod).
+Сначала прочитай целиком точку остановки C:\proj\vless2socks\checkpoints\CHECKPOINT_apps_mod_20261106_1815.xml (что сделано, состояние, правила) и бриф C:\proj\vless2socks\build\apps_mod_brief.md, загрузи скиллы progress-status и gui-background-tests.
+Затем progress.py resume C:\proj\vless2socks\checkpoints\CHECKPOINT_apps_mod_20261106_1815.xml (python -I <config>\skills\progress-status\scripts\progress.py): прогресс пойдёт дальше с текущего этапа; плана нет - скрипт скажет об этом, просто продолжить.
+Шаг 0 - синхронизация спек и скиллов прошлого чата (решение пользователя 05.11.2026, это команда на push только для перечисленного в блоке sync; блок пустой - пропустить, если remaining 1 не велит собрать sync вручную):
+- repos: mainSkill-claude с commits_in_chat и пустым touched - проверить ahead; ahead больше 0 и не больше commits_in_chat - push этих коммитов, больше - не пушить, спросить пользователя.
+Затем сделай пункты remaining 1-3: изоляция портов в run_tests.py --all и повторный полный прогон, разбор 4 падений по сравнению с main, мелкие хвосты.
+Не делать без команды пользователя: коммит и push feature/apps-mod, слияние в main, перезапуск рабочей программы vless2socks, настоящий TUN / UAC / установка задачи планировщика (remaining 4), коммит html_page_template, правки по ревизии спек (remaining 6), Roles_proj и jiraMpc.
+В конце коротко отчитайся: результаты полного прогона, что исправлено, что ждёт команды.
+]]></continue_prompt>
+</checkpoint>

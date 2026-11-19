@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<checkpoint project="C:\proj\vless2socks" topic="cpu-reduction + speed presets + chain animation" created="2026-11-19 13:18" reason="usage-85" usage_5h="85" resets_at="2026-11-19 14:50">
+  <done>
+    <item>Раунд 1 (4 сабагента): снижение CPU - триггерная модель цепочек (xray EXIT_HOOKS в vless2socks/chain_runtime.py, мгновенная проверка резервов при сбое), пропуск перерисовки скрытого Tk (gui.py _tk_shown/_on_main_map), webui visibility pause (frontend/src/lib/visibility.ts), wsl_watchdog, app_tun инкрементальное чтение лога mihomo, ip_history пакетная запись, settings_manager.set_setting без лишней записи, chains_model.data_version/load_cached.</item>
+    <item>Раунд 2: py-spy профили - кэши (chains_model индекс узлов, bridge_taken один раз, gui server_key кэш, host_web settings read-once), node xray loglevel warning без access log (vless2socks/xray/config_builder.py), main.py узлы ждут событие (5 s тик вместо 0.5).</item>
+    <item>Окно Web UI: мемоизация строк/карточек, пакетирование событий статуса; затем по решению пользователя анимация цепочек возвращена и сделана красивее (FlowEdge.tsx частицы, импульс при переключении, дыхание узлов), работает только при видимом окне (frontend/src/lib/motion.ts, html data-motion).</item>
+    <item>По решению пользователя ВСЕ интервалы отказоустойчивости возвращены к исходным (PROBE_EVERY_S 10, RESERVE_EVERY_S 10, tick 2 s, watcher 20 s, observatory 2s, front 10s, gui 20/5/10 s, wsl 30, app_tun 30, mod_update 10, updater 15 min, UI-поллеры 1/0.5/0.25 s). Оставлены только чистые оптимизации (кэши, события, тихий лог узлов, пауза скрытого окна).</item>
+    <item>Пресеты скорости цепочек: backend vless2socks/chain_speed.py, settings key chains_speed_preset (max/fast/eco/min), API GET/PUT /api/settings/chains_speed, POST .../apply, RESTART в chains_console; UI ползунок в ⚙ "Настройки цепочек" (frontend/src/components/ChainSpeed.tsx), e2e api.chainspeed 5/5.</item>
+    <item>Тесты: pytest test_api.py 80 passed; run_shards --full 84 шарда / 842 теста - упал только api.hopnext (давний, от незакоммиченной правки панели цепочки, таймаут 30 s); tsc чисто.</item>
+    <item>Приложение перезапущено 13:15 (штатный app.exit через IPC WEB, автозапуск поднял сам): 11 цепочек за 17 s, preset max, pending_restart false, ошибок нет.</item>
+    <item>Разобраны разрывы связи ECONNRESET (прокси 127.0.0.1:1326 = USA_SOCKS-4 через chain-16): падения сети + SelfRecovery gui.py:3866 перезапускает узлы цепочек после восстановления + roundRobin via-main в chain-16 front. Исправления НЕ делались (ждут решения пользователя).</item>
+  </done>
+  <measurements>
+    <m>Утро: общий CPU в Диспетчере задач ~28% (окно Web UI развёрнуто, старая анимация 75% ядра).</m>
+    <m>После экономии (интервалы урезаны): ~9-11% общий, vless2socks ~1.7-1.9%.</m>
+    <m>13:16 после возврата исходных интервалов, окно свёрнуто, через 1 мин после старта: общий 13-18%, vless2socks 7.2% (xray 3.25, xray-direct 1.76, мод цепочек 1.14, gui.py 0.92). Главный рост - observatory 2s в xray цепочек. Замер ранний (прогрев), повторить через 10+ мин.</m>
+  </measurements>
+  <remaining>
+    <step n="1">Повторить замер CPU через 10+ минут работы: окно свёрнуто и развёрнуто (страница #/mods/chains), по группам процессов. Сравнить пресеты max/fast/eco/min (переключать ползунком или PUT /api/settings/chains_speed + POST apply - apply рвёт соединения цепочек на секунды, только с согласия пользователя). Обновить cpu_pct в vless2socks/chain_speed.py реальными цифрами.</step>
+    <step n="2">Если xray observatory 2s слишком дорог - предложить пользователю (не делать без согласия) промежуточный вариант, например 5s в max.</step>
+    <step n="3">Ждут решения пользователя - исправления разрывов связи: (1) gui.py:3866 SelfRecovery не трогать узлы, которые ездят по цепочке; (2) gui.py:14476 _perform_power_recovery не перезапускать такие узлы; (3) chain_front.py:388 set_via_main не удалять тег via-main (ошибка non existing tag); (4) chain-16 failover вместо roundRobin.</step>
+    <step n="4">Ждёт решения: main.py IDLE_TICK_S 5 s (было 0.5) - вернуть ли.</step>
+    <step n="5">Пользователю: один раз переустановить задачу планировщика TUN приложений (UAC) - helper app_tun изменён.</step>
+    <step n="6">api.hopnext e2e падает (давний) - не наше, сообщить.</step>
+  </remaining>
+  <environment>
+    <e>Всё в рабочей копии C:\proj\vless2socks вперемешку с незакоммиченной работой пользователя (reserve2/donor). Ничего не закоммичено, не stash.</e>
+    <e>Сессия Claude ходит через https_proxy http://127.0.0.1:1326 (узел vless2socks): перезапуск приложения рвёт связь сессии.</e>
+    <e>Перезапуск приложения: python -c send_ipc_command WEB app.exit с token из runtime/web_token; автозапуск поднимает gui.py сам через несколько секунд-минут.</e>
+    <e>Сабагентов в работе нет.</e>
+  </environment>
+  <sync/>
+  <progress/>
+  <rules>
+    <r>Сабагенты только model opus, фон для длинного; раздельное владение файлами.</r>
+    <r>Процессы убивать только по своим pid, никогда по имени образа.</r>
+    <r>НЕ запускать легаси Tk-тесты (python -m unittest tests.*, tools/test_shards.py) - и прямо запрещать это в каждом промпте сабагенту. Разрешено: py_compile, pytest webui_proto/backend/test_api.py, node webui_proto/e2e/run_shards.mjs, npx tsc --noEmit.</r>
+    <r>Отказоустойчивость не снижать: пользователь требует исходные скорости реакции; экономия только на свёрнутом окне и чистых оптимизациях.</r>
+    <r>Коммит/push только по команде пользователя.</r>
+  </rules>
+  <continue_prompt><![CDATA[Продолжи работу по vless2socks (C:\proj\vless2socks). Прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_cpu_trigger_20261119_1318.xml. Загрузи скиллы claude-subagent-models и vless2socks-tests. Блок sync пуст - шаг синхронизации пропусти. Затем выполни remaining по номерам: начни с замера CPU (шаг 1) - окно свёрнуто и развёрнуто, по группам процессов, и предложи пользователю цифры по пресетам. Пункты 2-5 - только предложить, делать по явной команде. Легаси Tk-тесты не запускать. Ничего не коммитить. В конце коротко отчитайся: цифры CPU, что предложено, что ждёт решения.]]></continue_prompt>
+</checkpoint>

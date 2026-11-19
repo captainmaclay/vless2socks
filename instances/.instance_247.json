@@ -1,0 +1,31 @@
+{
+  "name": "🇫🇮 Finland",
+  "order": 310,
+  "url": "vless://ee483a33-2c9a-4d4a-8829-a04964551828@85.208.3.101:443?encryption=none&security=reality&type=tcp&headerType=none&flow=xtls-rprx-vision&sni=packages-fi.repocache.com&fp=firefox&pbk=Hc_NkdvzfD-d7IZg35QaakVdx2gKANNfez8PsxLODHE&sid=6210858c7e4d66d0&spx=%2FemZ76uD2g8KAbDlgGJ5mgkAzcGhNvLpk#%F0%9F%87%AB%F0%9F%87%AE%20Finland",
+  "listen": "127.0.0.1:1112",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": false,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_90bf8f93ee",
+  "groups": [
+    "g_184e4a6841"
+  ],
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-315",
+  "sendThrough": "auto"
+}

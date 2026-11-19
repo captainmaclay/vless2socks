@@ -1,0 +1,9 @@
+test_webui_embed: rc=0 20s Ran 20 tests in 16.814s OK
+test_chains_subs_hint: rc=0 21s Ran 3 tests in 18.630s OK
+test_mod_update: rc=0 30s Ran 8 tests in 27.528s OK
+test_chains_failover: rc=0 34s Ran 32 tests in 31.664s OK
+test_chains_dedupe: rc=0 70s Ran 16 tests in 67.293s OK
+test_app_list_page: rc=0 121s Ran 36 tests in 117.959s OK
+test_chains_failover_ui: rc=0 196s Ran 23 tests in 193.861s OK
+test_chains_mod: rc=0 282s Ran 144 tests in 279.088s OK
+DONE

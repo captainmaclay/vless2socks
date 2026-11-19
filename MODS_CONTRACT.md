@@ -643,7 +643,7 @@ on `EVENT backup_restored`.
   (`exit_node_port`).
 
 ## Watcher (mods/chains/chains_watcher.py)
-Every 20 s and at once on `wake()`: load "chains" + "apps" -> the chains to keep up = `auto` ones + those in a
+Every 20 s (the watcher step of the speed preset, below; 19.11.2026) and at once on `wake()`: load "chains" + "apps" -> the chains to keep up = `auto` ones + those in a
 subgroup of an apps application with `auto` while apps `watcher` is on -> host NODE_LIST (no answer: change
 nothing) -> stopped hop-1 nodes are started with `NODE_START` (once per 60 s per node) -> pick `via` -> start /
 restart the chain when it is not running or `signature` (hops, via, port, URLs hash) changed -> probe hops and the
@@ -694,6 +694,32 @@ The full contract: webui_proto/docs/RESERVE2_DONOR_CONTRACT.md (Р1 - webui_prot
   (`reason=donor_release`); a dead donor is bad for `DONOR_BAD_S` 120 s and the next one is taken (`donor_rotate`);
   dropped at once on `donor_problem`, a change of the recipient's hops or the setting off.
 
+### Speed presets (19.11.2026)
+One setting `chains_speed_preset` in settings.json (`max` default; unknown / missing -> `max`), a slider "Скорость
+проверок" in ⚙ of the chains window. The single source of truth - `_TABLE` of `vless2socks/chain_speed.py`:
+| id | label | active-path probe | reserves | observatory | front burstObservatory | watcher step | CPU, % of all cores |
+|---|---|---|---|---|---|---|---|
+| max | Максимальная | 10 s | 10 s | 5s | 10s | 20 s | 5-22 |
+| fast | Быстрая | 20 s | 30 s | 5s | 10s | 20 s | 4-20 |
+| eco | Экономная | 30 s | 150 s | 10s | 20s | 30 s | 3-18 |
+| min | Минимальная | 60 s | 600 s | 30s | 30s | 60 s | 2-16 |
+- 19.11.2026: the observatory of max is 5s (was 2s), so a silent member of a "Резервный узел" level leaves within
+  observatory + 5 s timeout = 10 s (was 7). CPU - estimates by the measurement of 19.11.2026 (lo - a calm network, hi -
+  an unstable one; the network matters more than the preset). Details: webui_proto/docs/CPU_PROFILE.md.
+- max and fast share the observatory (5s) and the front (10s): switching between them leaves no chain stale; they
+  differ only in the probe cadence.
+- Live: the active-path / reserve probes (`chains_units` PROBE_EVERY_S / RESERVE_EVERY_S) and the watcher step are
+  re-read on the fly (`chain_speed.current()`, cached CACHE_S 2 s). The observatory (`chain_runtime`) and front
+  (`chain_front`) intervals go into the xray config only at the chain's start; running chains with another interval -
+  `stale` / `pending_restart` of `GET /api/settings/chains_speed`; "Применить сейчас" (`POST
+  /api/settings/chains_speed/apply`, `RESTART <cid>...` on the control port) restarts them, their connections drop
+  for a few seconds. API: webui_proto/API.md "Speed presets".
+- `chain_speed` unreadable -> `chain_runtime.PAR_PROBE_INTERVAL` "5s", `chain_front.PAR_PROBE_INTERVAL` "10s" (= max).
+- Front: the burstObservatory intervals stay as they are (decision 19.11.2026: ~0.13 % per front at 10s, ~0.06 % at
+  20/30s).
+- A process exit / refused / a network change or wake-up are seen at once in every preset; the presets change only
+  how fast a SILENT death is noticed.
+
 ## Mod control protocol (port 10196)
 PING, SHOW, VERSION, QUIT, REFRESH, `EVENT <name> <json>` as in stages 1-4, plus
 - `FOCUS <chain id>` -> `OK`: show the window, scroll to / highlight that chain (from the apps mod "Расширенно…").
@@ -701,6 +727,8 @@ PING, SHOW, VERSION, QUIT, REFRESH, `EVENT <name> <json>` as in stages 1-4, plus
   app's vless group when it has one, else the first running VLESS proxy; hop 2 = the proxy), used by the apps mod
   when the chains mod runs; the apps mod can also create it itself through `chains_model` and send `REFRESH`.
 - `START <chain id>` / `STOP <chain id>` -> `OK` / `ERR <reason>`; `STATE` -> JSON of state.json.
+- `RESTART <chain id> [<chain id> ...]` (19.11.2026, speed presets "Применить сейчас") -> `{"ok": true, "queued":
+  [...], "unknown": [...]}`: the Watcher restarts the xray of those chains (plain / front + units) on its next step.
 - `CHECK <chain id> <index>` -> `{"ok": bool}` (or `{"ok": false, "error": "..."}`: bad usage / "no such chain"):
   the manual check of one globe (`chains_watcher.check_hop`), the reply waits for the probe. `index` -1 - the
   whole chain (its port), 0 - hop 1 through the local port of its node (the current `via` first, then the other

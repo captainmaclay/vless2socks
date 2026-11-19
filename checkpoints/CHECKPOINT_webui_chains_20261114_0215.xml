@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: новый веб-вид вкладки "Цепочки" (webui). Остановлено безопасно по просьбе пользователя после сигнала usage-guard (5h 85%) 14.11.2026 02:15.
+     Предыдущая точка: нет. Сессия 133b9f1f-4a85-4403-a0fa-fff983271db8. Продолжать в новом чате по промпту в continue_prompt. -->
+<checkpoint date="14.11.2026" time="02:15" reason="usage-85" usage_5h="85" resets_at="14.11.2026 04:40"
+            project="C:\proj\vless2socks" prev="нет">
+
+  <environment>
+    <item name="vless2socks host (gui.py, PID 4164)" checked="02:14">Не перезапускался: у хоста нет IPC-команды корректного выхода, жёсткий kill уронит все прокси и пропустит save_all. Новый вид живёт в моде, хосту перезапуск для него не нужен.</item>
+    <item name="мод chains (порт 10196)" checked="02:14">Перезапущен штатно (mod_host.restart_mod) в 02:01:48, версия кода 1794610329 = текущий код; все 8 цепочек подняты за 7 с. Старый процесс закрывался дольше 20 с - restart_mod сообщил "restarted", а новая версия поднялась чуть позже.</item>
+    <item name="веб-окно Цепочки" checked="02:14">Открыто окно "Цепочки" (pythonw, webui_proto\.venv) в живом режиме на 127.0.0.1:8765, /api/mod: up=true, mode=live. Двойной SHOW второе окно не создаёт (мьютекс).</item>
+    <item name="тестовые процессы" checked="02:15">Свои тестовые серверы, Chrome и vite preview закрыты; порты 8766-8772, 5179-5181, 9260-9266 свободны.</item>
+    <item name="git" checked="02:00">Ветка dev, ahead 3, ничего не закоммичено. В рабочей копии есть и чужие правки (chains_watcher.py, chain_runtime.py, proxys\...) - не наши.</item>
+  </environment>
+
+  <done>
+    <item id="proto">Прототип webui_proto\ (FastAPI-бэкенд backend\server.py, runtime.py, mod_client.py, app_window.py; фронтенд frontend\ на Vite+React+TS+Tailwind+shadcn+React Flow+TanStack Query+zustand; API.md; README.md; e2e\ Playwright; tools\gen_types.bat).</item>
+    <item id="step2-3">Живой рантайм через порт мода 10196 (STATE/VIEWS/START/STOP/CHECK/REFRESH), запись живых настроек через chains_model.save_merged + REFRESH моду; --mode sandbox остался.</item>
+    <item id="step4">Все функции вкладки: сабцепочки и их звено 1, наборы CRUD, мост On-Bridge (Chain.bridge), режим Выбор + SystemProfile, глобус по звену, подтверждение резерва, Остановить узел, страница App.exe, копии AmneziaWG, плашки живые данные / служба не запущена.</item>
+    <item id="step5">TS-типы из OpenAPI (frontend\src\gen\api-types.ts, --check), e2e 30/30, бэкенд pytest 18/18.</item>
+    <item id="step6">Кнопка "Новый интерфейс" в Tk-окне; main.py --webui chains; gui.py +3 строки; requirements.txt (fastapi 0.162.7, uvicorn 0.54.0, sse-starlette 3.7.0, pywebview 6.2.1, стоят в project .venv); vless2socks.spec (бэкенд + webui\dist); build.bat шаг 2b (сборка фронтенда); MODS_CONTRACT.md; tests\test_webui_embed.py. Пробный exe собран во временную папку, --webui chains --server-only отвечал.</item>
+    <item id="prod">Новый вид основной: settings.json "chains_ui" ("web" по умолчанию, "tk" - старый). SHOW мода и трей "Показать" открывают веб-окно (show_default), трей "Старый вид" и кнопка "Старый вид" в веб-окне (SHOW_TK, POST /api/mod/show_tk) - Tk-окно; кнопка "vless2socks" в веб-окне работает (POST /api/main). Файлы: mods\chains\chains_console.py, chains_texts.py, webui_proto\backend\server.py, mod_client.py, frontend\src\App.tsx, api.ts.</item>
+    <item id="fixes">app_window.py: перенаправление stdout/stderr в logs\webui.log для pythonw; именованный мьютекс Local\vless2socks-webui-chains (одно окно), окно открывается только когда поднялся СВОЙ uvicorn (srv.started).</item>
+    <item id="tests">Затронутые тесты проекта (test_shards.py affected по chains_console/chains_texts): 8/8 модулей ALL OK. test_server_health падал и до правок (не наш).</item>
+    <item id="backups">Бэкапы: C:\proj\vless2socks\backups\webui_proto_before_20261114_003055\ и C:\proj\vless2socks\backups\webui_step2-6_before_20261114_005736\ (там uncommitted.diff и копии затронутых файлов).</item>
+    <subagents>Сабагенты (бэкенд, фронтенд, e2e, встраивание) все завершились штатно до чекпоинта; фоновых нет.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">После правки мьютекса в app_window.py: перегенерировать типы не нужно (API не менялся, кроме /api/mod/show_tk и /api/main - запустить webui_proto\tools\gen_types.bat и --check), прогнать e2e ui-проект (cd webui_proto\e2e; node run.mjs --project ui).</item>
+    <item n="2">Добавить в tests\test_webui_embed.py тесты: webui_default() ("web"/"tk"/ошибка), SHOW -> show_default, SHOW_TK -> show, main() без --background при web не показывает Tk; прогнать test_shards.py affected.</item>
+    <item n="3">Проверить пользователем окно нового вида на живых данных: кнопки Старт/Стоп/проверка/глобус, "Старый вид", "vless2socks".</item>
+    <item n="4">Предложено, ждёт решения пользователя: переименовать webui_proto в webui (пути в chains_console.py webui_command, spec, build.bat, тесты, e2e, gen_types) и коммит.</item>
+    <item n="5">Полный build.bat и видимое окно из собранного exe не проверялись.</item>
+    <item n="6">Не делать без явной команды: коммит и push, жёсткий перезапуск хоста gui.py, правки живого settings.json руками, START/STOP живых цепочек в тестах.</item>
+  </remaining>
+
+  <sync generated="2026-11-14T02:00:15+03:00" since="2026-11-13T23:43:39+03:00" transcript="C:\Users\Admin\.claude-5\projects\C--Vendor-C-Profiles-Cli-Profile-5\133b9f1f-4a85-4403-a0fa-fff983271db8.jsonl">
+    <skills>
+    </skills>
+    <repos>
+      <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="137" ahead="3" commits_in_chat="0" touched="MODS_CONTRACT.md, build.bat, gui.py, main.py, mods/chains/chains_console.py, mods/chains/chains_texts.py, requirements.txt, tests/test_webui_embed.py, vless2socks.spec, webui_proto/ (вся папка, кроме .venv, node_modules, dist, backend/data, e2e/.data)"/>
+    </repos>
+    <specs_no_git>
+    </specs_no_git>
+  </sync>
+  <progress/>
+
+  <rules>
+    <rule>Сабагенты только на модели opus.</rule>
+    <rule>Тесты vless2socks: после правки tools\test_shards.py affected, полный par только перед коммитом или при общем коде.</rule>
+    <rule>GUI-проверки в фоне: без захвата фокуса, скриншоты PrintWindow / CDP headless, свои Chrome на портах 9260-9279, закрывать по PID.</rule>
+    <rule>Рабочий vless2socks и его моды не использовать для тестов; живые settings.json в тестах не писать.</rule>
+    <rule>У пользователя свои незакоммиченные правки в репо: не checkout/stash/reset, git add только своих файлов.</rule>
+    <rule>curl к локальным серверам с --noproxy '*' (задан HTTP_PROXY).</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по новому веб-виду вкладки "Цепочки" vless2socks (C:\proj\vless2socks, папка webui_proto).
+Сначала прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_chains_20261114_0215.xml и загрузи скиллы vless2socks-tests и gui-background-tests.
+Затем progress.py resume этого XML (плана нет - просто продолжить).
+Шаг 0 - синхронизация: блок skills пуст. В repos есть C:\proj\vless2socks, но ahead=3 при commits_in_chat=0, а в рабочей копии есть чужие правки - ничего не коммитить и не пушить, спросить пользователя (он ещё не решил про переименование webui_proto в webui и коммит).
+Затем remaining 1-3: перегенерировать типы и прогнать e2e ui; дописать тесты webui_default/SHOW/SHOW_TK в tests\test_webui_embed.py и прогнать affected; попросить пользователя проверить окно на живых данных.
+Без команды пользователя: не коммитить, не пушить, не перезапускать хост gui.py жёстко, не трогать живые цепочки. В конце коротко отчитайся: результаты тестов и что ждёт решения.
+]]></continue_prompt>
+</checkpoint>

@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: Auto-Rotation vless2socks + leakGuard StrictFirewall. Остановлено безопасно: 5-часовой лимит 85% 12.11.2026 12:45.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_systemprofile_20261103_1755.xml. Сессия 19ace400-0963-4a78-8eb0-56cfe7f31ada. -->
+<checkpoint date="12.11.2026" time="12:45" reason="usage-85" usage_5h="85" resets_at="12.11.2026 15:00"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_systemprofile_20261103_1755.xml">
+
+  <environment>
+    <item name="firewall" checked="12:35">Все профили BlockInbound,AllowOutbound, правил LeakGuard 0 - StrictFirewall выключен (пользователь откатил вручную в 12:29).</item>
+    <item name="vless2socks git" checked="12:45">dev = main = origin/dev = origin/main = b8b5488 (4 коммита чата: 03c71b3, 88b6056, 481fe28, b8b5488). Незакоммичено: updater.py, tests/test_updater.py (фикс окна cmd); proxys/* и checkout.xml, *_1099.bat, rerun/res/shard_rerun.txt - чужое/мусор, не коммитить.</item>
+    <item name="vless2socks app" checked="12:20">Работает (gui.py из .venv), Auto-Rotation включена; ~180 процессов прокси (пары .venv launcher + Python311).</item>
+    <item name="leakGuard" checked="12:40">C:\myFiles\leakGuard: до чата были незакоммиченные правки кода (AWG rule, ExtraTunInterfaces, GUI tabs). Чат дописал только SPEC.md (§3.3, §8, §9-11, §10 Инцидент (2)) и README.md (§8, §10, §11). Ничего не применялось/не коммитилось.</item>
+    <item name="skills" checked="12:30">mainSkill-claude v1.9.1 запушен, deploy --verify: all vendor profiles = repo (12 профилей). Блок skills в sync ниже уже синхронизирован.</item>
+  </environment>
+
+  <done>
+    <item id="amnezia-label">Карточка Обзора: тип перед портами (overview_filter.ports_text), коммит 88b6056.</item>
+    <item id="server-health">server_health.py (HealthStore runtime/server_health.json, score, probe_tcp, AsyncChecker, check_pool) + асинхронный опрос статуса status_poll_interval_s=5. Коммиты 03c71b3, 481fe28.</item>
+    <item id="auto-rotation">auto_rotation.py: N vless + M AWG (15/5 в Опциях), always-watched, гистерезис, пополнение, AR-бейдж, prime() при старте, взаимоисключение с Все/группами, вопрос остановки вне пула. Коммит 481fe28.</item>
+    <item id="overview-running-first">Обзор: весь WorkSpace, включённые сверху (ordering.running_first, тумблер running_first). Коммит 88b6056/481fe28.</item>
+    <item id="docs">SYSTEM_PROFILE_SPEC.md §27-29, §22.2, README, MODULES, TESTING - коммит b8b5488. Полный par: 138 модулей, 2516 тестов, ALL OK (после перезапуска test_updater_responsiveness).</item>
+    <item id="progress-hook">progress-status: agent_hook.py сам поднимает авто-план при запуске сабагента, SubagentStop двигает/закрывает; guard.py фраза закрытия -> progress_closed; deploy.py вешает хук. Тесты 74/74. Разнесено skills-sync v1.9.1.</item>
+    <item id="cmd-window">Окно cmd v2s_swap_*: причина updater.swap_script `start "" target.cmd` -> cmd /K. Фикс в updater.py (_start_line, полные пути tasklist/find/timeout) + tests/test_updater.py (уборка, guard _no_console_left). 24 теста OK. НЕ закоммичено.</item>
+    <item id="analysis-cli-block">Пульт профилей: CLI блокировался проверкой IP, т.к. при Auto-Rotation мосты цепочек (без флага Bridge, не в пуле) не стартуют/не поднимаются (startup 56 вместо ~180), цепочки в killswitch 2-3 мин. Плюс outside_pool предлагает остановить мосты цепочек. Фикс предложен, НЕ применён.</item>
+    <item id="analysis-strict-1">StrictFirewall 11:56-12:02: L1.allow падает без основного TUN v2s-apps (гаснет при рестарте vless2socks); ложный "probe lost" без ретрая. Побочно: probe_tcp идёт через app-TUN mihomo и меряет локальный стек (0.4-3 мс до США) - рейтинг Auto-Rotation недостоверен.</item>
+    <item id="analysis-strict-2">StrictFirewall 12:25-12:29 (Happ+v2s): правила те же, что работали 21 ч; after-probe прошёл; в 12:27:29 Wi-Fi SuspectArpProbeFailed (роутер 192.168.1.1 не отвечал ARP), такие сбои с 11:50 и без strict. Dead-man был выключен. Полностью исключить блокировку нельзя - аудит WFP выключен. Найдено: %APPDATA%\LeakGuard\settings.json хранит BackupPassword открытым текстом.</item>
+    <subagents>Все сабагенты чата завершились сами, фоновых нет.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">ОТВЕТИТЬ ПОЛЬЗОВАТЕЛЮ на последний вопрос: "почему тогда включение strictproxy (StrictFirewall) убивает подключение на всём компе сейчас?" - пользователь воспроизводит это повторно, т.е. версия "совпал сбой Wi-Fi" под сомнением. Анализ через сабагента (только чтение, ничего не apply/revert): при следующем включении собрать доказательства - включить аудит WFP (auditpol /set /subcategory:"Filtering Platform Connection" /failure:enable - это изменение системы, спросить пользователя) и смотреть события 5157; проверить пинг 192.168.1.1 под strict (LAN разрешён?), DHCP/ARP под strict (UDP 67/68, ICMP, IPv6 ND/ICMPv6 - не режет ли L1.block служебный трафик Wi-Fi: DHCP renew, NCSI, ARP не фильтруется, но DHCP/ICMPv6 - да), Happ режимы (TUN strict route), правило туннеля по LocalAddress 198.18.0.1/172.19.0.1 - совпадают ли адреса при реконнекте. Гипотеза для проверки: block режет DHCP/ICMPv6/служебный трафик svchost -> Wi-Fi теряет аренду/шлюз -> выглядит как ARP-сбой.</item>
+    <item n="2">По команде пользователя: фикс vless2socks - мосты цепочек под Auto-Rotation (proxy_watcher.py:209 is_watched true для chain-needed узлов, вынести chain_start_tiers из gui.py:4701 в chains_model; auto_rotation.py:129 is_pinned и :673 outside_pool защищают chain-needed и node_reserved; тесты в test_auto_rotation/test_watcher_gui).</item>
+    <item n="3">По команде: исправить probe_tcp (server_health.py) - мерить через SOCKS запущенного прокси или полный TLS; до фикса не учитывать пинг idle-проб в score.</item>
+    <item n="4">По команде: закоммитить updater.py + tests/test_updater.py (фикс окна cmd) в vless2socks dev (и main при просьбе).</item>
+    <item n="5">По команде: leakGuard улучшения (SPEC.md §11): L1.allow падать только если нет ни одного TUN; ретраи probe без прокси + различать таймаут/10013; dead-man по умолчанию и пробы 2-3 мин с проверкой шлюза; отказ при недавних NCSI/WLAN сбоях; пробы в log.txt; аудит WFP на окно apply; lg init не добавлять интерпретаторы; убрать BackupPassword plaintext. Коммит SPEC/README leakGuard - только по команде (в репо чужие незакоммиченные правки кода).</item>
+    <item n="6">Не делать без явной команды: apply/revert шагов без C#-реверта, перезапуск vless2socks/Happ/Throne, push, auditpol.</item>
+  </remaining>
+
+  <sync generated="2026-11-12T12:45:45+03:00" since="2026-11-12T10:06:28+03:00" transcript="C:\Users\Admin\.claude-5\projects\C--Vendor-C-Profiles-Cli-Profile-5\19ace400-0963-4a78-8eb0-56cfe7f31ada.jsonl">
+    <skills>
+      <!-- progress-status и usage-checkpoint во всех профилях уже синхронизированы и запушены (v1.9.1) - шаг skills только проверить dry-run -->
+      <skill name="progress-status" path="C:\Users\Admin\.claude-5\skills\progress-status" profile="~/.claude-5" status="modified" files="SKILL.md, scripts/agent_hook.py, scripts/progress.py"/>
+      <skill name="usage-checkpoint" path="C:\Users\Admin\.claude-5\skills\usage-checkpoint" profile="~/.claude-5" status="modified" files="scripts/guard.py"/>
+    </skills>
+    <repos>
+      <repo path="C:\myFiles\mainSkill-claude" remote="https://github.com/rollexpollex-hash/mainSkill-claude.git" branch="main" dirty="0" ahead="0" commits_in_chat="1" touched=""/>
+      <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="23" ahead="0" commits_in_chat="4" touched="tests/test_updater.py, updater.py"/>
+    </repos>
+    <specs_no_git>
+    </specs_no_git>
+  </sync>
+
+  <progress/>
+
+  <rules>
+    <rule>Задачи выполнять через сабагентов (просьба пользователя); статус-бар progress-status поднимается хуком сам.</rule>
+    <rule>vless2socks тесты: tools/test_shards.py affected &lt;dir&gt; [files] через .venv\Scripts\python.exe; полный par только при общем коде/перед коммитом (TESTING.md). Системный python без cryptography.</rule>
+    <rule>Коммиты captainmaclay/rollexpollex без строк соавторства Claude (github-push), токены через kb run --id.</rule>
+    <rule>leakGuard: шаги с C#-ревертом можно apply/revert без вопроса (память leakguard-autonomy), но в этой задаче шла только аналитика; изменения без реверта, перезапуск vless2socks/Happ/Throne - только с явным да.</rule>
+    <rule>GUI-проверки только в фоне (gui-background-tests), окна не поверх.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks Auto-Rotation и leakGuard StrictFirewall (C:\proj\vless2socks, C:\myFiles\leakGuard).
+Сначала прочитай целиком точку остановки C:\proj\vless2socks\checkpoints\CHECKPOINT_autorotation_leakguard_20261112_1245.xml и загрузи скиллы vless2socks-tests, github-push, progress-status.
+Затем python -I C:\Users\Admin\.claude-5\skills\progress-status\scripts\progress.py resume C:\proj\vless2socks\checkpoints\CHECKPOINT_autorotation_leakguard_20261112_1245.xml (плана нет - просто продолжить).
+Шаг 0 - синхронизация по блоку sync: скиллы уже разнесены v1.9.1 - только sync_all.py --dry-run для проверки; репо vless2socks: touched (updater.py, tests/test_updater.py) коммитить только по команде пользователя (remaining 4), не git add -A; mainSkill-claude ahead=0 - ничего.
+Затем: remaining 1 - ответить на вопрос пользователя "почему включение StrictFirewall убивает подключение на всём компе сейчас", анализ через сабагента только на чтение; главная гипотеза - L1.block режет служебный трафик Wi-Fi (DHCP UDP 67/68 от svchost, ICMPv6/ND, NCSI) и Wi-Fi теряет шлюз; проверить правила L1.block в Steps.cs и что разрешено для LAN/служб. auditpol и любые apply/revert - только с явного да.
+Пункты 2-5 remaining - предложить пользователю и делать через сабагентов по его команде.
+В конце коротко: причина отключения сети под StrictFirewall с доказательствами и что предлагается исправить.
+]]></continue_prompt>
+</checkpoint>

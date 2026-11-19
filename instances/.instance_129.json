@@ -1,0 +1,33 @@
+{
+  "name": "🇫🇮 FINLAND 4 VLESS SPB BRIDGE",
+  "order": 153,
+  "url": "vless://9dac85ee-4186-000e-b407-71a10744d340@bruspb.un1.pro:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=bruspb.un1.pro&fp=edge&pbk=RmdPsZkxdk02eRG0HKUSw4yoyYXdctxoDjHmj2TzT2c#%F0%9F%87%AB%F0%9F%87%AE%20FINLAND%204%20VLESS%20SPB%20BRIDGE",
+  "listen": "127.0.0.1:1229",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": false,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_21f087096f",
+  "groups": [
+    "g_0cb47484c2"
+  ],
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-159",
+  "dnd_pos": 157.0,
+  "bridge": true,
+  "sendThrough": "auto"
+}

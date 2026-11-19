@@ -1,0 +1,809 @@
+{
+ "chain-13": {
+  "units": [
+   {
+    "id": "unit-3",
+    "ref": "Proxy-152",
+    "main": true,
+    "active": true,
+    "ok": true,
+    "ms": 2578,
+    "kill": false,
+    "error": "",
+    "via": 1222,
+    "running": true
+   },
+   {
+    "id": "unit-1",
+    "ref": "Proxy-195",
+    "main": false,
+    "active": false,
+    "ok": true,
+    "ms": 2578,
+    "kill": false,
+    "error": "",
+    "via": 1265,
+    "running": true
+   }
+  ],
+  "active": "unit-3",
+  "running": true,
+  "port": 1901,
+  "at": "2026-11-19T15:24:43",
+  "ok": true,
+  "ping_ms": 2578,
+  "error": "",
+  "hops": [
+   true,
+   true
+  ],
+  "via": 1222,
+  "ip": "196.19.243.166",
+  "country": "Germany",
+  "flag": "🇩🇪",
+  "parallel": {
+   "main": {
+    "alive": true,
+    "ms": 1984,
+    "port": 1888,
+    "in_front": true,
+    "off": null
+   },
+   "bridge": {
+    "alive": true,
+    "ms": 2578,
+    "unit_id": "unit-3"
+   }
+  },
+  "dup_vps": null,
+  "par": {
+   "0": [
+    {
+     "sid": "Proxy-152",
+     "ok": true,
+     "ms": 2469,
+     "main": true,
+     "active": true
+    },
+    {
+     "sid": "@reserve",
+     "ok": true,
+     "ms": 2453,
+     "main": false,
+     "active": false
+    },
+    {
+     "sid": "@reserve2",
+     "ok": true,
+     "ms": 4657,
+     "main": false,
+     "active": false
+    }
+   ]
+  }
+ },
+ "chain-16": {
+  "units": [
+   {
+    "id": "unit-1",
+    "ref": "Proxy-45",
+    "main": true,
+    "active": true,
+    "ok": true,
+    "ms": 3156,
+    "kill": false,
+    "error": "",
+    "via": 1117,
+    "running": true
+   },
+   {
+    "id": "unit-3",
+    "ref": "Proxy-224",
+    "main": false,
+    "active": false,
+    "ok": true,
+    "ms": 3562,
+    "kill": false,
+    "error": "",
+    "via": 1294,
+    "running": true
+   }
+  ],
+  "active": "unit-1",
+  "running": true,
+  "port": 1909,
+  "at": "2026-11-19T15:24:43",
+  "ok": true,
+  "ping_ms": 3156,
+  "error": "",
+  "hops": [
+   true,
+   true
+  ],
+  "via": 1117,
+  "ip": "72.56.180.46",
+  "country": "United States",
+  "flag": "🇺🇸",
+  "parallel": {
+   "main": {
+    "alive": true,
+    "ms": 3047,
+    "port": 1888,
+    "in_front": true,
+    "off": null
+   },
+   "bridge": {
+    "alive": true,
+    "ms": 3156,
+    "unit_id": "unit-1"
+   }
+  },
+  "dup_vps": null,
+  "par": {
+   "0": [
+    {
+     "sid": "Proxy-45",
+     "ok": true,
+     "ms": 3390,
+     "main": true,
+     "active": true
+    },
+    {
+     "sid": "@reserve",
+     "ok": true,
+     "ms": 891,
+     "main": false,
+     "active": false
+    },
+    {
+     "sid": "@reserve2",
+     "ok": true,
+     "ms": 4516,
+     "main": false,
+     "active": false
+    }
+   ]
+  }
+ },
+ "chain-14": {
+  "units": [
+   {
+    "id": "unit-1",
+    "ref": "Proxy-105",
+    "main": true,
+    "active": true,
+    "ok": true,
+    "ms": 2266,
+    "kill": false,
+    "error": "",
+    "via": 1176,
+    "running": true
+   },
+   {
+    "id": "unit-3",
+    "ref": "Proxy-159",
+    "main": false,
+    "active": false,
+    "ok": true,
+    "ms": 2297,
+    "kill": false,
+    "error": "",
+    "via": 1229,
+    "running": true
+   }
+  ],
+  "active": "unit-1",
+  "running": true,
+  "port": 1902,
+  "at": "2026-11-19T15:24:43",
+  "ok": true,
+  "ping_ms": 2266,
+  "error": "",
+  "hops": [
+   true,
+   true
+  ],
+  "via": 1176,
+  "ip": "45.149.80.118",
+  "country": "United States",
+  "flag": "🇺🇸",
+  "parallel": {
+   "main": {
+    "alive": true,
+    "ms": 1406,
+    "port": 1888,
+    "in_front": true,
+    "off": null
+   },
+   "bridge": {
+    "alive": true,
+    "ms": 2266,
+    "unit_id": "unit-1"
+   }
+  },
+  "dup_vps": null,
+  "par": {
+   "0": [
+    {
+     "sid": "Proxy-105",
+     "ok": true,
+     "ms": 4000,
+     "main": true,
+     "active": true
+    },
+    {
+     "sid": "@reserve",
+     "ok": true,
+     "ms": 3735,
+     "main": false,
+     "active": false
+    }
+   ]
+  }
+ },
+ "chain-21": {
+  "units": [
+   {
+    "id": "unit-1",
+    "ref": "Proxy-151",
+    "main": true,
+    "active": true,
+    "ok": true,
+    "ms": 1891,
+    "kill": false,
+    "error": "",
+    "via": 1221,
+    "running": true
+   },
+   {
+    "id": "unit-2",
+    "ref": "Proxy-93",
+    "main": false,
+    "active": false,
+    "ok": true,
+    "ms": 3375,
+    "kill": false,
+    "error": "",
+    "via": 1164,
+    "running": true
+   }
+  ],
+  "active": "unit-1",
+  "running": true,
+  "port": 1903,
+  "at": "2026-11-19T15:24:43",
+  "ok": true,
+  "ping_ms": 1891,
+  "error": "",
+  "hops": [
+   true,
+   true
+  ],
+  "via": 1221,
+  "ip": "154.30.133.105",
+  "country": "United States",
+  "flag": "🇺🇸",
+  "parallel": {
+   "main": {
+    "alive": true,
+    "ms": 4531,
+    "port": 1888,
+    "in_front": true,
+    "off": null
+   },
+   "bridge": {
+    "alive": true,
+    "ms": 1891,
+    "unit_id": "unit-1"
+   }
+  },
+  "dup_vps": null,
+  "par": {
+   "0": [
+    {
+     "sid": "Proxy-151",
+     "ok": true,
+     "ms": 3219,
+     "main": true,
+     "active": true
+    },
+    {
+     "sid": "@reserve",
+     "ok": true,
+     "ms": 3547,
+     "main": false,
+     "active": false
+    },
+    {
+     "sid": "@reserve2",
+     "ok": true,
+     "ms": 4485,
+     "main": false,
+     "active": false
+    }
+   ]
+  }
+ },
+ "chain-22": {
+  "reserved": [],
+  "ok": true,
+  "ping_ms": 2984,
+  "hops": [
+   true
+  ],
+  "via": 1128,
+  "error": "",
+  "running": true,
+  "at": "2026-11-19T15:24:43",
+  "port": 1888,
+  "ip": "94.249.153.160",
+  "country": "Germany",
+  "flag": "🇩🇪",
+  "units": [
+   {
+    "id": "unit-7",
+    "ref": "Proxy-56",
+    "main": true,
+    "active": true,
+    "ok": true,
+    "ms": 2984,
+    "kill": false,
+    "error": "",
+    "via": 1128,
+    "running": true
+   },
+   {
+    "id": "unit-4",
+    "ref": "Proxy-149",
+    "main": false,
+    "active": false,
+    "ok": true,
+    "ms": 2984,
+    "kill": false,
+    "error": "",
+    "via": 1219,
+    "running": true
+   }
+  ],
+  "active": "unit-7",
+  "parallel": null,
+  "dup_vps": null,
+  "par": {
+   "0": [
+    {
+     "sid": "Proxy-56",
+     "ok": true,
+     "ms": 2500,
+     "main": true,
+     "active": true
+    },
+    {
+     "sid": "@reserve",
+     "ok": true,
+     "ms": 2500,
+     "main": false,
+     "active": false
+    },
+    {
+     "sid": "@reserve2",
+     "ok": true,
+     "ms": 2594,
+     "main": false,
+     "active": false
+    }
+   ]
+  }
+ },
+ "chain-17": {
+  "ok": true,
+  "hops": [
+   true,
+   true
+  ],
+  "via": 1174,
+  "running": true,
+  "at": "2026-11-19T15:24:43",
+  "ping_ms": 1797,
+  "error": "",
+  "reserved": [],
+  "port": 1907,
+  "ip": "45.130.126.21",
+  "country": "United States",
+  "flag": "🇺🇸",
+  "units": [
+   {
+    "id": "unit-2",
+    "ref": "Proxy-103",
+    "main": true,
+    "active": true,
+    "ok": true,
+    "ms": 1797,
+    "kill": false,
+    "error": "",
+    "via": 1174,
+    "running": true
+   },
+   {
+    "id": "unit-3",
+    "ref": "Proxy-59",
+    "main": false,
+    "active": false,
+    "ok": true,
+    "ms": 1375,
+    "kill": false,
+    "error": "",
+    "via": 1131,
+    "running": true
+   }
+  ],
+  "active": "unit-2",
+  "parallel": {
+   "main": {
+    "alive": true,
+    "ms": 2578,
+    "port": 1888,
+    "in_front": true,
+    "off": null
+   },
+   "bridge": {
+    "alive": true,
+    "ms": 1797,
+    "unit_id": "unit-2"
+   }
+  },
+  "dup_vps": null
+ },
+ "chain-19": {
+  "ok": true,
+  "hops": [
+   true,
+   true
+  ],
+  "via": 1168,
+  "running": true,
+  "at": "2026-11-19T15:24:43",
+  "ping_ms": 2547,
+  "error": "",
+  "reserved": [],
+  "port": 1900,
+  "ip": "45.87.241.241",
+  "country": "United States",
+  "flag": "🇺🇸",
+  "units": [
+   {
+    "id": "unit-2",
+    "ref": "Proxy-97",
+    "main": true,
+    "active": true,
+    "ok": true,
+    "ms": 2547,
+    "kill": false,
+    "error": "",
+    "via": 1168,
+    "running": true
+   },
+   {
+    "id": "unit-1",
+    "ref": "Proxy-206",
+    "main": false,
+    "active": false,
+    "ok": true,
+    "ms": 4047,
+    "kill": false,
+    "error": "",
+    "via": 1276,
+    "running": true
+   }
+  ],
+  "active": "unit-2",
+  "parallel": {
+   "main": {
+    "alive": true,
+    "ms": 1563,
+    "port": 1888,
+    "in_front": true,
+    "off": null
+   },
+   "bridge": {
+    "alive": true,
+    "ms": 2547,
+    "unit_id": "unit-2"
+   }
+  },
+  "dup_vps": null,
+  "par": {
+   "0": [
+    {
+     "sid": "Proxy-97",
+     "ok": true,
+     "ms": 3812,
+     "main": true,
+     "active": true
+    },
+    {
+     "sid": "@reserve",
+     "ok": true,
+     "ms": 3344,
+     "main": false,
+     "active": false
+    },
+    {
+     "sid": "@reserve2",
+     "ok": true,
+     "ms": 4454,
+     "main": false,
+     "active": false
+    }
+   ]
+  }
+ },
+ "chain-26": {
+  "ok": true,
+  "hops": [
+   true,
+   true
+  ],
+  "via": 1240,
+  "running": true,
+  "at": "2026-11-19T15:24:43",
+  "ping_ms": 4594,
+  "error": "",
+  "reserved": [],
+  "port": 1910,
+  "units": [
+   {
+    "id": "unit-2",
+    "ref": "Proxy-170",
+    "main": true,
+    "active": true,
+    "ok": true,
+    "ms": 4594,
+    "kill": false,
+    "error": "",
+    "via": 1240,
+    "running": true
+   },
+   {
+    "id": "unit-1",
+    "ref": "Proxy-150",
+    "main": false,
+    "active": false,
+    "ok": true,
+    "ms": 4516,
+    "kill": false,
+    "error": "",
+    "via": 1220,
+    "running": true
+   },
+   {
+    "id": "unit-3",
+    "ref": "Proxy-65",
+    "main": false,
+    "active": false,
+    "ok": true,
+    "ms": 4594,
+    "kill": false,
+    "error": "",
+    "via": 1137,
+    "running": true
+   }
+  ],
+  "active": "unit-2",
+  "ip": "5.61.91.98",
+  "country": "Finland",
+  "flag": "🇫🇮",
+  "parallel": {
+   "main": {
+    "alive": true,
+    "ms": 4594,
+    "port": 1888,
+    "in_front": true,
+    "off": null
+   },
+   "bridge": {
+    "alive": true,
+    "ms": 4594,
+    "unit_id": "unit-2"
+   }
+  },
+  "dup_vps": null,
+  "par": {
+   "0": [
+    {
+     "sid": "Proxy-170",
+     "ok": true,
+     "ms": 3266,
+     "main": true,
+     "active": true
+    },
+    {
+     "sid": "@reserve",
+     "ok": true,
+     "ms": 3750,
+     "main": false,
+     "active": false
+    }
+   ]
+  }
+ },
+ "chain-30": {
+  "units": [
+   {
+    "id": "unit-2",
+    "ref": "Proxy-103",
+    "main": true,
+    "active": true,
+    "ok": true,
+    "ms": 1000,
+    "kill": false,
+    "error": "",
+    "via": 1174,
+    "running": true
+   },
+   {
+    "id": "unit-3",
+    "ref": "Proxy-340",
+    "main": false,
+    "active": false,
+    "ok": false,
+    "ms": null,
+    "kill": false,
+    "error": "мост ещё стартует - проверка не засчитана",
+    "via": 1269,
+    "running": true
+   }
+  ],
+  "active": "unit-2",
+  "running": true,
+  "port": 1914,
+  "parallel": null,
+  "dup_vps": null,
+  "at": "2026-11-19T15:24:11",
+  "ok": true,
+  "ping_ms": 422,
+  "error": "",
+  "hops": [
+   true
+  ],
+  "via": 1134,
+  "ip": "5.83.150.97",
+  "country": "Germany",
+  "flag": "🇩🇪",
+  "reserved": [],
+  "par": {
+   "0": [
+    {
+     "sid": "Proxy-62",
+     "ok": true,
+     "ms": 171,
+     "main": true,
+     "active": true
+    },
+    {
+     "sid": "@reserve2",
+     "ok": true,
+     "ms": 1000,
+     "main": false,
+     "active": false
+    }
+   ]
+  }
+ },
+ "chain-35": {
+  "reserved": [],
+  "ok": true,
+  "ping_ms": 1157,
+  "hops": [
+   true
+  ],
+  "via": 1017,
+  "error": "",
+  "running": true,
+  "at": "2026-11-19T15:24:43",
+  "port": 1906,
+  "ip": "66.151.34.182",
+  "country": "Finland",
+  "flag": "🇫🇮",
+  "units": [
+   {
+    "id": "unit-2",
+    "ref": "Proxy-3",
+    "main": true,
+    "active": true,
+    "ok": true,
+    "ms": 1157,
+    "kill": false,
+    "error": "",
+    "via": 1017,
+    "running": true
+   },
+   {
+    "id": "unit-1",
+    "ref": "Proxy-1",
+    "main": false,
+    "active": false,
+    "ok": true,
+    "ms": 797,
+    "kill": false,
+    "error": "",
+    "via": 1015,
+    "running": true
+   }
+  ],
+  "active": "unit-2",
+  "parallel": null,
+  "dup_vps": null
+ },
+ "chain-37": {
+  "reserved": [],
+  "ok": true,
+  "ping_ms": 5235,
+  "hops": [
+   true,
+   true
+  ],
+  "via": 1218,
+  "error": "",
+  "running": true,
+  "at": "2026-11-19T15:24:44",
+  "port": 1911,
+  "ip": "212.8.253.73",
+  "country": "The Netherlands",
+  "flag": "🇳🇱",
+  "units": [
+   {
+    "id": "unit-1",
+    "ref": "Proxy-148",
+    "main": true,
+    "active": true,
+    "ok": true,
+    "ms": 5235,
+    "kill": false,
+    "error": "",
+    "via": 1218,
+    "running": true
+   }
+  ],
+  "active": "unit-1",
+  "parallel": {
+   "main": {
+    "alive": true,
+    "ms": 203,
+    "port": 1888,
+    "in_front": true,
+    "off": null
+   },
+   "bridge": {
+    "alive": true,
+    "ms": 5235,
+    "unit_id": "unit-1"
+   }
+  },
+  "dup_vps": null,
+  "par": {
+   "0": [
+    {
+     "sid": "Proxy-148",
+     "ok": true,
+     "ms": 2625,
+     "main": true,
+     "active": true
+    },
+    {
+     "sid": "@reserve",
+     "ok": true,
+     "ms": 2609,
+     "main": false,
+     "active": false
+    },
+    {
+     "sid": "@reserve2",
+     "ok": true,
+     "ms": 3688,
+     "main": false,
+     "active": false
+    }
+   ]
+  }
+ }
+}

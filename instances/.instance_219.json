@@ -1,0 +1,34 @@
+{
+  "name": "🇳🇱_NL-FREE#250",
+  "order": 282,
+  "url": "amneziawg://212.8.253.22:51820/?pk=wIZ4IYB3ZJdekfXpRk5xpBPvKtQ2PMXp%2BizGFEG%2FCnI%3D&peer_pk=%2BGCl6umz6PgHnJGTeRgBtDqcM1CQd7Q0jwvUuPVKokM%3D&local_address=10.2.0.2%2F32&allowed_ips=0.0.0.0%2F0%2C%3A%3A%2F0&dns=10.2.0.1&Jc=3&Jmin=1&Jmax=3&S1=0&S2=0&H1=1&H2=2&H3=3&H4=4#%F0%9F%87%B3%F0%9F%87%B1_NL-FREE%23250",
+  "listen": "127.0.0.1:1337",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": false,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "sid": "Proxy-286",
+  "fallbackProxy": "127.0.0.1:1015",
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "dnd_pos": 253.0,
+  "chain_bridge": {
+    "chain": "chain-37",
+    "port": 2021
+  },
+  "bridgeVia": "127.0.0.1:2021",
+  "sendThrough": "auto"
+}

@@ -1,0 +1,184 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: диагностика роем (swarm) службы "Цепочки" (mods/chains), неподъема цепочек On-Bridge и главного узла (chain-22 / system_tun) в vless2socks.
+     Исходники, settings.json, правила брандмауэра и режим system_tun НЕ изменялись (только чтение + резервная копия C:\proj\vless2socks_backups\settings_before_swarm_fix.json).
+     Предыдущая точка по проекту: CHECKPOINT_system_tun_20261116_1830.xml. -->
+<checkpoint date="17.11.2026" time="03:15" reason="user-checkpoint"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1830.xml">
+
+  <environment>
+    <item name="процессы vless2socks" checked="03:14">Все процессы запущены из C:\proj\vless2socks в dev-режиме с правами администратора (C:\myFiles\vless2socks - NTFS Junction на C:\proj\vless2socks):
+      1) Хост gui.py (pythonw.exe, IPC 127.0.0.1:10199 -> PONG, telegram_proxy 127.0.0.1:9910) - ЖИВ; дочерние узлы xray.exe слушают 133 порта в диапазоне 1015..1399 (HTTP +10000), приватные mihomo.exe AmneziaWG - 536xx..561xx.
+      2) Служба "Цепочки" mods\chains\main.py --background (pythonw.exe, TCP control 127.0.0.1:10196 -> PING=OK, VERSION=1794863724) - ЖИВА; mods_disabled=null, mods_watchdog=true.
+      3) Моды apps (:10197 -> OK) и profiles (:10198 -> OK) - ЖИВЫ.
+      4) WebUI "Пульт прокси" webui_proto (pythonw.exe из webui_proto\.venv, 127.0.0.1:8765, GET /api/mod -> {"up":true,"version":"1794863724","host_up":true,"mode":"live"}) - ЖИВ.</item>
+    <item name="главный узел и system_tun" checked="03:14">ВЫКЛЮЧЕН глобально (settings.json: system_tun = {"enabled": false, "port": 1888, "tun_name": "v2s-system"}). Цепочка главного узла chain-22 ("Главный узел", порт 1888/11888, auto=true, service="system_tun") находится в состоянии error / running=false ("bridge1: Netherlands #2 (:1109) не запущен"). В цепочке задан набор set-10 ("vless-top", 6 узлов: Proxy-311, Proxy-312, Proxy-317, Proxy-310, Proxy-324, Proxy-325) вместо живого набора прямых set-4 ("Главный узел - прямые", 76 узлов). Бинарник C:\proj\vless2socks\bin\xray-direct.exe присутствует и идентичен по размеру bin\xray.exe (34441728 байт).</item>
+    <item name="состояние цепочек chain-13..25" checked="03:10">Всего в settings.json 10 цепочек (у всех auto=true), глобальный failover={"sets":["set-2"]}:
+      - chain-22 ("Главный узел", :1888/:11888): running=false, error="bridge1: Netherlands #2 (:1109) не запущен", sets=["set-10"];
+      - chain-13 ("On-Bridge - GERMANY-SOCKS-1", :1901/:11901, bridge :2001, node=Proxy-237 :1308, subs=[unit-3]): running=true, front в killswitch (block), sets=["set-2"];
+      - chain-14 ("On-Bridge - USA_SOCKS-2", :1902/:11902, bridge :2002, node=Proxy-243 :1313, subs=[unit-3]): running=true, front в killswitch (block), sets=["set-2"];
+      - chain-16 ("On-Bridge - USA_SOCKS-4", :1909/:11909, bridge :2008, node=Proxy-256 :1326, subs=[unit-1]): running=true, front в killswitch (block), sets=["set-2"];
+      - chain-17 ("On-Bridge - USA_SOCKS-3", :1907/:11907, bridge :2006, node=Proxy-257 :1327, без subs): running=false, error="bridge1: нет живого моста - GERMANY 5 VLESS MSK BRIDGE (:1280) запущен, но не пропускает трафик, другие мосты пула не отвечают", sets=["set-2"];
+      - chain-19 ("On-Bridge - USA_SOCKS-1", :1900/:11900, bridge :2000, node=Proxy-6 :1306, без subs): running=false, error="bridge1: нет живого моста - FINLAND 6 VLESS TCP (:1169) запущен, но не пропускает трафик", sets=["set-2"];
+      - chain-20 ("NL-FREE#156.amneziawg", :1906/:11906, sets=["all:amneziawg"], subs=[unit-3, unit-2]): периодически выходит в up (HTTP 204 за 1.5s в 02:06, 2.6-2.9s в 01:07), флапает при деградации выбранного AWG-хопа;
+      - chain-21 ("On-Bridge - USA_SOCKS-5", :1903/:11903, bridge :2003, node=Proxy-305 :1099, subs=[unit-2]): периодически пробивается в up через Proxy-206 :1276 (2578ms в 01:48:41) и уходит обратно в killswitch, sets=["set-2"];
+      - chain-24 ("On-Bridge - WorkProxy", :1910/:11910, bridge :2009, node=Proxy-7 :1030 WireGuard, без subs): running=false, sets=["set-2"];
+      - chain-25 ("Ktalk - WorkProxy", :1905/:11905, hop1 auto по пулу bridge без sets, hop2 Proxy-7 socket=true): running=false, error="bridge1 не отвечает".</item>
+    <item name="реальная проходимость сети и узлов" checked="02:28">Параллельный прогон curl --socks5-hostname 127.0.0.1:PORT http://www.gstatic.com/generate_204 по всем 133 слушающим портам узлов (1015..1399):
+      - 33 из 133 узлов стабильно отдают HTTP 204; лучшие мосты дают 0.23-0.38s:
+        * AmneziaWG (входят в set-1 "Набор AmneziaWG", 38 узлов): Proxy-277 :1328 (0.23s), Proxy-283 :1334 (0.25s), Proxy-292 :1311 (0.26s), Proxy-276 :1324 (0.30s), Proxy-298 :1338 (0.34s);
+        * VLESS SPB BRIDGE и *.un1.cloud (входят в set-4 "Главный узел - прямые", 76 узлов, НО ОТСУТСТВУЮТ в set-2 и set-10!): Proxy-163 :1233 FINLAND 8 VLESS SPB BRIDGE bruspb.un1.pro (0.28s), Proxy-159 :1229 FINLAND 4 SPB BRIDGE (0.30s), Proxy-161 :1231 FINLAND 6 SPB BRIDGE (0.33s), Proxy-121 :1191 SWEDEN 3 VLESS TCP sw3.un1.cloud (0.34s, bridge=true), Proxy-160 :1230 FINLAND 5 SPB BRIDGE (0.38s), Proxy-162 :1232 FINLAND 7 SPB BRIDGE.
+      - 95 из 133 узлов (включая почти весь set-2 "Набор VLESS" из 66 узлов и весь set-10 из 6 узлов) уходят в таймаут 15.0s (0 байт): прямые *.un1.pro Reality-узлы с собственным доменом провайдера в serverName (SNI) выходят с sendThrough="10.185.192.181", проходят TCP 3-way handshake (висят десятки Established сокетов), но ТСПУ режет передачу данных после рукопожатия; к части IP (45.81.33.73, 45.91.52.117 brumsk.un1.pro) висят сотни SynSent.
+      - Прямая двуххоповая проверка всех 6 выходных SOCKS5-узлов (ПК -> живой мост :1328 -> сервер SOCKS5 с логином/паролем из instances.json -> gstatic generate_204) показала 100% работоспособность всех выходов:
+        * Proxy-6 USA_SOCKS-1 (45.87.241.241:8000) -> 204 за 1.67s;
+        * Proxy-243 USA_SOCKS-2 (45.149.80.118:62717) -> 204 за 1.22s;
+        * Proxy-257 USA_SOCKS-3 (45.130.126.21:8000) -> 204 за 1.39s;
+        * Proxy-256 USA_SOCKS-4 (72.56.180.46:8000) -> 204 за 1.72s;
+        * Proxy-305 USA_SOCKS-5 (154.30.133.105:8000) -> 204 за 1.97s;
+        * Proxy-237 GERMANY-SOCKS-1 (196.19.243.166:8000) -> 204 за 2.91s.</item>
+    <item name="LeakGuard и сторонние туннели" checked="03:14">Активен LeakGuard (PID 22400, StrictFirewall: L1.allow + L1.block на Wi-Fi 10.185.192.181, RestrictProgramRemote=True, 164 диапазона блока, 152 разрешенных IP для bin\xray.exe, 29 UDP IP для bin\mihomo.exe). Также работают HappService (happ-xray TUN 172.19.0.1, порты 10808/10809, периодические таймауты в 02:25-03:04) и задача \vless2socks\AppTun (v2s-apps 198.18.0.1). В C:\ProgramData\LeakGuard\config.json в AllowPrograms одновременно прописаны C:\proj\vless2socks\bin\xray.exe и Junction C:\myFiles\vless2socks\bin\xray.exe.</item>
+    <item name="бэкапы и git" checked="03:14">В C:\proj\vless2socks ветка dev (dirty=161, нашими агентами ни один отслеживаемый файл и settings.json не менялись). Перед анализом сохранена копия C:\proj\vless2socks_backups\settings_before_swarm_fix.json.</item>
+  </environment>
+
+  <findings>
+    <finding id="1-race-quit-1733" title="Почему служба Цепочки реально отсутствовала на скриншоте 16.11.2026 17:33:34 (гонка QUIT/PING на :10196)">
+      1) Архитектурно "Служба Цепочки" - это не служба Windows, а фоновый процесс pythonw.exe mods\chains\main.py --background (manifest.json: service=true, control_port=10196).
+      2) По логам webui.log, chains.log и startup.log: в 17:32:01,985 старый экземпляр приложения закрылся; процесс chains получил QUIT и 18 секунд (17:32:01 -> 17:32:19) останавливал дочерние xray цепочек.
+      3) Баг в mods\chains\chains_console.py:2857-2858 и 2978-2986: при получении QUIT выставляется self._quitting = True, но слушающий сокет self._srv.close() закрывается ТОЛЬКО ПОСЛЕ stopper.join(8.0), а control_reply("PING") возвращает "OK" даже при self._quitting == True.
+      4) Новый экземпляр хоста стартовал в 17:32:13-17:32:16, отправил PING на 127.0.0.1:10196, получил "OK" от умирающего старого процесса и решил, что служба chains уже работает. В 17:32:19 старый процесс завершился, и с 17:32:19 до 17:41:28 (включая момент скриншота 17:33:34) процесс службы отсутствовал (ServiceWatch в mod_host.py был добавлен позже в 22:53).
+      5) Усугубляющий дефект UX в новом WebUI: в старом Tk клик по вкладке мода вызывал app.open_mod("chains") и поднимал упавший процесс; в WebUI клик по чипу "Цепочки" (webui_proto\frontend\src\main\mods\index.tsx:79) делает только навигацию go("mods", "chains") без старта процесса, а кнопка "Старый вид" (POST /api/mod/show_tk, webui_proto\backend\server.py:1475-1480) проверяет _need_mod() и падает с HTTP 503, когда мод лежит.
+    </finding>
+
+    <finding id="2-false-banner-load" title="Ложное загорание баннера 'Служба Цепочки не запущена - статусы недоступны' при живом процессе">
+      1) Баннер рендерится в webui_proto\frontend\src\App.tsx:35,108-113 (ключ mod_down в texts.ts:107), когда modUp === false или meta.mod_up === false.
+      2) В webui_proto\backend\runtime.py:135-149 фоновый тред LiveRuntime каждую секунду (POLL_S = 1.0) вызывает poll_once(), делая подряд два TCP-запроса к 127.0.0.1:10196 через ModClient (webui_proto\backend\mod_client.py:19-20): VIEWS (connect_s=0.5s, read=5.0s) и STATE (connect_s=0.5s, read=3.0s). Параллельно host_web\mods.py:41,100 пингует :10196 с PING_TIMEOUT_S = 0.5s.
+      3) Команда VIEWS в mods\chains\chains_console.py:2820-2850,2920-2924 на каждый запрос парсит JSON копий self._data_json / self._apps_json и строит view_of по всем карточкам под конкуренцией за GIL с 40 потоками проб (PROBE_WORKERS=40) в chains_watcher. На живом замере ответ PING занял 503ms, а VIEWS - 2194ms; в этот же момент GET /api/main/mods вернул "running": false для живого процесса PID 29012.
+      4) В LiveRuntime.poll_once() нет гистерезиса: первый же одиночный таймаут connect &gt;0.5s или read переводит self.mod_up = False, сбрасывает статусы всех цепочек в "unknown", зажигает желтый баннер через SSE event: mod и заставляет POST /api/chains/{cid}/start|stop отдавать HTTP 503.
+    </finding>
+
+    <finding id="3-main-node-system-tun" title="Почему не поднимается 'Главный узел' (chain-22, :1888) и что мешает постановке system_tun">
+      1) Пул главного узла: в settings.json у chain-22 ("Главный узел", порт 1888, service="system_tun") в hops[0] указан набор sets=["set-10"] ("vless-top": Proxy-311, Proxy-312, Proxy-317, Proxy-310, Proxy-324, Proxy-325) и текущий ref="Proxy-312" (:1109). Узел Proxy-312 остановлен ("Netherlands #2 (:1109) не запущен"), а остальные 5 узлов из set-10 в текущей сети не пропускают трафик.
+      2) При этом в том же settings.json уже сформирован актуальный рабочий набор прямых узлов set-4 ("Главный узел - прямые", 76 узлов, включая живые Proxy-121 sw3.un1.cloud и Proxy-159..163 FINLAND 4..8 SPB BRIDGE с откликом 0.28-0.38s), но chain-22 на него не переключена и смотрит в мертвый set-10.
+      3) Следствие при попытке включить system_tun (зафиксировано в C:\ProgramData\LeakGuard\log.txt в 01:00:52 и 03:00:44): LeakGuard прочитал пул chain-22 (6 мертвых IP из set-10) + результаты probe, переключил прямой выход C:\proj\vless2socks на xray-direct.exe, но сам порт 127.0.0.1:1888 (chain-22) лежал, поэтому весь трафик в v2s-system упирался в killswitch главного узла.
+      4) Конфликт дубля Junction в LeakGuard: т.к. в C:\ProgramData\LeakGuard\config.json в AllowPrograms записаны одновременно C:\proj\vless2socks\bin\xray.exe и C:\myFiles\vless2socks\bin\xray.exe, при включении system_tun LeakGuard видит в C:\myFiles\vless2socks\runtime\system_tun.json путь direct_xray = C:\proj\vless2socks\bin\xray-direct.exe, пишет "не C:\myFiles\vless2socks\bin\xray-direct.exe, не доверяю: прямой выход как раньше (bin\xray.exe)" и оставляет открытым прямое WFP-правило на bin\xray.exe через путь Junction в обход политики system_tun.
+    </finding>
+
+    <finding id="4-onbridge-chains-pool" title="Почему не поднимаются служебные цепочки On-Bridge (USA_SOCKS-1..5, GERMANY-SOCKS-1, WorkProxy)">
+      1) Выходные прокси USA_SOCKS-1..5 и GERMANY-SOCKS-1 полностью исправны (1.22-2.91s через живой мост), конфиги runtime\mods\chains\chain-*\config.json корректны, дедлока через заблокированный front :2002 при репике юнитов НЕТ (chains_units.py:526-530,864-866 проверяет сервер узла через отдельный inbound ur.probe_node напрямую в hop1).
+      2) Главная причина простоя: у всех служебных цепочек (chain-13, 14, 16, 17, 19, 21, 24) и в глобальном failover_sets прописан только набор "set-2" ("Набор VLESS", 66 узлов). В set-2 входят исключительно прямые зарубежные *.un1.pro Reality-узлы, блокируемые ТСПУ на Wi-Fi (0/52 кандидатов отвечают, либо единичный узел отвечает за 2.5-5.5s).
+      3) Ни один из быстрых живых мостов машины НЕ входит в set-2: живые VLESS-узлы Proxy-121 (:1191, bridge=true) и Proxy-159..163 (:1229..1233, FINLAND 4..8 VLESS SPB BRIDGE, в instances.json у них bridge=null, флаг Финляндии проходит фильтр unit_bridge_unfit в chains_model.py:1809) лежат в set-4 ("Главный узел - прямые"), а быстрые AmneziaWG узлы Proxy-276..298 (0.23-0.34s) лежат в set-1 ("Набор AmneziaWG").
+      4) У chain-25 ("Ktalk - WorkProxy") hop1 использует автоподбор из группы bridge (где также доминируют мертвые *.un1.pro узлы), а у Proxy-159..163 флаг bridge не выставлен (bridge=null), поэтому они не попадают ни в группу bridge, ни в set-2.
+    </finding>
+
+    <finding id="5-timeouts-and-xray-code1" title="Жесткие таймауты проб и причины пачечного выхода xray.exe с code 1">
+      1) В mods\chains\chains_units.py:64,1239,1276: repick сначала меряет мост через measure_server, затем перезапускает xray юнита и открывает новую двуххоповую сессию (TCP + VLESS + трансатлантический SOCKS5 greeting до USA_SOCKS) с жестким лимитом PROBE_S = 6.0s; мосты с откликом 2.5-5.0s вылетают по таймауту на втором коннекте и банятся в run.bad на 120s.
+      2) В mods\chains\chains_watcher.py:1108-1115 (для цепочек без сабцепочек, включая chain-17 и chain-22): при PROBE_S=8.0, PROBE_TRIES=3, PROBE_BUDGET_S=15.0 формула t = min(timeout, left / left_tries) урезает первую же попытку тяжелой пробы chain_runtime.probe() (captive 2/3 + TLS к github/microsoft/wikipedia) с 8.0s до 4.33s. Важно: это поведение явно зафиксировано тестом ProbeAgreementTest.test_three_tries_within_the_budget в tests\test_chains_mod.py:1113.
+      3) Пачечные выходы xray.exe цепочек с returncode=1 (01:45:54 и 01:48:23 в chains.log без паники в xray.log и без событий WER): на Windows returncode=1 дает TerminateProcess(handle, 1). Глобально все front и unit в runtime\mods\chains\* с кодом 1 убивает только chain_runtime.kill_orphans() (при рестарте мода или внешнем вызове), а одиночные code 1 возникают в ChainProcess.start() при нехватке START_TIMEOUT_S=5.0s на бинд порта под нагрузкой либо при гонке repick() и tick() в chains_units.py:876-883,1273-1276.
+      4) Скрытые дефекты в gui.py:576-586 и 289,359-370: listening_pids_by_port() парсит netstat -ano без фильтра состояния LISTENING (может зацепить клиентский сокет по совпадению порта), а в frozen-сборке _SUPERVISOR_EXE_NAMES включает "vless2socks.exe" и при совпадении порта способен подняться от дочернего xray цепочки к процессу vless2socks.exe --mod chains.
+    </finding>
+  </findings>
+
+  <hypotheses>
+    <hypothesis id="H1-main-node-isolated" priority="1" status="confirmed-by-data">
+      Подъем и изолированная проверка "Главного узла" (chain-22, :1888) БЕЗ включения системного TUN:
+      - Гипотеза: если переключить источник hop 1 у chain-22 с мертвого set-10 на живой набор прямых set-4 ("Главный узел - прямые", либо добавить в set-10 проверенные живые узлы Proxy-121, Proxy-159..163) через штатный API WebUI (PUT /api/sets/set-10 или POST /api/chains/chain-22/hops/0/sets) и убедиться, что выбранный узел запущен на хосте (NODE_START), то chain-22 поднимется на 127.0.0.1:1888 (SOCKS5) и 127.0.0.1:11888 (HTTP) за 2-5 секунд при оставленном system_tun.enabled = false.
+      - Как тестировать отдельно без риска для системы:
+        1) Проверить GET http://127.0.0.1:8765/api/settings/system_tun -> enabled == false;
+        2) Прогнать изолированный запрос с чистым окружением без *_PROXY: curl.exe --socks5-hostname 127.0.0.1:1888 http://www.gstatic.com/generate_204 и https://api.ipify.org;
+        3) Сгенерировать тестовый YAML через vless2socks.system_tun.build_config(spec) во временный файл (с direct_hosts для серверов прямых узлов) и провалидировать его бинарником C:\proj\vless2socks\bin\mihomo.exe -t -f temp_config.yaml (проверяет синтаксис, секции tun/dns/hosts/proxies/rules без создания сетевого интерфейса v2s-system и без изменения маршрутов Windows).
+    </hypothesis>
+
+    <hypothesis id="H2-onbridge-chains-recovery" priority="1" status="confirmed-by-data">
+      Подъем всех служебных цепочек On-Bridge (USA_SOCKS-1..5, GERMANY-SOCKS-1):
+      - Гипотеза: т.к. все 6 выходных серверов SOCKS5 отвечают за 1.22-2.91s через живые мосты (проверено вживую), достаточно дать цепочкам доступ к живым мостам одним из трех штатных вариантов (на выбор пользователя):
+        Вариант А (рекомендуемый, без смешивания протоколов): выставить флаг bridge=true живым мостам Proxy-159..163 (FINLAND 4..8 VLESS SPB BRIDGE) и добавить Proxy-121 + Proxy-159..163 в set-2 ("Набор VLESS") либо подключить set-4 вторым набором мостов в bridge/sets служебных цепочек и в failover_sets.
+        Вариант Б (максимальная отказоустойчивость против ТСПУ по TCP): дополнительно разрешить в bridge/sets и failover_sets набор set-1 ("Набор AmneziaWG", UDP 0.23-0.34s), чтобы при полной деградации TCP VLESS цепочки USA_SOCKS автоматически уходили на живые AWG-мосты.
+      - При RTT моста 0.28s суммарное время двуххоповой пробы составляет 1.2-2.9s, что с большим запасом проходит даже текущие пороги 4.33s и 6.0s без правок таймингов watcher'а.
+    </hypothesis>
+
+    <hypothesis id="H3-quit-ping-and-webui-autostart" priority="2" status="verified-in-code">
+      Устранение гонки падения службы Цепочки при рестарте (баг со скриншота 17:33) и тупика в WebUI:
+      - В mods\chains\chains_console.py:
+        1) В control_reply() при verb == "PING" возвращать "QUITTING" (не "OK"), если self._quitting == True;
+        2) В quit() закрывать self._srv.close() СРАЗУ после установки self._quitting = True (до stopper.join(8.0)), чтобы порт 10196 мгновенно освобождался для нового экземпляра мода. (Аналогично проверить mods\apps\apps_console.py и mods\profiles\profiles_console.py на ту же схему закрытия сокета).
+      - В WebUI / backend: при открытии раздела #/mods/chains (или при получении mod_up=false, если мод не в mods_disabled и mods_watchdog=true) вызывать неблокирующий запуск фонового мода на хосте (аналог ServiceWatch.kick()), а в POST /api/mod/show_tk при лежащем моде сначала вызывать opener("chains"), вместо мгновенного отказа 503.
+    </hypothesis>
+
+    <hypothesis id="H4-banner-hysteresis-and-timeouts" priority="2" status="verified-with-test-caveat">
+      Устранение ложного мигания баннера "Служба Цепочки не запущена" под нагрузкой:
+      - Поднять CONNECT_S с 0.5 до 2.0s и READ_S с 3.0 до 6.0s в webui_proto\backend\mod_client.py:19-20 (для VIEWS timeout=8.0s), а в host_web\mods.py:41 поднять PING_TIMEOUT_S с 0.5 до 2.0s.
+      - Важный нюанс для тестов (проверено по webui_proto\backend\test_live.py:248-257, тест test_mod_down_banner_and_editing_still_works): тест закрывает фейковый сокет мода (live.mod.close()), делает ровно ОДИН вызов server.B.rt.poll_once() и сразу проверяет meta.mod_up is False! На Windows закрытый порт мгновенно дает ConnectionRefusedError (WinError 10061), тогда как перегрузка GIL/CPU дает socket.timeout (TimeoutError).
+      - Следовательно, гистерезис в LiveRuntime.poll_once() нужно делать умным: при ConnectionRefusedError (процесс реально мертв и порт закрыт) ставить mod_up = False СРАЗУ с первой попытки (и тест test_live.py проходит 14/14!), а при TimeoutError (порт открыт, но мод занят сборкой VIEWS) требовать 3 подряд таймаута перед сбросом mod_up = False. Дополнительно в chains_console.py кешировать разобранный _view_snapshot по ревизии, чтобы не делать json.loads на каждый секундный опрос.
+    </hypothesis>
+
+    <hypothesis id="H5-leakguard-junction-cleanup" priority="2" status="verified-in-logs">
+      Устранение конфликта C:\myFiles\vless2socks (NTFS Junction) в LeakGuard при работе system_tun:
+      - В C:\ProgramData\LeakGuard\config.json убрать дублирующую запись "C:\\myFiles\\vless2socks\\bin\\xray.exe" из AllowPrograms, оставив канонический путь "C:\\proj\\vless2socks\\bin\\xray.exe" (либо нормализовать FinalPathNameByHandle / realpath в LeakGuard.Core при сверке direct_xray).
+      - Это уберет предупреждение "direct_xray = C:\proj\... - не доверяю" и закроет дыру, при которой во время активного system_tun оставалось прямое правило для bin\xray.exe через путь Junction.
+    </hypothesis>
+
+    <hypothesis id="H6-gui-port-killer-hardening" priority="3" status="verified-in-code">
+      Защита процессов цепочек от случайного убийства в gui.py:
+      - В gui.py:576-586 (listening_pids_by_port) учитывать в выводе netstat -ano для TCP только строки со статусом LISTENING (и парсить порт строго из колонки локального адреса).
+      - В gui.py:359-370 (_expand_to_proxy_supervisors) при подъеме по дереву родителей проверять командную строку родителя или исключать процессы с аргументом "--mod", чтобы в frozen-сборке никогда не убить vless2socks.exe --mod chains.
+    </hypothesis>
+  </hypotheses>
+
+  <done>
+    <item id="swarm-diag">Проведена полная параллельная диагностика роем агентов (proc-service, logs-state, code-inspector): проверены живые процессы, дерево PID, порты, IPC :10196..10199, HTTP API :8765, логи chains.log / webui.log / startup.log / LeakGuard\log.txt (включая момент скриншота 16.11.2026 17:33:34) и исходный код хоста, мода chains и WebUI.</item>
+    <item id="network-audit">Протестированы вживую (read-only) все 133 локальных прокси-порта vless2socks и все 6 выходных SOCKS5-серверов через живой мост: доказано, что выходные серверы USA_SOCKS-1..5 и GERMANY-SOCKS-1 полностью исправны (1.22-2.91s), на машине работают 33 быстрых моста (0.23-0.38s), а сбой вызван составом пулов set-10 (у chain-22) и set-2 (у On-Bridge цепочек).</item>
+    <item id="baseline-tests">Проверены базовые тесты без изменения кода: webui_proto\.venv pytest webui_proto\backend\test_live.py (14 passed) и .venv unittest tests.test_host_web_mods (27 OK); учтен регламент TESTING.md (прогон через node webui_proto\e2e\run_shards.mjs).</item>
+    <item id="backup">Сохранена резервная копия текущего конфига C:\proj\vless2socks_backups\settings_before_swarm_fix.json; рабочие файлы проекта и состояние туннелей не изменялись.</item>
+  </done>
+
+  <remaining>
+    <item n="1">Изолированно поднять и проверить "Главный узел" (chain-22, порт 1888/11888) БЕЗ включения системного TUN (оставить system_tun.enabled = false):
+      - переключить пул hop 1 у chain-22 с мертвого set-10 на set-4 ("Главный узел - прямые") либо добавить в set-10 живые узлы Proxy-121, Proxy-159..163 через штатный API :8765 и запустить активный узел через NODE_START;
+      - убедиться, что chain-22 перешла в state="up" на 127.0.0.1:1888;
+      - протестировать 127.0.0.1:1888 отдельно через curl --socks5-hostname 127.0.0.1:1888 (при пустых *_PROXY) и провалидировать сгенерированный YAML системного TUN командой bin\mihomo.exe -t без поднятия интерфейса v2s-system.</item>
+    <item n="2">Поднять служебные цепочки On-Bridge (chain-13, 14, 16, 17, 19, 21): выставить bridge=true живым SPB BRIDGE узлам Proxy-159..163 и подключить живой набор мостов (set-4 и/или set-1 AmneziaWG, либо пополнить set-2) через API :8765; проверить выход цепочек в state="up" и прохождение трафика на портах 1900, 1901, 1902, 1903, 1907, 1909.</item>
+    <item n="3">Внести точечные правки кода по гипотезам H3, H4, H6 (с раздельным владением файлами):
+      - mods\chains\chains_console.py (закрытие self._srv до stopper.join и ответ QUITTING на PING при self._quitting; кеш снапшота VIEWS);
+      - webui_proto\backend\mod_client.py, webui_proto\backend\runtime.py, host_web\mods.py (таймауты 2.0s/6.0s и гистерезис по TimeoutError с мгновенной реакцией на ConnectionRefusedError);
+      - gui.py (фильтр LISTENING в listening_pids_by_port и защита процессов с --mod в _expand_to_proxy_supervisors).</item>
+    <item n="4">Прогнать шардированные тесты согласно TESTING.md: из C:\proj\vless2socks\webui_proto\e2e выполнить node run_shards.mjs --affected (а перед финальным отчетом/коммитом - дважды node run_shards.mjs --full со своим диапазоном --ports lo-hi).</item>
+    <item n="5">По явному подтверждению пользователя: перезапустить фоновый мод цепочек (.venv\Scripts\pythonw.exe mod_host.py --mod-restart chains --background с проверкой PING/VERSION на :10196) и убрать дубль Junction C:\myFiles\vless2socks\bin\xray.exe из C:\ProgramData\LeakGuard\config.json (с переприменением правил только с согласия пользователя).</item>
+    <item n="6">Включение самого системного TUN на всю систему (system_tun.enabled = true) НЕ выполнять без отдельной явной команды пользователя и запущенного сторожа автоотката (учитывая открытые задачи из CHECKPOINT_system_tun_20261116_1830.xml по DNS/hosts под StrictFirewall).</item>
+  </remaining>
+
+  <sync generated="2026-11-17T03:15:00+03:00" since="2026-11-16T18:30:38+03:00">
+    <skills>
+    </skills>
+    <repos>
+      <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="161" ahead="0" commits_in_chat="0" touched="нет правок кода/конфигов в этой сессии (создан только этот файл чекпоинта и бэкап C:\proj\vless2socks_backups\settings_before_swarm_fix.json)"/>
+      <repo path="C:\myFiles\leakGuard" dirty="11" commits_in_chat="0" touched="не трогался"/>
+    </repos>
+    <specs_no_git>
+    </specs_no_git>
+  </sync>
+
+  <progress title="v2s: диагностика службы Цепочки и главного узла" stage="1" total="4" elapsed_sec="0" tokens_new="0" tokens_out="0" tokens_cache="0">
+    <stage n="1" name="диагностика роем и чекпоинт" min="15" status="done" actual_sec="0"/>
+    <stage n="2" name="изолированный подъем chain-22 (:1888) и цепочек" min="10" status="pending" actual_sec="0"/>
+    <stage n="3" name="правки гонок/таймаутов кода и тесты run_shards" min="15" status="pending" actual_sec="0"/>
+    <stage n="4" name="живая проверка после рестарта мода" min="5" status="pending" actual_sec="0"/>
+  </progress>
+
+  <rules>
+    <rule>Системный TUN на всю систему (system_tun.enabled = true) НЕ включать без явной команды пользователя; главный узел chain-22 (:1888) поднимать и тестировать изолированно.</rule>
+    <rule>Раздельное владение файлами при работе агентов: мод цепочек (mods\chains\*) / хост (gui.py, host_web\*) / web UI (webui_proto\*) / LeakGuard.</rule>
+    <rule>vless2socks: коммит, push, перезапуск основного GUI, включение системного TUN и UAC - только по команде пользователя. LeakGuard: apply / revert, strict, брандмауэр, правка config.json - только с явным да.</rule>
+    <rule>Проверки curl выполнять с пустыми переменными *_PROXY и флагом --socks5-hostname (не использовать --noproxy).</rule>
+    <rule>Тесты vless2socks запускать согласно TESTING.md через node webui_proto\e2e\run_shards.mjs (--affected / --full с отдельным --ports lo-hi); старый Tk-набор не гонять.</rule>
+    <rule>Типографика: прямые кавычки, дефис, без ёлочек.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks (C:\proj\vless2socks): исправление службы "Цепочки", изолированный подъем главного узла chain-22 (:1888) без включения системного TUN на всю систему и подъем служебных цепочек On-Bridge.
+Сначала прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_chains_diag_20261117_0315.xml и при необходимости предыдущий чекпоинт C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1830.xml, а также TESTING.md.
+Выполняй строго по разделу <remaining>:
+1. Убедись, что system_tun.enabled остается false. Переключи/пополни пул chain-22 ("Главный узел", :1888) живыми прямыми узлами из set-4 (Proxy-121, Proxy-159..163), добейся state="up" на 127.0.0.1:1888 и протестируй сокет :1888 и валидацию YAML mihomo -t изолированно, НЕ включая системный TUN.
+2. Дай служебным цепочкам On-Bridge (USA_SOCKS-1..5, GERMANY-SOCKS-1) доступ к живым мостам (Proxy-121, Proxy-159..163 SPB BRIDGE / set-4 / set-1 AWG) через штатный API :8765 и проверь их переход в state="up" и HTTP 204 через локальные порты 1900..1909.
+3. Внеси точечные правки гонки QUIT/PING в mods\chains\chains_console.py, таймаутов и гистерезиса по TimeoutError в webui_proto\backend\{mod_client.py,runtime.py} и host_web\mods.py, фильтра LISTENING в gui.py; прогони node webui_proto\e2e\run_shards.mjs --affected.
+4. Не включай system_tun глобально, не трогай LeakGuard без согласия пользователя, не коммить и не пушь без команды.
+]]></continue_prompt>
+</checkpoint>

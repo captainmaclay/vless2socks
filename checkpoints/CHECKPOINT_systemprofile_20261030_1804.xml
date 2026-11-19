@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: SystemProfile в vless2socks + Chrome/SSO в WSL + удаление/переустановка сокетов. Остановлено безопасно по просьбе пользователя 30.10.2026 18:04.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_cli1019_gui1020_20261029_1932.xml (её задачи выполнены).
+     Сессия 7425608b-86df-4a54-857c-c67aeacfb3bf (профиль C:\Users\Admin\.claude-4 = SystemProfile 4 / сокет 1018).
+     Промпт для нового чата - первый элемент continue_prompt. -->
+<checkpoint date="30.10.2026" time="18:04" reason="user" usage_5h="49" resets_at="30.10.2026 20:50" usage_7d="51" resets_at_7d="03.11.2026 04:00"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_cli1019_gui1020_20261029_1932.xml">
+
+  <continue_prompt><![CDATA[
+Продолжи работу по SystemProfile в vless2socks (C:\proj\vless2socks).
+
+1. Прочитай целиком точку остановки C:\proj\vless2socks\checkpoints\CHECKPOINT_systemprofile_20261030_1804.xml (что сделано, состояние, правила, оставшееся) и спеки:
+   C:\proj\vless2socks\SYSTEM_PROFILE_SPEC.md (главная, разделы 3, 5-12, 14),
+   C:\proj\vless2socks\SYSTEM_PROFILE_REPIN_SPEC.md,
+   C:\proj\vless2socks\new_claude\howToCreate.md (разделы 2.5, 6, 7).
+2. Загрузи скилл gui-background-tests перед любой проверкой GUI (снимки только без показа окна: python tools\overview_shot.py <папка>).
+3. Спроси пользователя, перезапустил ли он GUI vless2socks (сам НЕ перезапускай: остановятся прокси и оборвутся сессии Claude, включая твою).
+4. Делай пункты remaining по номерам. Шаги перехода 1015-1019 (remaining 3-6) - каждый только после явного "да" пользователя на конкретный шаг; профиль 1018 (Profile-4) - последним и не из профиля .claude-4.
+5. Перед каждым шагом с сетью - замер по правилам раздела 14 спеки (python new_claude\leak_check.py --baseline, вне песочницы). CLI и GUI любого набора не должны ходить иначе как через IP закреплённого узла.
+
+Ограничения: без команды пользователя не пушить (ни vless2socks, ни C:\myFiles\mainSkill-claude), не перезапускать GUI vless2socks, не трогать рабочие наборы 1015-1019 сверх подтверждённого шага, не удалять бэкапы. Правки файлов с \n внутри строк и кавычками VBS - только через Edit, не встроенными python/heredoc-скриптами (дважды ломали файлы).
+В конце коротко отчитайся: что сделано, какие файлы изменены, результаты тестов и проверок утечек, что осталось.
+]]></continue_prompt>
+
+  <environment>
+    <item name="GUI vless2socks" checked="18:04">Работает СТАРАЯ версия (до SystemProfile); новый код gui.py подхватится только после перезапуска пользователем. На IPC SP_* старый GUI отвечает UNKNOWN - vendor_c_sync в этом случае пишет system_profiles.json сам.</item>
+    <item name="system_profiles.json" checked="17:20">C:\proj\vless2socks\system_profiles.json создан переходом: Profile-1..5 закреплены за 1015..1019, logical 1..5, почта из .claude-N, next_id 6. Проверка модели на реальных узлах - OK.</item>
+    <item name="Узлы" checked="16:56">instances.json: 234 узла, повторяющихся портов нет; System_Proxy только у SystemProxy1..5 (1015..1019) - все закреплены, свободного SystemProxy нет.</item>
+    <item name="Эталон IP" checked="16:58">runtime\leak_baseline.json: 1015=2.26.149.90, 1016=2.26.149.80, 1017=66.151.34.182, 1018=5.83.150.97, 1019=185.13.159.159; прямой Windows=185.223.171.52 (VPN Happ, адаптер happ-default-tun - маршрут по умолчанию Windows); прямой выход из WSL заблокирован изоляцией.</item>
+    <item name="WSL /usr/local/bin" checked="17:53">wsl-browser-open (бэкапы .bak-20261030-143623, .bak-20261030-145715, .bak-20261030-175322) и claude-desktop (бэкапы .bak-20261030-143623, .bak-20261030-145715) - новые версии из new_claude; лаунчеры claude-gui-1..5 не менялись.</item>
+    <item name="GUI 1019 (WSL)" checked="18:03">Открыт (служба run-u135.service), был запущен тестом обработчика claude:// с тестовым кодом - пользователь может просто закрыть окно. Вход в Profile-5 был сделан 30.10 14:37.</item>
+    <item name="Chrome-профили WSL" checked="17:53">Внутри инстансов по-прежнему google-chrome-proxy-PORT (.claude-1/1015, .claude-4/1018, .claude-5/1019); лишний /home/ubuntu/.config/google-chrome-proxy-1018 удалён, бэкап C:\Users\Admin\Documents\VlessBackups\chrome\google-chrome-proxy-1018_20261030-164915.tar.gz.</item>
+    <item name="Бэкапы" checked="18:04">C:\Users\Admin\Documents\VlessBackups\system_profile\pre_block0_20261030-165753 (instances.json, settings.json, instances\); repin\ и sockets\ - пусто (тестовые удалены).</item>
+    <item name="Репозиторий скиллов" checked="16:30">C:\myFiles\mainSkill-claude\tools\add_profile.py исправлен (многострочный claude_homes, функция rewrite_homes) - НЕ опубликован (нужен скилл skills-push по команде пользователя); sources.json совпадает с git.</item>
+    <item name="Фоновые задачи" checked="18:04">Нет: тест scale.sh остановлен (только он и его systemd-run, GUI 1019 жив), тестовые маршруты SSO и /tmp/sso-test убраны.</item>
+  </environment>
+
+  <done>
+    <item id="chrome-1019">Windows-Chrome для 1019 по 07_generate_chrome_instances.py: proxys\Chrome_Socket_1019.bat + ярлыки (корень proxys и proxys\ink, gold), исправлена копия в C:\MyFiles\Proxy; 1019 gold добавлен в DEFAULT_SOCKET_THEMES генератора.</item>
+    <item id="sso-fix">SSO-вход WSL GUI: колбэк claude:// приходил от systemd --user и уходил в первый Claude (1015). wsl-browser-open пишет порт по hop_nonce в /tmp/claude-sso-routes, обработчик claude-desktop маршрутизирует по нему (и по last не старше 15 мин). Проверено на реальном входе Profile-5 через 1019.</item>
+    <item id="wsl-scale">Масштабирование на любой сокет: связь id-сокет-HOME берётся из развёрнутых лаунчеров claude-gui-N (без формулы 1014+id и хардкодов 1018); незапущенный инстанс стартует через свой лаунчер; без порта - отказ, без прямого выхода. Спека howToCreate.md 2.5.</item>
+    <item id="wsl-prep">Шаг 3 подготовки WSL (setup_helpers\03_initialize_ubuntu_environment.ps1 + 0_HowToInstall.txt и копия в skills\initial_start): установка google-chrome-stable (.deb) и xdg-utils, xdotool, x11-utils, jq с проверкой.</item>
+    <item id="remove-reinstall">new_claude\remove_vendor_c_socket.py (чистое удаление CLI+GUI+Chrome сокета: инвентаризация по батнику и лаунчеру, ярлыки по цели, бэкап, защита текущего профиля, проверка остатков) и new_claude\reinstall_vendor_c_socket.py (удаление + мастера + проверки). Полный цикл проверен на тестовом сокете 1293. Спека howToCreate.md разделы 6-7, README.</item>
+    <item id="vendor-c-accounts">vendor_c_accounts.py переписан (блок 6): аккаунт порта = .claude-N его SystemProfile; таблица портов, кэш и запись vendor_c_* в instances.json убраны.</item>
+    <item id="spec">SYSTEM_PROFILE_SPEC.md (главная), SYSTEM_PROFILE_REPIN_SPEC.md, new_claude\prompts\system_profile_repin_prompt.md - решения: SystemProfile без портов и процессов; закрепление по порту (pinned_port; global_id нестабилен - позиция в instances.json); служебный номер N (папки .claude-N, claude-gui-N, google-chrome-profile-N, Cli-Profile-N) и логический L (порядок, ярлыки {L}Cli-Profile-N / {L}Gui-Profile-N, обмен при совпадении); закреплённый узел заблокирован; смена узла только агентом по REPIN-спеке через модальное окно; открепление только при остановленном наборе.</item>
+    <item id="block0">new_claude\leak_check.py (HTTP-прокси, SOCKS5, WSL против прямого и эталона; без --noproxy, с очищенным окружением) + эталон.</item>
+    <item id="block1">system_profiles.py (хранилище, номера, pin по порту, validate, двухфазное переименование ярлыков, installed, set_params, verify_profile_arg, running_set_processes, repin_values/render_repin_prompt) + tests\test_system_profiles.py (21).</item>
+    <item id="block4">gui.py: секция SystemProfile над прокси, категория sys:profile в proxy_groups.py (FLAG_CATEGORIES для меню флагов), карточки, двойной клик (№, почта, ручной IP), создание/удаление, только чтение при битом файле; i18n.py строки sp_*; tests\test_system_profile_gui.py, tests\test_proxy_groups.py обновлён (53).</item>
+    <item id="block5">gui.py: меню SystemProxy-узла (прикрепить/открыть/открепить), карточка и вкладка узла показывают SystemProfile, блокировки закреплённого узла (порт, флаг, удаление), модальное окно "Смена SystemProxy" с промптом; tools\overview_shot.py (снимки без окна); tests\test_vendor_c_line.py обновлён.</item>
+    <item id="block6">IPC: GET_SYSTEM_PROFILES, SP_SET_EMAIL, SP_PIN, SP_UNPIN (vless2socks\ipc_server.py, send_ipc_request; gui._ipc_on_command); REFRESH только перерисовывает; tests test_vendor_c_accounts (11), test_claude_accounts (2), test_system_profile_ipc (8).</item>
+    <item id="block7">verify_and_notify.py: шлюз SystemProfile (--profile N); мастера add_vendor_c_cli/gui_instance.py --profile N; reinstall в режиме --profile; wsl-browser-open: Chrome google-chrome-profile-N с откатом на старую папку по порту (развёрнут); new_claude\repin_system_profile.py (предпроверки проверены на реальных данных).</item>
+    <item id="block8-data">new_claude\migrate_system_profiles.py: данные перехода записаны (Profile-1..5 -> 1015..1019), повтор ничего не добавляет.</item>
+    <item id="vendor-map-fix">Ранее: vendor_c_accounts приоритет батника (затем заменено блоком 6); test_vendor_c_accounts изолирован от машины.</item>
+    <item id="tests">Последний прогон 17:55: test_system_profiles 21, test_system_profile_gui 20, test_system_profile_ipc 8, test_vendor_c_accounts 11, test_claude_accounts 2, test_vendor_c_line 6, test_proxy_groups 53 - OK; ранее также test_layouts, test_menu_no_flash, test_watcher_gui, test_gui_launchers_modal, test_badge_inline_edit - OK. Нестабильны независимо от правок: test_process_storm, test_sleep_recovery; test_updater падает и на исходном коде.</item>
+    <subagents>Сабагентов не было. Фоновая задача scale.sh остановлена безопасно (GUI 1019 не тронут).</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Дождаться перезапуска GUI vless2socks пользователем; затем снимок Обзора на реальных данных нельзя (только tools\overview_shot.py на демо) - попросить пользователя проверить карточки Profile-1..5 и блокировки; python new_claude\leak_check.py --baseline (вне песочницы).</item>
+    <item n="2">Полный прогон смены узла repin_system_profile.py на тестовом узле: пользователь ставит флаг System_Proxy свободному тестовому узлу в GUI; создать тестовый SystemProfile (+ SystemProfile), закрепить, поставить набор add_vendor_c_*_instance.py --profile N, затем repin на второй тестовый узел; проверить шаги 6 REPIN-спеки; убрать тестовое (remove_vendor_c_socket.py, удаление SystemProfile, снять флаги).</item>
+    <item n="3">Переход 1015-1019, шаг ярлыков (по "да"): CLI_P.lnk / GUI_P.lnk -> {L}Cli-Profile-N.lnk / {L}Gui-Profile-N.lnk в Desktop, C:\MyFiles\Proxy\ink, C:\proj\vless2socks\proxys\ink (спека 11 п.3). Скрипта ещё нет - написать (через system_profiles.SHORTCUT_DIRS, поиск по цели как в remove_vendor_c_socket.scan_shortcuts).</item>
+    <item n="4">Переход, шаг Chrome-профилей (по "да", при закрытом Chrome набора): /home/ubuntu/.claude-N/.config/google-chrome-proxy-P -> google-chrome-profile-N (спека 11 п.4); wsl-browser-open уже понимает оба имени.</item>
+    <item n="5">Переход, шаг рабочих папок (по "да", при закрытом CLI профиля, 1018/Profile-4 последним и из другого профиля): Downloads\Vendor_C_P -> Downloads\Cli-Profile-N + переименование .claude-N\projects\ключа, ключ проекта в .claude-N\.claude.json, cd /d в батниках, пути в памяти профиля; проверка claude --resume (спека 11 п.6). Упоминания Vendor_C_10xx в скиллах skills-deploy и html-spec-steward\revision.md - правка в C:\myFiles\mainSkill-claude, публикация только по команде.</item>
+    <item n="6">Переход, шаг лаунчеров (по "да"): добавить --profile N в verify_and_notify в существующих Vendor_C_Socket_P.bat / Claude_Socket_P.bat и run_claude_gui_N.vbs (или переустановить reinstall в режиме --profile, но он стирает вход - предпочтительно правка строки).</item>
+    <item n="7">Не сделано в блоке 5: предупреждение "IP изменится" при замене ссылки vless у закреплённого узла (спека 7.9, последний абзац).</item>
+    <item n="8">Блок 9 (позже, по запросу): кнопка "похожие прокси" по ручному IP и геолокации; автопереключение при отказе.</item>
+    <item n="9">Открытый вопрос пользователю: убрать ли дублирование номера на карточке SystemProfile ({L} слева и бейдж "№ L"; правка по {L} требует двойного клика в overview_view).</item>
+    <item n="10">CLI-часть "вход из CLI в Chrome своего сокета" (отложена пользователем): CLI на Windows открывает браузер через BROWSER (spawn одной ссылкой) или rundll32; нужна маленькая .exe-прослойка, запускающая chrome.exe с --proxy-server и профилем Proxy{порт}; пользователь сказал "пока забудь".</item>
+    <item n="11">Не делать без явной команды пользователя: git push (vless2socks и mainSkill-claude, skills-push), перезапуск GUI vless2socks, изменения рабочих наборов 1015-1019 сверх подтверждённого шага, удаление бэкапов, правки Happ VPN.</item>
+  </remaining>
+
+  <rules>
+    <rule>Главный инвариант: CLI и GUI любого набора ходят только через IP закреплённого за его SystemProfile узла; без закрепления - запуск блокируется; прямого выхода нет нигде.</rule>
+    <rule>Порт узла - источник правды об узле; SystemProfile портов не занимает; закрепление по порту (не по global_id).</rule>
+    <rule>Служебный номер N не меняется и не переиспользуется (папки, лаунчеры, Chrome, Cli-Profile-N); логический L - только порядок в GUI и префикс ярлыков, обмен при совпадении.</rule>
+    <rule>Смена закреплённого узла - только агентом по SYSTEM_PROFILE_REPIN_SPEC.md (кнопка SystemProxy -> модальное окно -> промпт), из другого профиля, после плана и "да" пользователя.</rule>
+    <rule>Замер IP: очищать HTTP(S)_PROXY/ALL_PROXY/NO_PROXY процесса (эта сессия сама идёт через 1018), не использовать curl --noproxy "*" с явным прокси, не передавать пустые аргументы в PowerShell 5.1; песочница Claude Code искажает замеры - запускать вне её; контроль GUI - из WSL.</rule>
+    <rule>GUI-проверки в фоне (скилл gui-background-tests): окна не показывать вообще - снимки через tools\overview_shot.py; модальные окна в тестах с show=False. Первая попытка показа окна за экраном забрала фокус - так не делать.</rule>
+    <rule>Тестовые сборки приложения в tests\test_proxy_groups.py берут методы VlessApp списком _BORROWED - новые методы gui.py добавлять туда; не делать staticmethod у методов, которые туда переносятся.</rule>
+    <rule>Тесты запускать .venv\Scripts\python.exe -m unittest tests.&lt;модуль&gt; (pytest не установлен; системный python без зависимостей).</rule>
+    <rule>Правки со строками, содержащими \n или кавычки VBS/PowerShell - только инструментом Edit; встроенные python-heredoc-скрипты дважды оставили буквальный перевод строки (i18n.py, ipc_server.py - исправлено сразу).</rule>
+    <rule>Перед удалением/перезаписью - бэкап; удалять только свои тестовые процессы по PID/командной строке; рабочий GUI 1019 и сессию 1018 не трогать.</rule>
+    <rule>Типографика пользователя в файлах vless2socks: прямые кавычки "", дефис -, без «» и длинных тире. Секреты в отчёты и XML не писать.</rule>
+    <rule>Коммиты и пуши - только по явной команде; атрибуция коммитов по системной памятке сессии.</rule>
+  </rules>
+</checkpoint>

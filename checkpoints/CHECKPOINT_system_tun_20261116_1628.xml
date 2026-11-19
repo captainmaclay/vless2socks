@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: vless2socks главный узел + системный TUN - набор "Главный узел - прямые". Код готов во всех зонах, осталась полная проверка и отчёт. Остановлено по 5-часовому лимиту 89% 16.11.2026 16:28.
+     Предыдущие точки (их environment, done, rules в силе): CHECKPOINT_system_tun_20261116_1550.xml; CHECKPOINT_system_tun_20261116_1620.xml устарела (заменена этой).
+     Сессия b28a3c1e-e530-4503-916f-d9f8610a4cbd (профиль ~/.claude-6). -->
+<checkpoint date="16.11.2026" time="16:28" reason="usage-85" usage_5h="89" resets_at="16.11.2026 21:10"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1550.xml">
+
+  <environment>
+    <item name="без изменений">Рабочие vless2socks, LeakGuard, Happ не перезапускались; TUN не включался; брандмауэр не трогался; lg apply/revert/strict и build.bat не запускались; ничего не закоммичено и не запушено. frontend\dist рабочего окна не пересобирался. Остальное - как в environment точки 15:50.</item>
+    <item name="bin\xray-direct.exe">Уже лежит в C:\proj\vless2socks\bin (создан 16.11 в 15:33), хотя точка 15:50 говорит, что его нет.</item>
+    <item name="pktmon">pktmon status без прав администратора - "Access is denied"; идёт ли захват от сессии 6248bae6, не проверено. Из админской консоли: pktmon status; если идёт - pktmon stop, pktmon filter remove.</item>
+    <item name="процессы">Все сабагенты завершены. По их отчётам тестовых xray-direct не осталось; порты 8781-8789 после шардов W2 отдельно не проверялись.</item>
+    <item name="usage-guard">Сигнал 15:55 был ложным (state.json от другой сессии). Сигнал 16:17 пользователь отменил ("авточекпоинт отменился - продолжай"). Сигнал 16:27 - 87-89%, окно до 21:10, недельный 12%: остановка по нему.</item>
+  </environment>
+
+  <done>
+    <item id="core">Ядро (сабагент A2), тесты 269 OK (tests.test_system_tun_core, test_system_tun_direct_set, test_system_tun_runtime, test_chains_mod, test_app_tun):
+      - служебный набор Избранного settings.json - chains - sets с "service": "system_tun_direct" и "auto": [sid] (узел вне auto - ручной), удалить нельзя;
+      - проба: vless2socks\direct_probe.py - временные bin\xray-direct.exe, sendThrough = физ. IP, свой SOCKS на узел, generate_204 на чистом python, 8 с, env без *_PROXY; пробник подменяемый. Живая самопроверка: 72 из 196 VLESS отвечают напрямую, 27 с;
+      - пул hop1 главного узла = только набор (старая цепочка с all:vless перепривязывается); напрямую идут только узлы набора и tun_bypass;
+      - перепроверка: раз в 30 мин (раз в 5 мин, пока живых нет), при смене физ. IP или шлюза, кнопкой "⟳ прямые" на карточке главного узла в Tk и через system_tun_reprobe(); в фоновых потоках; ручные не удаляются; если на пробу не ответил ни один узел (сети нет) - из набора ничего не удаляется;
+      - пустой набор: цепочка не создаётся, TUN не запускается (запущенный останавливается), статус "нет узлов, работающих напрямую"; меньше 2 живых - предупреждение;
+      - runtime/system_tun.json: pool и direct[kind=main] = узлы набора; новое поле "probe": [{sid,host,port,ips}] - все VLESS-кандидаты, пишется при включённой опции и при пустом наборе (тогда "enabled": false, direct_xray/tun_name/port заполнены); опция выключена - "probe": [], "direct_xray": "";
+      - фасад system_tun_direct.py (view / refresh / add / remove / candidates); API - build\system_tun_direct_api.md.
+      Файлы: chains_model.py, gui.py, mods\chains\chains_console.py, chains_texts.py, chains_watcher.py, system_tun_direct.py, vless2socks\direct_probe.py, tests\test_system_tun_core.py, tests\test_system_tun_direct_set.py, build\system_tun_direct_api.md.</item>
+    <item id="host_web">host_web (сабагент H): host_web\settings.py - ops settings.system_tun.get / .set / .direct_refresh / .direct_add {sid} / .direct_remove {sid} / .bypass {chain,on}, сигнатура (app, args), единый снимок {enabled, port, tun_name, port_min, port_max, chain, current, state, problem, warning, direct_set{nodes[{sid,name,host,port,mode,ok,ms,checked}], probing, checked, alive, warning, error}, probe{...}, candidates[{sid,name,host,port,ok}]}; ошибки - WebError с кодом (bad_args / conflict / not_found / unsupported). tun_bypass узлов в overview.py и proxies.py уже был подключён. Новый tests\test_host_web_system_tun.py (11 тестов); tests.test_host_web_system_tun + _settings + _overview + _overview2 + _proxies + _proxies2 - 97 OK.</item>
+    <item id="webui">Web UI (сабагент W2), только webui_proto: backend\server.py - direct_set и direct_candidates в GET /api/settings/system_tun и /api/state; POST /api/settings/system_tun/direct/refresh, POST /api/settings/system_tun/direct {sid}, DELETE /api/settings/system_tun/direct/{sid} (ответ {direct_set, direct_candidates}); live: GET считается локально (chains_model + runtime/system_tun_direct.json), POST/DELETE - через IPC-ops host_web (host_down - 503, unknown_op - 501, not_found - 404, прочее - 400); песочница с имитацией пробы (PROTO_PROBE_S, 2.5 с), набор наполняется через cm.apply_direct_probe; фронт: блок "Работают напрямую (набор главного узла)" в Settings.tsx, api.ts, types.ts, texts.ts, mock.ts (параметры direct=empty, direct=one, probe=мс), gen\api-types.ts, gen\openapi.json; API.md, docs\main\api_settings.md; e2e +3 в ui.systun.spec.ts, +2 в api.systun.spec.ts. Проверено: tsc --noEmit чисто (до добавления e2e, src после не менялся), gen_types --check ок, run_shards --only "systun" - ALL GREEN, 2 шарда, 18 тестов. НЕ проверено: остальные шарды, визуальный вид блока (в реальных данных около 150 VLESS, список с прокруткой), live-путь через IPC.</item>
+    <item id="docs">Документация (сабагент D): MODS_CONTRACT.md (раздел "System TUN / главный узел") и build\system_tun_brief.md - набор прямых, фасад, ops host_web, REST web UI, поле probe, правило LeakGuard для probe, три значения system_tun_problem, пометка у пула all:vless.</item>
+    <item id="leakguard">LeakGuard (сабагент L2), C:\myFiles\leakGuard: src\LeakGuard.Core\SystemTun.cs, Servers.cs, src\LeakGuard.Gui\MainForm.Watcher.cs (комментарий), tests\LeakGuard.Tests\SystemTunTests.cs (+6), SPEC.md 3г, README.md. Адреса probe[] добавляются в L1.allow правила xray-direct.exe и исключаются из L1.block; при enabled=false и непустом probe доверенный root\bin\xray-direct.exe получает правило только к probe[]; bin\xray.exe при enabled=true без прямого правила; соединения пробы не попадают в адреса семьи и servers.json; вотчер переприменяет только при смене набора адресов (дебаунс 5 с), перезапись файла раз в 300 с ничего не переприменяет. Тесты ALL OK 87/87, Release-сборка lg и GUI - 0 ошибок. Решение расширить белый список xray-direct.exe на адреса всех VLESS-кандидатов принято основным агентом - пользователю сообщено, подтверждения не было.</item>
+    <subagents>Все завершены (A2, H, W2, D, L2), файлы целостны.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Полная проверка (сам, без сабагентов): cd C:\proj\vless2socks; .venv\Scripts\python.exe -m unittest tests.test_system_tun_core tests.test_system_tun_direct_set tests.test_system_tun_runtime tests.test_chains_mod tests.test_app_tun tests.test_host_web_system_tun tests.test_host_web_settings tests.test_host_web_overview tests.test_host_web_overview2 tests.test_host_web_proxies tests.test_host_web_proxies2; cd webui_proto\frontend и npx tsc --noEmit; node webui_proto\e2e\run_shards.mjs --full два раза до ALL GREEN (фоном); LeakGuard: powershell -NoProfile -ExecutionPolicy Bypass -File C:\myFiles\leakGuard\tools\test_shards.ps1 (ожидается 87/87). Падения - чинить через сабагента зоны (известное чужое: test_needed_nodes_reads_the_settings).</item>
+    <item n="2">По возможности в фоне (скилл gui-background-tests, headless) посмотреть блок "Работают напрямую" в настройках на большом списке (150 узлов).</item>
+    <item n="3">Мелочи ядра (не блокируют): в виде фасада нет текста ошибки пробы по узлу; system_tun_direct._edit молча глотает исключение _system_tun_tick.</item>
+    <item n="4">Короткий отчёт пользователю: что сделано по набору прямых, результаты тестов (unittest, tsc, run_shards --full x2, LeakGuard), решение по probe в LeakGuard (нужно подтверждение), что нужно для живой проверки. Только по явному "да": npm run build во frontend; перезапуск vless2socks; закрыть GUI LeakGuard и build.bat; включить system_tun (UAC); проверить runtime/system_tun.json (pool = набор, probe), lg plan (белый список, "из probe добавлено N адр.", xray.exe без правила), lg strict on / lg check, что узлы 1326/1099/1327/1308 заработали через главный узел, автосмену узла и строку в C:\ProgramData\LeakGuard\log.txt. Затем перечислить изменённое в vless2socks и leakGuard и спросить про коммит/push.</item>
+    <item n="5">Не делать без явной команды: коммит/push vless2socks и leakGuard, перезапуск рабочих программ, включение TUN, lg apply/revert/strict, правила брандмауэра, build.bat, auditpol.</item>
+  </remaining>
+
+  <sync generated="2026-11-16T16:27:31+03:00" since="2026-11-16T15:55:36+03:00" transcript="C:\Users\Admin\.claude-6\projects\C--Vendor-C-Profiles-Cli-Profile-6\b28a3c1e-e530-4503-916f-d9f8610a4cbd.jsonl">
+    <skills>
+    </skills>
+    <repos>
+      <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="230" ahead="0" commits_in_chat="0" touched="MODS_CONTRACT.md, build/system_tun_brief.md, build/system_tun_direct_api.md, chains_model.py, gui.py, host_web/settings.py, mods/chains/chains_console.py, mods/chains/chains_texts.py, mods/chains/chains_watcher.py, system_tun_direct.py, tests/test_host_web_system_tun.py, tests/test_system_tun_core.py, tests/test_system_tun_direct_set.py, vless2socks/direct_probe.py, webui_proto/API.md, webui_proto/backend/server.py, webui_proto/docs/main/api_settings.md, webui_proto/e2e/tests/api.systun.spec.ts, webui_proto/e2e/tests/ui.systun.spec.ts, webui_proto/frontend/src/api.ts, webui_proto/frontend/src/components/Settings.tsx, webui_proto/frontend/src/gen/api-types.ts, webui_proto/frontend/src/gen/openapi.json, webui_proto/frontend/src/mock.ts, webui_proto/frontend/src/texts.ts, webui_proto/frontend/src/types.ts"/>
+      <repo path="C:\myFiles\leakGuard" commits_in_chat="0" touched="src/LeakGuard.Core/SystemTun.cs, src/LeakGuard.Core/Servers.cs, src/LeakGuard.Gui/MainForm.Watcher.cs, tests/LeakGuard.Tests/SystemTunTests.cs, SPEC.md, README.md"/>
+    </repos>
+    <specs_no_git>
+    </specs_no_git>
+  </sync>
+
+  <progress title="v2s: набор прямых" stage="4" total="5" elapsed_sec="1807" tokens_new="791769" tokens_out="256940" tokens_cache="22167093">
+    <stage n="1" name="ядро+host_web" min="25" status="done" actual_sec="1500"/>
+    <stage n="2" name="web UI" min="15" status="done" actual_sec="465"/>
+    <stage n="3" name="доки" min="5" status="done" actual_sec="90"/>
+    <stage n="4" name="тесты" min="20" status="current" actual_sec="0"/>
+    <stage n="5" name="отчёт" min="3" status="pending" actual_sec="0"/>
+  </progress>
+
+  <rules>
+    <rule>Сабагентов запускать на последнем Fable (model: fable), работу разбивать на сабагентов максимально, делать быстро (указания пользователя 16.11.2026). Расход: 4-5 параллельных сабагентов на Fable съедают около 90% 5-часового окна за 20-30 минут.</rule>
+    <rule>Раздельное владение файлами: ядро / host_web / web UI (webui_proto\**) / документация / LeakGuard. Контракт - build\system_tun_brief.md и build\system_tun_direct_api.md.</rule>
+    <rule>vless2socks: коммит, push, перезапуск рабочей программы, живая проверка TUN/UAC - только по команде пользователя. LeakGuard: apply/revert, strict, брандмауэр, build.bat поверх работающего GUI - только с явным да.</rule>
+    <rule>Проверки curl: env без *_PROXY и --socks5-hostname; НЕ --noproxy '*'.</rule>
+    <rule>Тесты vless2socks - скилл vless2socks-tests; python - .venv\Scripts\python.exe -m unittest.</rule>
+    <rule>Типографика: прямые кавычки, дефис, без ёлочек.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks: главный узел + системный TUN, набор "Главный узел - прямые" (C:\proj\vless2socks, C:\myFiles\leakGuard). Код готов во всех зонах, осталась полная проверка и отчёт.
+Сначала прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1628.xml (и при необходимости предыдущую точку CHECKPOINT_system_tun_20261116_1550.xml, контракт build\system_tun_brief.md, API build\system_tun_direct_api.md); загрузи скиллы vless2socks-tests, progress-status.
+Затем python -I C:\Users\Admin\.claude-6\skills\progress-status\scripts\progress.py resume C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1628.xml.
+Шаг 0 - синхронизация: блок skills пуст - пропустить. Репо vless2socks и leakGuard в sync: коммит/push только по команде пользователя - НЕ коммитить и НЕ пушить, перечислить и спросить в отчёте.
+Затем remaining 1 (полная проверка: unittest, tsc, run_shards --full два раза, тесты LeakGuard) сам; падения чинить через сабагентов на Fable (model: fable) по зонам; remaining 2-3 по возможности; remaining 4 - короткий отчёт и вопрос о живой проверке и о решении по probe в LeakGuard.
+Ограничения: не перезапускать vless2socks/LeakGuard/Happ, не включать TUN, не трогать брандмауэр, не запускать build.bat, не коммитить/пушить без явной команды. curl-проверки без --noproxy, env без *_PROXY.
+]]></continue_prompt>
+</checkpoint>

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<checkpoint project="C:\proj\vless2socks" topic="cpu-measure presets + hidden tray window" created="2026-11-19 14:05" reason="usage-week-99" usage_7d="99" resets_at_7d="2026-11-20 14:00" prev="checkpoints\CHECKPOINT_cpu_trigger_20261119_1318.xml">
+  <done>
+    <item>Шаг 1 (замер CPU) сделан частично, только наблюдением, пресеты на боевой системе не переключались. Скрипты: scratchpad сессии 27481101 (C:\Users\Admin\AppData\Local\Temp\claude\231324611455d94e\27481101-1fc6-483f-944d-fecb84003be4\scratchpad\): cpu_sample.py (группы процессов, % от 16 ядер, I/O, медиана на процесс), winstate.py, obs_bench.py (стенд observatory: свои копии xray, порты 47015/47925). Scratchpad может быть очищен - при потере написать заново.</item>
+    <item>Замеры 5 мин, пресет max (ключа chains_speed_preset в settings.json нет): окно Цепочки свёрнуто 13:36 - v2s 26.8% (xray-direct 8.5, unit 7.4, мод цепочек 2.4, скрытое окно main 2.4, front 2.1, gui.py 2.0); окно Цепочки развёрнуто 13:47 - v2s 35.5% (xray-direct 10.5, unit 10.0, мод 4.0, front 2.4, окно Цепочки 2.4, скрытое main 2.3, gui 1.5). Общий CPU системы 40-50%. Минутные замеры скачут 15-58%: нагрузка всплесками из-за нестабильной сети (главный узел :1888 таймауты, 7 узлов в петле перезапуска watcher "try N without a stable run", killswitch-перебор 36 кандидатов, рестарты chain-30). В 13:16 (сразу после старта) было 7.2% - тогда сеть была спокойнее.</item>
+    <item>Стоимость окна: свёрнутое окно Цепочки 0.07-0.1%, развёрнутое 2.4%. НАХОДКА: окно main, скрытое в трей крестиком (pid 54308, 13:23:54 "window hidden to tray"), тратит постоянно ~2.3% и 6 МБ/с I/O - страница не получает visibility hidden (backend/app_window.py _on_form_closing ~1119 делает win.native.Hide(), WebView2 контроллер IsVisible не сбрасывается, плюс --disable-features=CalculateNativeWinOcclusion). Исправление НЕ делалось.</item>
+    <item>Стенд observatory (unit-подобный xray, 2 участника, enableConcurrency, через свою копию узла 1015), на один unit: 2s - 0.35-0.62% (unit+узел), 5s - ~0.24%, 10s - ~0.1%, 30s - ~0.01%, без observatory - 0. В бою 20 unit: при 2s ~7-12% (unit + часть xray-direct) - главный рост CPU; 5s дал бы ~4-5%, 10s ~2%.</item>
+    <item>4 сабагента (front burstObservatory стенд, py-spy мода цепочек и gui.py, разбивка CPU xray-direct, diff для скрытого в трей окна) остановлены TaskStop на середине по недельному лимиту, результатов нет. Частичное в scratchpad\agent_front, agent_pyspy (cpu0.txt), agent_nodes. Их процессы закрыты по pid.</item>
+  </done>
+  <remaining>
+    <step n="1">Предложить пользователю cpu_pct в vless2socks/chain_speed.py по замерам (оценка v2s фон при окне свёрнуто, спокойная сеть): max ~7-27 (сильно зависит от сети), fast (obs 5s) примерно на 4-7 п.п. меньше, eco (10s) на 6-9 меньше, min (30s) на 8-11 меньше. Текущие цифры в таблице (2.5-3.5 / 2-2.5 / 1.5-2 / 1-1.5) занижены в разы. Править только по команде; точный замер пресетов - переключение apply рвёт цепочки, только с согласия.</step>
+    <step n="2">Предложить: observatory unit 2s -&gt; 5s в max (экономия ~4-7% CPU, исключение молчащего участника 10 s вместо 7 s). Только по согласию.</step>
+    <step n="3">Предложить исправление окна в трее: при Hide ставить CoreWebView2Controller.IsVisible=False, при показе True (app_window.py ~669 уже умеет переключать контроллер). Экономия ~2.3% постоянно. Повторить сабагента-диагноста, если нужно.</step>
+    <step n="4">Повторить (по желанию) остановленные гипотезы: стоимость front burstObservatory; py-spy мода цепочек (2.4-4%) и gui.py (1.5-2%); почему 7 узлов в петле перезапуска и ~900 TCP-соединений у узла 1015 и chain-35.unit-1.</step>
+    <step n="5">Ждут решения (из прошлого чекпоинта): исправления разрывов связи gui.py:3866 / gui.py:14476 / chain_front.py:388 / chain-16 failover; main.py IDLE_TICK_S 5 s; переустановка задачи TUN (UAC); api.hopnext e2e падает давно.</step>
+  </remaining>
+  <environment>
+    <e>В репозитории этим чатом ничего не изменено. Работа предыдущих чатов и пользователя не закоммичена.</e>
+    <e>Окно Цепочки (hwnd 3475214, pid 34340) возвращено в свёрнутое состояние. Окно main pid 54308 скрыто в трее пользователем.</e>
+    <e>Сабагентов и процессов стендов нет.</e>
+  </environment>
+  <sync/>
+  <progress/>
+  <rules>
+    <r>Сабагенты только model opus, фон, раздельные файлы и порты (стенды 47xxx).</r>
+    <r>Процессы убивать только по своим pid, никогда по имени образа.</r>
+    <r>НЕ запускать легаси Tk-тесты (python -m unittest tests.*, tools/test_shards.py).</r>
+    <r>Отказоустойчивость не снижать без согласия; пункты 1-5 только предлагать.</r>
+    <r>Коммит/push только по команде пользователя.</r>
+  </rules>
+  <continue_prompt><![CDATA[Запускать после сброса недельного окна (20.11.2026 14:00). Продолжи работу по vless2socks (C:\proj\vless2socks). Прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_cpu_measure_20261119_1405.xml. Загрузи скиллы claude-subagent-models и vless2socks-tests. Блок sync пуст - шаг синхронизации пропусти. Покажи пользователю цифры CPU и предложения remaining 1-3, жди решения; гипотезы шага 4 - параллельными сабагентами opus по команде. Легаси Tk-тесты не запускать. Ничего не коммитить.]]></continue_prompt>
+</checkpoint>

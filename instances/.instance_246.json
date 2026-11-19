@@ -1,0 +1,31 @@
+{
+  "name": "🇪🇪 Estonia #2",
+  "order": 309,
+  "url": "vless://ee483a33-2c9a-4d4a-8829-a04964551828@185.223.171.50:443?encryption=none&security=reality&type=tcp&headerType=none&flow=xtls-rprx-vision&sni=packages-ee.repocache.com&fp=firefox&pbk=girkKJ7IdzL08ywi6_EEFL7MNXLcoJZ3znBQRPj80jI&sid=9b2fdaff9950964b&spx=%2FxdmWfwDq857VyBTe8IhLn1lY7noOhoUS#%F0%9F%87%AA%F0%9F%87%AA%20Estonia%20%232",
+  "listen": "127.0.0.1:1111",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": false,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_90bf8f93ee",
+  "groups": [
+    "g_184e4a6841"
+  ],
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-314",
+  "sendThrough": "auto"
+}

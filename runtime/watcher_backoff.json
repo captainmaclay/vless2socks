@@ -1,0 +1,253 @@
+{
+ "version": 1,
+ "stoplist": {
+  "Proxy-10": {
+   "name": "FINLAND 3",
+   "port": 1081,
+   "at": 1794960611.9336529,
+   "note": "18.11.2026: Watcher restarted it endlessly (does not come up)"
+  },
+  "Proxy-272": {
+   "name": "🇨🇦_CA-FREE#20",
+   "port": 1320,
+   "at": 1794960611.9195845,
+   "note": "18.11.2026: Watcher restarted it endlessly (does not come up)"
+  },
+  "Proxy-273": {
+   "name": "🇲🇽_MX-FREE#2",
+   "port": 1321,
+   "at": 1794960611.9226136,
+   "note": "18.11.2026: Watcher restarted it endlessly (does not come up)"
+  },
+  "Proxy-274": {
+   "name": "🇨🇭_CH-FREE#12",
+   "port": 1322,
+   "at": 1794960611.9249077,
+   "note": "18.11.2026: Watcher restarted it endlessly (does not come up)"
+  },
+  "Proxy-279": {
+   "name": "🇳🇱_NL-FREE#217",
+   "port": 1330,
+   "at": 1794960611.9269192,
+   "note": "18.11.2026: Watcher restarted it endlessly (does not come up)"
+  },
+  "Proxy-288": {
+   "name": "🇳🇱_NL-FREE#279",
+   "port": 1341,
+   "at": 1794960611.9304307,
+   "note": "18.11.2026: Watcher restarted it endlessly (does not come up)"
+  },
+  "Proxy-44": {
+   "name": "FRANCE 1",
+   "port": 1083,
+   "at": 1794960611.9353294,
+   "note": "18.11.2026: Watcher restarted it endlessly (does not come up)"
+  },
+  "Proxy-77": {
+   "name": "FINLAND 2",
+   "port": 1084,
+   "at": 1794960611.9385993,
+   "note": "18.11.2026: Watcher restarted it endlessly (does not come up)"
+  }
+ },
+ "nodes": {
+  "Proxy-269": {
+   "fails": 0,
+   "level": 1,
+   "until": 0.0,
+   "last_start": 1795073973.6741083,
+   "name": "Endpoint_=_[2a007c8003a710]51820",
+   "port": 1339,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-271": {
+   "fails": 0,
+   "level": 4,
+   "until": 0.0,
+   "last_start": 1795042869.6235638,
+   "name": "Endpoint_=_[2a026ea0c041231610]51820",
+   "port": 1318,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-275": {
+   "fails": 0,
+   "level": 4,
+   "until": 0.0,
+   "last_start": 1795040578.785187,
+   "name": "🇳🇱_NL-FREE#156",
+   "port": 1323,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-276": {
+   "fails": 0,
+   "level": 4,
+   "until": 0.0,
+   "last_start": 1795045664.1297555,
+   "name": "🇳🇱_NL-FREE#158",
+   "port": 1324,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-277": {
+   "fails": 0,
+   "level": 4,
+   "until": 0.0,
+   "last_start": 1795040948.9100296,
+   "name": "🇳🇱_NL-FREE#161",
+   "port": 1328,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-278": {
+   "fails": 0,
+   "level": 4,
+   "until": 0.0,
+   "last_start": 1795034049.8548453,
+   "name": "🇳🇱_NL-FREE#215",
+   "port": 1329,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-280": {
+   "fails": 0,
+   "level": 4,
+   "until": 0.0,
+   "last_start": 1795029980.5091946,
+   "name": "🇳🇱_NL-FREE#232",
+   "port": 1331,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-281": {
+   "fails": 0,
+   "level": 2,
+   "until": 0.0,
+   "last_start": 1795048485.6508086,
+   "name": "🇳🇱_NL-FREE#235",
+   "port": 1332,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-284": {
+   "fails": 1,
+   "level": 2,
+   "until": 0.0,
+   "last_start": 1795051515.5224771,
+   "name": "🇳🇱_NL-FREE#241",
+   "port": 1335,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-285": {
+   "fails": 0,
+   "level": 1,
+   "until": 0.0,
+   "last_start": 1795047199.4428043,
+   "name": "🇳🇱_NL-FREE#245",
+   "port": 1336,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-286": {
+   "fails": 2,
+   "level": 4,
+   "until": 1795103269.3050995,
+   "last_start": 1795083329.5168705,
+   "name": "🇳🇱_NL-FREE#250",
+   "port": 1337,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-287": {
+   "fails": 0,
+   "level": 1,
+   "until": 0.0,
+   "last_start": 1795047315.5695071,
+   "name": "🇳🇱_NL-FREE#257",
+   "port": 1340,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-290": {
+   "fails": 0,
+   "level": 1,
+   "until": 0.0,
+   "last_start": 1795051899.8552904,
+   "name": "🇨🇦_CA-FREE#21",
+   "port": 1085,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-292": {
+   "fails": 0,
+   "level": 1,
+   "until": 0.0,
+   "last_start": 1795051899.0781314,
+   "name": "🇳🇱_NL-FREE#156 (2)",
+   "port": 1311,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-293": {
+   "fails": 0,
+   "level": 1,
+   "until": 0.0,
+   "last_start": 1795045917.0914829,
+   "name": "🇳🇱_NL-FREE#158 (2)",
+   "port": 1312,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-294": {
+   "fails": 0,
+   "level": 1,
+   "until": 0.0,
+   "last_start": 1795045834.5033312,
+   "name": "🇳🇱_NL-FREE#161 (2)",
+   "port": 1314,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-295": {
+   "fails": 1,
+   "level": 2,
+   "until": 0.0,
+   "last_start": 1795051515.5154037,
+   "name": "🇳🇱_NL-FREE#253",
+   "port": 1315,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-298": {
+   "fails": 0,
+   "level": 1,
+   "until": 0.0,
+   "last_start": 1795045936.4119415,
+   "name": "🇳🇱_NL-FREE#287 (2)",
+   "port": 1338,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-299": {
+   "fails": 1,
+   "level": 2,
+   "until": 0.0,
+   "last_start": 1795051515.5194256,
+   "name": "🇷🇴_RO-FREE#22",
+   "port": 1343,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-303": {
+   "fails": 0,
+   "level": 1,
+   "until": 0.0,
+   "last_start": 1794967827.504729,
+   "name": "🇸🇬_SG-FREE#27",
+   "port": 1347,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-340": {
+   "fails": 0,
+   "level": 3,
+   "until": 0.0,
+   "last_start": 1795050046.817559,
+   "name": "warpgen-1014511",
+   "port": 1269,
+   "reason": "3 starts without a stable run"
+  },
+  "Proxy-341": {
+   "fails": 0,
+   "level": 2,
+   "until": 0.0,
+   "last_start": 1795051070.9530513,
+   "name": "WARPv2_43",
+   "port": 1307,
+   "reason": "3 starts without a stable run"
+  }
+ }
+}

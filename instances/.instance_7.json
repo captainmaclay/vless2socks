@@ -1,0 +1,38 @@
+{
+  "name": "GERMANY-SOCKS-1",
+  "order": 0.06,
+  "url": "socks5://FUDHT3:pPrjwR@196.19.243.166:8000",
+  "listen": "127.0.0.1:1308",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": true,
+  "system_proxy": true,
+  "System_Proxy": true,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "sid": "Proxy-237",
+  "bridge": false,
+  "telegram_proxy": true,
+  "TelegramProxy": true,
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "on_bridge": false,
+  "bridge_pref": 1261,
+  "bridge_strict": false,
+  "on_bridge_migrated": "2026-11-08 15:21:20",
+  "dnd_pos": 5.0,
+  "chain_bridge": {
+    "chain": "chain-13",
+    "port": 2001
+  },
+  "bridgeVia": "127.0.0.1:2001",
+  "sendThrough": "auto"
+}

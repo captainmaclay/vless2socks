@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки по лимиту: починка главного узла chain-22, топология с Главным узлом, подъем On-Bridge, гонка QUIT/PING и баннер. Работа шла 4 opus-сабагентами. -->
+<checkpoint date="17.11.2026" time="03:55" reason="usage-85" usage_5h="86" resets_at="17.11.2026 04:00"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_chains_diag_20261117_0315.xml">
+
+  <environment>
+    <item name="главный узел chain-22">UP с 03:41:46 на 127.0.0.1:1888/11888 через Proxy-158 :1228 (запущен вручную POST /api/chains/chain-22/start; при system_tun=false сам после рестарта мода не стартует - по замыслу, chains_model.needed :3230). curl :1888 generate_204 -> 204 0.32s, ipify -> 2.26.191.100. hop1 sets = ["set-4","set-10"]. system_tun.enabled = false (не менялся).</item>
+    <item name="мод цепочек">Жив: PID 19616, VERSION 1794875677, PING OK на :10196 (поднят хостом 03:40:01 после рестарта 03:35:44; старый PID 36748/12136 добит вручную). Правка chains_console.py агента QUIT/PING в этот процесс НЕ входит - нужен рестарт мода.</item>
+    <item name="WebUI">frontend\dist для живого WebUI НЕ пересобран: правки топологии (via_main) и баннера видны только после сборки фронта и рестарта backend webui_proto.</item>
+    <item name="бэкапы">C:\proj\vless2socks_backups\settings_before_mainnode_fix_20261117_032718.json; агент On-Bridge делал бэкапы с суффиксом _before_onbridge_fix_* в той же папке (проверить).</item>
+    <item name="LeakGuard, gui.py, git">Не трогались; ничего не коммитилось.</item>
+  </environment>
+
+  <done>
+    <item id="mainnode-root-cause">Корневая причина неподъема главного узла: hop1 chain-22 смотрел только в выбранный пользователем набор set-10 vless-top (решение 16.11 - chains_model.main_hop1_user_sets :2887, _direct_hop1 :2903 больше не возвращает к прямым), все 6 узлов которого режет ТСПУ; _repick_hop1 (chains_watcher.py:1011) и _start_on_demand (:1744) ходят только по этому пулу - бесконечный цикл _failed и ретраев 30/60s; глобальный failover set-2 к главному узлу не относится (используется только в chains_failover.new_unit_hop :262); перебор пула был последовательным (до 15s на мертвый кандидат).</item>
+    <item id="mainnode-data">POST /api/chains/chain-22/hops/0/sets {"set_ids":["set-4","set-10"]} - set-4 первым, vless-top вторым (решение пользователя: оставить).</item>
+    <item id="mainnode-code">mods\chains\chains_watcher.py _repick_hop1 - параллельная проба кандидатов через _probe_many; тест tests\test_chains_parallel.py::RepickParallelTest проходит. tests.test_chain* 513: 1 падение test_chains_model.StartTiersTest.test_needed_nodes_reads_the_settings - было красным до правки.</item>
+    <item id="topology">Главный узел в топологии цепочек (webui_proto): backend server.py:704-835 (systun_tun_state, systun_via_ctx, _entry_sids, systun_via), поле via_main у цепочки (server.py:393), описано в webui_proto\API.md; frontend components\ChainGraph.tsx (узел via-main между "+" и hop1, 🛡 TUN, состояние, красная рамка при down, клик открывает главный узел), texts.ts, types.ts, mock.ts. Критерий: system_tun.enabled + chain главного узла есть и system_tun_problem пуст + адаптер не остановлен (runtime/system-tun/status.json) + цепочка не сам главный узел + узел hop1 не прямой (tun_direct_plan, tun_bypass, sendThrough, AWG awg_bind_interface); рекурсия через through, сабцепочки - мост активного юнита. Тесты: pytest test_api.py test_via_main_* 4 passed; e2e ui.systun.spec.ts +2, --only "^ui\." 39 ALL GREEN; tsc чисто. Скриншоты: C:\Users\Admin\AppData\Local\Temp\claude\231324611455d94e\6b2b23b6-7d61-45a0-a076-c73845c426de\scratchpad\via_main_*.png.</item>
+  </done>
+
+  <subagents>
+    <agent name="Raise On-Bridge chains" status="завершен">Данные через API: bridge=true Proxy-159..163; новый набор set-11 "Живые мосты" (Proxy-121,156-161,163,212,214,215,216); bridge/sets chain-13,14,16,17,19,21,24 = ["set-2","set-11"]; hop0 chain-19 -> Proxy-159, chain-24 -> Proxy-121. Бэкапы settings_/instances_before_onbridge_fix_20261117_033111.json. UP: chain-13 :1901 (196.19.243.166), 14 :1902 (45.149.80.118), 16 :1909 (72.56.180.46), 17 :1907 (45.130.126.21), 19 :1900 (45.87.241.241), 21 :1903 (154.30.133.105). НЕ подняты chain-24/25 WorkProxy: WG-туннель жив, но Proxy-7 :1030 пускает в туннель только рабочие подсети, остальное (gstatic проверки) в fallback 127.0.0.1:1015, который не отвечает - ложное "выход не отвечает"; :1030 на gstatic таймаут. Запасные юниты chain-14 unit-3, 16 unit-3, 21 unit-1 на мертвых мостах set-2 (API наборов юнита нет, PUT subs/hop -> 409). Дефекты: chains_watcher.py:510-511 step() ждет все цепочки - одна медленная тормозит всех (03:29-03:40 цепочки без юнитов не обрабатывались); chains_failover.py:262 юниты не наследуют наборы hop1 цепочки; проверка WorkProxy идет на gstatic.</agent>
+    <agent name="Fix QUIT/PING race and banner" status="завершен, все тесты зеленые">chains_console.py: _begin_quit :3019 (закрыть _srv сразу), PING при _quitting -> QUITTING :2899, QUIT в control_reply :2909, run.stop юнитам в quit(), _exit_soon(EXIT_GRACE_S=12) в main() :3187/:3194 (причина зависания: watcher.stop упирался в _step_lock); кеш VIEWS _parsed_snapshot :2830, _views_reply :2857, VIEWS_CACHE_MAX_S=30. То же в apps_console.py и profiles_console.py. mod_host.py: ensure_running :300 ждет освобождения порта при QUITTING (QUIT_WAIT_S=10), restart_cli :587 + confirm_started :609 (ждет VERSION нового кода до 30s). server.py: POST /api/mod/start :1697, /api/mod/show_tk :1718 сначала поднимает мод; App.tsx автозапуск при modDown (каждые 30s) и приписка в баннере; mods\index.tsx клик по чипу запускает мод; перегенерированы gen\api-types.ts и openapi.json. mod_client.py CONNECT 2.0/READ 6.0/VIEWS 8.0 + ModError(refused) по фазе connect; runtime.py poll_once :137 - не подключился -> down сразу, таймаут чтения -> после 3 подряд; host_web\mods.py PING_TIMEOUT_S 2.0. Тесты: tests\test_mod_quit_race.py (18), webui_proto\backend\test_mod_hysteresis.py (10). run_shards --affected ALL GREEN (664, main.mods#1/2 OK* под нагрузкой), test_live 14/14, test_chains_mod 144, test_mod_host 64, test_host_web_mods 27, profiles 49, apps 98, tsc 0. Открытые риски: новый экземпляр может стартовать, пока старый еще гасит цепочки (pid/config файлы, занятые порты); кеш VIEWS до 30s со старым языком.</agent>
+  </subagents>
+
+  <remaining>
+    <item n="1">QUIT/PING и баннер сделаны (см. subagents). Остается: решить с пользователем риск одновременной жизни старого и нового экземпляра мода; main.mods#1/2 флакует под нагрузкой - перепроверить в --full. Решения пользователя нужны по On-Bridge: (а) резерв юнитов chain-14/16/21 - добавить set-11 в глобальный failover и пересоздать юниты, или пополнить set-2, или правка settings.json; (б) WorkProxy chain-24/25 - проверить узел :1015 и цель проверки цепочки WorkProxy (gstatic); (в) чинить ли дефекты chains_watcher.py:510-511 (step ждет все цепочки) и chains_failover.py:262 (юниты не наследуют наборы hop1).</item>
+    <item n="2">Решение пользователя 1 = ДА: реализовать запасной путь главного узла на служебный набор прямых, когда весь выбранный пул hop1 мертв. План: в _keep_up (chains_watcher.py ~648) при своих наборах и _repick_hop1 == None вызывать новую _fallback_via по direct_set_sids (сначала текущий запасной, затем запущенные параллельно, остановленные через _start_on_demand с sids); запасной узел только в памяти (ref в settings не переписывать), via = порт запасного; перепроверка выбранного пула раз в ~120s, возврат при успешной пробе; в _check текст в error из нового ключа chains_texts (ru/en) "работает запасной набор прямых", при неуспехе - пометить плохим и в _force; chains_model.system_tun_direct_sids при своих наборах добавлять узлы набора прямых. Тесты tests\test_chains_*; обновить спеки MODS_CONTRACT.md ~1646, build/system_tun_brief.md ~150, build/system_tun_direct_api.md ~26 с датой 17.11.2026 и новым решением.</item>
+    <item n="3">Решение пользователя 3 = вернуть set-4 роль служебного набора прямых: бэкап settings.json, через chains_model.load()/save_merged поставить set-4 service=system_tun_direct, у set-5 "прямые 2" снять service и auto (набор не удалять, ни на что не ссылается). Починить причину: в ensure_direct_set (chains_model.py:2748) сначала подхватывать существующий набор VLESS с именем DIRECT_SET_NAME и возвращать ему service (auto=[]), а не создавать дубль. Вероятная причина снятия пометки - старый chains_model.normalize без ключей service/auto (backups\webui_proto_before_20261114_003055\chains_model.py:310).</item>
+    <item n="4">Решение пользователя 2 = vless-top оставить вторым набором - ничего не делать.</item>
+    <item n="5">После рестарта мода перепроверить On-Bridge: curl --socks5-hostname 127.0.0.1:{1900,1901,1902,1903,1907,1909} generate_204 и ipify (пустые *_PROXY) - IP выхода как в subagents.</item>
+    <item n="6">После пунктов 1-3: один рестарт мода цепочек (.venv mod_host.py --mod-restart chains --background), проверить PING/VERSION на :10196, снова POST /api/chains/chain-22/start (system_tun выключен) и curl :1888; пересобрать frontend\dist штатным способом и перезапустить backend webui_proto (не основной gui.py), headless-скриншот вкладки цепочек.</item>
+    <item n="7">Тесты: node webui_proto\e2e\run_shards.mjs --affected со своим TEMP (общий %TEMP%\v2s_shards_dist конфликтует между параллельными раннерами), перед отчетом - --full дважды до ALL GREEN.</item>
+  </remaining>
+
+<sync generated="2026-11-17T03:54:54+03:00" since="2026-11-17T03:08:55+03:00">
+  <skills>
+  </skills>
+  <repos>
+    <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="244" ahead="0" commits_in_chat="0" touched="host_web/mods.py, mod_host.py, mods/apps/apps_console.py, mods/chains/chains_console.py, mods/chains/chains_watcher.py, mods/profiles/profiles_console.py, webui_proto/backend/server.py, webui_proto/backend/test_api.py, webui_proto/API.md, webui_proto/frontend/src (ChainGraph.tsx, texts.ts, types.ts, mock.ts, App.tsx, main/mods/index.tsx), webui_proto/backend/mod_client.py, webui_proto/backend/runtime.py, webui_proto/e2e/tests/ui.systun.spec.ts, tests/test_chains_parallel.py"/>
+  </repos>
+  <specs_no_git>
+  </specs_no_git>
+</sync>
+<progress title="сабагенты" stage="3" total="4" elapsed_sec="1872" tokens_new="1098718" tokens_out="213197" tokens_cache="51230249">
+  <stage n="1" name="Main node chain-22 fix" min="15" status="done" actual_sec="1131"/>
+  <stage n="2" name="Main node in chains topology" min="15" status="done" actual_sec="643"/>
+  <stage n="3" name="Raise On-Bridge chains" min="15" status="current" actual_sec="97"/>
+  <stage n="4" name="Fix QUIT/PING race and banner" min="15" status="pending" actual_sec="0"/>
+</progress>
+
+  <rules>
+    <rule>system_tun на всю систему НЕ включать без явной команды; главный узел проверять изолированно на :1888.</rule>
+    <rule>LeakGuard (config.json, apply/revert, брандмауэр), рестарт основного gui.py, UAC, коммит и push vless2socks - только по команде пользователя (sync-push продолжения - только для перечисленного в sync, по правилу 05.11.2026, но коммита пользователь не просил - не коммитить без команды).</rule>
+    <rule>Все сабагенты - model "opus". Раздельное владение файлами между агентами; общий TEMP раннера run_shards не делить.</rule>
+    <rule>curl - с пустыми *_PROXY и --socks5-hostname.</rule>
+    <rule>Тесты - только node webui_proto\e2e\run_shards.mjs (+ точечные pytest/unittest, tsc); старый Tk-набор не гонять. GUI/браузерные проверки - только в фоне (headless).</rule>
+    <rule>Типографика: прямые кавычки, дефис, без ёлочек.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks (C:\proj\vless2socks): главный узел chain-22, Главный узел в топологии цепочек, On-Bridge, гонка QUIT/PING и баннер.
+Прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_mainnode_fix_20261117_0355.xml и предыдущий CHECKPOINT_chains_diag_20261117_0315.xml (гипотезы H2-H4). Загрузи скиллы vless2socks-tests и gui-background-tests. Сначала: python -I C:\Users\Admin\.claude-5\skills\progress-status\scripts\progress.py resume <путь этого XML>.
+Шаг 0 - синхронизация по sync: коммитов в чате не было, пользователь коммит/push не просил - только сверь git status перечисленных файлов, ничего не пушь.
+Затем выполни remaining по номерам 1-7 через opus-сабагентов с раздельным владением файлами (QUIT/PING+баннер; запасной путь главного узла + set-4; проверка On-Bridge), затем один рестарт мода, пересборка фронта WebUI и тесты.
+Ограничения: не включать system_tun, не трогать LeakGuard и gui.py, не коммитить и не пушить без команды.
+В конце отчитай: состояние chain-22 (curl :1888), цепочек On-Bridge (порты и IP выхода), результат запасного пути, set-4/set-5, правки QUIT/PING/баннера, результаты run_shards --full x2.
+]]></continue_prompt>
+</checkpoint>

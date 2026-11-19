@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<checkout_report id="vless2socks-chains-diagnostic" version="1.0">
+  <metadata>
+    <project_path>C:\proj\vless2socks</project_path>
+    <timestamp>2026-11-11T11:05:00+03:00</timestamp>
+    <author>Antigravity Agent</author>
+    <status>HEALTHY_RUNNING</status>
+  </metadata>
+
+  <summary>
+    <description>
+      Анализ инцидента временной недоступности цепочек (chain failover / killswitch) и причины восстановления их работоспособности.
+    </description>
+    <current_state>
+      Все цепочки (chain-8, chain-13, chain-14, chain-16, chain-17, chain-19, chain-20) успешно подняты и находятся в статусе ok=True, ping_ms в диапазоне 187..797 мс, front- и sub-units активны.
+    </current_state>
+  </summary>
+
+  <incident_root_cause_analysis>
+    <finding id="CHANGES_MADE_BY_AGENT">
+      <title>Вносились ли изменения кодовой базы агентом?</title>
+      <details>
+        Агент НЕ производил редактирование или сохранение файлов исходного кода (файлы лишь анализировались в режиме чтения). Фактическое состояние репозитория осталось нетронутым.
+      </details>
+    </finding>
+
+    <finding id="KILLED_OR_BOOT_TRANSITION">
+      <title>Почему цепочки были в killswitch и писали "ни один мост пула не отвечает"?</title>
+      <details>
+        1. Цепочки chain-13, 14, 16, 17, 19, 20 используют отказоустойчивые сабцепочки (chains_failover / units) и On-Bridge.
+        2. В качестве мостов (hop 0) в них настроен автоматический подбор из пула AmneziaWG (sets: ['all:amneziawg'], 36 нод).
+        3. Ноды AmneziaWG запускаются через отдельные независимые процессы mihomo (в системе видно 36 процессов mihomo).
+        4. В момент старта приложения/мода chains (около 10:14) происходил одновременный запуск десятков дочерних процессов mihomo/xray.
+        5. Пока ноды AmneziaWG инициализировали свои сокеты (1316..1342), воркеры сабцепочек проверяли мосты. Поскольку сокеты ещё не успели полностью подняться или находились в процессе соединения/хэндшейка, все 3 пробы подряд завершились неудачей (FAILS_TO_SWITCH = 3), переведя юниты в защитный режим killswitch ("не отвечает - killswitch, подбирает мост" -> "ни один мост пула не отвечает").
+      </details>
+    </finding>
+
+    <finding id="SELF_HEALING_MECHANISM">
+      <title>Почему всё заработало само?</title>
+      <details>
+        1. В архитектуре chains_units.py заложен постоянный фоновый реконнектор-репикер (метод _start_repick -> repick с периодичностью REPICK_S = 5.0 секунд).
+        2. Как только все 36 локальных процессов AmneziaWG/mihomo завершили инициализацию и забиндили свои порты, очередной вызов repick() успешно выполнил пробу (`measure(port, target)`), снял killswitch (`lift(h, ms)`), поднял сабцепочки и переключил активный юнит во front-прокси.
+        3. Около 10:16-10:32 все цепочки одна за другой вышли из killswitch и зафиксировали статус `ok=True`.
+      </details>
+    </finding>
+  </incident_root_cause_analysis>
+
+  <code_observations>
+    <observation file="chains_failover.py" line="34">
+      Константа `FAILS_TO_SWITCH = 3`: ранее была равна 2, что вызывало ложные срабатывания при медленных ответах (например, chain-14 переключалась 58 раз в час). Значение 3 повысило стабильность.
+    </observation>
+    <observation file="mods/chains/chains_units.py" line="51">
+      `PROBE_S = 6.0` (ранее 4.0 с) и `DRAIN_S = 120.0`: во время сбоев теперь дается 120 секунд на доработку открытых соединений перед полным рестартом.
+    </observation>
+    <observation file="vless2socks/chain_runtime.py" line="240">
+      Ограничение `bridge_dests`: мосты теперь жестко привязаны к IP/домену целевого сервера ноды, предотвращая утечки трафика на сторонние адреса через bridge-порты.
+    </observation>
+  </code_observations>
+
+  <recommendations_for_next_chat>
+    <recommendation priority="HIGH">
+      При старте vless2socks обращать внимание на время раскрутки нод: AmneziaWG ноды (36 штук) стартуют 1-2 минуты. В этот период сообщения killswitch являются временными до завершения фонового repick.
+    </recommendation>
+    <recommendation priority="MEDIUM">
+      Если цепочки снова уходят в killswitch, сначала проверить доступность процессов mihomo (`Get-Process mihomo`) и доступность их портов через `Test-NetConnection 127.0.0.1 -Port &lt;node_port&gt;`.
+    </recommendation>
+    <recommendation priority="INFO">
+      В файле `state.json` (`runtime/mods/chains/state.json`) поле `at` отражает время последней проверки. При `ok: true` и пустом `error` цепочка полностью функциональна.
+    </recommendation>
+  </recommendations_for_next_chat>
+</checkout_report>

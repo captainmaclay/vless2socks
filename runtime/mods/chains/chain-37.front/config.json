@@ -1,0 +1,166 @@
+{
+ "log": {
+  "loglevel": "warning",
+  "access": "none"
+ },
+ "api": {
+  "tag": "api",
+  "listen": "127.0.0.1:64200",
+  "services": [
+   "RoutingService",
+   "HandlerService"
+  ]
+ },
+ "inbounds": [
+  {
+   "tag": "chain-in",
+   "listen": "127.0.0.1",
+   "port": 1911,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": true,
+    "ip": "127.0.0.1"
+   }
+  },
+  {
+   "tag": "chain-http",
+   "listen": "127.0.0.1",
+   "port": 11911,
+   "protocol": "http",
+   "settings": {}
+  },
+  {
+   "tag": "bridge-in",
+   "listen": "127.0.0.1",
+   "port": 2021,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": true,
+    "ip": "127.0.0.1"
+   }
+  }
+ ],
+ "outbounds": [
+  {
+   "tag": "block",
+   "protocol": "blackhole",
+   "settings": {
+    "response": {
+     "type": "none"
+    }
+   }
+  },
+  {
+   "tag": "unit-1.c",
+   "protocol": "socks",
+   "settings": {
+    "servers": [
+     {
+      "address": "127.0.0.1",
+      "port": 1917
+     }
+    ]
+   }
+  },
+  {
+   "tag": "unit-1.b",
+   "protocol": "socks",
+   "settings": {
+    "servers": [
+     {
+      "address": "127.0.0.1",
+      "port": 2022
+     }
+    ]
+   }
+  },
+  {
+   "tag": "via-main",
+   "protocol": "socks",
+   "settings": {
+    "servers": [
+     {
+      "address": "127.0.0.1",
+      "port": 1888
+     }
+    ]
+   }
+  },
+  {
+   "tag": "par-unit-1",
+   "protocol": "socks",
+   "settings": {
+    "servers": [
+     {
+      "address": "127.0.0.1",
+      "port": 2022
+     }
+    ]
+   }
+  }
+ ],
+ "routing": {
+  "domainStrategy": "AsIs",
+  "rules": [
+   {
+    "type": "field",
+    "inboundTag": [
+     "chain-in",
+     "chain-http"
+    ],
+    "balancerTag": "bal-chain"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "bridge-in"
+    ],
+    "ip": [
+     "212.8.253.22"
+    ],
+    "port": "51820",
+    "balancerTag": "bal-bridge"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "bridge-in"
+    ],
+    "outboundTag": "block"
+   }
+  ],
+  "balancers": [
+   {
+    "tag": "bal-chain",
+    "selector": [
+     "unit-1.c"
+    ]
+   },
+   {
+    "tag": "bal-bridge",
+    "selector": [
+     "via-main",
+     "par-"
+    ],
+    "strategy": {
+     "type": "roundRobin"
+    },
+    "fallbackTag": "block"
+   }
+  ]
+ },
+ "burstObservatory": {
+  "subjectSelector": [
+   "via-main",
+   "par-"
+  ],
+  "pingConfig": {
+   "destination": "http://www.gstatic.com/generate_204",
+   "interval": "10s",
+   "sampling": 2,
+   "timeout": "5s"
+  }
+ }
+}

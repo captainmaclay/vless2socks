@@ -1,0 +1,33 @@
+{
+  "name": "🇷🇺 RUSSIA 1 VLESS TCP",
+  "order": 58,
+  "url": "vless://6b5987ec-5332-4aa8-8ad8-891d41120613@ru1.un1.pro:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=ru1.un1.pro&fp=edge&pbk=4re0Cj7voyplxCUCEHn_FVOByLQp0A52vxodoM2aS0w&sid=6ba85179e30d4fc2#%F0%9F%87%B7%F0%9F%87%BA%20RUSSIA%201%20VLESS%20TCP",
+  "listen": "127.0.0.1:1134",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": true,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_9374a75b39",
+  "groups": [
+    "g_41380bbb81",
+    "g_da4ca3b980"
+  ],
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-62",
+  "dnd_pos": 61.0,
+  "sendThrough": "auto"
+}

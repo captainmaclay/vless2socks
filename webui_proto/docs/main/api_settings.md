@@ -148,5 +148,33 @@ _direct_add / _direct_remove` (host_web/settings.py), чтение - локал�
 | reserve2 | `{enabled: bool, default_all: bool}` / оба false | `GET/PUT /api/settings/reserve2` `{enabled}`; `PUT /api/reserve?n=2 {default_all}` | «Резервный узел 2» (`"@reserve2"`), служебная цепочка `reserve_node: 2`; итог «вкл» = `parallel_nodes` AND `reserve2.enabled`; в ⚙ стоит сразу после «Резервного узла» и недоступен, пока тот выключен (RESERVE2_DONOR_CONTRACT.md §1) |
 | donor_nodes | bool / true (нет ключа; выключает только явный false) | `GET/PUT /api/settings/donor_nodes`, `GET /api/donors` | «Донор прокси вне очереди» - только Главному узлу и включённым Р1/Р2; от `parallel_nodes` не зависит (RESERVE2_DONOR_CONTRACT.md §2) |
 | apps_chain_clone | bool / false (только настоящий true) | `GET/PUT /api/main/mod/apps/chain_clone` | Приложения: выбор обычной цепочки даёт приложению личную копию со своим портом; в ⚙ раздела - инверсией «Подключать к цепочке без дубля» (api_mod_apps.md) |
-Все `PUT` принимают `{enabled: bool}` и отвечают `{enabled}`; не bool -> 422. Формы ответов и mock - `webui_proto/API.md`
-(«Reserve node chain», «Reserve node 2», «Out-of-queue donor») и api_mod_apps.md.
+| chains_speed_preset | str / "max" (нет ключа или неизвестное значение - "max") | `GET/PUT /api/settings/chains_speed` `{preset}`; `POST /api/settings/chains_speed/apply` | Пресет скорости проверок цепочек max / fast / eco / min (19.11.2026; раздел ниже) |
+Все `PUT`, кроме `chains_speed` (`{preset: id}`, неизвестный -> 422), принимают `{enabled: bool}` и отвечают `{enabled}`;
+не bool -> 422. Формы ответов и mock - `webui_proto/API.md` («Reserve node chain», «Reserve node 2», «Out-of-queue
+donor», «Speed presets») и api_mod_apps.md.
+
+## Цепочки: пресеты скорости проверок (19.11.2026)
+Слайдер «Скорость проверок» в ⚙ окна Цепочек. Источник правды - таблица `_TABLE` в `vless2socks/chain_speed.py`
+(под слайдером - `summary()`); ответ `GET /api/settings/chains_speed`: `{preset, default:"max", presets, pending_restart,
+stale}`.
+| id | Название | Проба активного пути, с | Резервы, с | observatory | front burstObservatory | Шаг Watcher, с | CPU, % всех ядер |
+|---|---|---|---|---|---|---|---|
+| max | Максимальная | 10 | 10 | 5s | 10s | 20 | 5-22 |
+| fast | Быстрая | 20 | 30 | 5s | 10s | 20 | 4-20 |
+| eco | Экономная | 30 | 150 | 10s | 20s | 30 | 3-18 |
+| min | Минимальная | 60 | 600 | 30s | 30s | 60 | 2-16 |
+- 19.11.2026: observatory у max 5s (было 2s), окно исключения молчащего участника уровня «Резервный узел» -
+  observatory + таймаут 5 с = 10 с (было 7). CPU - оценки по замеру 19.11.2026 (живая система, ~20 единиц), нижняя
+  граница - спокойная сеть, верхняя - нестабильная; от стабильности сети зависят сильнее, чем от пресета. Подробные
+  замеры - `webui_proto/docs/CPU_PROFILE.md`.
+- max и fast совпадают по observatory (5s) и front (10s): переход между ними цепочки устаревшими не делает, разница -
+  только частота проб.
+- Применение: пробы активного пути / резервов и шаг Watcher читаются на лету (кэш `chain_speed.CACHE_S` 2 с).
+  Интервалы observatory / front попадают в конфиг xray только при старте цепочки; работающие с другим интервалом -
+  `stale` / `pending_restart`; «Применить сейчас» (`POST /api/settings/chains_speed/apply`) перезапускает их,
+  соединения этих цепочек рвутся на несколько секунд.
+- `chain_speed` не читается -> запасные значения `chain_runtime.PAR_PROBE_INTERVAL` "5s" и
+  `chain_front.PAR_PROBE_INTERVAL` "10s" (= max).
+- Решение по front: интервалы burstObservatory не менять (замер: ~0.13 % на front при 10s, ~0.06 % при 20/30s).
+- Выход процесса, refused, смена сети / пробуждение замечаются сразу в любом пресете - пресет меняет только скорость
+  обнаружения МОЛЧАЩЕГО отказа.

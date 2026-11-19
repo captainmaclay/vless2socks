@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: цепочки vless2socks - автоподбор звена, On-Bridge на цепочках (этап 2), гео-защита SystemProfile. Остановлено безопасно: 5-часовой лимит 85% 08.11.2026 15:50.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_chains_mod_20261108_0425.xml. Сессия 978ce701-1465-4166-bedf-763741c040bf (профиль ~/.claude-3). Продолжать в новом чате по промпту в continue_prompt. -->
+<checkpoint date="08.11.2026" time="15:52" reason="usage-85" usage_5h="85" resets_at="08.11.2026 16:20"
+            project="C:\proj\vless2socks (= C:\myFiles\vless2socks, junction)" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_chains_mod_20261108_0425.xml">
+
+  <environment>
+    <item name="git vless2socks" checked="15:50">Ветка feature/apps-mod от main f9eaedf, БЕЗ коммитов: незакоммичено всё (моды Приложения и Цепочки, этап 2, гео-защита). Неотслеживаемые proxys/Chrome_Socket_13xx, proxys/Chrome_Chain_2/6 (.bat, .lnk - созданы кнопкой Chrome пользователя), conf_batch*.py, win_files.py - не трогать без команды.</item>
+    <item name="рабочая программа" checked="15:40">GUI vless2socks и моды apps/chains запущены пользователем в 15:17 на коде этапа 2 (до гео-защиты). Мод chains перезапущен мной по команде пользователя в 15:31 (QUIT + запуск с --background) - на коде с переключением моста (_rotate_bridge), но ДО гео-защиты и до "Стоп держит мост".</item>
+    <item name="перенос On-Bridge" checked="15:21">Выполнен по команде пользователя через IPC ONBRIDGE_MIGRATE: 4 узла -> служебные цепочки chain-4 (USA socks :1306, Proxy-6), chain-5 (PaidGermany :1308, Proxy-237), chain-6 (wg-NL-FREE-257 :1310, Proxy-240), chain-7 (wg-NL-FREE-48 :1311, Proxy-241); Proxy 234 :1309 (AmneziaWG) пропущен (классика). Бэкап: C:\proj\vless2socks\backups\onbridge_20261108_152120. Откат: python onbridge_migrate.py --rollback C:\proj\vless2socks\backups\onbridge_20261108_152120.</item>
+    <item name="живые проверки" checked="15:42">wg-NL-FREE-257 :1310 через FINLAND 7 :1161 - OK, IP 185.184.195.70 NL; wg-NL-FREE-48 :1311 через SWEDEN 3 :1191 - OK, 169.150.196.103 NL (сторож сам ушёл с 02-Russia); PaidGermany :1308 через SWEDEN 3 - OK 196.19.243.166 DE. chain-4 (USA socks) была остановлена кем-то вручную ~15:39 -> узел :1306 ходил напрямую; в 15:47 по команде пользователя отправлен START chain-4 (ответ OK), результат НЕ проверен. wg-NL-FREE-30 :1312 (узел цепочки chain-2 FINLAND 7 -> wg-NL-FREE-30, мост вручную без автоподбора) не отвечает. Мост GERMANY 4 :1261 мёртв, 13 мостов живы. 02-Russia :1021 - российский IP 94.242.53.96 (служебные цепочки SP-узлов на нём сидели).</item>
+    <item name="процессы" checked="15:50">Своих фоновых процессов и сабагентов нет (A, B, C завершились сами).</item>
+  </environment>
+
+  <done>
+    <item id="tests-tail-S1">Хвосты прошлого чекпоинта: полный прогон, MODS_CONTRACT (CHECK, globe_check), vless2socks.spec MOD_IMPORTS += globe_check, globe_check_chains.png.</item>
+    <item id="apps-choose">Мод Приложения: "Выбрать ▾ / Другая ▾" - выбрать существующую цепочку; "+ подгруппа" -> "⛓ Цепочка…"; перенос подсказки по ширине.</item>
+    <item id="strip-collapse">Баг схлопывания звена: корень - tk.Frame(width=...) у рамки звена + configure при наведении; рамка без width, распорка; раскладка без update_idletasks в Configure; apps не перерисовывает окно на смене состояния узлов (nodes_shape).</item>
+    <item id="stale-proc">Сторож: при смене звеньев и невозможности старта старый процесс цепочки останавливается (_drop_stale).</item>
+    <item id="node-hop">Вариант 2: занятое WG-звено в середине цепочки = узел (node_hop), chain_runtime node_hop, сторож, подписи.</item>
+    <item id="chrome-chain">Свой Chrome у цепочки: chrome_launch.launch_chain / ensure_chain_instance (профиль Chain(N) по id), кнопка "◎ Chrome", SPEC 19.5.</item>
+    <item id="auto-pick">Автоподбор звена: hop auto+pool, chains_picker.PoolPicker ("🔄 Автоподбор…"), кандидаты в xray (candidates, cand-k-j), переподбор по наименьшему пингу при падении; MODS_CONTRACT "Hop auto-pick".</item>
+    <item id="stage2">Этап 2 On-Bridge на цепочках (сабагенты A/B/C, бриф build\onbridge_chains_brief.md): служебные цепочки (chains_model make_onbridge_chain и др.), Обзор (gui.py "⛓ On-Bridge через цепочку", onbridge_dialog.py, IPC ONBRIDGE_MIGRATE, NODE_LIST bridge/onbridge_chain, NODE_SET_ON_BRIDGE -> служебная цепочка), onbridge_migrate.py, SPEC 15.6, MODS_CONTRACT "On-Bridge via chains (stage 2)" + Integration notes, README; переключение моста, который не довозит узел (_rotate_bridge, BAD_BRIDGE_S 600). Полный прогон после этого: 1976 OK.</item>
+    <item id="geo-stop">Последнее (код и тесты готовы, НЕ в рабочей программе, полный прогон НЕ делался): (1) "Стоп" служебной цепочки держит узел на мосту (manual_stop, _sync_bridges); (2) гео-защита: settings sp_chain_geo_block (по умолчанию True, settings_manager.DEFAULT_SETTINGS), Options -> карточка "⛓ On-Bridge через цепочки" флажок "Цепочки SystemProfile: никогда не через российские и белорусские IP", выключение только через warning askyesno (gui._on_sp_geo_block_toggled, i18n opt_sp_geo_block*, sp_geo_block_*); chains_model GEO_BLOCK_KEY, geo_block_on, sp_chain, blocked_country, geo_problem, geo_blocked_hops (pool_candidates и hop1_candidates исключают RU/BY и непроверенную страну); сторож: запрещённый мост с автоподбором заменяется, без разрешённого - процесс останавливается, служебный узел ждёт; ручное запрещённое звено останавливает цепочку. MODS_CONTRACT раздел "SystemProfile chains never go through Russian / Belarusian IPs". Тесты: tests.test_chains_model tests.test_chains_mod tests.test_onbridge_host - 162 OK.</item>
+    <subagents>A (модель + мод chains), B (хост gui.py, onbridge_dialog.py), C (onbridge_migrate.py + документация) - завершены с отчётами, своих процессов не оставили.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Полный прогон: cd C:\proj\vless2socks; .venv\Scripts\python.exe -X utf8 run_tests.py --all (~9 мин, в фоне). Разобрать падения (известные плавающие: test_layouts 1440x800/1536x864 wide; test_process_storm поправлен).</item>
+    <item n="2">Документация гео-защиты: SYSTEM_PROFILE_SPEC.md 15.6 (CRLF) и README (en/ru, CRLF) - пункт про флажок Options и правило RU/BY; окно настройки моста хоста (onbridge_dialog.py) не помечает RU/BY-мосты для SP-узлов - по желанию серым с причиной.</item>
+    <item n="3">Попросить разрешения и перезапустить GUI vless2socks и моды chains/apps, чтобы заработали гео-защита и "Стоп держит мост" (gui.py, settings_manager.py, i18n.py изменены - нужен перезапуск GUI). Штатно: выход из трея или остановить gui.py/моды, затем из C:\proj\vless2socks .venv\Scripts\pythonw.exe gui.py (свёрнуто). Мод отдельно: QUIT на 10196, затем mod_host.launch_command(m, extra=["--background"]). Только по команде пользователя.</item>
+    <item n="4">После перезапуска проверить пробами (только чтение): chain-4 (USA socks :1306) запущена и узел на мосту (NODE_LIST chain_bridge chain-4), мост не 02-Russia; служебные цепочки SP-узлов (chain-4, chain-5) не на RU/BY мостах; wg-NL-FREE-257/48 работают; state.json ошибок нет.</item>
+    <item n="5">Сообщить пользователю про wg-NL-FREE-30 :1312 (chain-2, мост вручную) - предложить автоподбор bridge1 этой цепочки.</item>
+    <item n="6">Мелкое на потом: причины пропуска onbridge_migrate только по-русски (en-окно); окно пула только в моде Цепочки (не в мини-редакторе Приложений); AmneziaWG как выход/On-Bridge через dialer-proxy mihomo; кнопка Chrome в мини-редакторе / Обзоре.</item>
+    <item n="7">Не делать без команды пользователя: коммит и push feature/apps-mod, слияние в main, перезапуск рабочей программы и модов, TUN/UAC, остановка или правка узлов пользователя, откат переноса.</item>
+  </remaining>
+
+  <!-- Блок sync сознательно пуст по repos: правило проекта - коммит и push vless2socks только по команде пользователя; touched включал и файлы, созданные действиями пользователя (proxys/Chrome_Chain_*, Chrome_Socket_1314). Скиллы не менялись. -->
+  <sync generated="2026-11-08T15:50:48+03:00" since="2026-11-08T04:31:41+03:00" transcript="C:\Users\Admin\.claude-3\projects\C--Users-Admin-Downloads-Vendor-C-1017\978ce701-1465-4166-bedf-763741c040bf.jsonl">
+    <skills/>
+    <repos/>
+    <specs_no_git/>
+  </sync>
+  <progress/>
+
+  <rules>
+    <rule>Коммит, push, слияние, перезапуск рабочей программы vless2socks и модов, TUN/UAC, правка и остановка узлов пользователя - только по команде пользователя. Коммиты без соавторства Claude, push по скиллу github-push (captainmaclay).</rule>
+    <rule>Тесты - .venv\Scripts\python.exe -X utf8 (у системного Python нет cryptography). GUI-проверки только в фоне (скилл gui-background-tests), скриншоты рендером окна (tools/ui_shot.py; у Toplevel снять transient), никогда снимок экрана.</rule>
+    <rule>Окончания строк: часть файлов CRLF (chains_watcher.py, chains_texts.py, chains_picker.py, test_chain_strip.py, test_main_proxy_bridge.py, SYSTEM_PROFILE_SPEC.md, README.md), остальные LF - читать newline="", писать тем же; патчи скриптами в scratchpad.</rule>
+    <rule>Сабагенты - всегда model opus (память пользователя), ускорять параллельными сабагентами с непересекающимися файлами.</rule>
+    <rule>Ключи WG и URL прокси в логах и отчётах не печатать. Тексты по-русски, прямые кавычки, дефис, без ёлочек и длинных тире.</rule>
+    <rule>Решения пользователя 08.11: своя служебная цепочка на On-Bridge-узел; без моста узел всегда ждёт (strict); классика для отката; цепочки SystemProfile никогда через RU/BY IP (флаг Options, по умолчанию вкл, выключение только через warning).</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу над цепочками и On-Bridge в vless2socks (C:\proj\vless2socks, ветка feature/apps-mod).
+Сначала прочитай целиком точку остановки C:\proj\vless2socks\checkpoints\CHECKPOINT_onbridge_chains_20261108_1552.xml (что сделано, состояние, правила), разделы MODS_CONTRACT.md про цепочки (в конце файла: Hop auto-pick, On-Bridge via chains (stage 2), SystemProfile chains never go through Russian / Belarusian IPs) и бриф C:\proj\vless2socks\build\onbridge_chains_brief.md; загрузи скиллы progress-status и gui-background-tests.
+Затем progress.py resume C:\proj\vless2socks\checkpoints\CHECKPOINT_onbridge_chains_20261108_1552.xml (python -I C:\Users\Admin\.claude-6\skills\progress-status\scripts\progress.py): плана нет - просто продолжить.
+Шаг 0 - синхронизация: блок sync пуст (vless2socks коммитится только по команде пользователя, скиллы не менялись) - пропустить.
+Затем сделай пункты remaining 1-2: полный прогон run_tests.py --all и разбор падений; документация гео-защиты в SYSTEM_PROFILE_SPEC.md 15.6 и README (CRLF).
+Потом remaining 3: коротко отчитайся и СПРОСИ разрешения перезапустить GUI vless2socks и моды chains/apps (гео-защита и "Стоп держит мост" ещё не в рабочей программе); после команды - remaining 4 (проверить chain-4, что SP-цепочки не на RU/BY мостах, WG-узлы) и 5.
+Не делать без команды пользователя: коммит и push, слияние в main, перезапуск рабочей программы и модов, TUN/UAC, правка или остановка узлов, откат переноса.
+В конце коротко отчитайся: результат полного прогона, что дописано, состояние цепочек после перезапуска (если был), что ждёт команды.
+]]></continue_prompt>
+</checkpoint>

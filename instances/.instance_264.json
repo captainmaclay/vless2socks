@@ -1,0 +1,31 @@
+{
+  "name": "🇮🇹 Italy",
+  "order": 327,
+  "url": "vless://ee483a33-2c9a-0003-8829-a04964551828@185.223.171.50:443?encryption=none&security=reality&type=tcp&headerType=none&flow=xtls-rprx-vision&sni=packages-ee.repocache.com&fp=firefox&pbk=girkKJ7IdzL08ywi6_EEFL7MNXLcoJZ3znBQRPj80jI&sid=9b2fdaff9950964b&spx=%2FxdmWfwDq857VyBTe8IhLn1lY7noOhoUS#%F0%9F%87%AE%F0%9F%87%B9%20Italy",
+  "listen": "127.0.0.1:1182",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "",
+  "xrayLegacyConfig": false,
+  "killswitch": false,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_90bf8f93ee",
+  "groups": [
+    "g_184e4a6841"
+  ],
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-332",
+  "sendThrough": "none"
+}

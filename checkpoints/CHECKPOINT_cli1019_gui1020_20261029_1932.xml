@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: создание окружений CLI 1019 и GUI 1020 по спекам. Остановлено безопасно: 5-часовой лимит 88% 29.10.2026 19:32.
+     Предыдущая точка: нет. Продолжать в новом чате по промпту в continue_prompt. -->
+<checkpoint date="29.10.2026" time="19:32" reason="usage-85" usage_5h="88" resets_at="29.10.2026 21:20"
+            project="C:\proj\vless2socks" prev="нет">
+
+  <environment>
+    <item name="vless2socks" checked="19:32">Ничего не менялось: конфиги, instances.json, профили и порты не трогались.</item>
+  </environment>
+
+  <done>
+    <item id="none">Работа не начата: задача получена, сработал usage-guard до первого шага.</item>
+    <subagents>Сабагентов не было.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Прочитать спеки в C:\proj\vless2socks: VENDOR_C_CLI_ENVIRONMENTS.md, VENDOR_C_WSL_GUI_ENVIRONMENTS.md, VENDOR_C_ENVIRONMENT_OVERVIEW.md, CLAUDE_CLI_ACCOUNTS.md, CLAUDE_WSL_GUI_ACCOUNTS.md, MODULES.md, docs; посмотреть, как сделаны существующие CLI и GUI окружения (например 1016 и соседние) в instances.json, claude_accounts.json, config.json.</item>
+    <item n="2">Создать CLI-окружение на порту 1019 по спеке CLI.</item>
+    <item n="3">Создать GUI-окружение на порту 1020 по спеке WSL GUI.</item>
+    <item n="4">Проверить оба по спекам (доступность SOCKS, профиль, ярлыки/лаунчеры); GUI-проверки только в фоне (скилл gui-background-tests).</item>
+    <item n="5">Не делать без явной команды пользователя: git push, релизы, изменение чужих существующих окружений.</item>
+  </remaining>
+
+  <rules>
+    <rule>Типографика: прямые кавычки "", дефис -, без «» и длинных тире.</rule>
+    <rule>GUI-проверки в фоне: рендер окна в картинку, без захвата фокуса.</rule>
+    <rule>Секреты в отчёты и XML не писать.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу: в C:\proj\vless2socks создай CLI-окружение 1019 и GUI-окружение 1020 по описанным в проекте спекам.
+Сначала прочитай целиком точку остановки C:\proj\vless2socks\checkpoints\CHECKPOINT_cli1019_gui1020_20261029_1932.xml.
+Сделай пункты remaining 1-4: изучи спеки и существующие окружения, создай 1019 (CLI) и 1020 (GUI), проверь их (GUI - в фоне, скилл gui-background-tests).
+Без явной команды не пушить и не трогать существующие окружения. В конце коротко отчитайся: что создано, какие файлы изменены, результат проверок.
+]]></continue_prompt>
+</checkpoint>

@@ -1,0 +1,251 @@
+# Hook for Claude Code (UserPromptSubmit + PostToolUse): when the 5-hour plan usage (saved by statusline.py)
+# reaches the threshold, injects an instruction into the main session:
+#   normal mode   -> skill usage-checkpoint: stop safely, write checkpoint XML + continue prompt, end the turn;
+#   workflow mode -> skill usage-checkpoint-workflow: write a timestamped checkpoint and keep working.
+# Fires once per session per 5h window. Subagent tool calls (agent_id in input) fire too, once per subagent per window,
+# in normal mode: the subagent is told to finish its current step safely and end with a report, so work stops near the
+# threshold even while the main session only waits for subagents (its own hook fires at its next event).
+#
+# Weekly limit: when the 7-day usage reaches USAGE_GUARD_WEEK_THRESHOLD (default 99), "[usage-guard][week]" is injected
+# once per session per 7d window - a full stop by skill usage-checkpoint even in workflow mode; subagents get
+# "[usage-guard][subagent][week]" in any mode. It supersedes a 5h message fired at the same event.
+#
+# Workflow mode for a session: env CLAUDE_WORKFLOW=1, an autonomous /loop prompt, or the user prompt
+# "режим воркфлоу" / "воркфлоу вкл" / "workflow on" ("воркфлоу выкл" / "workflow off" turns it off).
+#
+# A prompt that is exactly one of PROGRESS_OFF closes the session's plan of skill progress-status, no model call needed.
+#
+# CLI:  python guard.py --status
+#       python guard.py --workflow on|off --session <id>
+#       python guard.py --reset            (forget fired marks)
+# Env:  USAGE_GUARD_THRESHOLD (default 85), USAGE_GUARD_WEEK_THRESHOLD (default 99), USAGE_GUARD_OFF=1 disables,
+#       USAGE_GUARD_STATE_DIR (state folder, for tests).
+import io, json, os, re, subprocess, sys, time, datetime, pathlib
+
+STATE_DIR = pathlib.Path(os.environ.get("USAGE_GUARD_STATE_DIR") or pathlib.Path(__file__).resolve().parents[3] / "usage-guard")
+THRESHOLD = float(os.environ.get("USAGE_GUARD_THRESHOLD", "85"))
+WEEK_THRESHOLD = float(os.environ.get("USAGE_GUARD_WEEK_THRESHOLD", "99"))
+PROGRESS_TOKENS_EVERY = 30      # seconds between recounts of the tokens of a progress-status plan
+PROGRESS_OFF = {"закрой статус бар", "убери статус бар", "статус бар выкл", "закрой прогресс", "progress off"}
+WF_ON = re.compile(r"(режим\w*\s+воркфло\w*|воркфло\w*\s+(вкл|on)\w*|workflow\s+(mode|on)\b|<<autonomous-loop)", re.I)
+WF_OFF = re.compile(r"(воркфло\w*\s+(выкл|off)\w*|workflow\s+off\b)", re.I)
+
+
+def log(msg):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(STATE_DIR / "guard.log", "a", encoding="utf-8") as f:
+            f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+    except OSError:
+        pass
+
+
+def wf_file(session):
+    return STATE_DIR / "workflow" / f"{session}.on"
+
+
+def set_workflow(session, on):
+    p = wf_file(session)
+    if on:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(datetime.datetime.now().isoformat(timespec="seconds"), encoding="utf-8")
+    elif p.exists():
+        p.unlink()
+    log(f"workflow {'on' if on else 'off'} session={session}")
+
+
+def load_state():
+    try:
+        return json.loads((STATE_DIR / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def fmt(ts):
+    return datetime.datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M") if ts else "неизвестно"
+
+
+def message(workflow, pct, resets, now):
+    when = fmt(resets)
+    stamp = now.strftime("%d.%m.%Y %H:%M")
+    if workflow:
+        return (f"[usage-guard][workflow] 5-часовой лимит использован на {pct:.0f}% (порог {THRESHOLD:.0f}%, сброс окна {when}), "
+                f"сейчас {stamp}. Сессия в режиме воркфлоу: вызови скилл usage-checkpoint-workflow - запиши чекпоинт XML "
+                f"с датой-временем {stamp} и промптом продолжения, затем ПРОДОЛЖАЙ текущую задачу без остановки.")
+    return (f"[usage-guard] 5-часовой лимит использован на {pct:.0f}% (порог {THRESHOLD:.0f}%, сброс окна {when}), "
+            f"сейчас {stamp}. Немедленно вызови скилл usage-checkpoint: новых шагов не начинай, безопасно останови "
+            f"фоновых сабагентов, запиши чекпоинт XML (что сделано, что осталось, промпт для нового чата) и заверши ход.")
+
+
+def week_message(pct, resets, now):
+    return (f"[usage-guard][week] Недельный лимит использован на {pct:.0f}% (порог {WEEK_THRESHOLD:.0f}%, сброс недельного окна "
+            f"{fmt(resets)}), сейчас {now:%d.%m.%Y %H:%M}. Полная остановка, режим воркфлоу не действует: немедленно вызови "
+            f"скилл usage-checkpoint - новых шагов не начинай, фоновым сабагентам прикажи завершиться, не отвечающих останови "
+            f"TaskStop, закрой их тестовые процессы и порты, коротко запиши чекпоинт XML (reason usage-week-99) и заверши ход.")
+
+
+def subagent_message(pct, resets, now, week=False):
+    if week:
+        head = (f"[usage-guard][subagent][week] Недельный лимит использован на {pct:.0f}% (порог {WEEK_THRESHOLD:.0f}%, "
+                f"сброс недельного окна {fmt(resets)}), сейчас {now:%d.%m.%Y %H:%M}. Немедленная безопасная остановка: ")
+    else:
+        head = (f"[usage-guard][subagent] 5-часовой лимит использован на {pct:.0f}% (порог {THRESHOLD:.0f}%, сброс окна {fmt(resets)}), "
+                f"сейчас {now:%d.%m.%Y %H:%M}. Безопасная остановка: ")
+    return head + ("новых шагов не начинай; текущее действие доведи до целостного "
+                   "состояния (без недописанных файлов и сломанной сборки; идущую сборку или тест дождись"
+                   + (", если она кончится за минуту, иначе прерви и запиши это" if week else "") + "); верни то, что выключал или "
+                   "останавливал (службы, задачи планировщика, рабочие программы); закрой свои тестовые процессы, браузеры и порты по PID. "
+                   "Затем сразу заверши работу отчётом: что сделано (файлы), что не доделано, состояние файлов и внешних систем, "
+                   "собирается ли код. Основная сессия запишет чекпоинт.")
+
+
+def mark(name, pct, workflow, now):
+    """Creates the fired mark; False if it already exists."""
+    fired = STATE_DIR / "fired" / name
+    if fired.exists():
+        return False
+    fired.parent.mkdir(parents=True, exist_ok=True)
+    fired.write_text(json.dumps({"pct": pct, "at": now.isoformat(timespec="seconds"), "workflow": workflow}), encoding="utf-8")
+    return True
+
+
+def active(pct, resets, threshold):
+    return pct is not None and float(pct) >= threshold and not (resets and time.time() >= resets)
+
+
+def touch_progress(session):
+    """A subagent tool call is a sign of life for the plan of skill progress-status: mtime only, nothing reaches the context."""
+    try:
+        if re.fullmatch(r"[\w.-]{1,128}", str(session)):
+            os.utime(STATE_DIR / f"progress_{session}.json")
+    except Exception:
+        pass
+
+
+def close_progress(session, prompt):
+    """The whole prompt is a closing phrase (case, spaces, a sign at the end do not matter): the plan goes away as with
+    progress.py clear and agent_hook.py stays silent until a new plan. Returns the confirmation; nothing to close = None."""
+    try:
+        phrase = " ".join(str(prompt).replace("-", " ").split()).rstrip(" .,!?…").casefold()
+        if phrase not in PROGRESS_OFF or not re.fullmatch(r"[\w.-]{1,128}", str(session)):
+            return None
+        plan = STATE_DIR / f"progress_{session}.json"
+        try:
+            shown = not json.loads(plan.read_text(encoding="utf-8")).get("done")
+        except FileNotFoundError:
+            shown = False
+        except ValueError:
+            shown = True                            # damaged, not shown, but it is still a plan to close
+        hint = STATE_DIR / "progress_hint" / session
+        hint.parent.mkdir(parents=True, exist_ok=True)
+        hint.touch()
+        closed = STATE_DIR / "progress_closed" / session      # agent_hook.py: no auto plan until a new `plan`
+        closed.parent.mkdir(parents=True, exist_ok=True)
+        closed.touch()
+        for f in (plan, STATE_DIR / f"progress_{session}.tokens.json", STATE_DIR / f"progress_{session}.tokens.final.json"):
+            if f.exists():
+                f.unlink()
+        return "[progress-status] План закрыт, строка убрана." if shown else None
+    except Exception:
+        return None
+
+
+def emit(event, text):
+    if not text:
+        return
+    out = {"hookSpecificOutput": {"hookEventName": event or "PostToolUse", "additionalContext": text}}
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def count_progress_tokens(session):
+    """While a plan of skill progress-status is active: recount its tokens in a detached process, at most every 30 s.
+    No plan = no tokens file = one failed stat. Nothing reaches the context, this hook does not wait."""
+    try:
+        if not re.fullmatch(r"[\w.-]{1,128}", str(session)):
+            return
+        f = STATE_DIR / f"progress_{session}.tokens.json"
+        if time.time() - f.stat().st_mtime < PROGRESS_TOKENS_EVERY:
+            return
+        os.utime(f)
+        script = pathlib.Path(__file__).resolve().parents[2] / "progress-status" / "scripts" / "progress.py"
+        subprocess.Popen([sys.executable, "-I", str(script), "tokens", "--session", str(session)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:
+        pass
+
+
+def hook():
+    try:
+        d = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
+    except ValueError:
+        return
+    if os.environ.get("USAGE_GUARD_OFF") == "1":
+        return
+    event = d.get("hook_event_name", "")
+    session = d.get("session_id") or "unknown"
+    agent = d.get("agent_id")
+    if agent:
+        touch_progress(session)
+    count_progress_tokens(session)
+    note = None
+    if event == "UserPromptSubmit":
+        prompt = d.get("prompt") or ""
+        note = close_progress(session, prompt)
+        if WF_OFF.search(prompt):
+            set_workflow(session, False)
+        elif WF_ON.search(prompt):
+            set_workflow(session, True)
+    st = load_state()
+    if not st:
+        emit(event, note)
+        return
+    now = datetime.datetime.now()
+    workflow = os.environ.get("CLAUDE_WORKFLOW") == "1" or wf_file(session).exists()
+    who = f"{session}_{agent}" if agent else session
+    text = None
+    wpct, wres = st.get("seven_day_pct"), st.get("seven_day_resets_at")
+    if active(wpct, wres, WEEK_THRESHOLD) and mark(f"week_{who}_{wres}", wpct, workflow, now):
+        wpct = float(wpct)
+        log(f"fired week event={event} session={session}{' agent=' + agent if agent else ''} pct7d={wpct:.1f} workflow={workflow}")
+        text = subagent_message(wpct, wres, now, week=True) if agent else week_message(wpct, wres, now)
+    pct, resets = st.get("five_hour_pct"), st.get("five_hour_resets_at")
+    if active(pct, resets, THRESHOLD) and not (agent and workflow):
+        pct = float(pct)
+        if mark(f"{who}_{resets}", pct, workflow, now) and text is None:
+            log(f"fired event={event} session={session}{' agent=' + agent if agent else ''} pct={pct:.1f} workflow={workflow}")
+            text = subagent_message(pct, resets, now) if agent else message(workflow, pct, resets, now)
+    emit(event, " ".join(x for x in (text, note) if x))
+
+
+def cli(args):
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+    if args[0] == "--status":
+        st = load_state()
+        print("state:", json.dumps(st, ensure_ascii=False) if st else "нет (statusline ещё не писал или лимиты недоступны)")
+        if st and st.get("five_hour_resets_at"):
+            print("сброс окна 5h:", fmt(st["five_hour_resets_at"]))
+        if st and st.get("seven_day_resets_at"):
+            print("сброс окна 7d:", fmt(st["seven_day_resets_at"]))
+        print("порог 5h:", THRESHOLD, "порог 7d:", WEEK_THRESHOLD)
+        wf = sorted(p.stem for p in (STATE_DIR / "workflow").glob("*.on")) if (STATE_DIR / "workflow").exists() else []
+        print("workflow sessions:", wf or "нет")
+        fired = sorted(p.name for p in (STATE_DIR / "fired").glob("*")) if (STATE_DIR / "fired").exists() else []
+        print("fired:", fired or "нет")
+    elif args[0] == "--workflow" and len(args) >= 4 and args[2] == "--session":
+        set_workflow(args[3], args[1] == "on")
+        print("workflow", args[1], args[3])
+    elif args[0] == "--reset":
+        for p in (STATE_DIR / "fired").glob("*") if (STATE_DIR / "fired").exists() else []:
+            p.unlink()
+        print("fired marks cleared")
+    else:
+        print(__doc__ or "usage: --status | --workflow on|off --session <id> | --reset")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        cli(sys.argv[1:])
+    else:
+        hook()

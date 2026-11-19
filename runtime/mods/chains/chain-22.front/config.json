@@ -1,0 +1,90 @@
+{
+ "log": {
+  "loglevel": "warning",
+  "access": "none"
+ },
+ "api": {
+  "tag": "api",
+  "listen": "127.0.0.1:63095",
+  "services": [
+   "RoutingService",
+   "HandlerService"
+  ]
+ },
+ "inbounds": [
+  {
+   "tag": "chain-in",
+   "listen": "127.0.0.1",
+   "port": 1888,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": true,
+    "ip": "127.0.0.1"
+   }
+  },
+  {
+   "tag": "chain-http",
+   "listen": "127.0.0.1",
+   "port": 11888,
+   "protocol": "http",
+   "settings": {}
+  }
+ ],
+ "outbounds": [
+  {
+   "tag": "block",
+   "protocol": "blackhole",
+   "settings": {
+    "response": {
+     "type": "none"
+    }
+   }
+  },
+  {
+   "tag": "unit-7.c",
+   "protocol": "socks",
+   "settings": {
+    "servers": [
+     {
+      "address": "127.0.0.1",
+      "port": 1924
+     }
+    ]
+   }
+  },
+  {
+   "tag": "unit-4.c",
+   "protocol": "socks",
+   "settings": {
+    "servers": [
+     {
+      "address": "127.0.0.1",
+      "port": 1920
+     }
+    ]
+   }
+  }
+ ],
+ "routing": {
+  "domainStrategy": "AsIs",
+  "rules": [
+   {
+    "type": "field",
+    "inboundTag": [
+     "chain-in",
+     "chain-http"
+    ],
+    "balancerTag": "bal-chain"
+   }
+  ],
+  "balancers": [
+   {
+    "tag": "bal-chain",
+    "selector": [
+     "unit-7.c"
+    ]
+   }
+  ]
+ }
+}

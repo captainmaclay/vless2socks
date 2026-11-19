@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: диагностика главного узла / скорости цепочек и новая задача WorkProxy (внешние сайты). Остановлено безопасно: 5-часовой лимит 93% 17.11.2026 15:23.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_mainnode_fallback_20261117_0500.xml. Продолжать в новом чате по промпту в continue_prompt. -->
+<checkpoint date="17.11.2026" time="15:23" reason="usage-85" usage_5h="93" resets_at="17.11.2026 15:30"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_mainnode_fallback_20261117_0500.xml">
+
+  <environment>
+    <item name="главный узел chain-22" checked="10:45">Не запущен: settings.json system_tun.enabled = false, chains_model.needed() (chains_model.py:3294-3298) его не держит; после рестарта мода 10:34-10:35 в логе chain-22 не упоминается, :1888 не слушает. 6 сабцепочек (subs unit-2..) ни разу не запускались - строк "chain-22: unit-" в logs\chains.log нет.</item>
+    <item name="On-Bridge и скорость" checked="10:50">Цепочки :1900-:1909 отвечают 204, но первый байт 1.8-4.4 s, 0.53-1.2 MB/s; мосты отдельно 0.3-1.3 s, 2-7.7 MB/s; мост chain-13 :1294 0.8-1.7 MB/s. Узкое место - выходные SOCKS звена 2 и длинный путь. CPU 76-97 %, 101 процесс xray (~3 GB), мод цепочек ~1 ядро, gui.py ~0.8 ядра. Проба цепочки ждёт 6 s - близко к реальным 2-5 s, мост FINLAND 4 :1229 на первом запросе отвечал 6-7 s (ложные "не пропускает трафик").</item>
+    <item name="WorkProxy chain-24/25/26" checked="10:40">По state.json: chain-25 "bridge1: LITHUANIA 1 VLESS TCP (:1122) запущен, но не пропускает трафик", chain-26 "нет живого моста - SWEDEN 3 (:1191)", chain-17 тоже. Из прошлого чекпоинта: WG узла :1030 не ходит через dialerProxy в :2009, NODE_RESTART Proxy-7 каждые 2-3 мин.</item>
+    <item name="файлы, git">В этом чате ничего не правилось и не коммитилось; system_tun, LeakGuard, gui.py не трогались.</item>
+  </environment>
+
+  <done>
+    <item id="diag-main">Найдена причина, почему главная цепочка не поднимается (выключен system_tun.enabled; ручной старт 04:33 не пережил рестарт мода) и почему медленно (выходные SOCKS, нагрузка CPU/101 xray, частые переключения единиц, тайм-аут пробы 6 s). Пользователю предложены варианты, решение не принято.</item>
+    <subagents>Сабагентов не запускалось.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Новая задача пользователя: выяснить, почему в WorkProxy (узел :1030, WG с раздельной маршрутизацией) не открываются внешние сайты вроде google, хотя раньше открывались с адреса узла, стоящего перед :1030. Проверить через opus-сабагентов (раздельно): (а) curl --socks5-hostname 127.0.0.1:1030 https://www.google.com/generate_204 и на внутренний адрес; конфиг xray узла :1030 (AllowedIPs, routing - уходит ли внешний трафик в freedom/через мост или только в WG); (б) цепочки chain-24/25/26: какой мост перед :1030, порт моста :2009/:2005, ходит ли туда трафик (logs\chains.log, state.json, netstat); (в) история: что менялось в config_builder / chain_runtime.probe_split / NODE_CHAIN_BRIDGE для On-Bridge WG (git diff), из-за чего внешний трафик перестал идти через узел-мост.</item>
+    <item n="2">Предложения из диагностики (только по команде): поднять тайм-аут пробы цепочки 6 -> 10-12 s; уменьшить число узлов (101 xray); включить system_tun.enabled или ручной старт chain-22 на :1888.</item>
+    <item n="3">Остатки из CHECKPOINT_mainnode_fallback_20261117_0500.xml: п.1 рестарт backend webui_proto + headless-скриншот, п.3 gui.py "gui busy" (только с согласия), п.4 дефекты, п.5-6.</item>
+  </remaining>
+
+  <sync/>
+  <progress/>
+
+  <rules>
+    <rule>system_tun на всю систему НЕ включать без явной команды; главный узел проверять изолированно на :1888.</rule>
+    <rule>LeakGuard, рестарт и правка gui.py, UAC, узел :1015/SystemProfile, коммит и push - только по команде пользователя.</rule>
+    <rule>Делать ровно то, что сказал пользователь; диагностику не превращать в правки без команды.</rule>
+    <rule>Сабагенты - model "opus", раздельное владение файлами. curl - с пустыми *_PROXY и --socks5-hostname. GUI - только headless.</rule>
+    <rule>Типографика: прямые кавычки, дефис, без ёлочек.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks (C:\proj\vless2socks).
+Сначала прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_workproxy_google_20261117_1523.xml и загрузи скилл gui-background-tests (если понадобится GUI).
+Шаг 0 - блок sync пустой, пропустить.
+Затем remaining 1: через opus-сабагентов (раздельные задачи а/б/в из XML) выясни, почему в WorkProxy (узел :1030) не открываются внешние сайты вроде google, хотя раньше открывались через узел, стоящий перед :1030. Только диагностика, без правок кода и настроек.
+Ограничения: не включать system_tun, не трогать LeakGuard и gui.py, не коммитить и не пушить без команды.
+В конце коротко отчитайся: причина, доказательства (команды и вывод), варианты исправления.
+]]></continue_prompt>
+</checkpoint>

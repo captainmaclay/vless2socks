@@ -1,0 +1,32 @@
+{
+  "name": "🇩🇪 GERMANY 1 VLESS GRPC",
+  "order": 189,
+  "url": "vless://76906c68-574c-4f1c-9294-e6220945167f@ger1.un1.cloud:9443?encryption=none&type=grpc&serviceName=uploadimage&mode=multi&security=reality&sni=ger1.un1.cloud&fp=edge&pbk=h3WdUUyJJ49jMSt2IsuFAI_OSUd2wb2wN_IYOk7IMTc&sid=6ba85179e30d4fc2#%F0%9F%87%A9%F0%9F%87%AA%20GERMANY%201%20VLESS%20GRPC",
+  "listen": "127.0.0.1:1264",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": false,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_656892d400",
+  "groups": [
+    "g_2824a36300"
+  ],
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-194",
+  "dnd_pos": 193.0,
+  "sendThrough": "auto"
+}

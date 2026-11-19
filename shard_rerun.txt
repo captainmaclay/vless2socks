@@ -1,0 +1,2 @@
+test_updater_responsiveness
+test_globe_click

@@ -1,0 +1,5 @@
+test_updater_responsiveness: rc=1 19s Ran 5 tests in 18.125s FAILED (failures=2)
+    FAIL: test_showing_and_hiding_the_buttons_is_cheap (tests.test_updater_responsiveness.ResponsivenessTest.test_showing_and_hiding_the_buttons_is_cheap)
+    FAIL: test_slow_check_does_not_block (tests.test_updater_responsiveness.ResponsivenessTest.test_slow_check_does_not_block)
+test_globe_click: rc=0 11s Ran 16 tests in 10.594s OK
+DONE

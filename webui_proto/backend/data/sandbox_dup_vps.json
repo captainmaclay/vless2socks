@@ -1,0 +1,17 @@
+{
+  "enabled": false,
+  "vps_host": "203.0.113.10",
+  "engarde_port": 59401,
+  "wg_port": 51820,
+  "listen": "127.0.0.1:51999",
+  "client_private_key": "WGVHcCFQp+QdTs+0BorURZmdWzfhrQt4XXcnxqa3YGM=",
+  "client_public_key": "JqGEMy6LDjUygW8sGejlEic0pzWyTSBaoRBy3XIOYhg=",
+  "server_private_key": "wKJ66fdrji2+P2heDfn5DxOWBPBtYYGddLt1VtbSYn0=",
+  "server_public_key": "viXK+ohDWD6oSclA1GR6oyj4ibDYswMsaEVYKwGkx2c=",
+  "preshared_key": "UpUvxseLwTXGoIrfa1UR0NTx402fI/L0Zs8pTHPS3KA=",
+  "client_address": "10.77.0.2/32",
+  "server_address": "10.77.0.1/24",
+  "mtu": 1280,
+  "keepalive": 25,
+  "chains": []
+}

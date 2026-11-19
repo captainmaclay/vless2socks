@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: SystemProfile 7 - смена SystemProxy, On-Bridge, кнопка обновления, промпт установки набора. Остановлено безопасно: 5-часовой лимит 88% 03.11.2026 17:55.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_systemprofile_20261102_1610.xml. Агент работал из профиля C:\Users\Admin\.claude-6. Продолжать в новом чате по промпту в continue_prompt. -->
+<checkpoint date="03.11.2026" time="17:55" reason="usage-85" usage_5h="88" resets_at="03.11.2026 19:50"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_systemprofile_20261102_1610.xml">
+
+  <environment>
+    <item name="GUI vless2socks" checked="16:42">Запущен (пользователь перезапустил ~16:38 после правок IPC/шапки/галочек). Правки "возврат на мост" и material-иконка кнопки обновления сделаны ПОСЛЕ этого перезапуска - заработают только после следующего перезапуска GUI (перезапуск делает пользователь: поднимает все 173 прокси, включая :1306 сессии агента).</item>
+    <item name="Profile 7" checked="16:42">Закреплён за Proxy-237 "SystemProxy_PaidGermany" :1308 (pinned_port 1308, pinned_sid Proxy-237) через IPC SP_PIN. Набор (CLI/GUI/WSL CLI) НЕ установлен: нет C:\Users\Admin\.claude-7, Cli-Profile-7, run_claude_gui_7.vbs, /usr/local/bin/claude-gui-7, Vendor_C_WslCli_7.bat, ярлыков 7_*.</item>
+    <item name="Proxy-237 :1308" checked="16:42">On-Bridge включён, идёт через мост :1160 (bridgeVia в instances/.instance_235.json), выходной IP 196.19.243.166 (Germany, Frankfurt, Maxihost), прямой IP хоста 159.195.244.70. Без моста xray выходит через sendThrough 192.168.1.199 (Wi-Fi), откуда сервер 196.19.243.166:8000 недоступен.</item>
+    <item name="Proxy-6 :1306 (Profile 6)" checked="16:40">On-Bridge, но после перезапуска GUI ушёл напрямую (direct: true) из-за стартовой гонки; работает, т.к. сервер доступен напрямую. Исправится само после перезапуска GUI с новым кодом (_on_bridge_up) либо переключением NODE_SET_ON_BRIDGE Proxy-6 0 затем 1.</item>
+    <item name="Бэкап repin" checked="16:42">C:\Users\Admin\Documents\VlessBackups\repin\profile_7_20261103-164210\ (system_profiles.json, manifest.json).</item>
+  </environment>
+
+  <done>
+    <item id="diag">Причина пустого IP через :1308: sendThrough на физический адаптер, сервер узла недоступен из сети хоста (доступен через throne-tun VPN и через мосты). Решение - On-Bridge.</item>
+    <item id="prompt-onbridge">Промпт смены SystemProxy C:\proj\vless2socks\new_claude\prompts\system_profile_repin_prompt.md: пункт 3а - On-Bridge у нового SystemProxy по умолчанию до замера IP, включать по IPC NODE_SET_ON_BRIDGE (при ответе UNKNOWN - просить пользователя ПКМ -> On-Bridge). То же в C:\proj\vless2socks\SYSTEM_PROFILE_REPIN_SPEC.md (раздел 1 и шаг 2) и SYSTEM_PROFILE_SPEC.md 8.4 п. 4а.</item>
+    <item id="ipc-onbridge">IPC NODE_SET_ON_BRIDGE Proxy-n 0|1: vless2socks\ipc_server.py (COMMANDS_WITH_ARGS), gui.py (_ipc_on_command, _ipc_sp_apply, _ipc_node_on_bridge). Спека 10. Тест tests\test_bridge_setup.py test_ipc_node_set_on_bridge_by_service_name; tests\test_proxy_groups.py - метод в списке тестового app. Проверено вживую после перезапуска GUI.</item>
+    <item id="sp-watch">GUI подхватывает внешнюю запись system_profiles.json без перезапуска: gui.py _sp_stamp, _sp_reload_from_disk, _sp_watch_file (раз в 2 с), manual_refresh_ui. Спека 4.1. Тест tests\test_system_profile_ipc.py test_outside_write_is_picked_up_without_restart.</item>
+    <item id="header">Шапка: кнопка обновления btn_refresh_ui слева от RestartServices (подсказка refresh_ui_tip в i18n.py ru/en); теперь material-иконка macui.refresh_icon / refresh_icon_image (проверено рендером в PNG, по центру, квадрат, высота как у соседних). "Новая вкладка" -> "＋ Добавить SOCKS" (btn_new_tab, short_new_tab "＋ SOCKS", empty_overview). Спека 8.1.</item>
+    <item id="menu-check">Галочки контекстных меню ярко-оранжевые: gui.py MENU_CHECK_COLOR = C["orange"] (#ff7700), option_add("*Menu.selectColor") в VlessApp.__init__, 4 явных selectcolor заменены; profiles_console.py меню - selectcolor #ff7700. Спека 8.1.</item>
+    <item id="bridge-up">Возврат на мост после старта: gui.py _runtime_cfg ставит _bridge_direct_wait, ProxyInstance._notify_bridge_up (3 места перехода в healthy), VlessApp._on_bridge_up + BRIDGE_UP_RETRY_MS. Спека 15. Тесты test_node_started_before_the_bridges_goes_back_to_a_bridge, test_node_still_starting_is_retried_later.</item>
+    <item id="repin">Profile 7 закреплён за Proxy-237 скриптом new_claude\repin_system_profile.py --profile 7 --node Proxy-237 --yes после "да" пользователя. Проверки шага 6: 5, 6, 7 - OK; 1-4 - неприменимо (набор не установлен). Отчёт пользователю дан.</item>
+    <item id="tests">Затронутые модули (test_bridge_setup, test_updater, test_proxy_groups, test_system_profile_gui, test_system_profile_ipc, test_workspaces, test_service_names_order): 188 OK. Полный набор (запускать .venv\Scripts\python.exe -m unittest discover -s tests -t .): 4 failure + 1 error, не связаны с правками: 3 нестабильны только в общем прогоне (test_updater header fit, test_watcher_gui, test_installed_set_blocks_delete...), 2 стабильно падают в нетронутом коде (test_sleep_recovery invalid_greeting - текст ошибки tunnel_probe.py; test_telegram_proxy_dispatcher - заглушка _sp_node_line в refresh_sp_lock).</item>
+    <subagents>Не было.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">НЕ НАЧАТО - запрос пользователя: в модальное окно "Смена SystemProxy" (SYSTEM_PROFILE_SPEC.md 8.4, gui.py _open_repin_modal, шаблоны в new_claude\prompts\) добавить второй, компактный промпт "Установка набора" (CLI / GUI / WSL CLI для SystemProfile N на порт закреплённого узла) - чтобы ставить набор промптом агенту в чат. Промпт ссылается на существующую спеку установки: new_claude\howToCreate.md (разделы 5-7), SYSTEM_PROFILE_SPEC.md 5, 7.2, 18; мастера add_vendor_c_cli_instance.py / add_vendor_c_gui_instance.py / add_vendor_c_wslcli_instance.py (--profile N). Плейсхолдеры брать из system_profiles.repin_values / render_repin_prompt (новый шаблон, например new_claude\prompts\system_profile_install_prompt.md, с тем же маркером ---8&lt;---). В окне: кнопка "Скопировать промпт установки" (доступна только при закреплённом узле, I2), условия как в repin-промпте: запуск из другого профиля, план и "да" до изменений, бэкап, отчёт с проверками. Обновить спеку 8.4 (таблица подстановок), тесты tests\test_system_profile_gui.py (_check_window) и рендер шаблона.</item>
+    <item n="2">После п. 1 - предложить пользователю поставить набор Profile 7 на :1308 этим промптом (только после плана и "да").</item>
+    <item n="3">Напомнить пользователю перезапустить GUI, чтобы заработали возврат на мост и новая иконка; после перезапуска проверить, что Proxy-6 и Proxy-237 идут через мост (bridgeVia в instances\.instance_*.json, GET_SYSTEM_PROFILES node.bridge.direct = false).</item>
+    <item n="4">По желанию пользователя: починить 2 стабильно падающих теста (test_sleep_recovery, test_telegram_proxy_dispatcher).</item>
+    <item n="5">Не делать без явной команды: перезапуск GUI vless2socks, установка набора, правки instances.json при запущенном GUI, пуши в git/GitHub.</item>
+  </remaining>
+
+  <rules>
+    <rule>Агент работает НЕ из профиля .claude-7 (проверять CLAUDE_CONFIG_DIR).</rule>
+    <rule>Узлы - только по служебному названию Proxy-n (sid), не по имени (SYSTEM_PROFILE_SPEC.md 21.5).</rule>
+    <rule>Изменения набора/закреплений - только после плана и явного "да"; бэкап до изменений; откат по разделу 5 REPIN-спеки.</rule>
+    <rule>Замер IP: убрать HTTP(S)_PROXY/ALL_PROXY/NO_PROXY из окружения, curl.exe --socks5-hostname 127.0.0.1:P https://icanhazip.com, без --noproxy "*", контроль из WSL.</rule>
+    <rule>Тесты гонять в .venv проекта (системный python без зависимостей). Новые методы VlessApp, используемые тестами, добавлять в список в tests\test_proxy_groups.py.</rule>
+    <rule>GUI-проверки - по скиллу gui-background-tests: рендер окна PrintWindow, окно прозрачное (alpha 0) без фокуса, без снимков экрана.</rule>
+    <rule>Тексты по-русски, прямые кавычки и дефис.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по SystemProfile в vless2socks (C:\proj\vless2socks).
+Сначала прочитай целиком точку остановки C:\proj\vless2socks\checkpoints\CHECKPOINT_systemprofile_20261103_1755.xml (что сделано, состояние, правила) и загрузи скилл gui-background-tests перед любой проверкой окна.
+Сделай пункты remaining 1-3: компактный промпт "Установка набора" в модальном окне "Смена SystemProxy" (шаблон в new_claude\prompts\, кнопка копирования, спека 8.4, тесты), затем предложи поставить набор Profile 7 на :1308 этим промптом и напомни про перезапуск GUI.
+Не перезапускай GUI, не ставь набор и не пушь без моего явного "да". В конце коротко отчитайся: что добавлено (файлы), результат тестов, текст нового промпта.
+]]></continue_prompt>
+</checkpoint>

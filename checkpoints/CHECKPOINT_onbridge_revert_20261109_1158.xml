@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: баг "On-Bridge Profile-3 сам выключается" + баг CLI Profile-3 "Ожидался другой IP". Остановлено по недельному лимиту 99% 09.11.2026 11:58.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_favorites_reserve_20261109_0840.xml. Сессия e912e214-27ad-4d5c-8740-b3fc953c63c2. -->
+<checkpoint date="09.11.2026" time="11:58" reason="usage-week-99" usage_7d="99" resets_at_7d="11.11.2026 14:00"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_favorites_reserve_20261109_0840.xml">
+
+  <environment>
+    <item name="рабочая программа" checked="11:56">GUI и моды перезапущены пользователем 11:29:57 на коде с mtime 10:04 (файлы в 10:04 менял ДРУГОЙ чат, продолжавший чекпоинт 0840 - его работу не затирать, сначала посмотреть git diff и его чекпоинт, если появился). Данные: chains counter 9, цепочки chain-4..chain-9, наборов 2, hop_counter 4; служебной цепочки у Proxy-3 (SystemProxy3 :1017, VLESS, system_proxy) НЕТ.</item>
+    <item name="процессы" checked="11:58">Своих фоновых процессов и сабагентов нет.</item>
+  </environment>
+
+  <done>
+    <item id="diag-onbridge">Причина бага 1 (On-Bridge Profile-3 выключается): GUI создаёт служебную цепочку на свежих данных (make_onbridge_chain для Proxy-3 проходит, проверено на копии в памяти), затем сторож мода chains перезаписывает весь ключ chains старым снимком (откатился и counter). Дыра в моём merge-исправлении: _save_data делал self._bases = {id(data)} - переподбор в середине прохода (_set_hop_ref загружает свои данные) стирал базу прохода, следующее сохранение прохода (например _sync_pool служебной цепочки) шло без базы = старый снимок целиком.</item>
+    <item id="fix-bases">Исправлено в C:\proj\vless2socks\mods\chains\chains_watcher.py (CRLF сохранён): базы копятся (_remember(data) хранит (data, копия); id не переиспользуется), очистка в начале прохода; сохранение без базы больше НИКОГДА не пишет снимок - пропускается с логом, data становится сохранённым. Тесты tests\test_chains_merge.py: класс StepBaseTest (2 теста) - новые.</item>
+  </done>
+
+  <remaining>
+    <item n="1">Прогон после fix-bases: tests.test_chains_merge tests.test_chains_mod tests.test_chains_fast tests.test_chains_socket - 157, падает 1: tests.test_chains_mod.OnBridgeWatcherTest.test_bridge_that_does_not_carry_the_node_is_rotated. Вероятно _rotate_bridge сохраняет данные, не зарегистрированные _remember (теперь такое сохранение пропускается). Найти в chains_watcher.py все места, где данные загружаются (self.load()) и потом идут в _save_data / _set_hop_ref, и регистрировать их _remember сразу после загрузки; затем полный набор тестов цепочек и apps.</item>
+    <item n="2">Баг 2: CLI Profile-3 (Vendor C CLI, порт 1017) - тост "Ошибка IP: 66.151.34.182. Ожидался: 195.133.53.23 - Запуск заблокирован", а GUI показывает закреплённый IP Profile-3 66.151.34.182. Найти, откуда лаунчер CLI берёт ожидаемый IP (grep "Ожидался" по проекту; профили SystemProfile, mods\profiles\store.py, батники proxys\*), почему он расходится с GUI (устаревшая копия ожидаемого IP / другой профиль). Исправить без правки данных пользователя без его согласия.</item>
+    <item n="3">Остальное - как в C:\proj\vless2socks\checkpoints\CHECKPOINT_favorites_reserve_20261109_0840.xml remaining 2-7 (окна Избранное/fast/резерв и т.д.), с учётом того, что другой чат мог часть уже сделать (git diff, файлы с mtime после 08:40).</item>
+    <item n="4">Не делать без команды пользователя: коммит и push, перезапуск GUI и модов (fix-bases заработает только после перезапуска мода chains), правка/остановка/резерв реальных узлов, правка данных профилей.</item>
+  </remaining>
+
+  <sync generated="2026-11-09T11:58:00+03:00" since="2026-11-09T08:40:00+03:00" transcript="C:\Users\Admin\.claude-6\projects\C--Users-Admin-Downloads-Cli-Profile-6\e912e214-27ad-4d5c-8740-b3fc953c63c2.jsonl">
+    <skills/>
+    <repos/>
+    <specs_no_git/>
+  </sync>
+  <progress/>
+
+  <rules>
+    <rule>Правила - как в CHECKPOINT_favorites_reserve_20261109_0840.xml (тесты .venv\Scripts\python.exe -X utf8; CRLF у chains_watcher.py, chains_texts.py, chains_picker.py; патчи python-скриптами с newline=""; коммит и перезапуск только по команде; ключи и URL не печатать; тексты по-русски, прямые кавычки, дефис).</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Запускать после сброса недельного окна (11.11.2026 14:00).
+Продолжи исправление багов vless2socks (C:\proj\vless2socks, ветка feature/apps-mod).
+Сначала прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_onbridge_revert_20261109_1158.xml и предыдущий C:\proj\vless2socks\checkpoints\CHECKPOINT_favorites_reserve_20261109_0840.xml; проверь, не появился ли более новый чекпоинт другого чата (ls -t checkpoints) и что изменено после 08:40 (git diff --stat), чтобы не затереть чужую работу.
+Шаг 0 - синхронизация: блок sync пуст - пропустить.
+Затем remaining 1 (дочинить fix-bases и тест rotate), 2 (баг ожидаемого IP CLI Profile-3), потом коротко отчитайся и спроси разрешения перезапустить мод chains (и GUI, если нужно); после перезапуска пользователь включает On-Bridge у Profile-3 снова - проверить чтением, что служебная цепочка Proxy-3 держится.
+Не делать без команды пользователя: коммит и push, перезапуск программы и модов, правка или остановка узлов и данных профилей.
+]]></continue_prompt>
+</checkpoint>

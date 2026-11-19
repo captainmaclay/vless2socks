@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: vless2socks главный узел + системный TUN + обход TUN по белому списку, LeakGuard. Остановлено безопасно: 5-часовой лимит 85% 16.11.2026 15:50.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_main_20261114_2115.xml. Сессия 6248bae6-172f-4ee1-b305-f18bc42e8fdc (профиль ~/.claude-6). Продолжать по continue_prompt. -->
+<checkpoint date="16.11.2026" time="15:50" reason="usage-85" usage_5h="85" resets_at="16.11.2026 20:00"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_main_20261114_2115.xml">
+
+  <environment>
+    <item name="сеть" checked="14:53">Wi-Fi www.ed-it.ru, IP 192.168.1.199. С 13:57:42 16.11 VLESS-Reality к зарубежным un1 напрямую через Wi-Fi не проходит (14/100 серверов работают напрямую: bru*, ru1, at3, kz4/6/7, kr1, md1, sw1, sw2), через туннель Happ - 54/100. Причина - сеть провайдера (похоже на DPI/ТСПУ), не LeakGuard и не vless2socks. Данные: scratchpad wh_summary.txt (см. ниже).</item>
+    <item name="узлы профилей" checked="14:50">1326, 1099, 1327, 1308 не работают (мосты цепочек 13/16/17/21 - только зарубежные un1, пулы pool silent); 1306 работает (chain-19 на AmneziaWG); 1313 с перебоями.</item>
+    <item name="LeakGuard" checked="14:30">StrictFirewall включён (L1.block с 15.11 18:15, L1.allow переприменён 16.11 14:09). Новая сборка LeakGuard собрана (dotnet Release), но НЕ развёрнута в bin (build.bat не запускался, GUI работает со старой).</item>
+    <item name="vless2socks" checked="15:50">Рабочая программа работает со СТАРЫМ кодом, не перезапускалась. Web UI отдаёт старый frontend/dist (npm run build не делался). system_tun не включался, runtime/system_tun.json нет, bin\xray-direct.exe нет.</item>
+    <item name="git" checked="15:50">vless2socks ветка dev, ничего не закоммичено; в дереве много чужих незакоммиченных правок (dirty 226). C:\myFiles\leakGuard - изменения сабагента L не закоммичены (поверх чужих незакоммиченных).</item>
+    <item name="тестовые процессы">Все тестовые xray из scratchpad убиты, pktmon остановлен (сабагент захвата пакетов остановлен на середине - проверить: pktmon status; если идёт - pktmon stop, pktmon filter remove).</item>
+  </environment>
+
+  <done>
+    <item id="diagnose">Разбор отказа VLESS: см. environment. Важная ловушка: curl с --noproxy '*' отключает и --socks5-hostname (запрос идёт мимо прокси через Happ) - для проверок убирать *_PROXY из окружения, флаг не использовать. В окружении HTTPS_PROXY=127.0.0.1:1306.</item>
+    <item id="data">Замер Happ vs Wi-Fi: C:\Users\Admin\AppData\Local\Temp\claude\c761ecf202704c8f\6248bae6-172f-4ee1-b305-f18bc42e8fdc\scratchpad\wh_summary.txt, wh_results.json, wifi_happ_test.py (скрипт пробы напрямую/через Happ - пригоден как образец пробы для набора прямых).</item>
+    <item id="contract">Контракт функции: C:\proj\vless2socks\build\system_tun_brief.md (основная часть + "Дополнение 16.11.2026: обход TUN для отдельных узлов и цепочек").</item>
+    <item id="T">vless2socks\system_tun.py (mihomo TUN v2s-system, runtime/system-tun/, API SystemTunSpec/build_config/start/stop/status/wait_started/write_leakguard_state) + tests\test_system_tun_runtime.py 23/23, test_app_tun 51/51. Решения: маршруты /1, strict-route выкл, DNS redir-host DoH, direct_domains, петля исключается sendThrough (bin\xray.exe в direct_programs НЕ передавать).</item>
+    <item id="A">Ядро: settings_manager.py (system_tun, port 1888, диапазон 1024-55535, резерв port и port+10000, system_tun_port_problem возвращает "" если ок, app_tun_vpn_clients + v2s-system), chains_model.py (service system_tun первая/неудаляемая, ensure_system_tun_chain(data,nodes,port,enabled,create)->(chain,changed), set_tun_bypass, tun_direct_plan, leakguard_state), chains_failover.py, subscriptions.py, gui.py (_system_tun_tick каждые 4 с, _system_tun_stop, пункт меню и значок мимо TUN, xray-direct.exe в опознании), mods\chains (watcher/console/texts), vless2socks\xray\config_builder.py (system_tun_mode, apply_system_tun, effective_send_through, ensure_direct_xray), MODS_CONTRACT.md. tests\test_system_tun_core.py 29/29; chains_mod+system_tun 196/196. Падение test_needed_nodes_reads_the_settings - не наша регрессия (чужой "экономный старт" lean_reserve).</item>
+    <item id="W">Web UI: настройки (переключатель, порт, белый список), главный узел первым в цепочках, флаг "Напрямую, мимо TUN" у узлов и цепочек, значок, эндпоинты GET/PUT /api/settings/system_tun, PATCH /api/chains/{cid} tun_bypass, типы, мок, e2e (ui.systun, api.systun, main.tunbypass). run_shards --affected ALL GREEN 621 тест, tsc чисто. Вне зоны: host_web/overview.py и host_web/proxies.py (ключ tun_bypass).</item>
+    <item id="L">LeakGuard C:\myFiles\leakGuard: SystemTun.cs (новый), Store.cs, Servers.cs, Steps.cs, Awg.cs, lg/Program.cs (apply --only-if-on --reason), GUI MainForm.Watcher.cs (автопереприменение L1.allow, дебаунс 5 с), tests SystemTunTests.cs; v2s-system как туннель; xray-direct.exe - только к белому списку direct[] + pool; bin\xray.exe без прямого правила при включённом system_tun; фолбэк. Release build ok, тесты 81/81. SPEC.md 3г, README.</item>
+    <subagents>Все сабагенты завершены (T, A, W, L, диагностические). A остановился по лимиту: из последней доработки сделан только п.3 (проверка теста), пункты 1, 2, 4 не начаты; файлы целостны.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">КРИТИЧНО (до любого включения опции): набор "Главный узел - прямые". Сейчас пул hop1 главного узла = "Все VLESS" - при включении все VLESS уйдут напрямую через xray-direct и упавшие зарубежные не заведутся. Сделать: служебный набор Избранного с признаком auto/manual; проба напрямую (временный xray-direct с sendThrough физ. IP, socks, https://www.google.com/generate_204, параллельно, ~8 с, env без *_PROXY, без --noproxy); пул hop1 = набор; напрямую идут только узлы набора + tun_bypass; перепроверка кнопкой (Tk) и функцией для web UI, раз в 30 мин и при смене сети (физ. IP/шлюз), ручные не удалять; пустой набор - главный узел и TUN не поднимаются, статус "нет узлов, работающих напрямую"; меньше 2 живых - предупреждение. Править: chains_model.ensure_system_tun_chain, gui._system_tun_supervise, config_builder (кто direct). Тесты.</item>
+    <item n="2">host_web/settings.py: подключить ключ system_tun (GET/PUT, port_problem, ensure chain, set_tun_bypass) + поля VIEW для web UI: состав набора прямых, статус проб, refresh; затем web UI: показать набор прямых и кнопку "обновить прямые" в настройках главного узла (Settings.tsx), e2e.</item>
+    <item n="3">Документация: раздел про набор прямых в MODS_CONTRACT.md (сейчас описана устаревшая схема "Все VLESS") и в build\system_tun_brief.md.</item>
+    <item n="4">Полная проверка: python unittest затронутых модулей (.venv\Scripts\python.exe -m unittest tests.test_system_tun_core tests.test_system_tun_runtime tests.test_chains_mod tests.test_app_tun ...), cd webui_proto/frontend и npx tsc --noEmit, node webui_proto/e2e/run_shards.mjs --full два раза до ALL GREEN (скилл vless2socks-tests). LeakGuard: dotnet build Release + tools\test_shards.ps1.</item>
+    <item n="5">Отчёт пользователю и вопрос о живой проверке. Только по явному "да": npm run build во frontend; перезапуск vless2socks; закрыть GUI LeakGuard и build.bat; включить system_tun (UAC); проверить runtime/system_tun.json, lg plan (белый список, xray.exe [нет правила]), lg strict on / lg check (v2s-system в туннелях), что узлы профилей 1326/1099/1327/1308 заработали через главный узел, автосмену узла и строку в C:\ProgramData\LeakGuard\log.txt.</item>
+    <item n="6">Не делать без явной команды: коммит/push vless2socks и leakGuard, перезапуск рабочих программ (vless2socks, LeakGuard, Happ), включение TUN, lg apply/revert/strict, правила брандмауэра, auditpol.</item>
+  </remaining>
+
+  <sync generated="2026-11-16T15:49:50+03:00" since="2026-11-16T14:17:15+03:00" transcript="C:\Users\Admin\.claude-6\projects\C--Vendor-C-Profiles-Cli-Profile-6\6248bae6-172f-4ee1-b305-f18bc42e8fdc.jsonl">
+    <skills>
+    </skills>
+    <repos>
+      <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="226" ahead="0" commits_in_chat="0" touched="MODS_CONTRACT.md, chains_failover.py, chains_model.py, gui.py, host_web/overview.py, host_web/proxies.py, mods/chains/chains_console.py, mods/chains/chains_texts.py, mods/chains/chains_watcher.py, settings_manager.py, subscriptions.py, tests/test_system_tun_core.py, tests/test_system_tun_runtime.py, vless2socks/system_tun.py, vless2socks/xray/config_builder.py, webui_proto/API.md, webui_proto/backend/main_ui/proxies.py, webui_proto/backend/main_ui/sandbox/overview.py, webui_proto/backend/main_ui/sandbox/proxies.py, webui_proto/backend/server.py, webui_proto/docs/main/api_overview.md, webui_proto/docs/main/api_proxies.md, webui_proto/e2e/tests/api.systun.spec.ts, webui_proto/e2e/tests/main.proxies.api.spec.ts, webui_proto/e2e/tests/main.tunbypass.spec.ts, webui_proto/e2e/tests/ui.systun.spec.ts, webui_proto/frontend/src/App.tsx, webui_proto/frontend/src/api.ts, webui_proto/frontend/src/components/ChainDetail.tsx, webui_proto/frontend/src/components/ChainList.tsx, webui_proto/frontend/src/components/Settings.tsx, webui_proto/frontend/src/gen/api-types.ts, webui_proto/frontend/src/gen/openapi.json, webui_proto/frontend/src/main/overview/Card.tsx, webui_proto/frontend/src/main/overview/api.ts, webui_proto/frontend/src/main/proxies/NodePanel.tsx, webui_proto/frontend/src/main/proxies/api.ts, webui_proto/frontend/src/main/proxies/index.tsx, webui_proto/frontend/src/main/shared/systun.tsx, webui_proto/frontend/src/mock.ts"/>
+    </repos>
+    <specs_no_git>
+    </specs_no_git>
+  </sync>
+
+  <progress title="сабагенты" stage="8" total="8" elapsed_sec="4106" tokens_new="1450738" tokens_out="378285" tokens_cache="74789485">
+    <stage n="1" name="Concurrency limit hypothesis" min="15" status="done" actual_sec="276"/>
+    <stage n="2" name="Timeline of VLESS failure" min="15" status="done" actual_sec="166"/>
+    <stage n="3" name="Packet capture of Reality stal" min="15" status="done" actual_sec="322"/>
+    <stage n="4" name="Count VLESS via Happ vs Wi-Fi" min="15" status="done" actual_sec="1336"/>
+    <stage n="5" name="T: system_tun runtime module" min="15" status="done" actual_sec="520"/>
+    <stage n="6" name="A: core main node + chains" min="15" status="done" actual_sec="1304"/>
+    <stage n="7" name="W: web UI for main node" min="15" status="done" actual_sec="96"/>
+    <stage n="8" name="L: LeakGuard dynamic main-node" min="15" status="current" actual_sec="84"/>
+  </progress>
+
+  <rules>
+    <rule>Делать быстро через сабагентов (указание пользователя). Сабагентам давать контракт build\system_tun_brief.md и раздельное владение файлами (ядро / web UI / LeakGuard / TUN-модуль).</rule>
+    <rule>vless2socks: коммит, push, перезапуск рабочей программы, живая проверка TUN/UAC - только по команде пользователя (память vless2socks-mods). Делать ровно сказанное (память feedback-exact-instruction).</rule>
+    <rule>LeakGuard: apply/revert, strict on, правила брандмауэра, build.bat поверх работающего GUI, перезапуск - только с явным да.</rule>
+    <rule>Проверки curl: env без *_PROXY и --socks5-hostname; НЕ --noproxy '*'.</rule>
+    <rule>Тесты vless2socks - скилл vless2socks-tests (run_shards.mjs --affected после правок, --full x2 перед отчётом, tsc --noEmit); python - .venv\Scripts\python.exe -m unittest (pytest не установлен).</rule>
+    <rule>Типографика: прямые кавычки, дефис, без ёлочек (тесты текстов падают на ёлочках).</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks: главный узел + системный TUN + обход TUN по белому списку, согласованный с LeakGuard (C:\proj\vless2socks, C:\myFiles\leakGuard).
+Сначала прочитай целиком точку остановки C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1550.xml и контракт C:\proj\vless2socks\build\system_tun_brief.md, загрузи скиллы vless2socks-tests, progress-status.
+Затем python -I C:\Users\Admin\.claude-6\skills\progress-status\scripts\progress.py resume C:\proj\vless2socks\checkpoints\CHECKPOINT_system_tun_20261116_1550.xml.
+Шаг 0 - синхронизация: блок skills пуст - пропустить. Репо vless2socks в sync - функция недоделана (remaining 1 критичен), а по правилам проекта коммит/push vless2socks только по команде пользователя: НЕ коммитить и НЕ пушить, только перечислить и спросить пользователя после remaining 4. leakGuard - тоже не коммитить.
+Затем сделай remaining 1-4 через сабагентов (раздельное владение файлами: ядро+host_web - один сабагент, web UI - другой после появления API ядра), затем remaining 5: короткий отчёт и вопрос о живой проверке.
+Ограничения: не перезапускать vless2socks/LeakGuard/Happ, не включать TUN, не трогать брандмауэр, не коммитить/пушить без явной команды. curl-проверки без --noproxy, env без *_PROXY.
+В конце коротко отчитайся: что сделано по набору прямых, результаты тестов (unittest, tsc, run_shards --full x2, LeakGuard tests), что нужно для живой проверки.
+]]></continue_prompt>
+</checkpoint>

@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: vless2socks - пульт профилей, служебные названия, drag and drop. Остановлено безопасно: 5-часовой лимит 85% 02.11.2026 16:10.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_systemprofile_20261030_1804.xml. Сессия c05e0e7b-a8c2-4275-969e-ca0428d2e08d (профиль .claude-4 = SystemProfile 4, сокет 1018). -->
+<checkpoint date="02.11.2026" time="16:10" reason="usage-85" usage_5h="85" resets_at="02.11.2026 17:30" usage_7d="81" resets_at_7d="03.11.2026 04:00"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_systemprofile_20261030_1804.xml">
+
+  <environment>
+    <item name="git" checked="16:10">Ветка main, последний пуш 098234a. Всё ниже НЕ закоммичено и не запушено (WSL CLI, нейминг ярлыков, Chrome, пульт, служебные названия). Пушить только по команде.</item>
+    <item name="GUI vless2socks" checked="15:55">Запущен пользователем в 15:49 со старым кодом (до кнопки ⇅ и служебных названий). Перезапускает только пользователь.</item>
+    <item name="Пульт профилей" checked="15:55">Запущен старый процесс 15:31 (PID 38432/56624, без QUIT/VERSION, без DPI-фикса). Пользователю: закрыть его из трея "Закрыть пульт", потом вкладка "Профили".</item>
+    <item name="Ярлыки" checked="14:40">Рабочий стол: 1_CLI..5_CLI, 1_GUI..5_GUI, 1_WSL_CLI..5_WSL_CLI; 12 старых копий-дубликатов оставлены со старыми именами.</item>
+    <item name="Chrome-батники" checked="14:40">470 батников Chrome_Socket_P.bat переписаны на chrome_launch.py (проверка IP); старые - C:\proj\vless2socks\backups\chrome_bats_20261102_144052\.</item>
+  </environment>
+
+  <done>
+    <item id="naming">Ярлыки {L}_CLI / {L}_GUI / {L}_WSL_CLI (system_profiles.shortcut_name, rename_profile_shortcuts.py), спеки поправлены; правило в памяти shortcut-naming-systemprofile.md.</item>
+    <item id="chrome">chrome_launch.py (SPEC 19): кнопка "◎ Chrome" у прокси и профилей, порт из vless2socks в момент клика, verify_and_notify --no-profile-gate, отказ при открытом экземпляре с другим портом, WebRTC-флаг, ensure_instance для новых прокси, --rewrite-bats. tests/test_chrome_launch.py.</item>
+    <item id="badges">Бейджи CLI/GUI/WSL-CLI кликабельны (SPEC 18.2, overview_view.CardModel.badge_clicks, system_profiles.find_shortcut); найден и добавлен import os в gui.py.</item>
+    <item id="console">profiles_console.py (SPEC 20): отдельный процесс, AppUserModelID vless2socks.ProfilesConsole, порт 10198 (SHOW/PING/QUIT/VERSION), трей, S/M/L, прокрутка, крестик в трей, кнопка "⌂ vless2socks", вкладка "🧩 Профили" в GUI, пункт трея, автооткрытие при старте (настройка profiles_console_autostart), DPI-aware + WM_SETICON (20.5), замена устаревшего пульта по VERSION. Воркеры GUI через _run_bg (без сильной ссылки на окно - фикс Tcl_AsyncDelete). tests/test_profiles_console.py (15 тестов).</item>
+    <item id="sid-partial">Шаг 1 новой задачи (SPEC 21, спека ещё НЕ написана): service_names.py (Proxy-n в cfg "sid", Profile-id), GUI назначает sid при загрузке и в save_all; system_profiles: pin пишет pinned_sid, link_node_sids (миграция при загрузке GUI, _link_profile_sids), sid_mismatch; verify_and_notify гейт проверяет sid; IPC SP_SET_NAME (имя percent-encoded) и SP_SET_ORDER (id,id,...); GET_SYSTEM_PROFILES отдаёт node.sid; кнопка "…" у карточек прокси и профилей (show_service_names: меню со служебным названием, именем, связями; клик копирует); i18n sid_* и sort_default_*_tip.</item>
+    <item id="order-partial">Шаг 3 начат (SPEC 22, спека ещё НЕ написана): ordering.py (SORT_DEFAULT_KEY, sort_key, reorder, move), tooltip.py, system_profiles.display_ordered / set_positions, кнопка ⇅ в строке вида Обзора с тултипом по состоянию (toggle_sort_default, _style_sort_default_btn, _sort_default). Сортировка карточек по ней в _render_overview ЕЩЁ НЕ применена, DnD ещё нет.</item>
+    <subagents>Сабагентов не было.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Тесты tests.test_proxy_groups TestOverviewViewBarOrder: 2 падения (test_no_gap_when_no_tab_is_open, test_tabs_come_after_a_divider_not_between_view_buttons) - в строке вида добавилась кнопка ⇅ между сегментом и разделителем; обновить ожидания тестов.</item>
+    <item n="2">Порядок в Обзоре: в gui._render_overview взять pool из упорядоченного списка (ordering.sort_key(cfg dnd_pos, inst.get_order(), self._sort_default(), global_id)), self.instances не пересортировывать (страницы вкладок прокси); _sp_rows -> system_profiles.display_ordered(data, self._sort_default()).</item>
+    <item n="3">Drag and drop в overview_view.OverviewView: нажатие на карточку не на кнопке/бейдже, порог 6px, карточка следует за курсором, линия вставки, отпускание -> on_card_reorder(ключи секции в новом порядке) только внутри своей секции (между заголовками). GUI: профили (ключи (SP_CARD, pid)) -> system_profiles.set_positions через _sp_change; прокси -> cfg["dnd_pos"] = ordering.reorder(все показанные ключи, секция) и save_all. Drop в режиме "по умолчанию" выключает его и сохраняет показанный порядок.</item>
+    <item n="4">Пульт: шапку разбить на 2 строки (заголовок; S/M/L, ⇅ с тултипом, ⌂ vless2socks) - L не помещался; геометрию хранить в логических px (делить/умножать на SCALE; старое сохранённое значение уже логическое), по умолчанию M 410x768 ("рабочее соотношение" со скриншота пользователя); переименование имени профиля (двойной клик/✎ -> Entry -> IPC SP_SET_NAME с urllib.parse.quote); кнопка "…" (служебное название Profile-N, узел Proxy-n, имя; клик копирует); DnD карточек -> IPC SP_SET_ORDER; сортировка rows по ⇅ (settings sort_default) + REFRESH в GUI после переключения.</item>
+    <item n="5">Переименование профиля в Обзоре уже есть (✎ -> set_name), служебное Profile-N не меняется; проверить, что имя по умолчанию пустое показывается как Profile-N (service_names.shown_name).</item>
+    <item n="6">Тесты: service_names (ensure_proxy_sids: новые, дубликаты, сохранение), system_profiles (pinned_sid при pin, link_node_sids, sid_mismatch, display_ordered, set_positions), verify gate при подмене узла, ordering.reorder/move, IPC SP_SET_NAME/SP_SET_ORDER, DnD в OverviewView (имитация событий), пульт (rename/order/sort). Прогон: .venv\Scripts\python.exe -m unittest discover -s tests -t . (известные падения: test_telegram_proxy_dispatcher, test_watcher_gui menu).</item>
+    <item n="7">Спеки: SYSTEM_PROFILE_SPEC.md раздел 21 (служебные названия: Proxy-n / Profile-N, неизменны, связь закрепления по pinned_sid, гейт, кнопка "…", IPC) и 22 (DnD и ⇅: где хранится dnd_pos, sort_default в settings - всё в бэкапах, тултипы, пульт и GUI общие), строки в разделе 0, MODULES.md (service_names.py, ordering.py, tooltip.py). Обновить память vless2socks-systemprofile.md.</item>
+    <item n="8">Не делать без явной команды: коммит, пуш, релиз; перезапуск GUI vless2socks; убийство процессов пульта пользователя.</item>
+  </remaining>
+
+  <rules>
+    <rule>Не пушить и не коммитить без команды; не перезапускать GUI vless2socks; не удалять бэкапы.</rule>
+    <rule>Правки строк с обратными слешами и \n - через Edit, не через sed/heredoc (ломали файлы).</rule>
+    <rule>Новые методы gui.py, которые нужны тестовым приложениям, добавлять в _BORROWED (tests/test_proxy_groups.py стр. 148) и в списки tests/test_subscriptions.py.</rule>
+    <rule>Тесты: .venv\Scripts\python.exe -m unittest tests.(модуль). Тесты не должны запускать реальный пульт (tests/__init__.py подменяет profiles_console.open_console) и не писать в proxys / C:\MyFiles\Proxy.</rule>
+    <rule>GUI-проверки только в фоне: окна не показывать; снимки Tk-окон из Frame - отрисовкой дерева виджетов в PIL (PrintWindow вне экрана даёт мусор); пример: scratchpad console_shot.py.</rule>
+    <rule>Все настройки и флаги - в settings.json / instances.json / system_profiles.json (попадают в бэкапы .hbak).</rule>
+    <rule>Ярлыки SystemProfile: {L}_CLI, {L}_GUI, {L}_WSL_CLI без скобок.</rule>
+    <rule>Типографика: прямые кавычки, дефис, без длинных тире и ёлочек; ответы по-русски.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks: служебные названия, переименование, drag and drop с кнопкой сортировки (C:\proj\vless2socks).
+Сначала прочитай целиком точку остановки C:\proj\vless2socks\checkpoints\CHECKPOINT_systemprofile_20261102_1610.xml (что сделано, состояние, правила) и скилл gui-background-tests.
+Задача пользователя: (1) у каждого прокси и профиля служебное название (Proxy-n / Profile-N), неизменное, видно по кнопке "…" в Обзоре и в пульте, по нему связываются соединения; пользовательское имя изменяемо (в пульте и в Обзоре) и не влияет на служебное; (2) drag and drop карточек прокси и профилей в Обзоре и профилей в пульте, порядок в бэкапах; (3) кнопка ⇅ "отсортировать по умолчанию": нажата (горит) - по номеру (#, {L}), отжата - пользовательский порядок DnD, тултип по состоянию; общая для пульта и GUI; (4) пульт: соотношение M 410x768 как рабочее.
+Сделай пункты remaining 1-7 по порядку. Не коммить, не пушь, GUI vless2socks не перезапускай. В конце коротко отчитайся: что сделано, результаты тестов, что пользователю сделать (закрыть старый пульт из трея, перезапустить vless2socks).
+]]></continue_prompt>
+</checkpoint>

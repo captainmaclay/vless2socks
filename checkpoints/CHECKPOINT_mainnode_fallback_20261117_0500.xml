@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки по просьбе пользователя: remaining 1-7 из CHECKPOINT_mainnode_fix_20261117_0355.xml выполнены 6 opus-сабагентами, кроме рестарта backend WebUI и скриншота. -->
+<checkpoint date="17.11.2026" time="05:00" reason="user-checkpoint"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_mainnode_fix_20261117_0355.xml">
+
+  <environment>
+    <item name="мод цепочек">Один экземпляр, PID 41072 -> 57892, VERSION 1794878059 (новый код), PING OK на :10196, runtime\mods\chains\instance.lock = 57892. Рестарт один (04:28:36); старую копию 19616 новая убила по замку через 30 s.</item>
+    <item name="главный узел chain-22">UP с 04:33:18 на :1888 через Proxy-4 (set-4); curl 04:49:42 -> 204 0.41 s, IP 5.83.150.97. Запущен вручную POST /api/chains/chain-22/start. system_tun.enabled = false (проверено 04:52:58).</item>
+    <item name="On-Bridge">Все 6 отвечают 204, IP выхода как ожидалось: 1900 45.87.241.241, 1901 196.19.243.166, 1902 45.149.80.118, 1903 154.30.133.105, 1907 45.130.126.21 (поднялась сама в 04:48:59 на Proxy-216), 1909 72.56.180.46.</item>
+    <item name="WorkProxy chain-24/25">НЕ подняты: "выход не отвечает", probe_split через :1910 и :1030 неуспешен, к :2009 соединений от WG узла :1030 нет; NODE_RESTART Proxy-7 каждые 2-3 мин.</item>
+    <item name="WebUI">frontend\dist пересобран (index-AO1VzniC.js), но backend webui_proto (:8765) НЕ перезапущен - живое окно показывает старый фронт (нет via_main, баннера, янтарного пояснения).</item>
+    <item name="данные">set-4 service=system_tun_direct, auto=[]; set-5 "прямые 2" без service/auto; failover=["set-2","set-11"]; bridge/sets chain-14/16/21 и hop1 chain-25 = ["set-2","set-11"]; hop1 chain-22 = ["set-4","set-10"].</item>
+    <item name="бэкапы">C:\proj\vless2socks_backups\settings_before_set4_fix_20261117_041049.json, settings_before_failover_set11_20261117_041005.json, settings_before_restart_checks_20261117_044544.json.</item>
+    <item name="LeakGuard, gui.py, git">Не трогались; ничего не коммитилось.</item>
+  </environment>
+
+  <done>
+    <item id="fallback">Запасной путь главного узла на набор прямых: chains_watcher.py (_keep_up, _fallback_via, _fallback_bad, FALLBACK_RECHECK_S=120), текст main_fallback в chains_texts.py, chains_model.system_tun_direct_sids; tests\test_chains_fallback.py 8 OK. В текущих данных не срабатывает: set-4 уже в своём пуле hop1 chain-22. Живьём не проверен.</item>
+    <item id="set4">ensure_direct_set подхватывает существующий набор с именем DIRECT_SET_NAME вместо дубля; данные исправлены.</item>
+    <item id="step">chains_watcher._run_parallel: шаг не ждёт цепочку дольше STEP_WAIT_S=60, занятая пропускается; в живом логе "left running alone" есть.</item>
+    <item id="unit-sets">chains_failover.unit_sets: юнит наследует наборы hop1 цепочки + failover; tests\test_chains_unit_sets.py 8 OK. Живьём не проверено.</item>
+    <item id="instance-lock">mod_host.InstanceLock (instance.lock, PREVIOUS_WAIT_S=30, adopt_running в restart_cli), ожидание в chains_console._start_watcher и apps_console; кеш VIEWS с языком в ключе; tests\test_mod_instance_lock.py 33 OK. Проверено живым рестартом.</item>
+    <item id="split-probe">chain_runtime.probe_split: выход через WG-узел с раздельной маршрутизацией проверяется по частным адресам AllowedIPs; tests\test_chain_split_probe.py 9 OK.</item>
+    <item id="specs-front">MODS_CONTRACT.md (:226-238, :636-654, :1582-1587, :1648-1666), build\system_tun_brief.md, build\system_tun_direct_api.md; ChainDetail.tsx:157 янтарное пояснение при state=up; tsc 0.</item>
+    <item id="tests">run_shards --affected ALL GREEN (47 шардов, 297 тестов); --full дважды ALL GREEN (64 шарда, 664 теста, 3m59s и 3m30s). main.mods#1/2 во всех трёх прогонах OK* (падает под нагрузкой, в одиночку проходит). Известное красное до правок: test_chains_model.StartTiersTest.test_needed_nodes_reads_the_settings.</item>
+  </done>
+
+  <remaining>
+    <item n="1">Перезапустить backend webui_proto (не gui.py) и снять headless-скриншот вкладки цепочек - не сделано.</item>
+    <item n="2">WorkProxy chain-24/25: найти, почему WG узла :1030 не ходит через dialerProxy в :2009. Предположение: _check (chains_watcher.py:1244-1290) перезапускает цепочку вместе с узлом :1030 при каждой неудаче без паузы, рукопожатие не успевает. Противоречие: мод пишет "bridge1 не отвечает", а ручной probe-1 в то же время успешен.</item>
+    <item n="3">Хост gui.py отвечал "gui busy" на NODE_LIST (:10199) 04:34-04:42, step() мода молча выходил с host_down. Вероятная причина: gui.py:8858-8874 _ipc_on_gui не отменяет запрос после таймаута. gui.py править только по команде пользователя.</item>
+    <item n="4">Дефекты без правки: chains_watcher.py:480-485 host_down без записи в лог; _start_on_demand (~:1872) + pool_candidates (chains_model.py:1908) идут в порядке пула - мёртвые set-2 впереди живых set-11 (из-за этого chain-17 поднималась 20 мин); mod_host.py:617-647 исход "killed" не логируется, старая копия 30 s продолжает менять цепочки; STATE показывает устаревшие юниты chain-17.</item>
+    <item n="5">Не проверено живьём: запасной путь главного узла, наследование наборов новым юнитом (chain-13 unit-3 был активным основным - не пересоздавали).</item>
+    <item n="6">main.mods#1/2 стабильно OK* - разобрать чувствительность к нагрузке (логи webui_proto\e2e\test-results\shards\load_*).</item>
+  </remaining>
+
+  <notes>Подробные замеры живых проверок: C:\proj\vless2socks\checkpoints\NOTES_restart_checks_20261117.md.</notes>
+
+  <rules>
+    <rule>system_tun на всю систему НЕ включать без явной команды; главный узел проверять изолированно на :1888.</rule>
+    <rule>LeakGuard, рестарт и правка gui.py, UAC, узел :1015/SystemProfile, коммит и push - только по команде пользователя.</rule>
+    <rule>Сабагенты - model "opus", раздельное владение файлами; у run_shards свой TEMP.</rule>
+    <rule>curl - с пустыми *_PROXY и --socks5-hostname. Тесты - только run_shards.mjs + точечные unittest/pytest, tsc. GUI - только headless.</rule>
+    <rule>Типографика: прямые кавычки, дефис, без ёлочек.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks (C:\proj\vless2socks). Прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_mainnode_fallback_20261117_0500.xml и NOTES_restart_checks_20261117.md. Загрузи скиллы vless2socks-tests и gui-background-tests.
+Выполни remaining по номерам через opus-сабагентов: сначала п.1 (рестарт backend webui_proto и headless-скриншот цепочек), затем п.2 (WorkProxy) и п.4; п.3 (gui.py) - только после явного согласия пользователя.
+Ограничения: не включать system_tun, не трогать LeakGuard и gui.py, не коммитить и не пушить без команды.
+]]></continue_prompt>
+</checkpoint>

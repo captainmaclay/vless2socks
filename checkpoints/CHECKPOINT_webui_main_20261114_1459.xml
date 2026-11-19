@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: сабагенты остановлены по просьбе пользователя, затем usage-guard 5h 85% (сброс 18:50). Веб-вид основного окна vless2socks, фаза D - шардированные тесты нового UI.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_main_20261114_1452.xml -->
+<checkpoint date="14.11.2026" time="14:59" reason="usage-85" usage_5h="85" resets_at="14.11.2026 18:50" project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_main_20261114_1452.xml">
+
+  <environment>
+    <item name="хост gui.py" checked="14:52">Не перезапускался. Команда WEB и кнопка "Новый интерфейс" есть только в коде - живой хост их не знает. Перезапуск - только по команде пользователя.</item>
+    <item name="git" checked="14:52">dev = origin/dev, ahead 0. Вся работа фаз B/C/D НЕ закоммичена (намеренно). Чужие незакоммиченные правки (chains_*, proxys\..., logs\...) не трогать. settings.json.34624.45772.tmp в корне - не наш, не трогать.</item>
+    <item name="процессы" checked="14:59">Все 3 сабагента остановлены (TaskStop), их осиротевшие процессы (run_shards --full, playwright, app_window sandbox, vite preview, unittest test_host_web_*, Chrome) убиты; порты 8781-8799, 8800-8879, 9260-9279 свободны. В %TEMP% мусор агентов (v2s_dist_t1/t2, v2s_e2e_t1/t2, v2s_build_t1.log) - можно удалить. tsc --noEmit чисто на момент остановки.</item>
+    <item name="сборка" checked="14:52">frontend\dist пересобран (npm run build) после всех вкладок; gen_types перегенерирован (168 paths), --check OK. Временные сборки агентов фазы C удалены.</item>
+  </environment>
+
+  <done>
+    <item id="p1-4">remaining 1-4 прошлого чекпоинта: импорт host_web (130 ops) и main_ui в песочнице - 9 вкладок, все 35 GET вкладок 200; мьютекс set_app исправлен ("Local\vless2socks-webui-" + app); SSE - один фоновый поток _poll_loop в main_ui\__init__.py, рассылка ctx.emit во все очереди (проверено двумя curl); MainApp useMainEvent("navigate"), дубль в mods\index.tsx убран; api.ts ApiError.code.</item>
+    <item id="tabs">Фаза C закончена сабагентами: overview (фронт src\main\overview\* 6 файлов, e2e 14/14, unittest 15/15, api_overview.md), proxies (фронт src\main\proxies\* 7 файлов, e2e 19/19, tests\test_host_web_proxies.py 18/18, api_proxies.md), settings (localization\index.tsx, e2e main.settings 11/11, unittest 19/19, api_settings.md), bwu (e2e backup/wsl/update 20/20, tests\test_host_web_backup.py 24/24, api_backup.md, POST /backup|wsl/sandbox {reset}).</item>
+    <item id="launch">Кнопка "Новый интерфейс" в шапке Tk + пункт трея (вторая правка gui.py, 12 строк), логика host_web\launch.py, tests\test_host_web_launch.py 6/6; SPEC.md решение 14.</item>
+    <item id="phaseD">tsc чисто, npm run build, gen_types, backend pytest test_api.py 4/4, e2e ui+api+main 108/108 (4.4 мин, одним процессом; main workers:1 в playwright.config.ts, outputDir через E2E_OUTPUT_DIR), API_MAIN.md сведён ссылками на api_*.md, скриншоты агентов просмотрены (overview, proxies, settings 390) - норм.</item>
+    <item id="memory">Память: webui-tests-not-tk.md - для веб-UI не гонять Tk test_shards, только шардированные тесты нового UI.</item>
+    <in_progress>
+      <item agent="runner" state="почти готов">webui_proto\e2e\run_shards.mjs ЕСТЬ (правился 14:57), раздел "Шардированные тесты нового UI" в WORKFLOW.md ЕСТЬ (строка 54), playwright.config.ts уже настраиваемый (E2E_WORKERS, E2E_JSON, PROTO_DATA_DIR, vite preview --outDir WEBUI_DIST). Раннер уже делал --full (e2e\.cache\shards_times.json: шарды ~85-105 с; тяжёлые делятся: mods 2, overview 2, proxies 3, settings 2), манифест e2e\.cache\shards_manifest.json есть - был ли прогон ALL GREEN, неизвестно. Остановлен на доработке карты --affected (может быть не доделана). Не проверены: двойной --full, --affected без изменений = 0 шардов, точечный touch, строка API_MAIN.md "Общее для e2e".</item>
+      <item agent="tests-ovpx" state="частично">Создан e2e\tests\main.overview.api.spec.ts (14:56), не прогнан. НЕ созданы: main.overview2.spec.ts, main.proxies2.spec.ts, main.proxies.api.spec.ts, tests\test_host_web_overview2.py, test_host_web_proxies2.py. Остановлен посреди правки frontend\src\main\overview\Card.tsx (контекстное меню и обработчики) - tsc чисто, правку проверить e2e main.overview.</item>
+      <item agent="tests-rest" state="частично">Созданы, ни разу не прогнаны: webui_proto\backend\test_parity.py (14:52), e2e\tests\main.mods.api.spec.ts, main.mods2.spec.ts (14:56), main.settings.api.spec.ts (14:58). НЕ созданы: main.settings2, api-спеки backup/wsl/update, tests\test_host_web_*2.py.</item>
+    </in_progress>
+  </done>
+
+  <remaining>
+    <item n="1">Доделать тремя сабагентами opus параллельно (свои файлы и порты, тесты только своих файлов через run.mjs или run_shards --only; правила - docs\main\AGENT_RULES_C2.md): (a) раннер - проверить/доделать --affected, двойной --full, строка API_MAIN "Общее для e2e" (workers 1 больше не нужен?); (b) overview/proxies - прогнать main.overview.api, проверить Card.tsx, дописать main.overview2, main.proxies2, main.proxies.api, test_host_web_overview2/proxies2; (c) остальные - прогнать test_parity.py, main.mods.api, main.mods2, main.settings.api, дописать settings2, api-спеки backup/wsl/update, test_host_web_*2 по надобности.</item>
+    <item n="2">Когда все готовы: в webui_proto\e2e `node run_shards.mjs --full` (дважды) - ALL GREEN; сравнить время с 4.4 мин; `--affected` без изменений -&gt; 0 шардов. Tk test_shards для веб-UI НЕ гонять (решение пользователя 14.11.2026).</item>
+    <item n="3">Обновить скилл vless2socks-tests (раздел про веб-UI: run_shards.mjs) и запушить скиллы (skills-push) - по согласованию.</item>
+    <item n="4">progress.py: этап 3 "интеграция и тесты" -&gt; done, этап 4 "проверка пользователем".</item>
+    <item n="5">Отчёт пользователю; решения за ним: перезапуск хоста gui.py для живого режима (команда WEB), проверка окна "vless2socks" (кнопка "Новый интерфейс" / main.py --webui main) на живых данных, коммит.</item>
+    <item n="6">Без явной команды не делать: коммит и push, перезапуск хоста, правки живых settings.json/instances.json, START/STOP живых узлов и цепочек, WSL/реестр/обновление.</item>
+  </remaining>
+
+<sync generated="2026-11-14T14:59:18+03:00" since="2026-11-14T13:57:00+03:00" transcript="C:\Users\Admin\.claude-5\projects\C--Vendor-C-Profiles-Cli-Profile-5\16d921a5-85e9-4bf9-8433-502262970b90.jsonl">
+  <skills>
+  </skills>
+  <repos>
+    <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="143" ahead="0" commits_in_chat="0" touched="gui.py, host_web/launch.py, host_web/mods.py, tests/test_host_web_backup.py, tests/test_host_web_launch.py, tests/test_host_web_proxies.py, webui_proto/backend/app_window.py, webui_proto/backend/main_ui/__init__.py, webui_proto/backend/main_ui/backup.py, webui_proto/backend/main_ui/sandbox/backup.py, webui_proto/backend/main_ui/sandbox/mods.py, webui_proto/backend/main_ui/sandbox/overview.py, webui_proto/backend/main_ui/sandbox/proxies.py, webui_proto/backend/main_ui/sandbox/settings.py, webui_proto/backend/main_ui/sandbox/wsl.py, webui_proto/backend/main_ui/wsl.py, webui_proto/backend/test_parity.py, webui_proto/docs/main/AGENT_RULES_C2.md, webui_proto/docs/main/API_MAIN.md, webui_proto/docs/main/SPEC.md, webui_proto/docs/main/WORKFLOW.md, webui_proto/docs/main/api_backup.md, webui_proto/docs/main/api_overview.md, webui_proto/docs/main/api_proxies.md, webui_proto/docs/main/api_settings.md, webui_proto/e2e/.gitignore, webui_proto/e2e/playwright.config.ts, webui_proto/e2e/run_shards.mjs, webui_proto/e2e/tests/main.backup.spec.ts, webui_proto/e2e/tests/main.mods.api.spec.ts, webui_proto/e2e/tests/main.mods2.spec.ts, webui_proto/e2e/tests/main.overview.api.spec.ts, webui_proto/e2e/tests/main.overview.spec.ts, webui_proto/e2e/tests/main.proxies.spec.ts, webui_proto/e2e/tests/main.settings.api.spec.ts, webui_proto/e2e/tests/main.settings.spec.ts, webui_proto/e2e/tests/main.update.spec.ts, webui_proto/e2e/tests/main.wsl.spec.ts, webui_proto/frontend/src/gen/api-types.ts, webui_proto/frontend/src/gen/openapi.json"/>
+  </repos>
+  <specs_no_git>
+  </specs_no_git>
+</sync>
+<progress title="web UI основного окна" stage="3" total="4" elapsed_sec="4721" tokens_new="2591961" tokens_out="827704" tokens_cache="113043706">
+  <stage n="1" name="каркас" min="15" status="done" actual_sec="178"/>
+  <stage n="2" name="вкладки сабагентами" min="60" status="done" actual_sec="4108"/>
+  <stage n="3" name="интеграция и тесты" min="30" status="current" actual_sec="434"/>
+  <stage n="4" name="проверка пользователем" min="10" status="pending" actual_sec="0"/>
+</progress>
+
+  <rules>
+    <rule>Сабагенты только opus; у каждого свои файлы и порты; общие файлы каркаса правит только основной агент.</rule>
+    <rule>Тесты веб-UI - шардированные run_shards.mjs + test_host_web_*; Tk test_shards для веб-UI не гонять.</rule>
+    <rule>GUI-проверки в фоне: headless Chrome 9260-9279, без окон и фокуса; свои процессы закрывать по PID.</rule>
+    <rule>Живой vless2socks, IPC 10199, живые settings.json/instances.json/.env, WSL, реестр, сеть в тестах не трогать.</rule>
+    <rule>Чужие незакоммиченные правки: не checkout/stash/reset; git add только своих файлов.</rule>
+    <rule>Коммиты без соавторства Claude (скилл github-push), только по команде.</rule>
+    <rule>curl к локальным серверам с --noproxy '*'.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу: веб-вид основного окна vless2socks (C:\proj\vless2socks, webui_proto), фаза D - шардированные тесты нового UI.
+Прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_main_20261114_1459.xml (если есть более свежий CHECKPOINT_webui_main_*.xml - его). Сабагенты остановлены; в <in_progress> записано, где каждый остановился и какие файлы есть и каких нет.
+Затем python C:\Users\Admin\.claude-5\skills\progress-status\scripts\progress.py resume <этот XML> - план "web UI основного окна", этап 3 "интеграция и тесты".
+Шаг 0 - синхронизация: блок skills пуст, ahead=0 - пушить нечего; коммит только по команде пользователя.
+Затем remaining 1-5: доделать раннер и тесты тремя сабагентами opus параллельно (задачи - remaining 1), затем node run_shards.mjs --full дважды до ALL GREEN, --affected (без изменений = 0 шардов), отчёт. Tk-тесты (tools\test_shards.py) для веб-UI не гонять. Работать максимально быстро с сабагентами.
+Без команды пользователя: не коммитить, не пушить, не перезапускать хост gui.py, не трогать живые узлы/цепочки/настройки, WSL, реестр.
+]]></continue_prompt>
+</checkpoint>

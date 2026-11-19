@@ -1,0 +1,232 @@
+{
+ "log": {
+  "loglevel": "warning",
+  "access": "none"
+ },
+ "inbounds": [
+  {
+   "tag": "chain-in",
+   "listen": "127.0.0.1",
+   "port": 1932,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": true,
+    "ip": "127.0.0.1"
+   },
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls",
+     "quic"
+    ],
+    "routeOnly": false
+   }
+  },
+  {
+   "tag": "chain-http",
+   "listen": "127.0.0.1",
+   "port": 11932,
+   "protocol": "http",
+   "settings": {},
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls"
+    ],
+    "routeOnly": false
+   }
+  },
+  {
+   "tag": "bridge-in",
+   "listen": "127.0.0.1",
+   "port": 2016,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": true,
+    "ip": "127.0.0.1"
+   }
+  },
+  {
+   "tag": "probe-1",
+   "listen": "127.0.0.1",
+   "port": 63111,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": false,
+    "ip": "127.0.0.1"
+   },
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls",
+     "quic"
+    ],
+    "routeOnly": false
+   }
+  },
+  {
+   "tag": "probe-2",
+   "listen": "127.0.0.1",
+   "port": 63114,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": false,
+    "ip": "127.0.0.1"
+   },
+   "sniffing": {
+    "enabled": true,
+    "destOverride": [
+     "http",
+     "tls",
+     "quic"
+    ],
+    "routeOnly": false
+   }
+  },
+  {
+   "tag": "probe-node",
+   "listen": "127.0.0.1",
+   "port": 63116,
+   "protocol": "socks",
+   "settings": {
+    "auth": "noauth",
+    "udp": false,
+    "ip": "127.0.0.1"
+   }
+  }
+ ],
+ "outbounds": [
+  {
+   "tag": "hop1",
+   "protocol": "socks",
+   "settings": {
+    "servers": [
+     {
+      "address": "127.0.0.1",
+      "port": 1174
+     }
+    ]
+   }
+  },
+  {
+   "tag": "hop2",
+   "protocol": "socks",
+   "settings": {
+    "servers": [
+     {
+      "address": "127.0.0.1",
+      "port": 1327
+     }
+    ]
+   }
+  },
+  {
+   "tag": "block",
+   "protocol": "blackhole",
+   "settings": {
+    "response": {
+     "type": "none"
+    }
+   }
+  }
+ ],
+ "routing": {
+  "domainStrategy": "AsIs",
+  "rules": [
+   {
+    "type": "field",
+    "inboundTag": [
+     "chain-in",
+     "chain-http"
+    ],
+    "outboundTag": "hop2"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "probe-1"
+    ],
+    "outboundTag": "hop1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "probe-2"
+    ],
+    "outboundTag": "hop2"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "bridge-in"
+    ],
+    "ip": [
+     "142.251.150.120",
+     "142.251.151.120",
+     "142.251.152.120",
+     "142.251.153.120",
+     "142.251.154.120",
+     "142.251.155.120",
+     "142.251.156.120",
+     "142.251.157.120"
+    ],
+    "port": "80",
+    "outboundTag": "hop1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "bridge-in"
+    ],
+    "domain": [
+     "full:www.gstatic.com"
+    ],
+    "port": "80",
+    "outboundTag": "hop1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "bridge-in"
+    ],
+    "ip": [
+     "45.130.126.21"
+    ],
+    "port": "8000",
+    "outboundTag": "hop1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "bridge-in"
+    ],
+    "outboundTag": "block"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "probe-node"
+    ],
+    "ip": [
+     "45.130.126.21"
+    ],
+    "port": "8000",
+    "outboundTag": "hop1"
+   },
+   {
+    "type": "field",
+    "inboundTag": [
+     "probe-node"
+    ],
+    "outboundTag": "block"
+   }
+  ]
+ }
+}

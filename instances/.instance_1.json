@@ -1,0 +1,34 @@
+{
+  "url": "wireguard://office.ed-it.ru:51820/?pk=OPV0p1kEkKyeOTkCC51WWh4P9TQUizDUYDDmjuudLlE%3D&peer_pk=jPaO2NOxkthWqCll7nF%2B7wwOyNT0AxKUVfg8SBb93zQ%3D&local_address=10.15.1.40%2F32&allowed_ips=192.168.1.0%2F24%2C172.31.0.0%2F16%2C10.99.0.0%2F16%2C217.69.222.86%2F32%2C10.11.28.162%2F32%2C192.168.1.121%2F32%2C10.100.20.9%2F32%2C192.168.1.220%2F32%2C10.255.130.3%2F32%2C192.168.1.200%2F32%2C192.168.1.222%2F32%2C192.168.1.193%2F32%2C192.168.1.192%2F32%2C172.31.10.98%2F32%2C192.168.1.233%2F32%2C10.120.200.4%2F32%2C192.168.188.254%2F32%2C10.100.110.100%2F32%2C10.0.177.50%2F32%2C10.100.20.40%2F32%2C10.120.200.141%2F32%2C10.100.110.18%2F32%2C192.168.1.15%2F32%2C10.250.140.12%2F32%2C10.99.200.140%2F32%2C188.254.22.158%2F32&keepalive=20&dns=8.8.8.8#WorProxy",
+  "listen": "127.0.0.1:1030",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "order": 0.015,
+  "name": "WorkProxy",
+  "killswitch": true,
+  "work_proxy": true,
+  "Work_Proxy": true,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "fallbackProxy": "127.0.0.1:1015",
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-7",
+  "dnd_pos": 11.0,
+  "chain_bridge": {
+    "chain": "chain-26",
+    "port": 2005
+  },
+  "bridgeVia": "127.0.0.1:2005",
+  "sendThrough": "auto"
+}

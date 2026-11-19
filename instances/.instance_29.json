@@ -1,0 +1,30 @@
+{
+  "name": "🇩🇪 GERMANY 2 VLESS TCP",
+  "order": 27,
+  "url": "vless://6b5987ec-5332-4aa8-8ad8-891d41120613@ger2.un1.pro:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=ger2.un1.pro&fp=edge&pbk=h3WdUUyJJ49jMSt2IsuFAI_OSUd2wb2wN_IYOk7IMTc&sid=6ba85179e30d4fc2#%F0%9F%87%A9%F0%9F%87%AA%20GERMANY%202%20VLESS%20TCP",
+  "listen": "127.0.0.1:1103",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": true,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_9374a75b39",
+  "groups": [
+    "g_41380bbb81",
+    "g_da4ca3b980"
+  ],
+  "sid": "Proxy-30",
+  "dnd_pos": 32.0,
+  "sendThrough": "auto"
+}

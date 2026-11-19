@@ -1,0 +1,2 @@
+test_globe_click
+test_conf_batch_gui

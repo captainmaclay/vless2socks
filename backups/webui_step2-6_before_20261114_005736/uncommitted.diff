@@ -1,0 +1,1108 @@
+diff --git a/SYSTEM_PROFILE_SPEC.md b/SYSTEM_PROFILE_SPEC.md
+index 86a3487..b2804b3 100644
+--- a/SYSTEM_PROFILE_SPEC.md
++++ b/SYSTEM_PROFILE_SPEC.md
+@@ -654,7 +654,7 @@
+ - **Запуск**: кнопка -> новая консоль `python mods/profiles/agy_launch.py --profile N`:
+   1. проверка IP `verify_and_notify.py --port P --app "Antigravity CLI" --profile N` (тост); неудача - `[BLOCKED]`;
+   2. запущен другой `agy.exe` или Antigravity (десктоп) - вход Google у них общий (см. ниже). С 12.11.2026 (решение пользователя) не `[BLOCKED]`, а перечень и "Чтобы убить другие agy - нажми любую кнопку или подожди 5 сек" (отсчёт; Ctrl+C - отмена, ничего не трогается): по клавише или через 5 с - `taskkill /PID <pid> /T /F` каждого, ожидание до 5 с, пока их не станет (остались - `[BLOCKED]` с перечнем), затем до 8 с ожидание, пока лаунчер убитого agy вернёт общую запись (`state.json` исчезнет; лаунчер убит тоже - запись чинит подмена входа), и запуск нужного agy;
+-  3. подмена входа (ниже), затем `agy.exe` с `HTTP(S)_PROXY` / `ALL_PROXY=http://127.0.0.1:P`, `NO_PROXY=localhost,127.0.0.1`, `USERPROFILE=HOME=%USERPROFILE%\.agy-N` (свой `~/.gemini`), `ANTIGRAVITY_REMOTE_OOB_AUTH=1` (вход по ссылке и коду), рабочая папка `C:\Vendor-C-Profiles\Agy-Profile-N`.
++  3. авторазвёртывание скиллов Gemini и хуков (`ensure_skills`: при первом запуске `.agy-N` или появлении новых `scope="gemini"` скиллов в `C:\myFiles\mainSkill-claude` вызывает `tools/deploy.py --scope gemini --homes <.agy-N>` до старта `agy.exe`, не затрагивая существующие правки), подмена входа (ниже), затем `agy.exe` с `HTTP(S)_PROXY` / `ALL_PROXY=http://127.0.0.1:P`, `NO_PROXY=localhost,127.0.0.1`, `USERPROFILE=HOME=%USERPROFILE%\.agy-N` (свой `~/.gemini`), `KEYBRIDGE_HOME=%USERPROFILE%\AppData\Roaming\keyBridge` (чтобы `kb.exe` видел ключ `keyHolder`, несмотря на подмену `USERPROFILE`, 13.11.2026), `ANTIGRAVITY_REMOTE_OOB_AUTH=1` (вход по ссылке и коду), рабочая папка `C:\Vendor-C-Profiles\Agy-Profile-N`. Всегда с `--dangerously-skip-permissions` (режим bypass-permissions, решение пользователя 12.11.2026; `agy_args`: не дублируется, к подкомандам `update` / `mcp` ... не добавляется). И с `--effort high` (усилие рассуждения high, решение пользователя 12.11.2026; свой `--effort <уровень>` в аргументах лаунчера заменяет high, в сессии - `/effort <уровень>`).
+ - **Вход (почему подмена)**: agy и десктопный Antigravity хранят токен Google в ОДНОЙ записи Диспетчера учётных данных `gemini:antigravity`; ни `ANTIGRAVITY_GEMINI_DIR`, ни `ANTIGRAVITY_CREDENTIAL_SCOPE`, ни свой `USERPROFILE` её не разводят (проверено 12.11.2026, agy 1.5.6). Поэтому на время сессии: запись десктопа -> `%USERPROFILE%\.agy-profiles\desktop.bin`, в запись кладётся вход профиля N из `.agy-N\vless2socks-signin.bin` (нет - запись пуста, agy просит войти); после выхода agy вход N сохраняется обратно, десктопу возвращается его запись. Файлы входа - DPAPI текущего пользователя. `.agy-profiles\state.json` - чей вход сейчас в записи: оборванная сессия (закрыли консоль) чинится при следующем запуске. Вход десктопа никогда не сохраняется как вход профиля. Одновременно - один agy, десктоп закрыт.
+ - **Первый вход**: agy показывает ссылку - открыть её в "◎ Chrome" этого профиля (тот же IP), войти почтой профиля, вставить код в консоль.
+ - **Удаление профиля** (7.10, 23): `.agy-N` (`agy_home`) и `Agy-Profile-N` (`agy_workdir`) - хвосты профиля, переносятся в бэкап.
+diff --git a/apps_model.py b/apps_model.py
+index e6e21c2..979b80f 100644
+--- a/apps_model.py
++++ b/apps_model.py
+@@ -359,6 +359,32 @@ def apps_of_chain(data: dict, cid: str) -> list[tuple[dict, dict]]:
+     return [(inst, app) for inst in data["instances"] for app in inst["apps"] if cid in chain_ids(app)]
+ 
+ 
++# The site each known program needs (lower-case .exe -> hosts): the probe of a chain that carries the program
++# checks a TLS handshake with them too (chain_runtime.probe hosts=). 13.11.2026: chain-20 passed every probe while
++# its active unit let no real site through - Discord did not load and the failover never switched.
++APP_PROBE_HOSTS: dict[str, tuple[str, ...]] = {
++    "discord.exe": ("discord.com",),
++    "discordptb.exe": ("discord.com",),
++    "discordcanary.exe": ("discord.com",),
++    "telegram.exe": ("telegram.org",),
++    "ayugram.exe": ("telegram.org",),
++}
++
++
++def probe_hosts(data: Optional[dict], cid: str) -> tuple[str, ...]:
++    """The hosts the probe of chain `cid` must reach: the sites of the programs that go through it (in their
++    stored order, no repeats; () when none is known or `data` is not there). Never raises."""
++    try:
++        out: list[str] = []
++        for _inst, app in apps_of_chain(data or empty(), cid):
++            for h in APP_PROBE_HOSTS.get(str(app.get("exe") or "").lower(), ()):
++                if h not in out:
++                    out.append(h)
++        return tuple(out)
++    except Exception:
++        return ()
++
++
+ def attach_chain(data: dict, cid: str, exe_raw: str, iid: str = "", name: str = "") -> tuple[dict, bool]:
+     """"+ App.exe" of a chain: the program goes through `cid` - its chain subgroup first, the chain first in it.
+     A program already known (the same .exe; the one in instance `iid` first) gets the chain; else a new application
+diff --git a/chain_strip.py b/chain_strip.py
+index 334dd24..6c08171 100644
+--- a/chain_strip.py
++++ b/chain_strip.py
+@@ -62,7 +62,7 @@ TEXTS = {
+            "cand_unknown": "?",
+            "hop_id_tip": "Служебный id звена: {id}", "lock_user": "🔒 Закреплено: автоподбор выключен\nЩелчок - открепить",
+            "lock_fixed": "🔒 {why}", "type_tip": "Тип звена: {type}",
+-           "globe_tip": "Щелчок - проверить сейчас",
++           "globe_tip": "Щелчок - проверить сейчас", "remove_tip": "Удалить звено",
+            "socket": "через сокет :{port}", "socket_down": "через сокет · узел не запущен",
+            "socket_plain": "через сокет", "clone": "⧉ копия {name}", "clone_short": "⧉ копия", "clone_tip": "Копия цепочки {name}"},
+     "en": {"id_tip": "Service id: {id}", "rename_tip": "Service id: {id}\nDouble click - rename",
+@@ -79,7 +79,7 @@ TEXTS = {
+            "cand_unknown": "?",
+            "hop_id_tip": "Hop service id: {id}", "lock_user": "🔒 Pinned: auto-pick off\nClick - unpin",
+            "lock_fixed": "🔒 {why}", "type_tip": "Hop type: {type}",
+-           "globe_tip": "Click - check now",
++           "globe_tip": "Click - check now", "remove_tip": "Remove the hop",
+            "socket": "via the socket :{port}", "socket_down": "via the socket · the node is not running",
+            "socket_plain": "via the socket", "clone": "⧉ copy of {name}", "clone_short": "⧉ copy", "clone_tip": "A copy of the chain {name}"},
+ }
+@@ -454,7 +454,7 @@ class ChainStrip(tk.Frame):
+     def __init__(self, master, view: ChainView, *, compact: bool = False, on_add_left=None, on_add_right=None,
+                  on_hop_click=None, on_hop_menu=None, on_rename=None, colors: Optional[dict] = None,
+                  scale: float = 1.0, bg: Optional[str] = None, on_nested_click=None, on_globe_click=None,
+-                 on_lock_click=None, bare: bool = False):
++                 on_lock_click=None, bare: bool = False, on_hop_remove=None):
+         self.C = dict(C)
+         self.bare = bare                               # hops only (the mini strip of a sub-chain)
+         self.C.update(colors or {})
+@@ -471,6 +471,9 @@ class ChainStrip(tk.Frame):
+         self.on_nested_click = on_nested_click         # on_nested_click(chain id): the mini line of a nested chain
+         self.on_globe_click = on_globe_click           # on_globe_click(index): -1 the whole chain, else the hop
+         self.on_lock_click = on_lock_click             # on_lock_click(index): the 🔒 of a hop pinned by the user
++        # on_hop_remove(index): "✕" in the corner of a hop box (13.11.2026: the sole bridge1 too - the chain becomes
++        # its exit alone); shown while the chain has 2+ hops, None - no "✕" (the mini editors, service chains)
++        self.on_hop_remove = on_hop_remove
+         self.widgets: dict[str, Any] = {}
+         self.tips: dict[str, Any] = {}
+         self.editor: Optional[tk.Entry] = None
+@@ -728,6 +731,14 @@ class ChainStrip(tk.Frame):
+         lock.kind = ""
+         lock.bind("<Button-1>", lambda e, k=i, w=lock: self._lock_clicked(k, w.kind))
+         self._tip(f"hop_lock:{i}", lock, lambda k=i: self._lock_tip(k))
++        if self.on_hop_remove and len(self.view.hops) > 1:   # the number of hops changes - the boxes are rebuilt
++            rm = tk.Label(line1, text="✕", bg=C_["surface"], fg=C_["muted"], font=f["small"], cursor="hand2")
++            rm.pack(side=tk.RIGHT, padx=(self.px(6), 0))
++            rm.bind("<Button-1>", lambda e, k=i: self.on_hop_remove and self.on_hop_remove(k))
++            rm.bind("<Enter>", lambda e, w=rm: w.configure(fg=C_["red"]), add="+")
++            rm.bind("<Leave>", lambda e, w=rm: w.configure(fg=C_["muted"]), add="+")
++            self._tip(f"hop_remove:{i}", rm, lambda: _t("remove_tip"))
++            self.widgets[f"hop_remove:{i}"] = rm
+         proto = tk.Label(box, text=" ", bg=C_["surface"], fg=C_["purple"], font=f["small"], anchor="w")
+         proto.pack(fill=tk.X, padx=inner_x)
+         wrap = self.px(170 if self.compact else 210)
+diff --git a/mods/chains/chains_console.py b/mods/chains/chains_console.py
+index b0ec8bf..a7863cc 100644
+--- a/mods/chains/chains_console.py
++++ b/mods/chains/chains_console.py
+@@ -209,15 +209,29 @@ def nodes_key(nodes: Optional[list]) -> str:
+                        for n in nodes], ensure_ascii=False)
+ 
+ 
+-def owner_label(apps_data: Optional[dict], owner: str) -> str:
+-    """"Приложение1 › Discord" of the application a chain was made for; its service name when it is gone."""
+-    if not owner:
+-        return ""
+-    for inst in (apps_data or {}).get("instances", []) if isinstance(apps_data, dict) else []:
+-        for app in inst.get("apps", []) or []:
+-            if app.get("sys") == owner:
+-                return f"{inst.get('name', '')} › {app.get('name') or owner}"
+-    return owner
++OWNER_APPS_SHOWN = 3                            # "для: a.exe, b.exe, c.exe +2" - the rest in the tooltip
++
++
++def bound_apps(apps_data: Optional[dict], cid: str) -> list:
++    """The programs going through chain `cid` (the "+ App.exe · N" page, app_list_page.rows_of): their .exe file
++    names without the folder, each once, in the stored order. The chain's stored "owner" (the app it was made
++    for) is not shown any more (13.11.2026): it went stale when the app was renamed, removed or re-bound."""
++    out, seen = [], set()
++    for r in app_list_page.rows_of(apps_data, cid):
++        name = (r.exe or r.name or r.key).replace("\\", "/").rsplit("/", 1)[-1].strip()
++        if name and name.lower() not in seen:
++            seen.add(name.lower())
++            out.append(name)
++    return out
++
++
++def bound_label(apps_data: Optional[dict], cid: str) -> str:
++    """"Discord.exe, Telegram.exe +2" for the card head; "" - no program goes through the chain (no label)."""
++    names = bound_apps(apps_data, cid)
++    text = ", ".join(names[:OWNER_APPS_SHOWN])
++    if len(names) > OWNER_APPS_SHOWN:
++        text += t("owner_more", n=len(names) - OWNER_APPS_SHOWN)
++    return text
+ 
+ 
+ DEDUPE_GROUPS_SHOWN = 10                        # the confirm of "Удалить копии AmneziaWG" lists this many groups
+@@ -619,7 +633,7 @@ class ChainsConsole:
+         facts = {"chain": chain, "lang": chains_texts.settings_language(), "std_n": chains_subs_ui.standard_units(),
+                  "lit": self.highlight == cid, "select": self.select_mode,
+                  "view": chain_strip.view_to_dict(chain_strip.view_of(chain, {}, nodes, self.apps, data=self.data)),
+-                 "owner": owner_label(self.apps, chain.get("owner", "")),
++                 "owner": bound_label(self.apps, cid),
+                  "apps_n": self._apps_count(cid),
+                  "service": self.node_title(chain.get("node", "")) if chains_model.is_service(chain) else None,
+                  "add": list(chains_subs_ui.add_state(chain, nodes, self.apps)),
+@@ -730,7 +744,8 @@ class ChainsConsole:
+             on_hop_click=lambda i: self.replace_hop(cid, i), on_hop_menu=lambda i, e: self.hop_menu(cid, i, e),
+             on_lock_click=lambda i: self.toggle_lock(cid, i),
+             on_rename=lambda name: self.rename(cid, name), on_nested_click=lambda other: self.focus_chain(other),
+-            on_globe_click=lambda i: self.globe_check(cid, i))
++            on_globe_click=lambda i: self.globe_check(cid, i),
++            on_hop_remove=None if chains_model.is_service(chain) else (lambda i: self.ask_remove_hop(cid, i)))
+         strip.pack(fill=tk.X, pady=px((4, 4)))
+         for (ccid, index), st in self.checks.items():     # a check still running / red survives a rebuild
+             if ccid == cid:
+@@ -743,12 +758,12 @@ class ChainsConsole:
+             lbl.pack(side=tk.LEFT, padx=px((14, 6)), fill=tk.X, expand=True)
+             Tooltip(lbl, lambda: t("service_tip"))
+             self.widgets[f"service:{cid}"] = lbl
+-        who = owner_label(self.apps, chain.get("owner", ""))
++        who = bound_label(self.apps, cid)           # the programs bound to the chain now, not the stored "owner"
+         if who:
+             lbl = tk.Label(strip.head, text=t("owner", who=who), bg=C["card"], fg=C["subtext"], font=("Segoe UI", 9),
+                            anchor="w")
+             lbl.pack(side=tk.LEFT, padx=px((14, 6)), fill=tk.X, expand=True)    # a narrow window cuts its end
+-            Tooltip(lbl, t("owner", who=who))
++            Tooltip(lbl, t("owner", who=", ".join(bound_apps(self.apps, cid))))
+             self.widgets[f"owner:{cid}"] = lbl
+         bar = strip.head_extra
+         port = int(chain.get("port") or 0)
+@@ -1543,12 +1558,50 @@ class ChainsConsole:
+         chain = self.chain(cid)
+         if chain is None or self._locked(chain, -1):
+             return False
++        if self._sole_bridge(chain, index) and chains_failover.has_subs(chain):
++            self.status(t("sole_bridge_subs"))      # every unit = its own bridge + the shared exit: nothing to drop
++            return False
+         if not chains_model.remove_hop(chain, index):
+             self.status(t("last_hop"))
+             return False
+         self.commit()
+         return True
+ 
++    @staticmethod
++    def _sole_bridge(chain: dict, index: int) -> bool:
++        """Hop 1 of a chain of 2: the only bridge before the exit (removing it leaves the exit alone, 13.11.2026)."""
++        return index == 0 and len(chain.get("hops") or []) == 2
++
++    def ask_remove_hop(self, cid: str, index: int, ask: Optional[Callable[[str], bool]] = None) -> bool:
++        """"✕" on a hop box (asked, as "✕" of a sub-chain): remove_hop. The sole bridge too - the chain keeps its
++        exit alone (bridge1 via its own socket, the node leaves the chain bridge); "( + )" adds a bridge back."""
++        chain = self.chain(cid)
++        if chain is None or self._locked(chain, -1):
++            return False
++        hops = chain.get("hops") or []
++        if not 0 <= index < len(hops):
++            return False
++        if len(hops) <= 1:
++            self.status(t("last_hop"))
++            return False
++        if self._sole_bridge(chain, index) and chains_failover.has_subs(chain):
++            self.status(t("sole_bridge_subs"))
++            return False
++        nodes = self.nodes or []
++        title = chains_model.hop_title(hops[index], nodes, self.apps)
++        name = chain.get("name") or cid
++        if self._sole_bridge(chain, index):
++            text = t("ask_remove_sole_bridge", title=title, name=name,
++                     exit=chains_model.hop_title(hops[1], nodes, self.apps))
++        else:
++            text = t("ask_remove_hop", role=chains_model.role(index, len(hops)), title=title, name=name)
++        if not self._ask(ask, text):
++            return False
++        if not self.remove_hop(cid, index):
++            return False
++        self.status(t("hop_removed", title=title))
++        return True
++
+     def hop_menu(self, cid: str, index: int, event=None, popup: bool = True):
+         """The right click menu of a hop; popup=False - only built (tests)."""
+         tk = self.tk
+diff --git a/mods/chains/chains_texts.py b/mods/chains/chains_texts.py
+index d94fcf1..9387ad0 100644
+--- a/mods/chains/chains_texts.py
++++ b/mods/chains/chains_texts.py
+@@ -20,6 +20,7 @@ TEXTS: dict[str, dict[str, str]] = {
+         "check_all_tip": "Проверить все запущенные цепочки сейчас",
+         "empty": "Цепочек пока нет. Нажмите \"+ Новая цепочка\" и выберите первое звено (bridge1).",
+         "owner": "для: {who}",
++        "owner_more": " +{n}",
+         "port": ":{port}",
+         "port_tip": "Локальный порт цепочки: SOCKS5 :{port}, HTTP :{http}",
+         "port_none": ":-",
+@@ -188,6 +189,13 @@ TEXTS: dict[str, dict[str, str]] = {
+         "copied": "Создана копия {src}: {name}",
+         "copy_error": "Копия: {error}",
+         "last_hop": "Последнее звено цепочки удалить нельзя",
++        "ask_remove_hop": "Удалить звено {role} ({title}) цепочки \"{name}\"?",
++        "ask_remove_sole_bridge": "Удалить единственный мост {title} цепочки \"{name}\"?\n\n"
++                                  "Цепочка останется из одного звена - выхода {exit}: он станет bridge1 и пойдёт "
++                                  "через свой сокет (свой маршрут узла). Мост можно вернуть кнопкой ( + ) слева.",
++        "sole_bridge_subs": "У цепочки есть сабцепочки: каждая единица - свой мост перед общим выходом. "
++                            "Чтобы убрать мост, сначала удалите сабцепочки",
++        "hop_removed": "Звено {title} удалено",
+         "running": "работает",
+         "stopped": "остановлена",
+         "starting": "запускается…",
+@@ -366,6 +374,7 @@ TEXTS: dict[str, dict[str, str]] = {
+         "check_all_tip": "Check every running chain now",
+         "empty": "No chains yet. Press \"+ New chain\" and choose the first hop (bridge1).",
+         "owner": "for: {who}",
++        "owner_more": " +{n}",
+         "port": ":{port}",
+         "port_tip": "Local port of the chain: SOCKS5 :{port}, HTTP :{http}",
+         "port_none": ":-",
+@@ -533,6 +542,13 @@ TEXTS: dict[str, dict[str, str]] = {
+         "copied": "Copy of {src} made: {name}",
+         "copy_error": "Copy: {error}",
+         "last_hop": "The last hop of a chain cannot be removed",
++        "ask_remove_hop": "Remove hop {role} ({title}) of the chain \"{name}\"?",
++        "ask_remove_sole_bridge": "Remove the only bridge {title} of the chain \"{name}\"?\n\n"
++                                  "The chain keeps one hop - the exit {exit}: it becomes bridge1 and goes through "
++                                  "its own socket (the node's own route). Add a bridge back with ( + ) on the left.",
++        "sole_bridge_subs": "The chain has sub-chains: each unit is its own bridge before the shared exit. "
++                            "Remove the sub-chains first to drop the bridge",
++        "hop_removed": "Hop {title} removed",
+         "running": "running",
+         "stopped": "stopped",
+         "starting": "starting…",
+diff --git a/mods/chains/chains_units.py b/mods/chains/chains_units.py
+index 2536361..5e2e9ca 100644
+--- a/mods/chains/chains_units.py
++++ b/mods/chains/chains_units.py
+@@ -23,7 +23,10 @@ once on wake); the rest happens here, in one thread per chain:
+ - tick() every TICK_S (~2 s): every unit not in killswitch is probed end to end in parallel - node mode with a
+   VLESS / SOCKS5 node: a TLS / SOCKS5 handshake with the node's server through the unit's `probe-node`
+   (bridge.measure_server); WireGuard / AmneziaWG nodes: generate_204 through the probe port of the hop before the
+-  node; an ordinary chain: generate_204 through the probe port of the last hop. chains_failover.record: two
++  node; an ordinary chain: generate_204 through the probe port of the last hop ("generate_204" here and below =
++  chain_runtime.probe: the connectivity-check quorum AND a real site; 13.11.2026 also the sites of the programs of
++  mod "Приложения" that go through the chain - discord.com for Discord, apps_model.probe_hosts; the target is
++  ("probe", hop, hosts)). chains_failover.record: two
+   failures in a row - killswitch (the unit is restarted closed: chain-in / chain-http / bridge-in -> blackhole) and a
+   re-pick worker starts for it. chains_failover.choose_active: the active unit while it works, else the working one
+   with the lowest ping - the front is switched through the xray API (`api bo`; when the API does not answer the
+@@ -320,7 +323,11 @@ class Units:
+                 if isinstance(took, bool) or took is None:
+                     return False, None
+                 return True, max(1, int(round(float(took) * 1000)))
+-            ok, ms = self.rt.probe(int(port), timeout)
++            hosts = tuple(target[2]) if target and len(target) > 2 and target[2] else ()
++            if hosts:
++                ok, ms = self.rt.probe(int(port), timeout, hosts=hosts)
++            else:
++                ok, ms = self.rt.probe(int(port), timeout)
+             return bool(ok), ms if ok else None
+         except Exception:
+             return False, None
+@@ -521,6 +528,11 @@ class Units:
+             else:
+                 run.target = ("probe", ni - 1)          # WireGuard / AmneziaWG: generate_204 up to the hop before
+             dialled = [(i, h) for i, h in enumerate(chain["hops"]) if i >= 1 and i != ni]
++        if run.target[0] == "probe":
++            # the sites of the programs that go through this chain must answer too (13.11.2026: Discord)
++            hosts = _app_hosts(apps, cid)
++            if hosts:
++                run.target = ("probe", run.target[1], hosts)
+         run.bridge = int(bridge or 0)
+         # stable internal ports of every unit (after the public ones: they never take them)
+         if self._edit(cid, lambda d, c: chains_failover.allocate_unit_ports(d, cid, node_ports, w.port_free,
+@@ -1329,6 +1341,17 @@ class Units:
+                 return
+ 
+ 
++def _app_hosts(apps: Any, cid: str) -> tuple:
++    """The sites of the programs of mod "Приложения" that go through chain `cid` (apps_model.probe_hosts)."""
++    if not isinstance(apps, dict):
++        return ()
++    try:
++        import apps_model
++        return tuple(apps_model.probe_hosts(apps, cid))
++    except Exception:
++        return ()
++
++
+ def _exclusive(chain: dict, uid: str) -> bool:
+     """Hop 1 of unit `uid` is a favorites bridge (never shared with another unit / chain, 10.11.2026)."""
+     try:
+diff --git a/mods/chains/chains_watcher.py b/mods/chains/chains_watcher.py
+index 8bdfdc2..3b9de08 100644
+--- a/mods/chains/chains_watcher.py
++++ b/mods/chains/chains_watcher.py
+@@ -128,6 +128,17 @@ def _runtime():
+     return chain_runtime
+ 
+ 
++def _app_hosts(apps, cid: str) -> tuple:
++    """The sites of the programs of mod "Приложения" that go through chain `cid` (apps_model.probe_hosts)."""
++    if not isinstance(apps, dict):
++        return ()
++    try:
++        import apps_model
++        return tuple(apps_model.probe_hosts(apps, cid))
++    except Exception:
++        return ()
++
++
+ def _apps_load() -> dict:
+     import apps_model
+     return apps_model.load()
+@@ -822,7 +833,7 @@ class Watcher:
+                 self._restart_exit_node(str(chain["hops"][ni].get("ref") or ""), int(exit_p),
+                                         why=f"the chain restarted ({why})", cid=cid)
+         self._put(cid, reserved=sorted(s for s, c in self._reserved.items() if c == cid))
+-        self._check(cid, chain, via, restarted)
++        self._check(cid, chain, via, restarted, hosts=_app_hosts(apps, cid))
+ 
+     @staticmethod
+     def _plain_parts(chain: dict, via, urls: list, exit_p, bridge, ni, cand_urls: list, extra: dict) -> dict:
+@@ -1057,9 +1068,10 @@ class Watcher:
+         self.wake()
+         return best[1]
+ 
+-    def _probe(self, port: int, timeout: float = PROBE_S) -> tuple:
++    def _probe(self, port: int, timeout: float = PROBE_S, hosts: tuple = ()) -> tuple:
+         """Up to PROBE_TRIES tries (a lost packet is not "down"), all of them - with the pauses - within
+-        PROBE_BUDGET_S: each try gets at most `timeout` and its share of what is left of the budget."""
++        PROBE_BUDGET_S: each try gets at most `timeout` and its share of what is left of the budget. `hosts` - the
++        sites of the programs that go through the chain (apps_model.probe_hosts): they must answer too."""
+         start = self.clock()
+         for k in range(PROBE_TRIES):
+             left_tries = PROBE_TRIES - k
+@@ -1067,7 +1079,8 @@ class Watcher:
+             if k and left < 0.5:
+                 break
+             try:
+-                ok, ms = self.rt.probe(int(port), max(0.5, min(float(timeout), left / left_tries)))
++                t = max(0.5, min(float(timeout), left / left_tries))
++                ok, ms = self.rt.probe(int(port), t, hosts=hosts) if hosts else self.rt.probe(int(port), t)
+             except Exception:
+                 ok, ms = False, None
+             if ok:
+@@ -1076,10 +1089,10 @@ class Watcher:
+                 self.sleep(PROBE_RETRY_PAUSE_S)
+         return False, None
+ 
+-    def _check(self, cid: str, chain: dict, via: int, restarted: bool) -> None:
++    def _check(self, cid: str, chain: dict, via: int, restarted: bool, hosts: tuple = ()) -> None:
+         n = len(chain["hops"])
+         port = int(chain["port"])
+-        ok, ms = self._probe(port)                   # one timeout is not "the chain is down": _probe tries again
++        ok, ms = self._probe(port, hosts=hosts)  # one timeout is not "the chain is down": _probe tries again
+         if ok:
+             hops: list = [True] * n
+             error = ""
+@@ -1087,7 +1100,8 @@ class Watcher:
+             hops = []
+             ports = list(self.probe_ports.get(cid, []))
+             for k, p in enumerate(ports):
+-                h_ok, h_ms = self._probe(p)
++                # probe-N leaves the same way as the chain port: the programs' sites are asked there as well
++                h_ok, h_ms = self._probe(p, hosts=hosts if k == n - 1 else ())
+                 hops.append(h_ok)
+                 if k == n - 1 and h_ok:              # probe-N leaves the same way as the chain port: it works
+                     ok, ms = True, h_ms
+diff --git a/mods/profiles/agy_launch.py b/mods/profiles/agy_launch.py
+index aba6ad9..8f47c32 100644
+--- a/mods/profiles/agy_launch.py
++++ b/mods/profiles/agy_launch.py
+@@ -42,6 +42,9 @@ AGY_EXE = Path(os.environ.get("LOCALAPPDATA") or (sp.USER_HOME / "AppData" / "Lo
+ STATE_DIR = sp.USER_HOME / ".agy-profiles"          # desktop.bin (the desktop app's sign-in), state.json
+ SLOT_NAME = "vless2socks-signin.bin"                 # in .agy-N: profile N's sign-in, DPAPI
+ VERIFY = APP_DIR / "new_claude" / "verify_and_notify.py"
++SKILLS_REPO = Path(r"C:\myFiles\mainSkill-claude")   # Gemini skills + hooks.json auto-deploy (SPEC 18.3)
++BYPASS = "--dangerously-skip-permissions"            # bypass-permissions always on (SPEC 18.3, 12.11.2026)
++EFFORT = ("--effort", "high")                        # reasoning effort high by default (SPEC 18.3, 12.11.2026)
+ OTHERS = ("agy.exe", "antigravity.exe")              # anything that reads / writes the shared credential
+ 
+ 
+@@ -282,12 +285,55 @@ def agy_env(pid: int, port: int, base: Optional[dict[str, str]] = None) -> dict[
+     env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1"
+     home = str(sp.agy_home(pid))
+     env["USERPROFILE"] = env["HOME"] = home
++    env.setdefault("KEYBRIDGE_HOME", str(sp.USER_HOME / "AppData" / "Roaming" / "keyBridge"))
+     env["ANTIGRAVITY_REMOTE_OOB_AUTH"] = "1"
+     for k in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"):
+         env.pop(k, None)
+     return env
+ 
+ 
++def ensure_skills(pid: int, run=subprocess.run) -> bool:
++    """Ensure Gemini skills and lifecycle hooks (.gemini/config/hooks.json) are installed in .agy-N before agy starts,
++    so a brand-new Gemini profile (or one missing newly added Gemini skills) works from the very first chat."""
++    deploy = SKILLS_REPO / "tools" / "deploy.py"
++    if not deploy.is_file():
++        return False
++    home = sp.agy_home(pid)
++    home.mkdir(parents=True, exist_ok=True)
++    hooks = home / ".gemini" / "config" / "hooks.json"
++    sdir = home / ".gemini" / "config" / "skills"
++    missing: list[str] = []
++    if hooks.is_file():
++        try:
++            man = json.loads((SKILLS_REPO / "manifest.json").read_text(encoding="utf-8"))
++            missing = [m["name"] for m in man.get("skills", [])
++                       if m.get("scope") == "gemini" and not (sdir / m["name"]).is_dir()]
++        except (OSError, ValueError, KeyError, TypeError):
++            return False
++        if not missing:
++            return True
++    cmd = [sys.executable, str(deploy), "--scope", "gemini", "--homes", str(home)]
++    if hooks.is_file() and missing:
++        cmd += ["--only", ",".join(missing)]
++    env = {**os.environ, "USERPROFILE": str(sp.USER_HOME), "HOME": str(sp.USER_HOME)}
++    try:
++        return run(cmd, cwd=str(SKILLS_REPO), env=env, capture_output=True, timeout=30).returncode == 0
++    except (OSError, subprocess.SubprocessError):
++        return False
++
++
++def agy_args(extra: list[str]) -> list[str]:
++    """agy always in bypass-permissions mode with effort high (decisions 12.11.2026); a flag given by hand is not
++    repeated (--effort max / --effort=max wins over high); a subcommand (agy update, mcp ...) as is."""
++    extra = list(extra)
++    if extra and not extra[0].startswith("-"):
++        return extra
++    own = [] if BYPASS in extra else [BYPASS]
++    if not any(a == EFFORT[0] or a.startswith(EFFORT[0] + "=") for a in extra):
++        own += list(EFFORT)
++    return [*own, *extra]
++
++
+ def verify_ip(pid: int, port: int, run=subprocess.call) -> int:
+     return run([sys.executable, str(VERIFY), "--port", str(port), "--app", "Antigravity CLI", "--profile", str(pid)])
+ 
+@@ -332,6 +378,7 @@ def main(argv: Optional[list[str]] = None) -> int:
+     workdir = sp.agy_workdir(pid)
+     workdir.mkdir(parents=True, exist_ok=True)
+     sp.agy_home(pid).mkdir(parents=True, exist_ok=True)
++    ensure_skills(pid)
+     cred = Cred()
+     signed_in = begin(pid, cred)
+     try:
+@@ -339,7 +386,7 @@ def main(argv: Optional[list[str]] = None) -> int:
+             print(f"Первый вход agy для Profile-{pid}: откройте ссылку, которую покажет agy, в «◎ Chrome» этого "
+                   f"профиля (IP узла :{port}), войдите почтой профиля и вставьте код сюда.\n"
+                   "Если вдруг откроется обычный браузер Windows - закройте его, не входите.")
+-        rc = subprocess.call([str(AGY_EXE), *extra], cwd=str(workdir), env=agy_env(pid, port))
++        rc = subprocess.call([str(AGY_EXE), *agy_args(extra)], cwd=str(workdir), env=agy_env(pid, port))
+     finally:
+         for _ in range(10):                              # agy's children may hold the credential a moment
+             if not running_others():
+diff --git a/proxys/CLI_1016.lnk b/proxys/CLI_1016.lnk
+deleted file mode 100644
+index 830305b..0000000
+Binary files a/proxys/CLI_1016.lnk and /dev/null differ
+diff --git a/proxys/Claude Code 1016.lnk b/proxys/Claude Code 1016.lnk
+deleted file mode 100644
+index b8babca..0000000
+Binary files a/proxys/Claude Code 1016.lnk and /dev/null differ
+diff --git a/proxys/Claude_GUI_2.bat b/proxys/Claude_GUI_2.bat
+index 50dbfec..6b2dc01 100644
+--- a/proxys/Claude_GUI_2.bat
++++ b/proxys/Claude_GUI_2.bat
+@@ -1,4 +1,4 @@
+ @echo off
+ chcp 65001 >nul
+-REM Silent launcher for Claude Desktop GUI Instance 2 (Port 1016)
++REM Silent launcher for Claude Desktop GUI Instance 2 (Port 1099)
+ start "" wscript.exe "C:\MyFiles\herdrCenter\run_claude_gui_2.vbs"
+diff --git a/proxys/Claude_GUI_Socket_1016.bat b/proxys/Claude_GUI_Socket_1016.bat
+deleted file mode 100644
+index 50dbfec..0000000
+--- a/proxys/Claude_GUI_Socket_1016.bat
++++ /dev/null
+@@ -1,4 +0,0 @@
+-@echo off
+-chcp 65001 >nul
+-REM Silent launcher for Claude Desktop GUI Instance 2 (Port 1016)
+-start "" wscript.exe "C:\MyFiles\herdrCenter\run_claude_gui_2.vbs"
+diff --git a/proxys/Claude_Socket_1016.bat b/proxys/Claude_Socket_1016.bat
+deleted file mode 100644
+index 60bf25f..0000000
+--- a/proxys/Claude_Socket_1016.bat
++++ /dev/null
+@@ -1,36 +0,0 @@
+-@echo off
+-chcp 65001 >nul
+-title Vendor C Code (Instance 2 - Socket 1016)
+-
+-REM 1. Pre-launch IP Verification with Mac UI floating notification (Research Sandbox)
+-python "C:\MyFiles\vless2socks\new_claude\verify_and_notify.py" --port 1016 --app "Vendor C CLI" --profile 2
+-if errorlevel 1 (
+-    echo [BLOCKED] IP verification failed. Launch aborted to prevent leak!
+-    timeout /t 3 >nul
+-    exit /b 1
+-)
+-
+-REM 2. Vendor C Code CLI strictly via socket 127.0.0.1:1016
+-set HTTP_PROXY=http://127.0.0.1:1016
+-set HTTPS_PROXY=http://127.0.0.1:1016
+-set ALL_PROXY=http://127.0.0.1:1016
+-set http_proxy=http://127.0.0.1:1016
+-set https_proxy=http://127.0.0.1:1016
+-set all_proxy=http://127.0.0.1:1016
+-set NO_PROXY=
+-
+-REM Isolated configuration directory for profile 2
+-set CLAUDE_CONFIG_DIR=C:\Users\Admin\.claude-2
+-set CLAUDE_SECURESTORAGE_CONFIG_DIR=C:\Users\Admin\.claude-2
+-if not exist "%CLAUDE_CONFIG_DIR%" mkdir "%CLAUDE_CONFIG_DIR%"
+-
+-REM 3. Synchronize Vendor C profile metadata with vless2socks
+-python "C:\MyFiles\vless2socks\vendor_c_sync.py" --port 1016 --quiet
+-
+-cd /d "C:\Vendor-C-Profiles\Cli-Profile-2"
+-call "C:\MyFiles\vless2socks\new_claude\ensure_claude_cli.bat" || exit /b 1
+-call "C:\MyFiles\vless2socks\new_claude\fresh_claude_session.bat"
+-"C:\Users\Admin\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe" --dangerously-skip-permissions %*
+-
+-REM 4. Update status on exit in case session state changed
+-python "C:\MyFiles\vless2socks\vendor_c_sync.py" --port 1016 --quiet
+diff --git a/proxys/Vendor_C_GUI_2.bat b/proxys/Vendor_C_GUI_2.bat
+index 50dbfec..6b2dc01 100644
+--- a/proxys/Vendor_C_GUI_2.bat
++++ b/proxys/Vendor_C_GUI_2.bat
+@@ -1,4 +1,4 @@
+ @echo off
+ chcp 65001 >nul
+-REM Silent launcher for Claude Desktop GUI Instance 2 (Port 1016)
++REM Silent launcher for Claude Desktop GUI Instance 2 (Port 1099)
+ start "" wscript.exe "C:\MyFiles\herdrCenter\run_claude_gui_2.vbs"
+diff --git a/proxys/Vendor_C_Socket_1016.bat b/proxys/Vendor_C_Socket_1016.bat
+deleted file mode 100644
+index 60bf25f..0000000
+--- a/proxys/Vendor_C_Socket_1016.bat
++++ /dev/null
+@@ -1,36 +0,0 @@
+-@echo off
+-chcp 65001 >nul
+-title Vendor C Code (Instance 2 - Socket 1016)
+-
+-REM 1. Pre-launch IP Verification with Mac UI floating notification (Research Sandbox)
+-python "C:\MyFiles\vless2socks\new_claude\verify_and_notify.py" --port 1016 --app "Vendor C CLI" --profile 2
+-if errorlevel 1 (
+-    echo [BLOCKED] IP verification failed. Launch aborted to prevent leak!
+-    timeout /t 3 >nul
+-    exit /b 1
+-)
+-
+-REM 2. Vendor C Code CLI strictly via socket 127.0.0.1:1016
+-set HTTP_PROXY=http://127.0.0.1:1016
+-set HTTPS_PROXY=http://127.0.0.1:1016
+-set ALL_PROXY=http://127.0.0.1:1016
+-set http_proxy=http://127.0.0.1:1016
+-set https_proxy=http://127.0.0.1:1016
+-set all_proxy=http://127.0.0.1:1016
+-set NO_PROXY=
+-
+-REM Isolated configuration directory for profile 2
+-set CLAUDE_CONFIG_DIR=C:\Users\Admin\.claude-2
+-set CLAUDE_SECURESTORAGE_CONFIG_DIR=C:\Users\Admin\.claude-2
+-if not exist "%CLAUDE_CONFIG_DIR%" mkdir "%CLAUDE_CONFIG_DIR%"
+-
+-REM 3. Synchronize Vendor C profile metadata with vless2socks
+-python "C:\MyFiles\vless2socks\vendor_c_sync.py" --port 1016 --quiet
+-
+-cd /d "C:\Vendor-C-Profiles\Cli-Profile-2"
+-call "C:\MyFiles\vless2socks\new_claude\ensure_claude_cli.bat" || exit /b 1
+-call "C:\MyFiles\vless2socks\new_claude\fresh_claude_session.bat"
+-"C:\Users\Admin\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe" --dangerously-skip-permissions %*
+-
+-REM 4. Update status on exit in case session state changed
+-python "C:\MyFiles\vless2socks\vendor_c_sync.py" --port 1016 --quiet
+diff --git a/proxys/Vendor_C_WslCli_2.bat b/proxys/Vendor_C_WslCli_2.bat
+index c305c50..25c069b 100644
+--- a/proxys/Vendor_C_WslCli_2.bat
++++ b/proxys/Vendor_C_WslCli_2.bat
+@@ -1,14 +1,14 @@
+ @echo off
+ chcp 65001 >nul
+-title WSL CLI Claude 2 (SystemProfile 2 - Socket 1016)
++title WSL CLI Claude 2 (SystemProfile 2 - Socket 1099)
+ 
+ REM 1. Pre-launch IP check of the pinned SystemProxy with the floating toast (bottom right)
+-python "C:\MyFiles\vless2socks\new_claude\verify_and_notify.py" --port 1016 --app "Vendor C WSL CLI" --profile 2
++python "C:\MyFiles\vless2socks\new_claude\verify_and_notify.py" --port 1099 --app "Vendor C WSL CLI" --profile 2
+ if errorlevel 1 (
+     echo [BLOCKED] IP verification failed. Launch aborted to prevent leak!
+     timeout /t 3 >nul
+     exit /b 1
+ )
+ 
+-REM 2. Claude Code CLI inside WSL, home /home/ubuntu/.claude-2, only via 127.0.0.1:1016
++REM 2. Claude Code CLI inside WSL, home /home/ubuntu/.claude-2, only via 127.0.0.1:1099
+ wsl.exe -d Ubuntu-24.04 -u ubuntu -- bash -l /usr/local/bin/claude-cli-2 %*
+diff --git a/proxys/ink/2_CLI.lnk b/proxys/ink/2_CLI.lnk
+index 32fbc20..89a01aa 100644
+Binary files a/proxys/ink/2_CLI.lnk and b/proxys/ink/2_CLI.lnk differ
+diff --git a/proxys/ink/2_WSL_CLI.lnk b/proxys/ink/2_WSL_CLI.lnk
+index b6a8347..45a99fa 100644
+Binary files a/proxys/ink/2_WSL_CLI.lnk and b/proxys/ink/2_WSL_CLI.lnk differ
+diff --git a/proxys/ink/Claude Code 1016.lnk b/proxys/ink/Claude Code 1016.lnk
+deleted file mode 100644
+index 6837ecc..0000000
+Binary files a/proxys/ink/Claude Code 1016.lnk and /dev/null differ
+diff --git a/tests/test_agy_launch.py b/tests/test_agy_launch.py
+index 14333a9..7456530 100644
+--- a/tests/test_agy_launch.py
++++ b/tests/test_agy_launch.py
+@@ -47,6 +47,7 @@ class Base(unittest.TestCase):
+                    mock.patch.object(sp, "CLI_WORKDIR_ROOT", self.home / "VCP"),
+                    mock.patch.object(sp, "GUI_VBS_DIR", self.home / "herdrCenter"),
+                    mock.patch.object(al, "STATE_DIR", self.home / ".agy-profiles"),
++                   mock.patch.object(al, "SKILLS_REPO", self.home / "no_skills_repo"),
+                    mock.patch.object(al, "protect", lambda b: b"P" + b[::-1]),
+                    mock.patch.object(al, "unprotect", lambda b: b[1:][::-1])]
+         for p in patches:
+@@ -114,14 +115,50 @@ class SignInSwap(Base):
+ 
+ class Launcher(Base):
+     def test_env_only_through_the_profiles_node_and_own_home(self):
+-        env = al.agy_env(4, 1018, base={"HTTPS_PROXY": "http://x:1", "CLAUDE_CONFIG_DIR": "c", "PATH": "p"})
++        base = {"HTTPS_PROXY": "http://x:1", "CLAUDE_CONFIG_DIR": "c", "PATH": "p"}
++        env = al.agy_env(4, 1018, base=base)
+         for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+             self.assertEqual(env[k], "http://127.0.0.1:1018")
+         self.assertEqual(env["USERPROFILE"], str(self.home / ".agy-4"))
++        self.assertEqual(env["KEYBRIDGE_HOME"], str(self.home / "AppData" / "Roaming" / "keyBridge"))
+         self.assertEqual(env["ANTIGRAVITY_REMOTE_OOB_AUTH"], "1")
+         self.assertNotIn("CLAUDE_CONFIG_DIR", env)
+         self.assertEqual(env["PATH"], "p")
+ 
++    def test_ensure_skills_bootstraps_new_profile_and_missing_skills(self):
++        repo = self.home / "skills_repo"
++        (repo / "tools").mkdir(parents=True)
++        deploy = repo / "tools" / "deploy.py"
++        deploy.write_text("", encoding="utf-8")
++        (repo / "manifest.json").write_text(json.dumps({"skills": [
++            {"name": "subagent-models", "scope": "gemini"},
++            {"name": "new-gem", "scope": "gemini"},
++            {"name": "skills-sync", "scope": "user"},
++        ]}), encoding="utf-8")
++        run = mock.Mock(return_value=mock.Mock(returncode=0))
++        with mock.patch.object(al, "SKILLS_REPO", repo):
++            # 1. Brand-new .agy-4 without hooks.json -> full gemini deploy
++            self.assertTrue(al.ensure_skills(4, run=run))
++            cmd = run.call_args[0][0]
++            self.assertEqual(cmd[1:], [str(deploy), "--scope", "gemini", "--homes", str(self.home / ".agy-4")])
++            self.assertEqual(run.call_args[1]["env"]["USERPROFILE"], str(self.home))
++
++            # 2. hooks.json exists, one gemini skill missing -> deploy --only new-gem
++            run.reset_mock()
++            cfg = self.home / ".agy-4" / ".gemini" / "config"
++            (cfg / "skills" / "subagent-models").mkdir(parents=True)
++            (cfg / "hooks.json").write_text("{}", encoding="utf-8")
++            self.assertTrue(al.ensure_skills(4, run=run))
++            cmd2 = run.call_args[0][0]
++            self.assertEqual(cmd2[1:], [str(deploy), "--scope", "gemini", "--homes", str(self.home / ".agy-4"),
++                                        "--only", "new-gem"])
++
++            # 3. All gemini skills present -> zero subprocesses
++            run.reset_mock()
++            (cfg / "skills" / "new-gem").mkdir(parents=True)
++            self.assertTrue(al.ensure_skills(4, run=run))
++            run.assert_not_called()
++
+     def test_running_others_finds_agy_and_the_desktop_app(self):
+         out = '"chrome.exe","10","Console","1","1 K"\n"Antigravity.exe","20","Console","1","1 K"\n' \
+               '"agy.exe","30","Console","1","1 K"\n"agyx.exe","40","Console","1","1 K"\n'
+@@ -147,6 +184,21 @@ class Launcher(Base):
+             rc = al.main(["--profile", "4"])
+         return rc, call, cred
+ 
++    def test_agy_always_starts_with_bypass_permissions(self):
++        rc, call, _cred = self._main()
++        self.assertEqual(rc, 0)
++        self.assertEqual(call.call_args[0][0][1:], ["--dangerously-skip-permissions", "--effort", "high"])
++
++    def test_agy_args_bypass_once_and_not_for_subcommands(self):
++        b = "--dangerously-skip-permissions"
++        e = ["--effort", "high"]
++        self.assertEqual(al.agy_args([]), [b, *e])
++        self.assertEqual(al.agy_args(["-c"]), [b, *e, "-c"])
++        self.assertEqual(al.agy_args([b, "-c"]), [*e, b, "-c"])
++        self.assertEqual(al.agy_args(["--effort", "max"]), [b, "--effort", "max"])
++        self.assertEqual(al.agy_args(["--effort=low"]), [b, "--effort=low"])
++        self.assertEqual(al.agy_args(["update"]), ["update"])
++
+     def test_failed_ip_check_blocks_before_anything_is_touched(self):
+         rc, call, cred = self._main(verify=1)
+         self.assertEqual(rc, 1)
+@@ -205,7 +257,7 @@ class Launcher(Base):
+         rc, call, cred = self._main()
+         self.assertEqual(rc, 0)
+         args, kw = call.call_args
+-        self.assertEqual(args[0], [str(self.home / "agy.exe")])
++        self.assertEqual(args[0], [str(self.home / "agy.exe"), "--dangerously-skip-permissions", "--effort", "high"])
+         self.assertEqual(kw["cwd"], str(self.home / "VCP" / "Agy-Profile-4"))
+         self.assertEqual(kw["env"]["HTTPS_PROXY"], "http://127.0.0.1:1018")
+         self.assertEqual(cred.rec["blob"], "DESKTOP")
+diff --git a/tests/test_apps_model.py b/tests/test_apps_model.py
+index 1245112..736cb0a 100644
+--- a/tests/test_apps_model.py
++++ b/tests/test_apps_model.py
+@@ -403,3 +403,29 @@ class ChainSubgroupTest(unittest.TestCase):
+ 
+ if __name__ == "__main__":
+     unittest.main()
++
++
++class ProbeHostsTest(unittest.TestCase):
++    """13.11.2026: the probe of a chain asks the sites of the programs that go through it (chain-20 / Discord)."""
++
++    def _data(self):
++        d = M.empty()
++        inst = M.add_instance(d, "A")
++        dc = M.add_app(d, inst["id"], "Discord.exe")
++        M.set_proxies(dc, M.CHAIN, ["chain-20", "chain-8"])
++        tg = M.add_app(d, inst["id"], r"C:\x\Telegram.exe")
++        M.set_proxies(tg, M.CHAIN, ["chain-20"])
++        kt = M.add_app(d, inst["id"], "ktalk.exe")
++        M.set_proxies(kt, M.CHAIN, ["chain-9"])
++        return d
++
++    def test_hosts_of_the_chain_programs(self):
++        d = self._data()
++        self.assertEqual(M.probe_hosts(d, "chain-20"), ("discord.com", "telegram.org"))
++        self.assertEqual(M.probe_hosts(d, "chain-8"), ("discord.com",))
++        self.assertEqual(M.probe_hosts(d, "chain-9"), ())          # an unknown program: nothing extra
++        self.assertEqual(M.probe_hosts(d, "chain-1"), ())
++
++    def test_never_raises(self):
++        self.assertEqual(M.probe_hosts(None, "chain-20"), ())
++        self.assertEqual(M.probe_hosts({"bad": 1}, "chain-20"), ())
+diff --git a/tests/test_chain_runtime.py b/tests/test_chain_runtime.py
+index da64112..1038c37 100644
+--- a/tests/test_chain_runtime.py
++++ b/tests/test_chain_runtime.py
+@@ -462,6 +462,12 @@ class FakeSocks5:
+ 
+ 
+ class ProbeTest(unittest.TestCase):
++    def setUp(self):
++        # the fake SOCKS5 speaks no TLS: the real-site part (REAL_TARGETS / hosts) answers here, see RealSiteProbeTest
++        p = mock.patch.object(cr, "_tls_ok", return_value=True)
++        p.start()
++        self.addCleanup(p.stop)
++
+     def test_204_is_ok_with_ping(self):
+         srv = FakeSocks5()
+         self.addCleanup(srv.close)
+@@ -510,6 +516,47 @@ class ProbeTest(unittest.TestCase):
+             self.assertEqual(cr.exit_ip(1903), {})
+ 
+ 
++class RealSiteProbeTest(unittest.TestCase):
++    """13.11.2026, chain-20 :1906: half-dead AmneziaWG units answered every connectivity-check host (gstatic,
++    msftconnecttest, apple) and no real site - Discord did not load, the failover never switched. A real site
++    (one of REAL_TARGETS) and the sites of the chain's programs (hosts=) must answer a TLS handshake too."""
++
++    def setUp(self):
++        self.srv = FakeSocks5()                      # the whole connectivity-check quorum answers
++        self.addCleanup(self.srv.close)
++
++    def _tls(self, good):
++        asked = []
++
++        def fn(port, host, timeout):
++            asked.append(host)
++            return host in good
++        return asked, mock.patch.object(cr, "_tls_ok", side_effect=fn)
++
++    def test_quorum_alone_is_not_ok_when_no_real_site_answers(self):
++        asked, p = self._tls(set())
++        with p:
++            self.assertEqual(cr.probe(self.srv.port, timeout=2), (False, None))
++        self.assertTrue(set(asked) <= set(cr.REAL_TARGETS) and asked)
++
++    def test_one_real_site_is_enough(self):
++        _asked, p = self._tls({cr.REAL_TARGETS[-1]})
++        with p:
++            self.assertTrue(cr.probe(self.srv.port, timeout=2)[0])
++
++    def test_app_host_must_answer(self):
++        _asked, p = self._tls(set(cr.REAL_TARGETS))
++        with p:
++            self.assertEqual(cr.probe(self.srv.port, timeout=2, hosts=("discord.com",)), (False, None))
++        asked, p = self._tls(set(cr.REAL_TARGETS) | {"discord.com"})
++        with p:
++            self.assertTrue(cr.probe(self.srv.port, timeout=2, hosts=("discord.com", "discord.com", ""))[0])
++        self.assertEqual(asked.count("discord.com"), 1)          # no repeats, blanks dropped
++
++    def test_tls_ok_through_a_dead_socks_is_false(self):
++        self.assertFalse(cr._tls_ok(cr.free_port(), "github.com", 1.0))
++
++
+ class WireGuardOnBridgeTest(unittest.TestCase):
+     """config_builder (fix 08.11.2026): a WireGuard node with On-Bridge dials through bridge-hop; AmneziaWG does not
+     (it dials from its own mihomo)."""
+diff --git a/tests/test_chains_mod.py b/tests/test_chains_mod.py
+index 8274e83..2193d61 100644
+--- a/tests/test_chains_mod.py
++++ b/tests/test_chains_mod.py
+@@ -767,6 +767,26 @@ class ExitNodeWatcherTest(unittest.TestCase):
+         self.assertEqual(self.host.bridges[-1], ("Proxy-240", "-", 0))
+         self.assertEqual(len(self.host.bridges), 3)
+ 
++    def test_sole_bridge_removed_the_exit_alone_runs_via_its_socket(self):
++        """13.11.2026: the only bridge removed - the chain of one hop (the exit node) leaves exit-node mode, the
++        node leaves the chain bridge, the chain runs with bridge1 = the node's own socket."""
++        w = self.make_busy()
++        w.step()
++        c1 = self.ids()[0]
++        self.assertEqual(self.host.bridges, [("Proxy-240", c1, 2000)])
++        self.data["chains"][0]["hops"] = self.data["chains"][0]["hops"][1:]
++        self.rt.alive[1340] = 80                                          # the node answers on its own route
++        w.step()
++        chain = chains_model.find(self.data, c1)
++        self.assertEqual([h["ref"] for h in chain["hops"]], ["Proxy-240"])
++        self.assertFalse(chain["exit_node"])
++        self.assertEqual(chains_model.node_index(chain), 0)
++        self.assertEqual(self.host.bridges[-1], ("Proxy-240", "-", 0))       # the node goes its own route
++        config = self.rt.started[-1][1]
++        self.assertEqual((config["via"], config["exit_port"], config["n_urls"]), (1340, None, 0))
++        st = self.saved_state[-1][c1]
++        self.assertEqual((st["error"], st["ok"], st["hops"]), ("", True, [True]))
++
+     def test_mod_exit_keeps_the_bridge(self):
+         w = self.make_busy()
+         w.step()
+@@ -1329,10 +1349,10 @@ class ConsoleTest(unittest.TestCase):
+         a = self.app
+         self.assertEqual(a.root.state(), "withdrawn")
+         w = a.widgets
+-        for key in (f"card:{self.c1}", f"strip:{self.c1}", f"owner:{self.c1}", f"port:{self.c1}", f"run:{self.c1}",
++        for key in (f"card:{self.c1}", f"strip:{self.c1}", f"port:{self.c1}", f"run:{self.c1}",
+                     f"auto:{self.c1}", f"check:{self.c1}", f"delete:{self.c1}", f"card:{self.c2}"):
+             self.assertIn(key, w, key)
+-        self.assertEqual(w[f"owner:{self.c1}"].cget("text"), "для: Приложение1 › Discord")
++        self.assertNotIn(f"owner:{self.c1}", w)          # made for discord1, but no program bound: no "для:"
+         self.assertNotIn(f"owner:{self.c2}", w)
+         self.assertEqual(w[f"port:{self.c1}"].cget("text"), ":1903")
+         self.assertEqual(w[f"run:{self.c1}"].cget("text"), "■ Стоп")
+@@ -1414,6 +1434,70 @@ class ConsoleTest(unittest.TestCase):
+         self.assertEqual([h["ref"] for h in chains_model.find(self.saved(), self.c2)["hops"]],
+                          ["Proxy-7", "Proxy-240"])
+ 
++    def _exit_node_chain(self):
++        """c1 = bridge1 Proxy-2 -> the exit Proxy-240 (WireGuard) in exit-node mode, the node on the chain bridge."""
++        a = self.app
++        data = chains_model.load()
++        c1 = chains_model.find(data, self.c1)
++        c1["hops"][0] = chains_model.hop("proxy", "Proxy-2")
++        c1["exit_node"], c1["node_hop"], c1["bridge_port"] = True, 1, 2000
++        a.data = chains_model.save(data)
++        a._data_json = chains_console._dump(a.data)
++        a.nodes = [dict(n, running=True, chain_bridge={"chain": self.c1, "port": 2000, "name": "x"})
++                   if n["sid"] == "Proxy-240" else n for n in NODES]
++        a.render()
++        return a
++
++    def test_sole_bridge_x_removes_it_and_the_exit_stays_alone(self):
++        """13.11.2026: "✕" on the only bridge (asked) - the chain is its exit alone (bridge1 via its own socket, no
++        node hop), it saves; "( + )" on the left still adds a bridge back."""
++        a = self._exit_node_chain()
++        strip = a.strips[self.c1]
++        self.assertIn("hop_remove:0", strip.widgets)
++        self.assertIn("hop_remove:1", strip.widgets)
++        self.assertEqual(strip.tips["hop_remove:0"].current_text(), "Удалить звено")
++        asked = []
++        self.assertFalse(a.ask_remove_hop(self.c1, 0, ask=lambda text: asked.append(text) or False))   # declined
++        self.assertIn("единственный мост", asked[0])
++        self.assertEqual(len(chains_model.find(self.saved(), self.c1)["hops"]), 2)
++        self.assertTrue(a.ask_remove_hop(self.c1, 0, ask=lambda text: True))
++        saved = chains_model.find(self.saved(), self.c1)
++        self.assertEqual([h["ref"] for h in saved["hops"]], ["Proxy-240"])
++        self.assertEqual(chains_model.node_index(saved), 0)                      # no node hop: plain bridge1
++        a.render()
++        strip = a.strips[self.c1]
++        self.assertNotIn("hop_remove:0", strip.widgets)                          # the last hop: no "✕"
++        self.assertTrue(strip.widgets["plus_left"].allowed)                     # a bridge can be added back
++        self.assertIn("удалено", a.lbl_status.cget("text"))
++
++    def test_sole_bridge_x_click_asks_first(self):
++        a = self._exit_node_chain()
++        with mock.patch.object(chains_console.ChainsConsole, "_ask", return_value=False) as ask:
++            fire(a.strips[self.c1].widgets["hop_remove:0"], "<Button-1>")
++        ask.assert_called_once()
++        self.assertEqual(len(chains_model.find(self.saved(), self.c1)["hops"]), 2)
++
++    def test_sole_bridge_of_a_chain_with_subs_stays(self):
++        """Sub-chains: every unit is its own bridge before the shared exit - the sole bridge is not removed."""
++        a = self._exit_node_chain()
++        with mock.patch.object(chains_console.chains_failover, "has_subs", return_value=True):
++            self.assertFalse(a.ask_remove_hop(self.c1, 0, ask=lambda text: True))
++            self.assertFalse(a.remove_hop(self.c1, 0))
++        self.assertIn("сабцепочки", a.lbl_status.cget("text"))
++        self.assertEqual(len(chains_model.find(self.saved(), self.c1)["hops"]), 2)
++
++    def test_service_chain_has_no_hop_x(self):
++        a = self.app
++        data = chains_model.load()
++        c1 = chains_model.find(data, self.c1)
++        c1["hops"][0] = chains_model.hop("proxy", "Proxy-2")
++        c1["service"], c1["node"] = chains_model.SERVICE_ONBRIDGE, "Proxy-240"
++        a.data = chains_model.save(data)
++        a._data_json = chains_console._dump(a.data)
++        a.render()
++        self.assertTrue(chains_model.is_service(chains_model.find(a.data, self.c1)))
++        self.assertFalse([k for k in a.strips[self.c1].widgets if k.startswith("hop_remove")])
++
+     def test_hop_menu_items(self):
+         menu = self.app.hop_menu(self.c1, 0, popup=False)
+         at = menu_index(menu)
+@@ -1429,6 +1513,27 @@ class ConsoleTest(unittest.TestCase):
+         self.assertEqual(str(menu.entrycget(at["Вправо →"], "state")), "disabled")        # the exit: no "right"
+         self.assertEqual(str(menu.entrycget(at["🔄 Автоподбор…"], "state")), "normal")     # a proxy hop: auto-pick
+ 
++    def test_owner_label_shows_the_bound_programs(self):
++        """"для: ..." = the programs bound to the chain now (13.11.2026), not the stored owner; none - no label."""
++        a = self.app
++        apps = apps_model.load()
++        inst = apps["instances"][0]
++        inst["apps"][0]["subs"].append({"proto": "chain", "proxies": [self.c1]})
++        for exe in ("Telegram.exe", r"D:\Games\steam.exe", "Slack.exe", "discord.EXE"):
++            app = apps_model.add_app(apps, inst["id"], exe, exe.split("\\")[-1].split(".")[0])
++            app["subs"].append({"proto": "chain", "proxies": [self.c2]})
++        a.apps = apps
++        a.render()
++        self.assertEqual(a.widgets[f"owner:{self.c1}"].cget("text"), "для: Discord.exe")
++        self.assertEqual(a.widgets[f"owner:{self.c2}"].cget("text"), "для: Telegram.exe, steam.exe, Slack.exe +1")
++        self.assertEqual(chains_console.bound_apps(apps, self.c2),
++                         ["Telegram.exe", "steam.exe", "Slack.exe", "discord.EXE"])
++        inst["apps"][0]["subs"] = [s for s in inst["apps"][0]["subs"] if s.get("proto") != "chain"]
++        a.apps = apps
++        a.render()                                        # unbound: the label goes with the redraw
++        self.assertNotIn(f"owner:{self.c1}", a.widgets)
++        self.assertEqual(chains_console.bound_label(None, self.c1), "")
++
+     def test_delete_asks_and_names_the_users(self):
+         apps = apps_model.load()
+         apps["instances"][0]["apps"][0]["subs"].append({"proto": "chain", "proxies": [self.c1]})
+diff --git a/vless2socks/chain_runtime.py b/vless2socks/chain_runtime.py
+index dd33116..b5070ef 100644
+--- a/vless2socks/chain_runtime.py
++++ b/vless2socks/chain_runtime.py
+@@ -57,6 +57,12 @@ PROBE_TARGETS = (
+     ("captive.apple.com", "/hotspot-detect.html", "200", "Success"),
+ )
+ PROBE_QUORUM = 2
++# ...and the quorum is not enough either (13.11.2026, chain-20 :1906): the half-dead AmneziaWG units passed all
++# three connectivity-check hosts above (204 / 200 / 200) while Discord, google, github, wikipedia - every real site -
++# timed out; the failover kept the broken unit active and Discord did not load. Connectivity-check hosts are
++# exactly what such a tunnel lets through. Now a real site must answer too: a TLS handshake (host by name - the
++# exit resolves it) with ONE of these (different providers; reachable from Russia and abroad).
++REAL_TARGETS = ("github.com", "www.microsoft.com", "www.wikipedia.org")
+ START_TIMEOUT_S = 5.0                    # the chain-in port must open within this
+ STOP_TIMEOUT_S = 3.0
+ CONFIG_NAME = "config.json"
+@@ -653,15 +659,61 @@ def _kill_private(chain_dir: Path) -> int:
+ 
+ 
+ # ── probes ──
+-def probe(port: int, timeout: float = 8.0) -> tuple[bool, Optional[int]]:
++def _tls_ok(port: int, host: str, timeout: float) -> bool:
++    """A TLS handshake with host:443 (by name) through the SOCKS5 on 127.0.0.1:port."""
++    from .bridge import measure_server
++    try:
++        took = measure_server(int(port), host, 443, host, True, timeout)
++    except Exception:
++        return False
++    return not isinstance(took, bool) and took is not None
++
++
++def probe(port: int, timeout: float = 8.0, hosts: Any = ()) -> tuple[bool, Optional[int]]:
+     """End-to-end probe through the SOCKS5 on 127.0.0.1:port: (ok, ms).
+ 
+-    PROBE_QUORUM hosts of PROBE_TARGETS (independent providers) must answer as expected. All are asked in
+-    parallel and the probe ends as soon as the quorum is reached (the rest cancelled) or can no longer be
+-    reached - so it never takes longer than one `timeout`. ms - how long the first right answer took."""
++    PROBE_QUORUM hosts of PROBE_TARGETS (independent providers) must answer as expected, AND a real site must
++    answer: a TLS handshake with one of REAL_TARGETS, AND with every host of `hosts` (the sites of the
++    applications that go through this chain - discord.com for Discord; apps_model.probe_hosts). All are asked in
++    parallel and the probe ends as soon as everything is reached (the rest cancelled) or can no longer be - so it
++    never takes longer than one `timeout`. ms - how long the first right answer of the quorum took."""
+     from .socks_client import http_get_via_socks5
+ 
+     started = time.monotonic()
++    must = [str(h).strip() for h in (hosts or ()) if str(h or "").strip()]
++    must = list(dict.fromkeys(must))
++
++    async def tls(host: str) -> bool:
++        loop = asyncio.get_running_loop()
++        try:
++            return bool(await asyncio.wait_for(loop.run_in_executor(None, _tls_ok, port, host, timeout),
++                                               timeout + 1.0))
++        except Exception:
++            return False
++
++    async def real() -> bool:
++        """One of REAL_TARGETS answers (asked in parallel, the first success wins)."""
++        tasks = [asyncio.ensure_future(tls(h)) for h in REAL_TARGETS]
++        try:
++            for fut in asyncio.as_completed(tasks):
++                if await fut:
++                    return True
++            return False
++        finally:
++            for t in tasks:
++                t.cancel()
++
++    async def sites() -> bool:
++        """The real site and every application host answer."""
++        checks = [asyncio.ensure_future(real())] + [asyncio.ensure_future(tls(h)) for h in must]
++        try:
++            for fut in asyncio.as_completed(checks):
++                if not await fut:
++                    return False                        # one failed: no need to wait for the rest
++            return True
++        finally:
++            for t in checks:
++                t.cancel()
+ 
+     async def one(target) -> Optional[float]:
+         host, path, code, text = target
+@@ -699,13 +751,26 @@ def probe(port: int, timeout: float = 8.0) -> tuple[bool, Optional[int]]:
+             await asyncio.gather(*tasks, return_exceptions=True)
+         return done if len(done) >= need else []
+ 
++    async def both() -> list:
++        quorum, real_ok = asyncio.ensure_future(run()), asyncio.ensure_future(sites())
++        try:
++            for fut in asyncio.as_completed([quorum, real_ok]):
++                got = await fut
++                if not got:
++                    return []                           # either part failed: the probe failed
++            return quorum.result()
++        finally:
++            for t in (quorum, real_ok):
++                t.cancel()
++            await asyncio.gather(quorum, real_ok, return_exceptions=True)
++
+     loop = asyncio.new_event_loop()
+     try:
+-        done = loop.run_until_complete(run())
++        done = loop.run_until_complete(both())
+     except Exception:
+         return False, None
+     finally:
+-        loop.close()
++        loop.close()                                    # a TLS thread still running ends by its own timeout
+     if not done:
+         return False, None
+     return True, max(1, int(round(min(done) * 1000)))

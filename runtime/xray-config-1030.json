@@ -1,0 +1,194 @@
+{
+  "log": {
+    "loglevel": "warning",
+    "access": "none",
+    "dnsLog": false
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": 1030,
+      "protocol": "socks",
+      "settings": {
+        "udp": true,
+        "auth": "noauth"
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": false
+      }
+    },
+    {
+      "tag": "http-in",
+      "listen": "127.0.0.1",
+      "port": 11030,
+      "protocol": "http",
+      "settings": {},
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls"
+        ],
+        "routeOnly": false
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "wireguard",
+      "settings": {
+        "secretKey": "OPV0p1kEkKyeOTkCC51WWh4P9TQUizDUYDDmjuudLlE=",
+        "address": [
+          "10.15.1.40/32"
+        ],
+        "peers": [
+          {
+            "publicKey": "jPaO2NOxkthWqCll7nF+7wwOyNT0AxKUVfg8SBb93zQ=",
+            "endpoint": "office.ed-it.ru:51820",
+            "allowedIPs": [
+              "192.168.1.0/24",
+              "172.31.0.0/16",
+              "10.99.0.0/16",
+              "217.69.222.86/32",
+              "10.11.28.162/32",
+              "192.168.1.121/32",
+              "10.100.20.9/32",
+              "192.168.1.220/32",
+              "10.255.130.3/32",
+              "192.168.1.200/32",
+              "192.168.1.222/32",
+              "192.168.1.193/32",
+              "192.168.1.192/32",
+              "172.31.10.98/32",
+              "192.168.1.233/32",
+              "10.120.200.4/32",
+              "192.168.188.254/32",
+              "10.100.110.100/32",
+              "10.0.177.50/32",
+              "10.100.20.40/32",
+              "10.120.200.141/32",
+              "10.100.110.18/32",
+              "192.168.1.15/32",
+              "10.250.140.12/32",
+              "10.99.200.140/32",
+              "188.254.22.158/32"
+            ]
+          }
+        ],
+        "noKernelTun": true,
+        "mtu": 1420
+      },
+      "streamSettings": {
+        "sockopt": {
+          "dialerProxy": "bridge-hop"
+        }
+      },
+      "targetStrategy": "ForceIPv4"
+    },
+    {
+      "tag": "bridge-hop",
+      "protocol": "socks",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 2005
+          }
+        ]
+      }
+    },
+    {
+      "tag": "fallback",
+      "protocol": "socks",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 2005
+          }
+        ]
+      }
+    },
+    {
+      "tag": "block",
+      "protocol": "blackhole",
+      "settings": {
+        "response": {
+          "type": "none"
+        }
+      }
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "settings": {}
+    }
+  ],
+  "routing": {
+    "domainStrategy": "IPOnDemand",
+    "rules": [
+      {
+        "type": "field",
+        "ip": [
+          "192.168.1.0/24",
+          "172.31.0.0/16",
+          "10.99.0.0/16",
+          "217.69.222.86/32",
+          "10.11.28.162/32",
+          "192.168.1.121/32",
+          "10.100.20.9/32",
+          "192.168.1.220/32",
+          "10.255.130.3/32",
+          "192.168.1.200/32",
+          "192.168.1.222/32",
+          "192.168.1.193/32",
+          "192.168.1.192/32",
+          "172.31.10.98/32",
+          "192.168.1.233/32",
+          "10.120.200.4/32",
+          "192.168.188.254/32",
+          "10.100.110.100/32",
+          "10.0.177.50/32",
+          "10.100.20.40/32",
+          "10.120.200.141/32",
+          "10.100.110.18/32",
+          "192.168.1.15/32",
+          "10.250.140.12/32",
+          "10.99.200.140/32",
+          "188.254.22.158/32"
+        ],
+        "outboundTag": "proxy"
+      },
+      {
+        "type": "field",
+        "inboundTag": [
+          "socks-in",
+          "http-in",
+          "dns-out"
+        ],
+        "outboundTag": "fallback"
+      }
+    ]
+  },
+  "dns": {
+    "tag": "dns-out",
+    "servers": [
+      {
+        "address": "localhost",
+        "domains": [
+          "full:office.ed-it.ru"
+        ]
+      },
+      "tcp://8.8.8.8"
+    ],
+    "queryStrategy": "UseIPv4"
+  }
+}

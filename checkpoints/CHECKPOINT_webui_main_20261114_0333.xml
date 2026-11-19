@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: веб-вид основного окна vless2socks (все вкладки). Остановлено по сигналу usage-guard (5h 85%) 14.11.2026 03:33.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_chains_20261114_0215.xml. -->
+<checkpoint date="14.11.2026" time="03:33" reason="usage-85" usage_5h="85" resets_at="14.11.2026 07:00"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_chains_20261114_0215.xml">
+
+  <environment>
+    <item name="хост gui.py" checked="03:33">Не перезапускался. Новых IPC-команд в хосте пока нет.</item>
+    <item name="веб-окно Цепочки (live, 8765)" checked="02:58">Открыто пользователем в 02:55 (PID 46012), на коде до исправления моста; пользователю сказано переоткрыть окно, чтобы подхватить фикс.</item>
+    <item name="тестовые процессы" checked="03:33">Сабагенты фазы A только читали код; свои Chrome/серверы прошлых сабагентов закрыты.</item>
+    <item name="git" checked="03:33">Ветка dev. Запушено 8800791 (веб-вид цепочек). Закоммичен, но НЕ запушен 86446d2 (фикс чёрного окна, ahead 1). Новые файлы webui_proto\docs\main\*.md не закоммичены. В рабочей копии чужие незакоммиченные правки (chains_watcher.py, chain_runtime.py, chains_units.py, proxys\..., тесты, куски chains_console.py / chains_texts.py) - не трогать.</item>
+  </environment>
+
+  <done>
+    <item id="chains-1-3">Remaining 1-3 прошлого чекпоинта: типы перегенерированы (--check ok), e2e ui 23/23, тесты DefaultViewTest в tests\test_webui_embed.py (27/27), affected 8 модулей ALL OK.</item>
+    <item id="push-chains">Коммит 8800791 "feat(chains): web UI of the chains tab..." (только свои файлы и свои куски chains_console/chains_texts через git apply --cached), проверен в отдельном worktree (affected 141 модуль ALL OK после перезапуска по одному), запушен в dev.</item>
+    <item id="black-screen">Чёрный экран веб-окна Цепочек: причина - фронтенд ждал строки в Chain.bridge (sets/sources/current), бэкенд отдаёт объекты, React #31 размонтировал дерево при открытии меню моста служебных On-Bridge цепочек. Исправлено (types.ts, Bridge.tsx, mock.ts), ErrorBoundary (окно, детали, меню), e2e ui.bridge.spec.ts; app_window.py: восстановление после ProcessFailed WebView2, лог logs\webui.log, флаг CalculateNativeWinOcclusion; inline favicon (404 ломал тест). e2e ui+api 33/33, pytest 18/18. Коммит 86446d2 (без тестов по просьбе), не запушен.</item>
+    <item id="main-phaseA">Веб-вид основного окна: воркфлоу webui_proto\docs\main\WORKFLOW.md (архитектура, фазы A-E, группы, формат требований, правила). Фаза A завершена - 4 сабагента написали требования: req_overview.md, req_proxies.md, req_mods.md, req_settings_misc.md, req_ipc.md (реестр 26 IPC-команд хоста).</item>
+    <subagents>Все сабагенты завершились штатно до чекпоинта, фоновых нет.</subagents>
+  </done>
+
+  <findings>
+    <item>Хост держит instances.json в памяти и перезаписывает целиком (save_all gui.py ~13128): в live все правки узлов, групп, Watcher, вида - только через IPC хоста. settings.json Tk тоже не перечитывает (язык, флаги RestartServices, TG-порт) - нужен SETTINGS_APPLY.</item>
+    <item>Решение для фазы B (предложено основным агентом): одна новая точка входа в gui.py - IPC-команда WEB с JSON, диспетчер в новом пакете host_web\ (обработчики по вкладкам в отдельных файлах, выполнение на Tk-потоке через _ipc_on_gui), чтобы параллельные сабагенты не правили gui.py. Для живого режима нужен перезапуск хоста - только по команде пользователя.</item>
+    <item>Секреты: пароль SOCKS, ключи WG/AWG, PSK, .ovpn, NODE_CONF показываются открыто; в вебе маскировать, ссылки из API не отдавать. Пароль бэкапа открыт в .env и settings.json. У порта 10199 нет авторизации - для опасных команд токен подтверждения.</item>
+    <item>Найденные баги Tk: нет status_bar (set_status молча теряет); start_minimized_tray default расходится (True/False); "Взять активный порт" обращается к inst.port, которого нет; кнопка удаления на вкладке узла слабее NODE_DELETE (не проверяет защиту модом/резерв).</item>
+    <item>Неясности для решения пользователя (из req_*.md раздел 9): клик по вкладке мода - сразу окно или страница с кнопкой; вид/фильтр Обзора общий с Tk или свой; подтверждения массового стопа; пароль бэкапа в веб; пагинация узлов по 10 или список с поиском; занятый путь POST /api/main.</item>
+  </findings>
+
+  <remaining>
+    <item n="1">Фаза B (основной агент): прочитать все docs\main\req_*.md, написать docs\main\SPEC.md (сводная спека, решения по неясностям - спорное вынести пользователю) и docs\main\API_MAIN.md (эндпоинты /api/main/..., SSE /api/main/events, новые команды хоста через WEB JSON). Каркас: backend\main_ui\ (ctx, host_client, роутер на вкладку, sandbox с маскированными копиями данных и моками), host_web\ (диспетчер + заготовки) и одна правка gui.py (команда WEB); frontend src\main\ (оболочка MainApp с левой навигацией, выбор по пути /main или ?app=main в main.tsx, общие компоненты, реестр моков), e2e обвязка ui.main.*.spec.ts.</item>
+    <item n="2">Фаза C: 4-5 сабагентов opus параллельно (overview, proxies, mods + встраивание Цепочек, settings-misc + трей/шапка), у каждого свои файлы: backend\main_ui\TAB.py, host_web\TAB.py, frontend\src\main\TAB\, мок, e2e, pytest. Тесты проекта сабагенты не гоняют.</item>
+    <item n="3">Фаза D: сборка, gen_types --check, e2e ui+api, визуальная проверка headless (скилл gui-background-tests), кнопка "Новый интерфейс" и main.py --webui main, test_shards.py affected.</item>
+    <item n="4">Фаза E: проверка пользователем на живых данных (нужен перезапуск хоста для новой команды WEB - только по команде), коммит по команде.</item>
+    <item n="5">Ждёт решения пользователя: push 86446d2 (если не будет запушен в Шаге 0); переименование webui_proto в webui; полный build.bat и окно из exe не проверялись.</item>
+    <item n="6">Без явной команды не делать: коммит и push вне Шага 0, жёсткий перезапуск хоста gui.py, правки живых settings.json/instances.json, START/STOP живых узлов и цепочек в тестах.</item>
+  </remaining>
+
+  <sync generated="2026-11-14T03:33:05+03:00" since="2026-11-14T02:00:44+03:00" transcript="C:\Users\Admin\.claude-6\projects\C--Vendor-C-Profiles-Cli-Profile-6\840e5c3b-d3ba-43c5-a2bf-4c37be13c303.jsonl">
+    <skills>
+    </skills>
+    <repos>
+      <repo path="C:\proj\vless2socks" remote="https://github.com/captainmaclay/vless2socks.git" branch="dev" dirty="41" ahead="1" commits_in_chat="2" touched="webui_proto/docs/main/WORKFLOW.md, webui_proto/docs/main/req_ipc.md, webui_proto/docs/main/req_mods.md, webui_proto/docs/main/req_overview.md, webui_proto/docs/main/req_proxies.md, webui_proto/docs/main/req_settings_misc.md"/>
+    </repos>
+    <specs_no_git>
+    </specs_no_git>
+  </sync>
+  <progress/>
+
+  <rules>
+    <rule>Сабагенты только на модели opus.</rule>
+    <rule>Тесты vless2socks: tools\test_shards.py affected (скилл vless2socks-tests), гоняет основной агент; полный par - перед коммитом или при общем коде.</rule>
+    <rule>GUI-проверки в фоне: без захвата фокуса, headless Chrome на портах 9260-9279, PrintWindow; закрывать по PID.</rule>
+    <rule>Рабочий vless2socks, его моды и IPC 10199 в тестах не использовать; живые settings.json/instances.json не писать.</rule>
+    <rule>Чужие незакоммиченные правки в репо: не checkout/stash/reset, git add только своих файлов (смешанные файлы - git apply --cached своих кусков).</rule>
+    <rule>Коммиты без соавторства Claude (скилл github-push), push через kb run --id b796-49aa.</rule>
+    <rule>curl к локальным серверам с --noproxy '*'.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу: веб-вид основного окна vless2socks (C:\proj\vless2socks, webui_proto, все вкладки).
+Сначала прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_webui_main_20261114_0333.xml, затем C:\proj\vless2socks\webui_proto\docs\main\WORKFLOW.md и все docs\main\req_*.md. Загрузи скиллы vless2socks-tests и gui-background-tests.
+Затем python C:\Users\Admin\.claude-6\skills\progress-status\scripts\progress.py resume этого XML (плана нет - просто продолжить).
+Шаг 0 - синхронизация спек и скиллов прошлого чата (решение пользователя 05.11.2026, это команда на push только для перечисленного в блоке sync; блок пустой - пропустить):
+- skills: блок пуст - пропустить;
+- repos с touched: git add только файлов из touched (не git add -A), сообщение коммита по правилу 5 github-push, без соавторства Claude, push через kb run --id по скиллу github-push (captainmaclay b796-49aa), проверка секретов git grep, .git/config без токена; ahead=1 не больше commits_in_chat=2 - push этих коммитов вместе с новым;
+- specs_no_git: пусто.
+Затем сделай пункты remaining 1-3: фаза B (SPEC.md, API_MAIN.md, каркас backend\main_ui, host_web + одна команда WEB в gui.py, frontend src\main с оболочкой), фаза C (сабагенты opus по вкладкам параллельно, файлы без пересечений), фаза D (сборка, типы, e2e, визуальная проверка, affected). Спорные решения из findings вынеси пользователю одним вопросом, не останавливая работу по бесспорному.
+Без команды пользователя: не коммитить и не пушить (кроме Шага 0), не перезапускать хост gui.py жёстко, не трогать живые узлы, цепочки и живые settings.json/instances.json. В конце коротко отчитайся: что сделано по фазам, результаты тестов, что ждёт решения.
+]]></continue_prompt>
+</checkpoint>

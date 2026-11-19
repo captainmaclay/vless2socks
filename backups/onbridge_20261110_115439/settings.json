@@ -1,0 +1,683 @@
+{
+  "language": "ru",
+  "sp_chain_geo_block": true,
+  "force_port_takeover": true,
+  "autostart_proxies": true,
+  "force_restart": true,
+  "start_minimized_tray": true,
+  "launch_at_startup": true,
+  "auto_reconnect": true,
+  "reconnect_intervals": "10, 15, 30, 60, 120, 180, 30",
+  "auto_backup_enabled": false,
+  "backup_interval_hours": 24,
+  "backup_dir": "C:/Users/Admin/OneDrive/backup/vless2socks",
+  "last_backup_time": "2026-11-09 17:29:30",
+  "backup_password": "Uvilol95",
+  "system_proxy": "127.0.0.1:1015",
+  "work_proxy": "127.0.0.1:1030",
+  "System_Proxy": true,
+  "Work_Proxy": true,
+  "restart_wsl": false,
+  "restart_work_proxy": true,
+  "restart_system_proxy": true,
+  "wsl_watchdog_enabled": true,
+  "wsl_watchdog_auto_recover": true,
+  "wsl_watchdog_recover_gui": false,
+  "proxy_start_port": 1080,
+  "sp_pin_top": true,
+  "vendor_desktop_shortcuts": false,
+  "workspaces": [
+    {
+      "id": "ws_e1180526aa",
+      "number": 1,
+      "name": "WorkSpace1",
+      "groups": []
+    }
+  ],
+  "workspace_current": "ws_e1180526aa",
+  "bridge_ports": "",
+  "main_proxy_bridge": false,
+  "zapret2_watcher_enabled": true,
+  "zapret2_watch_main": true,
+  "zapret2_watch_tg": true,
+  "telegram_proxy_port": 9910,
+  "restart_telegram_proxy": true,
+  "overview_view_mode": "group:sys:profile",
+  "proxy_groups": [
+    {
+      "id": "g_41380bbb81",
+      "name": "ALL"
+    },
+    {
+      "id": "g_c81736473f",
+      "name": "Finland"
+    },
+    {
+      "id": "g_da4ca3b980",
+      "name": "World_vless"
+    },
+    {
+      "id": "g_082e8180bd",
+      "name": "Finland2"
+    },
+    {
+      "id": "g_0cb47484c2",
+      "name": "finland3"
+    },
+    {
+      "id": "g_2824a36300",
+      "name": "Germany1"
+    },
+    {
+      "id": "g_ccf795f90a",
+      "name": "PaidSocks"
+    },
+    {
+      "id": "g_3975686058",
+      "name": "amnesia"
+    }
+  ],
+  "subscriptions": [
+    {
+      "id": "sub_9374a75b39",
+      "url": "https://subs.un1.pro/vZyJqN4s2hu1om7k",
+      "type": "vless",
+      "group": "g_41380bbb81",
+      "last_added": 21,
+      "updated": "2026-10-29 14:14:11"
+    },
+    {
+      "id": "sub_5ddd12c0db",
+      "url": "https://subs.un1.pro/wPeTa5r89F-Tfqhw",
+      "type": "vless",
+      "group": "g_394bbc9123",
+      "last_added": 2,
+      "updated": "2026-10-28 18:17:52"
+    },
+    {
+      "id": "sub_a160d721fb",
+      "url": "https://subs.un1.pro/n8NzCPm-bEUruNqC",
+      "type": "vless",
+      "group": "g_c81736473f",
+      "last_added": 1,
+      "updated": "2026-10-29 14:08:38"
+    },
+    {
+      "id": "sub_21f087096f",
+      "url": "https://subs.un1.pro/AJuKFpt0AeHhX3x_",
+      "type": "vless",
+      "group": "g_0cb47484c2",
+      "last_added": 64,
+      "updated": "2026-10-29 14:26:59"
+    },
+    {
+      "id": "sub_656892d400",
+      "url": "https://subs.un1.pro/pSP55FxY24W5_b74",
+      "type": "vless",
+      "group": "g_2824a36300",
+      "last_added": 48,
+      "updated": "2026-10-30 12:43:03"
+    }
+  ],
+  "overview_group_tabs": [
+    "sys:system",
+    "sys:profile",
+    "g_ccf795f90a",
+    "g_082e8180bd",
+    "g_c81736473f",
+    "sys:telegram",
+    "sys:bridge",
+    "sys:work",
+    "g_3975686058"
+  ],
+  "telegram_proxy_port_migrated": true,
+  "window_size_dip": [
+    1321,
+    706
+  ],
+  "watcher_targets": [
+    "all"
+  ],
+  "watcher_enabled": true,
+  "profiles_console_geometry": "500x648+1864+529",
+  "profiles_console_size": "standard",
+  "sort_default": false,
+  "profiles_console_buttons": [
+    "cli",
+    "gui",
+    "wslcli"
+  ],
+  "nav_tab_order": [
+    "overview",
+    "options",
+    "mods",
+    "backup",
+    "wsl",
+    "localization",
+    "update",
+    "proxies"
+  ],
+  "apps": {
+    "version": 1,
+    "watcher": true,
+    "counters": {
+      "discord": 4
+    },
+    "instances": [
+      {
+        "id": "app-de34c29a",
+        "name": "TUN: Proxy 234",
+        "auto": true,
+        "apps": [
+          {
+            "sys": "discord4",
+            "exe": "Discord.exe",
+            "name": "Discord",
+            "subs": [
+              {
+                "proto": "chain",
+                "proxies": [
+                  "chain-11",
+                  "chain-9",
+                  "chain-8",
+                  "chain-2"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "apps_console_geometry": "723x609+83+544",
+  "chains_console_geometry": "821x522+53+45",
+  "chains": {
+    "version": 1,
+    "counter": 14,
+    "chains": [
+      {
+        "id": "chain-6",
+        "name": "On-Bridge · wg-NL-FREE-257",
+        "named": true,
+        "auto": true,
+        "port": 1903,
+        "owner": "",
+        "hops": [
+          {
+            "kind": "proxy",
+            "ref": "Proxy-121",
+            "auto": true,
+            "pool": [
+              "Proxy-50",
+              "Proxy-52",
+              "Proxy-89",
+              "Proxy-90",
+              "Proxy-91",
+              "Proxy-103",
+              "Proxy-105",
+              "Proxy-121",
+              "Proxy-122",
+              "Proxy-123",
+              "Proxy-124",
+              "Proxy-191",
+              "Proxy-192"
+            ],
+            "pool_source": "bridge",
+            "pool_exclude": [],
+            "pref": "Proxy-9"
+          },
+          {
+            "kind": "proxy",
+            "ref": "Proxy-240"
+          }
+        ],
+        "exit_node": true,
+        "node_hop": 1,
+        "bridge_port": 2003,
+        "service": "on_bridge",
+        "node": "Proxy-240"
+      },
+      {
+        "id": "chain-7",
+        "name": "On-Bridge · wg-NL-FREE-48",
+        "named": true,
+        "auto": true,
+        "port": 1904,
+        "owner": "",
+        "hops": [
+          {
+            "kind": "proxy",
+            "ref": "Proxy-50",
+            "auto": true,
+            "pool": [
+              "Proxy-50",
+              "Proxy-52",
+              "Proxy-89",
+              "Proxy-90",
+              "Proxy-91",
+              "Proxy-103",
+              "Proxy-105",
+              "Proxy-121",
+              "Proxy-122",
+              "Proxy-123",
+              "Proxy-124",
+              "Proxy-191",
+              "Proxy-192"
+            ],
+            "pool_source": "bridge",
+            "pool_exclude": [],
+            "pref": ""
+          },
+          {
+            "kind": "proxy",
+            "ref": "Proxy-241",
+            "id": "hop-3"
+          }
+        ],
+        "exit_node": true,
+        "node_hop": 1,
+        "bridge_port": 2004,
+        "service": "on_bridge",
+        "node": "Proxy-241"
+      },
+      {
+        "id": "chain-8",
+        "name": "🇫🇮 FINLAND 5 VLESS TCP.wireguard",
+        "named": false,
+        "auto": true,
+        "port": 1905,
+        "owner": "discord3",
+        "hops": [
+          {
+            "kind": "proxy",
+            "ref": "Proxy-97",
+            "id": "hop-7",
+            "type": "vless",
+            "fast": true,
+            "sets": [
+              "set-2"
+            ],
+            "set": "set-2",
+            "auto": true,
+            "pool": [
+              "Proxy-97",
+              "Proxy-31",
+              "Proxy-32",
+              "Proxy-33",
+              "Proxy-34",
+              "Proxy-42",
+              "Proxy-48",
+              "Proxy-49",
+              "Proxy-50",
+              "Proxy-53",
+              "Proxy-54",
+              "Proxy-56",
+              "Proxy-59",
+              "Proxy-60",
+              "Proxy-61",
+              "Proxy-66",
+              "Proxy-67",
+              "Proxy-69",
+              "Proxy-70",
+              "Proxy-71",
+              "Proxy-72",
+              "Proxy-73",
+              "Proxy-74",
+              "Proxy-20",
+              "Proxy-89",
+              "Proxy-90",
+              "Proxy-91",
+              "Proxy-92",
+              "Proxy-93",
+              "Proxy-94",
+              "Proxy-98",
+              "Proxy-99",
+              "Proxy-100",
+              "Proxy-103",
+              "Proxy-104",
+              "Proxy-105",
+              "Proxy-106",
+              "Proxy-107"
+            ]
+          },
+          {
+            "kind": "proxy",
+            "ref": "Proxy-7",
+            "fast": true,
+            "sets": [
+              "set-3"
+            ],
+            "set": "set-3",
+            "auto": true,
+            "pool": [
+              "Proxy-7",
+              "Proxy-240",
+              "Proxy-241",
+              "Proxy-242",
+              "Proxy-247"
+            ]
+          }
+        ],
+        "exit_node": true,
+        "node_hop": 1,
+        "bridge_port": 2005
+      },
+      {
+        "id": "chain-9",
+        "name": "Discord · wg-NL-FREE-257",
+        "named": true,
+        "auto": true,
+        "port": 1906,
+        "owner": "discord4",
+        "hops": [
+          {
+            "kind": "proxy",
+            "ref": "Proxy-9",
+            "auto": true,
+            "pool": [
+              "Proxy-124",
+              "Proxy-9",
+              "Proxy-50",
+              "Proxy-52",
+              "Proxy-89",
+              "Proxy-90",
+              "Proxy-91",
+              "Proxy-103",
+              "Proxy-105",
+              "Proxy-121",
+              "Proxy-122",
+              "Proxy-123",
+              "Proxy-191",
+              "Proxy-192"
+            ]
+          },
+          {
+            "kind": "proxy",
+            "ref": "Proxy-240",
+            "socket": true
+          }
+        ],
+        "exit_node": false,
+        "node_hop": 0,
+        "bridge_port": 0,
+        "clone_of": "chain-6"
+      },
+      {
+        "id": "chain-11",
+        "name": "Discord · USA_SOCKS-1",
+        "named": true,
+        "auto": true,
+        "port": 1907,
+        "owner": "discord4",
+        "hops": [
+          {
+            "kind": "proxy",
+            "ref": "Proxy-239",
+            "id": "hop-12",
+            "type": "amneziawg",
+            "sets": [
+              "all:amneziawg"
+            ],
+            "set": "all:amneziawg",
+            "auto": true,
+            "pool": [
+              "Proxy-239",
+              "Proxy-238",
+              "Proxy-244",
+              "Proxy-245",
+              "Proxy-246",
+              "Proxy-248",
+              "Proxy-249",
+              "Proxy-250",
+              "Proxy-251",
+              "Proxy-252",
+              "Proxy-253",
+              "Proxy-254"
+            ]
+          },
+          {
+            "kind": "proxy",
+            "ref": "Proxy-245",
+            "sets": [
+              "all:amneziawg"
+            ],
+            "set": "all:amneziawg",
+            "auto": true,
+            "pool": [
+              "Proxy-245",
+              "Proxy-238",
+              "Proxy-239",
+              "Proxy-244",
+              "Proxy-246",
+              "Proxy-248",
+              "Proxy-249",
+              "Proxy-250",
+              "Proxy-251",
+              "Proxy-252",
+              "Proxy-253",
+              "Proxy-254"
+            ]
+          }
+        ],
+        "exit_node": true,
+        "node_hop": 1,
+        "bridge_port": 2006,
+        "clone_of": "chain-4"
+      },
+      {
+        "id": "chain-12",
+        "name": "On-Bridge · USA_SOCKS-1",
+        "named": true,
+        "auto": true,
+        "port": 1900,
+        "owner": "",
+        "hops": [
+          {
+            "kind": "proxy",
+            "ref": "Proxy-50",
+            "auto": true,
+            "pool": [
+              "Proxy-50",
+              "Proxy-52",
+              "Proxy-89",
+              "Proxy-90",
+              "Proxy-91",
+              "Proxy-103",
+              "Proxy-105",
+              "Proxy-121",
+              "Proxy-122",
+              "Proxy-123",
+              "Proxy-124",
+              "Proxy-191",
+              "Proxy-192"
+            ],
+            "pool_source": "bridge",
+            "pool_exclude": [],
+            "pref": ""
+          },
+          {
+            "kind": "proxy",
+            "ref": "Proxy-6"
+          }
+        ],
+        "exit_node": true,
+        "node_hop": 1,
+        "bridge_port": 2000,
+        "service": "on_bridge",
+        "node": "Proxy-6"
+      },
+      {
+        "id": "chain-13",
+        "name": "On-Bridge · GERMANY-SOCKS-1",
+        "named": true,
+        "auto": true,
+        "port": 1901,
+        "owner": "",
+        "hops": [
+          {
+            "kind": "proxy",
+            "ref": "Proxy-105",
+            "auto": true,
+            "pool": [
+              "Proxy-191",
+              "Proxy-50",
+              "Proxy-52",
+              "Proxy-89",
+              "Proxy-90",
+              "Proxy-91",
+              "Proxy-103",
+              "Proxy-105",
+              "Proxy-121",
+              "Proxy-122",
+              "Proxy-123",
+              "Proxy-124",
+              "Proxy-192"
+            ],
+            "pool_source": "bridge",
+            "pool_exclude": [],
+            "pref": "Proxy-191"
+          },
+          {
+            "kind": "proxy",
+            "ref": "Proxy-237"
+          }
+        ],
+        "exit_node": true,
+        "node_hop": 1,
+        "bridge_port": 2001,
+        "service": "on_bridge",
+        "node": "Proxy-237"
+      },
+      {
+        "id": "chain-14",
+        "name": "On-Bridge · USA_SOCKS-2",
+        "named": true,
+        "auto": true,
+        "port": 0,
+        "owner": "",
+        "hops": [
+          {
+            "kind": "proxy",
+            "ref": "Proxy-50",
+            "auto": true,
+            "pool": [
+              "Proxy-50",
+              "Proxy-52",
+              "Proxy-89",
+              "Proxy-90",
+              "Proxy-91",
+              "Proxy-103",
+              "Proxy-105",
+              "Proxy-121",
+              "Proxy-122",
+              "Proxy-123",
+              "Proxy-124",
+              "Proxy-191",
+              "Proxy-192"
+            ],
+            "pool_source": "bridge",
+            "pool_exclude": [],
+            "pref": ""
+          },
+          {
+            "kind": "proxy",
+            "ref": "Proxy-243"
+          }
+        ],
+        "exit_node": true,
+        "node_hop": 1,
+        "bridge_port": 0,
+        "service": "on_bridge",
+        "node": "Proxy-243"
+      }
+    ],
+    "hop_counter": 13,
+    "set_counter": 3,
+    "sets": [
+      {
+        "id": "set-1",
+        "name": "Набор AmneziaWG",
+        "type": "amneziawg",
+        "types": [
+          "amneziawg"
+        ],
+        "proxies": [
+          "Proxy-238",
+          "Proxy-239",
+          "Proxy-244",
+          "Proxy-245",
+          "Proxy-246",
+          "Proxy-248",
+          "Proxy-249",
+          "Proxy-250",
+          "Proxy-251",
+          "Proxy-252",
+          "Proxy-253",
+          "Proxy-254"
+        ]
+      },
+      {
+        "id": "set-2",
+        "name": "Набор VLESS",
+        "type": "vless",
+        "types": [
+          "vless"
+        ],
+        "proxies": [
+          "Proxy-31",
+          "Proxy-32",
+          "Proxy-33",
+          "Proxy-34",
+          "Proxy-42",
+          "Proxy-48",
+          "Proxy-49",
+          "Proxy-50",
+          "Proxy-53",
+          "Proxy-54",
+          "Proxy-56",
+          "Proxy-59",
+          "Proxy-60",
+          "Proxy-61",
+          "Proxy-66",
+          "Proxy-67",
+          "Proxy-69",
+          "Proxy-70",
+          "Proxy-71",
+          "Proxy-72",
+          "Proxy-73",
+          "Proxy-74",
+          "Proxy-20",
+          "Proxy-89",
+          "Proxy-90",
+          "Proxy-91",
+          "Proxy-92",
+          "Proxy-93",
+          "Proxy-94",
+          "Proxy-97",
+          "Proxy-98",
+          "Proxy-99",
+          "Proxy-100",
+          "Proxy-103",
+          "Proxy-104",
+          "Proxy-105",
+          "Proxy-106",
+          "Proxy-107"
+        ]
+      },
+      {
+        "id": "set-3",
+        "name": "Набор WireGuard",
+        "type": "wireguard",
+        "types": [
+          "wireguard"
+        ],
+        "proxies": [
+          "Proxy-240",
+          "Proxy-241",
+          "Proxy-242",
+          "Proxy-247"
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "next_id": 10,
+  "profiles": [
+    {
+      "id": 2,
+      "logical": 2,
+      "name": "Profile-2",
+      "pinned_port": 1099,
+      "email": "putativepilcrow@gmail.com",
+      "email_manual": "",
+      "manual_ip": "154.30.133.105",
+      "created_at": 1793371414,
+      "updated_at": 1794610614,
+      "pinned_sid": "Proxy-305",
+      "dnd_pos": 5.0
+    },
+    {
+      "id": 3,
+      "logical": 3,
+      "name": "",
+      "pinned_port": 1327,
+      "email": "dalliancerosemary@gmail.com",
+      "email_manual": "",
+      "manual_ip": "45.130.126.21",
+      "created_at": 1793371414,
+      "updated_at": 1795048207,
+      "pinned_sid": "Proxy-257",
+      "dnd_pos": 2.0
+    },
+    {
+      "id": 5,
+      "logical": 5,
+      "name": "",
+      "pinned_port": 1313,
+      "email": "mmmfm699@gmail.com",
+      "email_manual": "",
+      "manual_ip": "45.149.80.118",
+      "created_at": 1793371414,
+      "updated_at": 1795087939,
+      "pinned_sid": "Proxy-243",
+      "dnd_pos": 0.0,
+      "agy": true
+    },
+    {
+      "id": 6,
+      "logical": 6,
+      "name": "",
+      "pinned_port": 1306,
+      "email": "rollexpollex@gmail.com",
+      "email_manual": "rollexpollex@gmail.com",
+      "manual_ip": "45.87.241.241",
+      "created_at": 1793595709,
+      "updated_at": 1795086344,
+      "dnd_pos": 1.0,
+      "pinned_sid": "Proxy-6"
+    },
+    {
+      "id": 7,
+      "logical": 7,
+      "name": "",
+      "pinned_port": 1308,
+      "email": "goalbeam@gmail.com",
+      "email_manual": "",
+      "manual_ip": "196.19.243.166",
+      "created_at": 1793706140,
+      "updated_at": 1794988089,
+      "dnd_pos": 3.0,
+      "pinned_sid": "Proxy-237"
+    },
+    {
+      "id": 9,
+      "logical": 8,
+      "name": "",
+      "pinned_port": 1326,
+      "email": "ligneoussarcoid@gmail.com",
+      "email_manual": "",
+      "manual_ip": "",
+      "created_at": 1793709514,
+      "updated_at": 1795078800,
+      "dnd_pos": 4.0,
+      "pinned_sid": "Proxy-256"
+    }
+  ],
+  "retired": []
+}

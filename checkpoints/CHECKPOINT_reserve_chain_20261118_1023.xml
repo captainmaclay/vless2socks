@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка продолжения (режим воркфлоу, работа не остановлена): vless2socks, Моды - Цепочки: Резервный узел как служебная цепочка (по образцу Главного узла), failover-резервы, стоп-лист Watcher.
+     5h 89% 18.11.2026 10:23. Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_chains_parallel_rsvnode_20261118_0215.xml. Сессия 958ad659-a92d-44b8-b68e-5f107ba53c02 (до resume 24edf15d-1fe3-4427-815d-1e5085d2bda9). -->
+<checkpoint date="18.11.2026" time="10:23" reason="workflow" usage_5h="89" resets_at="18.11.2026 12:30" usage_7d="56" resets_at_7d="22.11.2026 13:00"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_chains_parallel_rsvnode_20261118_0215.xml">
+
+  <environment>
+    <item name="живое приложение" checked="10:23">gui.py перезапущен 03:32 (PID 26336/24648), мод цепочек 4052 (03:32), app_window main/profiles 03:34. В живом работает код ДО failover-резервов и ДО резервной цепочки (leastPing-резерв, пул). Резервов на живых цепочках нет (тестовый резерв chain-16 удалён 07:38). Для нового кода нужен перезапуск gui.py + мода цепочек + app_window - только с согласия пользователя.</item>
+    <item name="стоп-лист Watcher" checked="07:40">runtime\watcher_backoff.json: 8 узлов (Proxy-10,44,77,272,273,274,279,288), загружен живым gui.py. 11 узлов с флагами SystemProxy/WorkProxy/Bridge/TelegramProxy Watcher перезапускает ~раз в 2.5 мин (Proxy-191,192,121,105,103,91,89,49,33,20,14) - не разобрано.</item>
+    <item name="guard.py" checked="02:40">откатан к оригиналу во всех профилях .claude-1..7 и в C:\myFiles\mainSkill-claude (совпадает с HEAD). Режим воркфлоу включён для этого чата (guard.py --workflow on, обе session id) по просьбе пользователя.</item>
+    <item name="mihomo" checked="02:45">осиротевший mihomo.exe PID 31900 завершён по PID.</item>
+    <item name="git" checked="10:23">ветка dev, ничего не закоммичено (правки перемешаны с прошлыми чатами). Коммит/пуш только по команде.</item>
+  </environment>
+
+  <done>
+    <item id="rsv-any-node">Резерв "+" у любого узла ряда (звено-узел, сокет, резервные звенья, группа приложений, первое звено при сабцепочках/мосте); настройка parallel_nodes; переключатель в шапке ChainDetail; per-unit резервы сабцепочек; копии On-Bridge показывают мост цепочки узла (par_route.bridge).</item>
+    <item id="stoplist">node_backoff.py, proxy_watcher.py, auto_rotation.py, gui.py, host_web\proxies.py/nodes.py, main_ui\proxies.py, frontend main\proxies*; logs\watcher.log; мод цепочек читает стоп-лист (watcher_hold).</item>
+    <item id="failover">Резерв = только при отказе основного: цепочка балансировщиков random+fallbackTag, наблюдатель 2 с; стенд: отказ->резерв 1.3-3.0 с, возврат 0.4-2.2 с; par_carrier/in_use/par_reserve в API, UI активен/ожидание. Баг затенения reserve_pool исправлен (reserve_pool_settings).</item>
+    <item id="reserve-chain">Резервный узел = служебная цепочка reserve_node (контракт C:\proj\vless2socks\webui_proto\docs\RESERVE_CHAIN_CONTRACT.md + раздел "Изменения бэкенда"): "@reserve" в hop.parallel -> socket порта резервной цепочки, default_all, миграция пула -> звено 1 + сабцепочки, /api/reserve, /api/reserve/apply; фронт ReserveChain.tsx (ReservePage.tsx удалён), карточка после Главного, ⚙ меню модов. Бэкенд-шарды 8/71 ALL GREEN, фронт-шарды 18/105 ALL GREEN, tsc чисто, build сделан. Скриншоты rc_1..rc_6.png в C:\Users\Admin\AppData\Local\Temp\claude\6477a6ba30c754fc\24edf15d-1fe3-4427-815d-1e5085d2bda9\scratchpad\.</item>
+    <item id="tests">Последний --full (до failover и резервной цепочки): 73/735 ALL GREEN. --affected после failover: 73/744 ALL GREEN.</item>
+    <in_progress>В 10:23 запущен node webui_proto\e2e\run_shards.mjs --affected (фон) по итогу резервной цепочки. Проверить: manifest webui_proto\e2e\.cache\shards_manifest.json обновлён = ALL GREEN; иначе логи test-results\shards\*. Сабагентов активных нет.</in_progress>
+    <subagents>Все сабагенты (opus) завершены.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Довести --affected до ALL GREEN, посмотреть скриншоты rc_*.png.</item>
+    <item n="2">Спросить пользователя: перезапуск gui.py + мода цепочек + app_window (рвёт прокси); оставить ли переключатель Главного узла в ⚙ меню модов; живой замер переключения на резерв (убить по PID узел USA_SOCKS-4 :1326 на chain-16 с резервом); разбор 11 узлов, которые Watcher перезапускает по кругу; коммит.</item>
+    <item n="3">Решение (б) Главный || мост для URL-выхода - оставлено как есть.</item>
+  </remaining>
+
+  <sync/>
+  <progress/>
+
+  <rules>
+    <rule>Сабагенты только model opus, длинное в фоне, раздельное владение файлами.</rule>
+    <rule>Тесты только run_shards.mjs (--affected / --full) + npx tsc --noEmit; Tk-тесты не запускать.</rule>
+    <rule>Процессы только по своим PID, никогда по имени образа.</rule>
+    <rule>Не править живой settings.json вручную, не перезапускать gui.py/цепочки, не коммитить/пушить без команды.</rule>
+    <rule>grep только с --exclude-dir node_modules,dist,build,backups,logs,runtime,instances,.git.</rule>
+    <rule>Ответы по-русски.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по vless2socks: Резервный узел как служебная цепочка (C:\proj\vless2socks).
+Прочитай C:\proj\vless2socks\checkpoints\CHECKPOINT_reserve_chain_20261118_1023.xml (возьми самый свежий чекпоинт этой темы, если есть новее); сначала проверь, завершился ли <in_progress> (--affected). Загрузи скиллы claude-subagent-models, vless2socks-tests, gui-background-tests.
+python -I C:\Users\Admin\.claude-3\skills\progress-status\scripts\progress.py resume <XML> ; Шаг 0 - блок sync пустой, пропустить.
+Затем пункты remaining. Работу через сабагентов opus. Не коммитить, не пушить, не перезапускать gui.py без команды; процессы только по своим PID.
+]]></continue_prompt>
+</checkpoint>

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<checkpoint date="17.11.2026" time="11:01" reason="task done"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_workproxy_fix_20261117_1050.xml">
+  <environment>
+    <item name="мод цепочек">Один экземпляр; за время работы два рестарта родительской сессии (10:35, 10:50), instance.lock менялся (17560 -> 8640).</item>
+    <item name="WorkProxy">Proxy-7 :1030 / :11030 (WireGuard office.ed-it.ru:51820) идёт по служебной цепочке chain-26 "On-Bridge · WorkProxy" (:1910/:11910, bridge :2005, hop1 автоподбор из группы Bridge, сейчас Proxy-52 :1124). Одна WG-сессия: ключ только в runtime\xray-config-1030.json.</item>
+    <item name="chain-25">"Ktalk · WorkProxy" :1905/:11905 - копия, hop2 Proxy-7 через свой сокет :1030 (без своего WG), hop1 auto без наборов (сейчас Proxy-224 :1294; в трафик не входит).</item>
+    <item name="chain-24">Не существует с 04:56:48 (удалена при выключении On-Bridge у Proxy-7, chains.log.1:12059/12102). Отключать нечего.</item>
+    <item name="бэкапы">C:\proj\vless2socks_backups\settings_before_workproxy_fix_20261117_103159.json, instances_before_workproxy_fix_20261117_103159.json</item>
+  </environment>
+  <root_cause>
+    <item n="1">vless2socks\xray\config_builder.py (split tunnel WG + fallbackProxy): секция dns с tcp://8.8.8.8, правило inboundTag dns-out -> fallback 127.0.0.1:1015. Тот же DNS xray использует для домена endpoint WG. :1015 не отвечает -> "failed to set endpoint office.ed-it.ru:51820: app/dns: record not found" -> рукопожатие не отправляется, к мосту :2005 нет ни одного соединения. Проверено копией конфига узла с debug-логом; с правкой та же копия: dialing tcp:127.0.0.1:2005 -> Received handshake response -> 200.</item>
+    <item n="2">После удаления chain-24 узел шёл напрямую; прямой UDP к 217.69.222.86:51820 не проходит (handshake did not complete), через VLESS-мост проходит.</item>
+    <item n="3">chain-25 и chain-26 на наборах избранного: все 12 живых мостов set-11 эксклюзивно заняты другими цепочками/юнитами (chains_model.bridge_holders/bridge_taken), в set-2 мосты мёртвые -> "bridge1 ... не пропускает трафик".</item>
+  </root_cause>
+  <done>
+    <item>Код: config_builder._endpoint_domain + DNS-сервер {"address":"localhost","domains":["full:&lt;домен сервера&gt;"]} первым в split-tunnel DNS. Тест: tests\test_wireguard_support.py (проверка dns.servers).</item>
+    <item>Данные через API :8765: POST /api/main/proxies/Proxy-7/onbridge {on:true} -> chain-26; source -> group; chain-25 PATCH hops/1 {socket:true}; POST hops/0/sets {set_ids:[]}.</item>
+    <item>Живьём: NODE_RESTART 1030 (IPC) - узел пересобрал конфиг новым кодом. 11:00: jira.ed-it.ru 200, 192.168.1.138 200 через :1030, :11030, :1910, :11910, :1905, :11905. chain-26 ok 10:56:49, chain-25 ok 11:00:34.</item>
+    <item>Тесты: .venv python -m unittest test_wireguard_support test_xray_config test_chain_split_probe test_killswitch test_main_proxy_bridge test_chain_runtime test_socks_support test_amneziawg_support test_openvpn_support test_system_tun_core - 236 OK. Веб-UI не менялся.</item>
+  </done>
+  <remaining>
+    <item>:1015 (fallback, SystemProfile) не отвечает - весь не рабочий трафик через :1030/:1905 (gstatic, сам Ktalk если его адреса не в AllowedIPs) не ходит. Узел :1015 - только по команде пользователя.</item>
+    <item>Дефект: цепочка, у которой последнее звено - сокет узла, всё равно требует живой hop1 и держит мост избранного (chains_watcher), хотя трафик hop1 не использует (chain_runtime.build_chain_config: chain-in -> hop{n}).</item>
+    <item>Дефект: первый POST sets chain-25 потерян конкурентной записью settings.json (мод/бэкенд) - lost update.</item>
+    <item>Мосты избранного: set-11 весь занят (главный узел держит 7 юнитов) - решить с пользователем.</item>
+    <item>clone_of chain-25 = "chain-24" (устаревшая метка; оригинал теперь chain-26).</item>
+    <item>Требование "порт цепочки = 1030": модель не позволяет (CHAIN_PORTS 1900-1999); выбран штатный On-Bridge: :1030 - вход в цепочку bridge1 VLESS -> WG, WG один.</item>
+  </remaining>
+  <rules>
+    <rule>Не включать system_tun, не трогать LeakGuard, gui.py, :1015; не коммитить.</rule>
+  </rules>
+</checkpoint>

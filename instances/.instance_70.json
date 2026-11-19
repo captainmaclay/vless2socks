@@ -1,0 +1,33 @@
+{
+  "name": "🇫🇮 FINLAND 8 VLESS TCP",
+  "order": 86,
+  "url": "vless://2a84f6fa-3590-4f7c-8f59-915b38809ffa@fi8.un1.cloud:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=fi8.un1.cloud&fp=edge&pbk=UbNeQ8vA-P7aURc1rwyWAngxKkn0F73a_xK4JVTfLEU&sid=6ba85179e30d4fc2#%F0%9F%87%AB%F0%9F%87%AE%20FINLAND%208%20VLESS%20TCP",
+  "listen": "127.0.0.1:1162",
+  "username": "",
+  "password": "",
+  "udp": true,
+  "connectTimeout": 10,
+  "udpIdleTimeout": 60,
+  "logLevel": "info",
+  "backend": "auto",
+  "xrayPath": "C:\\proj\\vless2socks\\bin\\xray-direct.exe",
+  "xrayLegacyConfig": false,
+  "killswitch": false,
+  "system_proxy": false,
+  "System_Proxy": false,
+  "work_proxy": false,
+  "Work_Proxy": false,
+  "telegram_proxy": false,
+  "TelegramProxy": false,
+  "subscription": "sub_5ddd12c0db",
+  "groups": [
+    "g_082e8180bd"
+  ],
+  "workspaces": [
+    "ws_e1180526aa"
+  ],
+  "sid": "Proxy-91",
+  "bridge": true,
+  "dnd_pos": 90.0,
+  "sendThrough": "auto"
+}

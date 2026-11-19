@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Точка остановки: WorkProxy (:1030, chain-25/26). Остановлено безопасно: 5-часовой лимит 87% 17.11.2026 12:29.
+     Предыдущая точка: C:\proj\vless2socks\checkpoints\CHECKPOINT_workproxy_down2_1225.xml (диагностика сабагента, подробности там). Сессия e77f2020-166a-4eb7-85f4-3fd8fd35800d. Продолжать по промпту в continue_prompt. -->
+<checkpoint date="17.11.2026" time="12:29" reason="usage-85" usage_5h="87" resets_at="17.11.2026 15:00"
+            project="C:\proj\vless2socks" prev="C:\proj\vless2socks\checkpoints\CHECKPOINT_workproxy_down2_1225.xml">
+
+  <environment>
+    <item name="WorkProxy" checked="12:22">ЛЕЖИТ: curl через :1030, :1905, :1910 на jira.ed-it.ru - 000 (таймаут или отказ). Прямой интернет 204; On-Bridge :1900-1903, :1909 - 204; :1888 (chain-22) и :1906 - не отвечают; :1122 и :1015 не слушают.</item>
+    <item name="chain-26" checked="12:26">Служебная цепочка WorkProxy (front :1910, мост :2005). После фикса 11:00 её переписали: основное звено снова bridge_src sets (set-2), добавлены единицы unit-1 (:1926/:2009) и unit-2 (set-2+set-11, :1928/:2010); 11:14:05 stopped, 11:15:54 старт единиц. Пул молчит 0/28: живые мосты set-11 и живые MSK/NSK set-2 все заняты другими цепочками (chain-22 держит 7), мост из наборов не делится. Кто переписал - не установлено.</item>
+    <item name="приложение" checked="12:26">Основное приложение перезапускалось в 11:50 (gui.py, узлы, мод цепочек pid 70440, instance.lock 11:50:35), один экземпляр мода. Волны "xray exited (code 1)" 11:15 и 11:16 - причина не найдена.</item>
+    <item name="git" checked="12:28">Ветка dev, ничего не закоммичено. В рабочем дереве 261 грязный файл, в основном от других работ.</item>
+  </environment>
+
+  <done>
+    <item id="fix1">11:00 (сабагент 1): xray\config_builder.py - адрес WG-сервера резолвится системой, а не через fallback :1015; тест tests\test_wireguard_support.py; 10 наборов, 236 OK. On-Bridge WorkProxy снова включён (chain-26 вместо удалённой chain-24), chain-25 hop2 = свой сокет :1030. В 11:00 всё отвечало 200. Чекпоинт CHECKPOINT_workproxy_fix_20261117_1101.xml. Бэкапы C:\proj\vless2socks_backups\settings_before_workproxy_fix_20261117_103159.json, instances_before_workproxy_fix_20261117_103159.json.</item>
+    <item id="diag2">12:25 (сабагент 2): диагностика повторного падения, без правок - CHECKPOINT_workproxy_down2_1225.xml; скрипт проверки мостов C:\Users\Admin\AppData\Local\Temp\claude\231324611455d94e\e77f2020-166a-4eb7-85f4-3fd8fd35800d\scratchpad\probe.py.</item>
+    <item id="req">Требование пользователя: цепочка мост VLESS -> WG WorkProxy и есть соединение на :1030, без второй WG-сессии. Сделано штатным On-Bridge (порт цепочки 1030 невозможен - цепочки только 1900-1999); ключ WG один (runtime\xray-config-1030.json).</item>
+    <subagents>Оба сабагента завершились сами (второй - по usage-guard на этапе диагностики, ничего не меняя). Запущенных фоновых сабагентов нет.</subagents>
+  </done>
+
+  <remaining>
+    <item n="1">Бэкап settings.json и instances.json в C:\proj\vless2socks_backups\ с меткой времени.</item>
+    <item n="2">Вернуть chain-26 к состоянию 11:00 через API :8765: убрать единицы, мост из группы Bridge без наборов.</item>
+    <item n="3">Код (mods/chains, chains_model: bridge_taken и подбор кандидатов пула): служебная цепочка WorkProxy берёт любой живой мост, в том числе занятый, и быстро переподбирает, не стоит с молчащим пулом. Разобрать таймаут проверки медленного моста (chain-25, Proxy-224 :1294 отвечает около 5 с). Цепочка, у которой последнее звено - сокет узла, не должна занимать мост избранного.</item>
+    <item n="4">Выяснить, кто переписал chain-26 после 11:00 (веб-интерфейс, другая сессия или потеря записи при одновременном сохранении мода и веб-бэкенда) и устранить потерю записи.</item>
+    <item n="5">Перезапуск мода только так: .venv\Scripts\python.exe mod_host.py --mod-restart chains --background. Проверка curl -x socks5h://127.0.0.1:1030 https://jira.ed-it.ru/ (и :1905, :1910) дважды с интервалом 5 минут. Тесты - только затронутые python (python -m unittest tests.X), веб не трогался - run_shards не нужен, старый Tk-набор не запускать.</item>
+    <item n="6">Не делать без команды пользователя: коммит и push, :1015 (SystemProfile), LeakGuard, распределение мостов set-11 между главным узлом и цепочками.</item>
+  </remaining>
+
+  <sync generated="2026-11-17T12:28:23+03:00" since="2026-11-17T10:15:45+03:00" transcript="C:\Users\Admin\.claude-5\projects\C--Vendor-C-Profiles-Cli-Profile-5\e77f2020-166a-4eb7-85f4-3fd8fd35800d.jsonl">
+    <skills>
+    </skills>
+    <repos>
+    </repos>
+    <specs_no_git>
+    </specs_no_git>
+  </sync>
+  <!-- touched.py показал C:\Work\html_page_template (journal.xml) и vless2socks (chains_*, gui.py) - это правки других чатов; правки этого чата (xray\config_builder.py, tests\test_wireguard_support.py) пользователь коммитить не просил. Поэтому sync пуст: ничего не пушить. -->
+
+  <progress/>
+
+  <rules>
+    <rule>Работа через сабагентов, все сабагенты с model "opus".</rule>
+    <rule>Тесты vless2socks: только затронутые; веб-интерфейс - webui_proto/e2e/run_shards.mjs --affected; Tk-набор не запускать.</rule>
+    <rule>GUI-проверки и скриншоты - в фоне, без захвата фокуса.</rule>
+    <rule>:1030 - рабочая сеть пользователя (Jira и др.): переключения с минимальным простоем, после - проверка curl.</rule>
+    <rule>Сессии могут перезапускаться: сабагенты пишут чекпоинт рано и обновляют после каждого шага.</rule>
+  </rules>
+
+  <continue_prompt><![CDATA[
+Продолжи работу по WorkProxy в vless2socks (C:\proj\vless2socks): рабочая сеть :1030 и цепочки chain-25 (:1905) и chain-26 (:1910) лежат с 11:14 17.11.2026.
+Сначала прочитай целиком C:\proj\vless2socks\checkpoints\CHECKPOINT_workproxy_session_20261117_1229.xml и C:\proj\vless2socks\checkpoints\CHECKPOINT_workproxy_down2_1225.xml, загрузи скилл vless2socks-tests.
+Затем python -I C:\Users\Admin\.claude-5\skills\progress-status\scripts\progress.py resume C:\proj\vless2socks\checkpoints\CHECKPOINT_workproxy_session_20261117_1229.xml (плана нет - просто продолжить).
+Шаг 0: блок sync пуст - пропустить, ничего не пушить.
+Сначала проверь живое состояние (curl через :1030, :1905, :1910 на https://jira.ed-it.ru/) - могло измениться.
+Затем пункты remaining 1-5 через opus-сабагента (общий сабагент, model "opus"): бэкап, вернуть chain-26 к группе Bridge без единиц, правка кода подбора моста для служебной цепочки WorkProxy, найти и устранить, кто переписал chain-26, перезапуск мода штатной командой, curl дважды с интервалом 5 минут, затронутые тесты. Сабагент пишет свой чекпоинт рано и обновляет его.
+Без команды пользователя: не коммитить и не пушить, не трогать :1015, LeakGuard, распределение мостов set-11.
+В конце коротко отчитайся по-русски: причина с доказательствами, что изменено, результаты curl обеих проверок, тесты, что осталось.
+]]></continue_prompt>
+</checkpoint>
