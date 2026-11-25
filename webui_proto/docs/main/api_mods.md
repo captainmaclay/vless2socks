@@ -27,7 +27,7 @@ carries_traffic, enabled, autostart:{key,value}|null, running:bool|null, code_st
 code_stamp, cards:{live, saved_at, section_key}|null, tags_live, web}`. `running` null - нет порта управления.
 `enabled` - мод в ряду хоста (`app._mods`, набор читается при старте хоста, как в Tk). `web` - встроенный раздел (chains).
 
-### ⚙ ряда модов: блок «Цепочки» (18-19.11.2026)
+### ⚙ ряда модов: блок «Цепочки» (18-23.11.2026)
 ⚙ в конце ряда модов (`mods-menu-btn` -> поповер `mods-menu`, src/main/mods/index.tsx `ModsMenu`): «Автозапуск
 остановленных модов (watcher)» (`mods-watchdog`, `GET/PUT /api/main/mods/watchdog`, settings `mods_watchdog`) и блок
 `mods-chains-block` - те же выключатели, что ⚙ окна Цепочек, через API Цепочек (`/api/settings/...`, не `/api/main`),
@@ -38,10 +38,12 @@ code_stamp, cards:{live, saved_at, section_key}|null, tags_live, web}`. `running
 | `mods-rsv-row` / `mods-rsv` (+ `mods-rsv-open`, `mods-rsv-hint`) | Резервный узел (Р1), общий выключатель резервов | `parallel_nodes`, `PUT /api/settings/parallel_nodes` |
 | `mods-rsv2-row` (`data-on`) / `mods-rsv2` (+ `mods-rsv2-open`, `mods-rsv2-hint`) | Резервный узел 2 - сразу под Р1; при выкл Р1 disabled, подсказка `rc2_need_main` | `reserve2.enabled`, `PUT /api/settings/reserve2` |
 | `mods-donor-row` (`data-on`) / `mods-donor` (+ `mods-donor-hint`) | Донор прокси вне очереди | `donor_nodes` (нет ключа = true), `PUT /api/settings/donor_nodes` |
+| `mods-shared-vless-row` (`data-on`) / `mods-shared-vless` (+ `mods-shared-vless-hint`) | Общие VLESS-прокси Главного и Резервного | `main_reserve_shared_vless` (нет ключа = true), `PUT /api/settings/main_reserve_shared_vless` |
 
-Р2 и донор читаются каждый отдельно: старый бэкенд без них оставляет остальной блок рабочим (строка = null). Смысл
-настроек - `docs/RESERVE_CHAIN_CONTRACT.md` и `docs/RESERVE2_DONOR_CONTRACT.md`, API - `webui_proto/API.md`
-(«Reserve node chain», «Reserve node 2», «Out-of-queue donor»), testid - frontend/TESTIDS.md.
+Р2, донор и общие VLESS читаются каждый отдельно: старый бэкенд без них оставляет остальной блок рабочим (строка = null).
+Смысл настроек - `docs/RESERVE_CHAIN_CONTRACT.md`, `docs/RESERVE2_DONOR_CONTRACT.md` и
+`docs/SHARED_VLESS_MAIN_RESERVE_CONTRACT.md`, API - `webui_proto/API.md` («Reserve node chain», «Reserve node 2»,
+«Out-of-queue donor», «Shared VLESS for Main & Reserve nodes»), testid - frontend/TESTIDS.md.
 
 ### Операции хоста WEB (host_web/mods.py)
 | op | tk | args | ответ |

@@ -643,7 +643,7 @@ on `EVENT backup_restored`.
   (`exit_node_port`).
 
 ## Watcher (mods/chains/chains_watcher.py)
-Every 20 s and at once on `wake()`: load "chains" + "apps" -> the chains to keep up = `auto` ones + those in a
+Every 20 s (the watcher step of the speed preset, below; 19.11.2026) and at once on `wake()`: load "chains" + "apps" -> the chains to keep up = `auto` ones + those in a
 subgroup of an apps application with `auto` while apps `watcher` is on -> host NODE_LIST (no answer: change
 nothing) -> stopped hop-1 nodes are started with `NODE_START` (once per 60 s per node) -> pick `via` -> start /
 restart the chain when it is not running or `signature` (hops, via, port, URLs hash) changed -> probe hops and the
@@ -694,6 +694,69 @@ The full contract: webui_proto/docs/RESERVE2_DONOR_CONTRACT.md (Р1 - webui_prot
   (`reason=donor_release`); a dead donor is bad for `DONOR_BAD_S` 120 s and the next one is taken (`donor_rotate`);
   dropped at once on `donor_problem`, a change of the recipient's hops or the setting off.
 
+### Shared VLESS for Main & Reserve, gradual convergence & reserve signals (23.11.2026)
+The full contract: `webui_proto/docs/SHARED_VLESS_MAIN_RESERVE_CONTRACT.md`.
+- Setting: `settings.json` `"main_reserve_shared_vless"` (`chains_model.SHARED_VLESS_KEY`, bool, no key -> `true`; only
+  explicit `false` disables it; `GET/PUT /api/settings/main_reserve_shared_vless`, switches in ⚙ of Chains and ⚙ of
+  the mods bar). Scope: **only** `{Главный узел, Р1, Р2}` (`is_main_or_reserve`) and **only** `vless` proxies
+  (`is_vless_node`). Ordinary chains, non-VLESS protocols (WireGuard / AmneziaWG / OpenVPN / SOCKS5) and distinct units
+  of the same chain stay strictly exclusive.
+- Shared VLESS occupancy: `chains_model.bridge_holders(..., nodes=nodes)` / `bridge_taken` / `pool_candidates` and
+  `chains_units.BridgeClaims` (`_Claim.shared`, `holders(sid)`, `busy_set(..., shared_sids=...)`) allow Main and Р1/Р2
+  to co-hold the same VLESS bridge without `BRIDGE_TAKEN` or `R_BRIDGE_TAKEN` eviction; `Watcher._level_members` keeps
+  shared hop-1 parallel VLESS members.
+- Preference for working VLESS: `chains_model.working_vless_proxies` and `shared_vless_target(..., only_sids=...)` rank
+  proven end-to-end working VLESS proxies (signaled -> peer `{Main, Р1, Р2}` -> lowest ms; never leaking a dead unit
+  `ref` while a donor carries it). `Units._repick` pre-probes preferred VLESS proxies before a full pool sweep;
+  `Watcher._repick_hop1` / `_fallback_via` prefer them over raw ping. In `Watcher._donor_assign`, distinct donors are
+  still picked first (`lent`), and only when no distinct donor exists may Main and Р1/Р2 share a sole working VLESS
+  donor.
+- Gradual (staggered) convergence (`mods/chains/chains_shared_vless.py` `SharedVlessCoordinator`): triggered when a
+  donor VLESS reaches end-to-end `ok=True` (`note_donor_ready`), when a front chain switches to an eligible VLESS
+  sub-chain (`Units._switch_to` -> `_on_subchain_switch`), or by a reserve stability signal. Switching is allowed ONLY
+  after end-to-end connectivity to the chain endpoint is confirmed (`ok=True`, target held >=
+  `SHARED_VLESS_CONVERGE_HOLD_S` 10 s), strictly ONE Main/Reserve chain at a time (`try_begin_switch` -> `in_flight`),
+  followed by post-switch e2e confirmation (`_checked_at > started_at` + matching `via` on plain chains; fresh probe
+  with `h.ok = None` / `probed_at = None` on solo front units) plus `SHARED_VLESS_STAGGER_S` 15 s pause (timeout
+  `SHARED_VLESS_SWITCH_TIMEOUT_S` 30 s). Multi-unit fronts use `Units.converge_unit` (verifies standby e2e before front
+  switch, rolls back restoring `was_kill` on failure). Parallel `Watcher.step()` reloads fresh `data` after
+  `_run_parallel` before running signals/convergence.
+- Reserve stability signal (`reserve_stable_signal`): when Р1 or Р2 maintains a built working chain (`running=True`,
+  end-to-end `ok=True`, all hops True / active unit eligible) on a working VLESS continuously for
+  `RESERVE_STABLE_SIGNAL_S` 15 s (any failure resets the timer and revokes the signal), it signals donors and
+  sub-chains (`reason=reserve_stable_signal`): clears bad-marks (`_bad_bridges`, `_donor_bad`, Main/Reserve `rrun.bad`),
+  clears `_retry_at` and sets `_force` + `wake()` for down/backed-off Main/Reserve peers, and wakes sleeping repick
+  workers (`Units.wake_repicks` via per-unit `repick_events` + `run.kick`) so they immediately adopt a real working
+  VLESS proxy. Diagnostics live in `STATE[cid]["shared_vless"]` (`{stable_since, signaled_at, signaled_sid,
+  converging_to, state}`, ISO strings; cleared via `clear_all()` when toggled off). Tests:
+  `webui_proto/backend/test_shared_vless_model.py`, `test_shared_vless_watcher.py`, `api.shared_vless.spec.ts`.
+
+### Speed presets (19.11.2026)
+One setting `chains_speed_preset` in settings.json (`max` default; unknown / missing -> `max`), a slider "Скорость
+проверок" in ⚙ of the chains window. The single source of truth - `_TABLE` of `vless2socks/chain_speed.py`:
+| id | label | active-path probe | reserves | observatory | front burstObservatory | watcher step | CPU, % of all cores |
+|---|---|---|---|---|---|---|---|
+| max | Максимальная | 10 s | 10 s | 5s | 10s | 20 s | 5-22 |
+| fast | Быстрая | 20 s | 30 s | 5s | 10s | 20 s | 4-20 |
+| eco | Экономная | 30 s | 150 s | 10s | 20s | 30 s | 3-18 |
+| min | Минимальная | 60 s | 600 s | 30s | 30s | 60 s | 2-16 |
+- 19.11.2026: the observatory of max is 5s (was 2s), so a silent member of a "Резервный узел" level leaves within
+  observatory + 5 s timeout = 10 s (was 7). CPU - estimates by the measurement of 19.11.2026 (lo - a calm network, hi -
+  an unstable one; the network matters more than the preset). Details: webui_proto/docs/CPU_PROFILE.md.
+- max and fast share the observatory (5s) and the front (10s): switching between them leaves no chain stale; they
+  differ only in the probe cadence.
+- Live: the active-path / reserve probes (`chains_units` PROBE_EVERY_S / RESERVE_EVERY_S) and the watcher step are
+  re-read on the fly (`chain_speed.current()`, cached CACHE_S 2 s). The observatory (`chain_runtime`) and front
+  (`chain_front`) intervals go into the xray config only at the chain's start; running chains with another interval -
+  `stale` / `pending_restart` of `GET /api/settings/chains_speed`; "Применить сейчас" (`POST
+  /api/settings/chains_speed/apply`, `RESTART <cid>...` on the control port) restarts them, their connections drop
+  for a few seconds. API: webui_proto/API.md "Speed presets".
+- `chain_speed` unreadable -> `chain_runtime.PAR_PROBE_INTERVAL` "5s", `chain_front.PAR_PROBE_INTERVAL` "10s" (= max).
+- Front: the burstObservatory intervals stay as they are (decision 19.11.2026: ~0.13 % per front at 10s, ~0.06 % at
+  20/30s).
+- A process exit / refused / a network change or wake-up are seen at once in every preset; the presets change only
+  how fast a SILENT death is noticed.
+
 ## Mod control protocol (port 10196)
 PING, SHOW, VERSION, QUIT, REFRESH, `EVENT <name> <json>` as in stages 1-4, plus
 - `FOCUS <chain id>` -> `OK`: show the window, scroll to / highlight that chain (from the apps mod "Расширенно…").
@@ -701,6 +764,8 @@ PING, SHOW, VERSION, QUIT, REFRESH, `EVENT <name> <json>` as in stages 1-4, plus
   app's vless group when it has one, else the first running VLESS proxy; hop 2 = the proxy), used by the apps mod
   when the chains mod runs; the apps mod can also create it itself through `chains_model` and send `REFRESH`.
 - `START <chain id>` / `STOP <chain id>` -> `OK` / `ERR <reason>`; `STATE` -> JSON of state.json.
+- `RESTART <chain id> [<chain id> ...]` (19.11.2026, speed presets "Применить сейчас") -> `{"ok": true, "queued":
+  [...], "unknown": [...]}`: the Watcher restarts the xray of those chains (plain / front + units) on its next step.
 - `CHECK <chain id> <index>` -> `{"ok": bool}` (or `{"ok": false, "error": "..."}`: bad usage / "no such chain"):
   the manual check of one globe (`chains_watcher.check_hop`), the reply waits for the probe. `index` -1 - the
   whole chain (its port), 0 - hop 1 through the local port of its node (the current `via` first, then the other
@@ -752,7 +817,8 @@ PING, SHOW, VERSION, QUIT, REFRESH, `EVENT <name> <json>` as in stages 1-4, plus
   how to build it, nothing starts.
 - `--webui <tab> [--mode live|sandbox] [--server-only] [--port N]` (`main.run_webui`, dispatched first in `gui.py`
   main and in `main.main`, as `--mod`): imports `app_window` (dev: from `webui_proto/backend`, frozen: bundled)
-  and calls `app_window.run(mode, port, server_only)`; no main GUI, no tray, no proxy. Tabs: `chains` only.
+  and calls `app_window.run(mode, port, server_only)`; no main GUI, no tray, no proxy. Tabs (15.11.2026): `main`,
+  `chains`, `profiles` (with `webui_default=True`, all windows and mods open in web view by default; `webui_proto/docs/main/SPEC.md` §2.15).
 - Packaging: `vless2socks.spec` bundles `webui_proto/backend/*.py` (not tests, not `backend/data/`) as hidden
   imports, `frontend/dist` as data -> `webui/dist` (`<exe dir>/webui/dist` wins over `sys._MEIPASS/webui/dist`),
   pywebview (WinForms + EdgeChromium via pythonnet) through the hooks of pyinstaller-hooks-contrib;
@@ -1465,14 +1531,15 @@ sets switch / add / remove, exclude / take back / drop with `check`, the auto di
 sets), tests/test_main_proxy_bridge.py (the old classic expectations now expect the service chain),
 tests/test_profiles_dialogs.py (`test_openvpn_node_on_bridge_is_gray_with_the_reason`).
 
-## Failover sub-chains (10.11.2026)
-Decisions of the user 10.11.2026, SYSTEM_PROFILE_SPEC.md 15.8 C. A chain (service or ordinary) may have up to 3
-sub-chains; a UNIT is the main one or a sub - the same hops except hop 1 (every unit its own bridge), its own xray on
-its own STABLE internal ports. A FRONT xray holds the public ports and points at the active unit.
+## Failover sub-chains (10.11.2026; updated 17-23.11.2026)
+Decisions of the user 10.11.2026, SYSTEM_PROFILE_SPEC.md 15.8 C. A chain (service or ordinary) may have any number of
+sub-chains (no hard cap since 17.11.2026, bounded only by free ports / bridges; `STANDARD_UNITS` 3 applies only to
+"Стандартная отказоустойчивость"); a UNIT is the main one or a sub - the same hops except hop 1 (every unit its own
+bridge), its own xray on its own STABLE internal ports. A FRONT xray holds the public ports and points at the active unit.
 
 **Storage (settings.json "chains", only while the chain has subs; `chains_failover.py`, root, pure).**
 - `"unit": {"id": "unit-1", "port": P, "bridge_port": B}` - the main unit (its bridge = `hops[0].ref`);
-  `"subs": [{"id": "unit-<N>", "ref": "<bridge sid>", "port": P, "bridge_port": B}, ...]` (at most `MAX_SUBS` 3).
+  `"subs": [{"id": "unit-<N>", "ref": "<bridge sid>", "port": P, "bridge_port": B, "hop": {...}}, ...]` (no count cap).
   `port` - the unit's internal chain port (CHAIN_PORTS; HTTP on port + 10000), `bridge_port` - its internal bridge
   port (BRIDGE_PORTS, node mode only, else 0); 0 - not allocated yet. The chain's own `port` / `bridge_port` stay
   the PUBLIC ports (the front's): clients and the node's `bridgeVia` never change.
@@ -1483,15 +1550,15 @@ its own STABLE internal ports. A FRONT xray holds the public ports and points at
   "subs" list by id (`_by_id` takes `chain-` and `unit-`), so a role swap of the runner and a sub added in the window
   both survive.
 - `units(chain)` -> `[{"id", "ref", "port", "bridge_port", "main"}]` (main first; [] without subs),
-  `sub_problem(chain, nodes)` - why "＋ Сабцепочка" is not possible: no hops, already 3, hop 1 is an apps group, hop 1
-  locked 🔒, reserved hops 2..N; `add_sub` (its bridge: `free_bridge` - a pool bridge no other unit uses, running ones
-  first; ValueError with the reason), `remove_sub` (the last one gone - both keys gone, a plain chain), `swap(chain,
-  uid)` (the sub becomes the main one: refs and ports go with the units), `set_ref`, `bridge_pool` (pool_candidates of
-  hop 1 without the refused: the dynamic bridge pool of a service chain, the favorites / own pool of an auto hop, else
-  the hop's proxy), `allocate_unit_ports(data, cid, node_ports, is_free, node_mode)` (a stored port stays while
-  nobody else has it), the health machine `UnitHealth` / `record` (2 failures in a row - killswitch) / `lift` /
-  `choose_active` (the active unit while it is not closed and not failed; else the eligible one with the lowest
-  ping; None - block).
+  `sub_problem(chain, nodes)` - why "＋ Сабцепочка" is not possible: no hops, hop 1 is an apps group, hop 1
+  locked 🔒, reserved hops 2..N, OpenVPN; `add_sub` (its bridge: `free_bridge` - a pool bridge no other unit uses,
+  running ones first; ValueError with the reason), `remove_sub` (the last one gone - both keys gone, a plain chain),
+  `swap(chain, uid)` (the sub becomes the main one: refs and ports go with the units), `set_ref`, `bridge_pool`
+  (pool_candidates of hop 1 without the refused: the dynamic bridge pool of a service chain, the favorites / own pool of
+  an auto hop, else the hop's proxy), `allocate_unit_ports(data, cid, node_ports, is_free, node_mode)` (a stored port
+  stays while nobody else has it), the health machine `UnitHealth` / `record` (`FAILS_TO_SWITCH` = 3 failures in a row
+  spanning at least `FAIL_SPAN_S` = 20 s -> killswitch) / `lift` / `choose_active` (the active unit while it is not
+  closed and not failed; else the eligible one with the lowest ping; None - block).
 
 **Front and unit configs (`vless2socks/chain_front.py`, pure; the processes are `chain_runtime.ChainProcess`).**
 - Front `build_front_config(port, units, active, api_port, bridge_port=None, bridge_dests=None)`: outbound `block`
@@ -1537,14 +1604,16 @@ its own STABLE internal ports. A FRONT xray holds the public ports and points at
   API failure -> logged ("api ado|rmo <uid> failed - the front restarts") and the front restarts with every unit as
   before. After a front (re)start in node mode a WireGuard / AmneziaWG node gets NODE_RESTART, a TCP node is only
   watched (11.11.2026, below).
-- `tick` (thread `chains-units-<id>`, every TICK_S 2 s): every open unit probed in parallel (PROBE_S 4 s): node mode
-  with a VLESS / SOCKS5 node - `bridge.measure_server` (TLS handshake / SOCKS5 greeting with the node's server)
-  through the unit's `probe-node`; a WireGuard / AmneziaWG node - generate_204 through `probe-<ni>` (up to the hop
-  before the node); an ordinary chain - generate_204 through `probe-N` (the last hop). `record`: 2 failures in a
-  row - killswitch at once (the unit restarts closed, its bridge is marked bad for it for BAD_S 120 s) and a
-  re-pick worker; `choose_active`: a change -> `switch` + `swap` stored (the new active one is the main one); none
-  -> the front to `block` (the chain's error "все единицы лежат - killswitch цепочки, узел ждёт"). A switch never
-  restarts the node and never changes its bridgeVia.
+- `tick` (thread `chains-units-<id>`, every TICK_S 2 s; idle_tick_s when steady; healthy units re-probed per
+  `chains_speed_preset`, max = 10 s active / 10 s reserves): every due open unit probed in parallel (`PROBE_S` 6 s):
+  node mode with a VLESS / SOCKS5 node - `bridge.measure_server` (TLS handshake / SOCKS5 greeting with the node's
+  server) through the unit's `probe-node`; a WireGuard / AmneziaWG node - generate_204 through `probe-<ni>` (up to the
+  hop before the node); an ordinary chain - generate_204 through `probe-N` (the last hop). `record`: `FAILS_TO_SWITCH`
+  (3) failures in a row spanning at least `FAIL_SPAN_S` (20 s) - killswitch (draining `DRAIN_S` 120 s if its own bridge
+  still answers and another unit is eligible; else repaired closed at once, its bridge marked bad for `BAD_S` 120 s)
+  and a re-pick worker; `choose_active`: a change -> `switch` + `swap` stored (the new active one is the main one);
+  none -> the front to `block` (the chain's error "все единицы лежат - killswitch цепочки, узел ждёт"; Main / Р1 / Р2
+  also trigger `_donor_tick` after `DONOR_HOLD_S` 6 s). A switch never restarts the node and never changes its bridgeVia.
 - Re-pick worker (thread `chains-repick-<id>-<uid>`, every REPICK_S 5 s until done): the running bridges of
   `bridge_pool` measured through THEIR OWN sockets (the handshake with the node's server, else generate_204), in
   the order: not marked bad, not used by another open unit, lowest ping; the best becomes the unit's bridge
@@ -1570,7 +1639,8 @@ its own STABLE internal ports. A FRONT xray holds the public ports and points at
   when that API call fails the front restarts (NODE_RESTART only for a WireGuard / AmneziaWG node, 11.11.2026).
 - In the sub-chains mode hops 2..N are fixed: no auto-pick / "fast" of hops 2..N (no candidates in the unit
   configs), "fast" of hop 1 is not used (the units pick their bridges), reserved hops are refused (`sub_problem`).
-  A broken hop 2..N fails every unit - the front goes to block.
+  A broken hop 2..N fails every unit unless that level carries parallel reserves (`@reserve` / `@reserve2` / reserve
+  proxies) or, for Main / Р1 / Р2, an out-of-queue donor.
 - The probe of a unit of a WireGuard / AmneziaWG node checks the way up to the hop before the node (generate_204);
   that the bridge carries the node's UDP is seen only by the node watch after a switch.
 
@@ -1590,14 +1660,18 @@ killswitch; ado + bo to the new tag, rmo, a held connection that survives them, 
   pool (`chains_model.SETS_GONE`) - the node is without a bridge and waits; no fall back to the group 🌉 Bridge
   (`bridge_source` is "sets" whenever `bridge_src` is, `normalize` keeps it).
 - Exclusive favorites bridges: `chains_model.favorites_bridge(chain)` (hop 1 auto from favorites - a service chain
-  with "sets" or an ordinary auto hop 1 with "sets"), `bridge_holders(data, chain)` (hop 1 of every other chain and
-  every failover sub, with "outranks": a holder not bound by the rule, else the earlier chain), `bridge_taken(data,
-  chain, sid)` (`BRIDGE_TAKEN: <holder>`; a bridge the chain or one of its units has now yields only to a holder
-  that outranks it). Used by `pool_candidates` (index 0, with `data`), `_apply_bridges` (the window picks a free
-  one), the Watcher (`_keep_up`: a taken current bridge -> repick now, none free -> the chain is stopped and waits),
-  the units runner (a unit on a bridge of an earlier unit of the same chain or taken by another chain -> killswitch
-  and repick; repick never takes the bridge of another open unit) and `chains_failover.free_bridge` / `add_sub`
-  (no free bridge -> ValueError, nothing changed).
+  with "sets" or an ordinary auto hop 1 with "sets"), `bridge_holders(data, chain, nodes=...)` (hop 1 of every other
+  chain and every failover sub, with "outranks": a holder not bound by the rule, else the earlier chain),
+  `bridge_taken(data, chain, sid, nodes=...)` (`BRIDGE_TAKEN: <holder>`; a bridge the chain or one of its units has now
+  yields only to a holder that outranks it). Two explicit exceptions: (1) `chains_model.shares_bridges` (On-Bridge of
+  the `work_proxy` WireGuard node, 17.11.2026); (2) `chains_model.main_reserve_shared_vless_enabled()` (23.11.2026,
+  default `true` — Главный узел and Р1/Р2 may co-hold VLESS bridges in `bridge_holders` and `BridgeClaims`, while
+  non-VLESS protocols, ordinary chains and distinct units of the same chain stay strictly exclusive). Used by
+  `pool_candidates` (index 0, with `data` and `nodes`), `_apply_bridges` (the window picks a free one), the Watcher
+  (`_keep_up`: a taken current bridge -> repick now, none free -> the chain is stopped and waits), the units runner (a
+  unit on a bridge of an earlier unit of the same chain or exclusively held by another chain -> killswitch and repick;
+  repick never takes an exclusive bridge of another open unit) and `chains_failover.free_bridge` / `add_sub` (no free
+  bridge -> ValueError, nothing changed).
 - OpenVPN: `chains_failover.has_openvpn(chain, nodes)` (hop 2..N or the node is OpenVPN) -> `sub_problem` =
   `OPENVPN_NO_SUBS`; the Watcher never runs units for such a chain (plain path).
 - NODE_LIST `server_key` (gui `_node_server_key` -> `chain_runtime.server_key`: sha1 of host:port, 12 hex, no
@@ -1788,7 +1862,9 @@ killswitch; ado + bo to the new tag, rmo, a held connection that survives them, 
     every 60 s). The count and the block are dropped by: a change of what the user set (the option - `enabled` or
     `wanted`, `port`, `tun_name`), `gui.VlessApp.system_tun_retry()` (public, GUI thread; the next tick starts the
     TUN; True - the option is on), the state "running". `_system_tun_epoch` - a start that was still running when
-    the block was dropped is not counted.
+    the block was dropped is not counted. Also on `gui.VlessApp` (25.11.2026): `clear_node_tun_bypass(sids) ->
+    list[str]` (clears per-node `tun_bypass` flags and saves) and `system_tun_force_rebind(sids=None) -> int`
+    (resets per-node `_system_tun_restart_at` rebind cooldowns for immediate rebinding).
   - Addresses. `_system_tun_state` takes name -> [IPv4] of every server from the state it writes to
     runtime/system_tun.json (pool / direct / probe / current: `_system_tun_take_ips` -> `app._system_tun_ips`, a new
     dict every time; a name with no address in a new answer keeps the addresses known before; a name that is an IP
@@ -1823,8 +1899,11 @@ killswitch; ado + bo to the new tag, rmo, a held connection that survives them, 
   probe starts now, also while the option is off; reply + "started"); `settings.system_tun_direct_add` /
   `settings.system_tun_direct_remove` {sid} (add: the proxy becomes a MANUAL member, an auto one too; remove: takes ANY member out - a
   manual or an auto one; "not_found" when the proxy does not exist / is not a member); `settings.system_tun_bypass`
-  {chain, on} (`set_tun_bypass`). Every reply is the snapshot of `settings.system_tun_get`; `settings.get` has
-  "system_tun": {enabled, port, tun_name}. No links or keys in any of them.
+  {chain, on} (`set_tun_bypass`); `settings.system_tun_retry` `{enable?, clear_node_bypass?, force_tick?, urgent_sids?}`
+  (25.11.2026: optionally enables `system_tun`, clears per-node `tun_bypass` via `clear_node_tun_bypass`, resets
+  `_system_tun_tries` / `_system_tun_start_blocked` via `system_tun_retry`, resets rebind cooldown via
+  `system_tun_force_rebind`, and schedules an immediate `_system_tun_tick()`). Every reply is the snapshot of
+  `settings.system_tun_get`; `settings.get` has "system_tun": {enabled, port, tun_name}. No links or keys in any of them.
 - The facade of the direct set for host_web / Tk: the module `system_tun_direct.py` (project root; called on the Tk
   thread, nothing blocks - the probe runs in the background; `app` = gui.VlessApp or a fake with `instances`):
   `view(app)` -> {"nodes": [{"sid", "name", "host", "port", "mode": "auto" | "manual", "ok": true | false | null,
@@ -1855,3 +1934,28 @@ killswitch; ado + bo to the new tag, rmo, a held connection that survives them, 
   "port", "ips": [...]}]` - every candidate of the direct probe (all VLESS proxies, `direct_probe_candidates`):
   LeakGuard allows `xray-direct.exe` the addresses of direct[] + pool / current + probe[] (otherwise under
   StrictFirewall the probe cannot find new direct proxies); `bin\xray.exe` still gets no direct rule.
+- «Through Главный TUN» & «Параллельный Главный узел» on level 1 for any chain (25.11.2026):
+  - Chain header carries two toggles for every chain except the Main Node, always visible even while System TUN is
+    off (replacing the old header pair «Прямой режим» + «Главный ∥ мост»; the `⋯` menu still keeps
+    `↗ Напрямую, мимо TUN` / `tun_bypass`).
+  - **«Through Главный TUN»** (`through_main`): sequential routing where the Main Node is the first link before hop 1
+    (`ПК -> [TUN Главный узел] -> звено 1 -> ...`). Model: `chains_model.through_main_blockers(...)` returns the list
+    of blockers (`systun_off`, `tun_stopped`, `parallel_main_on`, `tun_bypass_on`, `node_tun_bypass`, `main_conflict`,
+    `awg_bound`, `explicit_send_through`, `reserve_cycle` with `fixable: bool`); `chains_model.set_through_main(data,
+    cid, on, default=None, ensure_auto=True)` switches sequential mode (on=True: refuses Main Node / reserve cycles,
+    explicitly sets `parallel_main=False` to beat `parallel_main_default`, clears `tun_bypass`, sets `auto=True`;
+    on=False: sets `tun_bypass=True`). Enabling automates the whole path: enables `system_tun` if off, clears
+    `parallel_main` and `tun_bypass`, sets `auto=True`, clears per-node `tun_bypass` on entry proxy(ies) via
+    `gui.VlessApp.clear_node_tun_bypass`, calls host IPC `settings.system_tun_retry` (resets `_system_tun_tries` /
+    `_system_tun_start_blocked`, resets rebind cooldown via `system_tun_force_rebind`, triggers immediate
+    `_system_tun_tick()`), and starts/restarts the Main Node and target chain in the Chains mod.
+  - **«Параллельный Главный узел»** (`parallel_main`): runs the Main Node in parallel on level 1 (hop 1) of **ANY**
+    chain (not restricted to On-Bridge / exit-node chains; the old «нет конечного узла» refusal is removed).
+    - Node-mode / On-Bridge chains keep `vless2socks/chain_front.py` (`bal-bridge` `roundRobin` over `via-main` +
+      `par-<active_unit>`, `burstObservatory`).
+    - Ordinary chains (1-hop or multi-hop, with or without sub-chains): `chains_watcher.parallel_members` prepends
+      runtime-only `chains_model.MAIN_PARALLEL_ID = "@main"` (`socket:<system_tun_port>`, never stored in
+      `hop.parallel`, not counted toward `MAX_PARALLEL=3`) on level 0 (`i == 0`); `chain_runtime._add_levels` builds
+      step 0 (`lvl-1`) as `roundRobin` over `["hop1p0", "hop1p1"]` with `fallbackTag` to reserves `lvl-1-2..m` (or
+      `hop1p0`). The chain's own hop-1 proxy stays direct (`tun_bypass=True`) so it does not loop through the TUN.
+      Toggling ON also auto-enables `system_tun`, retries a stopped TUN, and starts the chain.

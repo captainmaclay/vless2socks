@@ -38,6 +38,17 @@ SETTINGS_FILE = ROOT_DIR / "settings.json"
 DEFAULT_BACKUP_DIR = str(Path.home() / "Documents" / "VlessBackups")
 DEFAULT_RECONNECT_INTERVALS = "10, 15, 30, 60, 120, 180, 30"
 
+AWG_ENGINE_KEY = "awg_engine"
+AWG_BIND_KEY = "awg_bind_interface"
+TUN_ALLOW_TETHERING_KEY = "tun_allow_tethering_adapters"
+AWG_ENGINES: tuple[str, ...] = ("auto", "mihomo", "xray-native", "awg-wireproxy")
+
+
+def normalize_awg_engine(value: Any) -> str:
+    """Return a valid AmneziaWG engine id or 'auto'."""
+    s = str(value or "").strip().lower()
+    return s if s in AWG_ENGINES else "auto"
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "language": "en",
     # chains of SystemProfile nodes never go through Russian / Belarusian IPs (chains_model.GEO_BLOCK_KEY, 08.11.2026)
@@ -81,10 +92,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "workspaces": [],
     # WorkSpace shown in the GUI and watched by the Watcher ("" = all proxies)
     "workspace_current": "",
-    # AmneziaWG (vless2socks.amneziawg.resolve_bind_interface): WireGuard UDP to the AWG server straight through the
-    # home router, past Happ / v2s-apps TUN and any VPN. "" = off (routing table, as before), "auto-physical" = the
-    # real adapter of the default route (Wi-Fi / Ethernet), else an interface alias. Only direct dialing (no bridge).
-    "awg_bind_interface": "",
+    # AmneziaWG (vless2socks.amneziawg.resolve_bind_interface / awg_backends):
+    # - awg_engine: "auto" (default) | "mihomo" | "xray-native" | "awg-wireproxy"
+    # - awg_bind_interface: WireGuard UDP to the AWG server straight through the home router, past Happ / v2s-apps TUN
+    #   and any VPN. "" = off (routing table, or auto-physical when System TUN bypass applies), "auto-physical" = the
+    #   real adapter of the default route (Wi-Fi / Ethernet), else an interface alias. Only direct dialing (no bridge).
+    AWG_ENGINE_KEY: "auto",
+    AWG_BIND_KEY: "",
+    # System TUN & AWG: allow non-VPN virtual tethering adapters (PdaNet / USB RNDIS) with a 0.0.0.0/0 route
+    # as a fallback when no strict hardware (Wi-Fi / Ethernet) adapter is up.
+    TUN_ALLOW_TETHERING_KEY: False,
     # Lean startup (chains_model.lean_reserve, SYSTEM_PROFILE_SPEC.md 27.7, 16.11.2026): with Auto-Rotation the
     # Watcher starts / keeps up of the chain pools only the bridges and hops the chains use now plus
     # "chains_bridge_reserve" spare candidates per chain; the chains mod starts more on demand. False - every pool

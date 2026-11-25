@@ -29,8 +29,44 @@ APPLIED = {
     "telegram_proxy_port": "host", "restart_wsl": "host", "restart_work_proxy": "host",
     "restart_system_proxy": "host", "restart_telegram_proxy": "host", "wsl_watchdog_enabled": "host",
     "language": "host", "webui_default": "now", "lean_startup": "now", "chains_bridge_reserve": "now",
-    "startup_extra_reserve": "restart",
+    "startup_extra_reserve": "restart", "awg_engine": "now", "awg_bind_interface": "now",
 }
+AWG_ENGINE_CHOICES = ("auto", "mihomo", "xray-native", "awg-wireproxy")
+AWG_ENGINES_META = [
+    {
+        "id": "mihomo",
+        "label": "Mihomo (Clash.Meta)",
+        "library": "MetaCubeX/mihomo (wireguard-go + amnezia-wg-option)",
+        "installed": True,
+        "path": "bin/mihomo.exe",
+        "supports_via": True,
+        "supports_bind": True,
+        "supports_awg_full": True,
+        "note": "Основной движок: полный AmneziaWG 1.0–3.1, мост (via), привязка к интерфейсу, UDP.",
+    },
+    {
+        "id": "xray-native",
+        "label": "Xray Native WireGuard",
+        "library": "XTLS/Xray-core (wireguard noKernelTun + finalmask)",
+        "installed": True,
+        "path": "bin/xray.exe",
+        "supports_via": True,
+        "supports_bind": False,
+        "supports_awg_full": False,
+        "note": "Без лишнего процесса mihomo: для WG и AWG без S1..S4, нестандартных H1..H4 и I1..I5 (например Proton FREE).",
+    },
+    {
+        "id": "awg-wireproxy",
+        "label": "awg-wireproxy (amneziawg-go)",
+        "library": "bropines/awg-wireproxy (amneziawg-go v3.1)",
+        "installed": False,
+        "path": None,
+        "supports_via": False,
+        "supports_bind": False,
+        "supports_awg_full": True,
+        "note": "Эталонная библиотека amneziawg-go (~12 МБ): только прямое подключение без via и interface-name.",
+    },
+]
 BOOL_KEYS = ("window_aspect_lock", "sp_pin_top", "sp_chain_geo_block", "force_port_takeover", "launch_at_startup",
              "start_minimized_tray", "restart_wsl", "restart_work_proxy", "restart_system_proxy",
              "restart_telegram_proxy", "wsl_watchdog_enabled", "webui_default", "lean_startup")
@@ -60,7 +96,7 @@ def seed() -> dict:
             "telegram_proxy_port": TG_DEF, "restart_wsl": True, "restart_work_proxy": True,
             "restart_system_proxy": True, "restart_telegram_proxy": True, "wsl_watchdog_enabled": True,
             "webui_default": True, "lean_startup": True, "chains_bridge_reserve": RESERVE_DEF,
-            "startup_extra_reserve": EXTRA_DEF,
+            "startup_extra_reserve": EXTRA_DEF, "awg_engine": "auto", "awg_bind_interface": "",
         },
         "tg": {"listen_port": TG_DEF, "running": True, "move_at": 0.0},
         "lang": "ru", "autostart_supported": True, "plan": copy.deepcopy(PLAN), "migrated": False,
@@ -108,7 +144,8 @@ def snapshot(state: dict) -> dict:
                  "extra_reserve": {"min": 0, "max": EXTRA_MAX, "default": EXTRA_DEF},
                  "rotation": {"min": 0, "max": ROT_MAX, "defaults": {"vless": 15, "awg": 5}},
                  "reconnect_default": RECONNECT_DEFAULT, "autostart_supported": st["autostart_supported"],
-                 "layouts": copy.deepcopy(LAYOUTS), "applied": dict(APPLIED)},
+                 "layouts": copy.deepcopy(LAYOUTS), "awg_engines": copy.deepcopy(AWG_ENGINES_META),
+                 "awg_engine_choices": list(AWG_ENGINE_CHOICES), "applied": dict(APPLIED)},
         "parsed": {"reconnect_intervals": parse_intervals(v["reconnect_intervals"])},
         "tg": {"port": v["telegram_proxy_port"], "listen_port": st["tg"]["listen_port"], "running": st["tg"]["running"]},
     }
@@ -165,6 +202,20 @@ def validate(state: dict, key: str, v):
         if v not in dict(LANGS):
             raise ValueError(f"неизвестный язык {v}")
         return v
+    if key == "awg_engine":
+        if not isinstance(v, str):
+            raise ValueError("движок AmneziaWG: auto, mihomo, xray-native или awg-wireproxy")
+        val = v.strip().lower()
+        if val not in AWG_ENGINE_CHOICES:
+            raise ValueError("движок AmneziaWG: auto, mihomo, xray-native или awg-wireproxy")
+        return val
+    if key == "awg_bind_interface":
+        if not isinstance(v, str):
+            raise ValueError("интерфейс AmneziaWG должен быть строкой")
+        val = v.strip()
+        if len(val) > 128 or "\n" in val or "\r" in val:
+            raise ValueError("некорректное имя интерфейса AmneziaWG")
+        return val
     raise ValueError(f"неизвестный ключ {key}")
 
 
@@ -212,6 +263,10 @@ def apply(state: dict, vals, confirm_geo_off: bool = False) -> dict:
                              f"{vals['auto_rotation_awg_count']}: {v} proxy(ies) - from the next start")
         if k == "sp_chain_geo_block" and st["values"][k] != v:
             shell.log(state, f"🛡 [Chains] geo block {'on' if v else 'off'}")
+        if k == "awg_engine" and st["values"].get(k) != v:
+            shell.log(state, f"🛡 [AmneziaWG] движок по умолчанию: {v}")
+        if k == "awg_bind_interface" and st["values"].get(k) != v:
+            shell.log(state, f"🛡 [AmneziaWG] интерфейс выхода: {v or 'по умолчанию (таблица маршрутов)'}")
         st["values"][k] = v
     res = snapshot(state)
     res["applied"] = applied

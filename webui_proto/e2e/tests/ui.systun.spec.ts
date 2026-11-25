@@ -270,22 +270,22 @@ test("topology: the main node switched off -> no main node link", async ({ page 
   await expect(L(page).detail().getByTestId("via-main")).toHaveCount(0);
 });
 
-// "Прямой режим" (17.11.2026): a service On-Bridge chain goes through the main node by default; the header switch
-// sends it straight to the bridge (tun_bypass) - the main node leaves its graph and comes back when switched off.
-test("On-Bridge chain: main node on its graph; «Прямой режим» hides it and back; ↗ прямой in the list", async ({ page }) => {
+// "Through Главный TUN": a service On-Bridge chain goes through the main node by default; turning the header switch
+// off sends it straight to the bridge (tun_bypass) - the main node leaves its graph and comes back when switched on.
+test("On-Bridge chain: main node on its graph; «Through Главный TUN» hides it and back; ↗ прямой in the list", async ({ page }) => {
   const errs = watchConsole(page);
   await open(page);
   await selectChain(page, "chain-4");
   const via = L(page).detail().getByTestId("via-main");
   await expect(via).toBeVisible();
   await expect(via).toContainText("Главный узел");
-  const dm = page.getByTestId("direct-mode");
-  await expect(dm).toContainText("Прямой режим");
-  await expect(dm).toHaveAttribute("data-on", "0");
-  await dm.hover();
-  await expect(page.getByRole("tooltip").first()).toContainText("трафик идёт напрямую к мосту, минуя Главный узел");
-  await page.getByTestId("switch-direct-mode").click();
-  await expect(dm).toHaveAttribute("data-on", "1");
+  const tm = page.getByTestId("through-main");
+  await expect(tm).toContainText("Through Главный TUN");
+  await expect(tm).toHaveAttribute("data-on", "1");
+  await tm.hover();
+  await expect(page.getByRole("tooltip").first()).toContainText("Главный узел (System TUN) становится первым звеном перед цепочкой");
+  await page.getByTestId("switch-through-main").click();
+  await expect(tm).toHaveAttribute("data-on", "0");
   await expect(via).toHaveCount(0);
   await expect(L(page).row("chain-4").getByTestId("chain-direct")).toContainText("прямой");
   await expect(page.getByTestId("chain-detail-direct")).toBeVisible();
@@ -294,21 +294,22 @@ test("On-Bridge chain: main node on its graph; «Прямой режим» hides
   await expect(page.getByTestId("menu-tun-bypass")).toHaveAttribute("data-state", "checked");
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("menu-tun-bypass")).toBeHidden();
-  await page.getByTestId("switch-direct-mode").click();
-  await expect(dm).toHaveAttribute("data-on", "0");
+  await page.getByTestId("switch-through-main").click();
+  await expect(tm).toHaveAttribute("data-on", "1");
   await expect(via).toBeVisible();
   await expect(L(page).row("chain-4").getByTestId("chain-direct")).toHaveCount(0);
-  // the main node itself: the switch is shown, on and disabled
+  // the main node itself: neither through-main nor parallel-main is shown
   await selectChain(page, "chain-0");
-  await expect(page.getByTestId("switch-direct-mode")).toBeDisabled();
-  await expect(page.getByTestId("direct-mode")).toHaveAttribute("data-on", "1");
+  await expect(page.getByTestId("through-main")).toHaveCount(0);
+  await expect(page.getByTestId("parallel-main")).toHaveCount(0);
   expect(errs).toEqual([]);
 });
 
-test("On-Bridge chain: main node switched off -> no main node on the graph, no «Прямой режим» switch", async ({ page }) => {
+test("On-Bridge chain: main node switched off -> no main node on the graph, both toggles visible (off)", async ({ page }) => {
   await open(page, "?mock=1&systun=off");
   await selectChain(page, "chain-4");
   await expect(L(page).detail().locator('[data-testid="hop-card"]').first()).toBeVisible();
   await expect(L(page).detail().getByTestId("via-main")).toHaveCount(0);
-  await expect(page.getByTestId("direct-mode")).toHaveCount(0);
+  await expect(page.getByTestId("through-main")).toHaveAttribute("data-on", "0");
+  await expect(page.getByTestId("parallel-main")).toHaveAttribute("data-on", "0");
 });

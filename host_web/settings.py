@@ -25,7 +25,7 @@ APPLIED = {
     "telegram_proxy_port": "host", "restart_wsl": "host", "restart_work_proxy": "host",
     "restart_system_proxy": "host", "restart_telegram_proxy": "host", "wsl_watchdog_enabled": "host",
     "language": "host", "webui_default": "now", "lean_startup": "now", "chains_bridge_reserve": "now",
-    "startup_extra_reserve": "restart",
+    "startup_extra_reserve": "restart", "awg_engine": "now", "awg_bind_interface": "now",
 }
 BOOL_KEYS = ("window_aspect_lock", "sp_pin_top", "sp_chain_geo_block", "force_port_takeover", "launch_at_startup",
              "start_minimized_tray", "restart_wsl", "restart_work_proxy", "restart_system_proxy",
@@ -130,6 +130,9 @@ def values(app) -> dict:
         "chains_bridge_reserve": _reserve_count(),
         # extra proxies started at program start beyond the rotation model (auto_rotation.get_extra)
         "startup_extra_reserve": auto_rotation.get_extra(sm.get_setting),
+        # AmneziaWG: default engine ("auto" | "mihomo" | "xray-native" | "awg-wireproxy") & direct egress interface
+        "awg_engine": sm.normalize_awg_engine(sm.get_setting(sm.AWG_ENGINE_KEY, "auto")),
+        "awg_bind_interface": str(sm.get_setting(sm.AWG_BIND_KEY, "") or ""),
     }
 
 
@@ -142,6 +145,13 @@ def meta() -> dict:
     layouts = []
     for lay in getattr(responsive, "LAYOUTS", ()):
         layouts.append({"key": lay.key, "title": t(lay.title_key), "w": lay.preset[0], "h": lay.preset[1]})
+    try:
+        from vless2socks import awg_backends
+        awg_engines = awg_backends.available_backends()
+        awg_engine_choices = list(awg_backends.ENGINES)
+    except Exception:                                # noqa: BLE001
+        awg_engines = []
+        awg_engine_choices = list(sm.AWG_ENGINES)
     return {
         "start_port": {"min": subscriptions.MIN_START_PORT, "max": subscriptions.MAX_START_PORT,
                        "default": getattr(subscriptions, "DEFAULT_START_PORT", 1080)},
@@ -153,6 +163,8 @@ def meta() -> dict:
         "reconnect_default": sm.DEFAULT_RECONNECT_INTERVALS,
         "autostart_supported": autostart_supported(),
         "layouts": layouts,
+        "awg_engines": awg_engines,
+        "awg_engine_choices": awg_engine_choices,
         "applied": dict(APPLIED),
     }
 
@@ -237,6 +249,20 @@ def validate(app, key: str, v):
         if v not in dict(LANGS):
             raise ValueError(f"неизвестный язык {v}")
         return v
+    if key == "awg_engine":
+        if not isinstance(v, str):
+            raise ValueError("движок AmneziaWG: auto, mihomo, xray-native или awg-wireproxy")
+        val = v.strip().lower()
+        if val not in _sm().AWG_ENGINES:
+            raise ValueError("движок AmneziaWG: auto, mihomo, xray-native или awg-wireproxy")
+        return val
+    if key == "awg_bind_interface":
+        if not isinstance(v, str):
+            raise ValueError("интерфейс AmneziaWG должен быть строкой")
+        val = v.strip()
+        if len(val) > 128 or "\n" in val or "\r" in val:
+            raise ValueError("некорректное имя интерфейса AmneziaWG")
+        return val
     raise ValueError(f"неизвестный ключ {key}")
 
 
@@ -343,6 +369,12 @@ def _apply_one(app, key: str, v, out: dict) -> None:
                  " - from the next start")
     elif key == "language":
         set_language(app, v)
+    elif key == "awg_engine":
+        sm.set_setting(sm.AWG_ENGINE_KEY, v)
+        app._log(f"🛡 [AmneziaWG] движок по умолчанию: {v}")
+    elif key == "awg_bind_interface":
+        sm.set_setting(sm.AWG_BIND_KEY, v)
+        app._log(f"🛡 [AmneziaWG] интерфейс выхода: {v or 'по умолчанию (таблица маршрутов)'}")
 
 
 def apply(app, vals: dict, confirm_geo_off: bool = False) -> dict:
@@ -636,6 +668,96 @@ def system_tun_bypass(app, args: dict) -> dict:
     cm = _cm()
     _edit_chains(app, lambda data, nd: bool(cm.set_tun_bypass(data, cid, on)))
     return system_tun_snapshot(app)
+
+
+def _schedule_tun_tick(app) -> None:
+    """Run _system_tun_tick immediately on the main thread (via after(0, ...) on Tk loop, else direct call)."""
+    if not callable(getattr(app, "_system_tun_tick", None)):
+        return
+    after = getattr(app, "after", None)
+    if callable(after) and getattr(app, "tk", None) is not None:
+        try:
+            after(0, lambda: _tun_tick(app))
+            return
+        except Exception:                            # noqa: BLE001
+            pass
+    _tun_tick(app)
+
+
+@op("settings.system_tun_retry")
+def system_tun_retry(app, args: dict) -> dict:
+    """{enable?: bool, clear_node_bypass?: list[str], force_tick?: bool, urgent_sids?: list[str]}:
+    Optionally enables System TUN, clears per-node tun_bypass flags, resets TUN retry block & rebind cooldowns,
+    and schedules/runs _system_tun_tick immediately."""
+    shell.ensure_log(app)
+    sm = _sm()
+    enable = args.get("enable")
+    if enable is not None and not isinstance(enable, bool):
+        raise WebError("enable: нужно true/false", "bad_args")
+    force_tick = args.get("force_tick", True)
+    if not isinstance(force_tick, bool):
+        raise WebError("force_tick: нужно true/false", "bad_args")
+    clear_raw = args.get("clear_node_bypass")
+    if clear_raw is not None and not isinstance(clear_raw, (list, tuple)):
+        raise WebError("clear_node_bypass: нужен список sid", "bad_args")
+    clear_sids = [str(s).strip() for s in (clear_raw or []) if str(s or "").strip()]
+    urgent_raw = args.get("urgent_sids")
+    if urgent_raw is not None and not isinstance(urgent_raw, (list, tuple)):
+        raise WebError("urgent_sids: нужен список sid", "bad_args")
+    urgent_sids = [str(s).strip() for s in (urgent_raw or []) if str(s or "").strip()]
+
+    cleared_bypass: list[str] = []
+    if clear_sids:
+        clear_fn = getattr(app, "clear_node_tun_bypass", None)
+        if callable(clear_fn):
+            cleared_bypass = list(clear_fn(clear_sids) or [])
+        else:
+            want = set(clear_sids)
+            for inst in list(getattr(app, "instances", None) or []):
+                cfg = getattr(inst, "cfg", None)
+                if isinstance(cfg, dict) and str(cfg.get("sid") or "") in want and cfg.get("tun_bypass") is True:
+                    cfg.pop("tun_bypass", None)
+                    cleared_bypass.append(str(cfg["sid"]))
+            if cleared_bypass and callable(getattr(app, "save_all", None)):
+                app.save_all()
+
+    just_enabled = False
+    if enable is True and not sm.get_system_tun()["enabled"]:
+        system_tun_set(app, {"enabled": True})
+        just_enabled = True
+
+    retry_fn = getattr(app, "system_tun_retry", None)
+    if callable(retry_fn):
+        retry_fn()
+    else:
+        app._system_tun_tries = 0
+        app._system_tun_start_blocked = ""
+        app._system_tun_check_at = -1e9
+
+    combined = list(dict.fromkeys(urgent_sids + cleared_bypass))
+    rebind_targets = None if (just_enabled or not combined) else combined
+    rebind_fn = getattr(app, "system_tun_force_rebind", None)
+    if callable(rebind_fn):
+        rebind_fn(rebind_targets)
+    else:
+        want_rb = None if rebind_targets is None else set(rebind_targets)
+        for inst in list(getattr(app, "instances", None) or []):
+            cfg = getattr(inst, "cfg", None)
+            sid = str(cfg.get("sid") or "") if isinstance(cfg, dict) else ""
+            if want_rb is None or sid in want_rb:
+                inst._system_tun_restart_at = -1e9
+
+    if force_tick:
+        _schedule_tun_tick(app)
+
+    snap = system_tun_snapshot(app)
+    return {
+        "ok": True,
+        "enabled": bool(snap.get("enabled")),
+        "retried": True,
+        "cleared_bypass": cleared_bypass,
+        "system_tun": snap,
+    }
 
 
 # ── localization.* ──

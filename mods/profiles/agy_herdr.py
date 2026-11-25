@@ -6,8 +6,9 @@ herdr server, not in a Windows Terminal tab, so a closed window or Windows Termi
 (explorer / SystemTray.dll crash) no longer kills agy - reopen the window and the same session is there.
 
     open_profile(pid, cmd, cwd)  - server of SESSION up (headless, detached), workspace "agy-pN" (created once), the
-                                   launcher command typed into its pane when the launcher is not running, the
-                                   workspace focused, a client window opened when ours is not open.
+                                   launcher command typed into its first pane when no launcher of the profile runs,
+                                   else into a new tab "agy K" (one more chat, 19.11.2026), the workspace focused, a
+                                   client window opened when ours is not open.
 
 herdr not installed -> available() is False and profiles_console starts the launcher in a plain console as before.
 """
@@ -171,7 +172,9 @@ def open_profile(pid: int, cmd: list[str], cwd: str, state_dir: Path, launcher_r
                  exe: Optional[str] = None, api_call: Callable[..., dict] = api,
                  popen: Callable[..., Any] = subprocess.Popen,
                  ensure: Optional[Callable[[str], None]] = None) -> str:
-    """The agy button with herdr. Returns what was done: "started" | "shown" (launcher already runs there)."""
+    """The agy button with herdr. Returns what was done: "started" (the launcher typed into the first pane) |
+    "new_chat" (a launcher of the profile already runs: one more chat in a new tab of the same workspace, the
+    launcher joins the running sign-in and kills nothing - 19.11.2026)."""
     exe = exe or herdr_exe()
     if not exe:
         raise HerdrError("not_installed")
@@ -181,13 +184,22 @@ def open_profile(pid: int, cmd: list[str], cwd: str, state_dir: Path, launcher_r
     if ws is None:
         res = api_call(["workspace", "create", "--label", label, "--cwd", cwd, "--no-focus"], exe)
         ws_id, pane = res["workspace"]["workspace_id"], res["root_pane"]["pane_id"]
+        launcher_running = False                         # a launcher outside herdr (plain console): pane 1 is empty
     else:
         ws_id, pane = ws["workspace_id"], first_pane(ws["workspace_id"], exe, api_call)
-    done = "shown"
-    if not launcher_running:
-        api_call(["pane", "run", pane, ps_command(cmd)], exe)
+    tab_id = None
+    if launcher_running:
+        n = int((ws or {}).get("tab_count") or 1) + 1
+        res = api_call(["tab", "create", "--workspace", ws_id, "--label", f"agy {n}", "--cwd", cwd, "--no-focus"],
+                       exe)
+        pane, tab_id = res["root_pane"]["pane_id"], res["tab"]["tab_id"]
+        done = "new_chat"
+    else:
         done = "started"
+    api_call(["pane", "run", pane, ps_command(cmd)], exe)
     api_call(["workspace", "focus", ws_id], exe)
+    if tab_id:
+        api_call(["tab", "focus", tab_id], exe)
     if not client_open(state_dir):
         open_client(exe, state_dir, popen)
     return done

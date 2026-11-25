@@ -15,6 +15,7 @@ import time
 from typing import Callable, Optional
 
 from .logging_setup import get_logger
+from .tunnel_probe import DaemonPool
 
 log = get_logger("vless2socks.ipc")
 
@@ -72,6 +73,15 @@ READ_TIMEOUT_S = 2.0
 REPLY_TIMEOUT_S = 35.0
 # longest request line read (MOD_CARDS JSON <= 256 KB plus the command and the mod id)
 MAX_LINE_BYTES = 256 * 1024 + 1024
+# 19.11.2026 (threads / TIME_WAIT): the connections are served by one bounded pool of daemon threads that are reused
+# (it was a daemon thread made and ended per connection). IPC_WORKERS - connections handled at once: far above what runs together
+# (mods' pushes every 15 s, the web UI's WEB calls, a relayed command waiting up to 30 s for its mod); more wait in
+# the pool's queue, accepted. After the reply the server waits up to CLOSE_GRACE_S for the client to close first
+# (every client here reads its one line and closes at once), so the TIME_WAIT stays on the client's ephemeral port,
+# not on the server; a client that waits for the server's close instead gets it after CLOSE_GRACE_S. No SO_LINGER 0
+# here: an RST could reach a client before it has read the reply (on Windows its unread data is then lost).
+IPC_WORKERS = 32
+CLOSE_GRACE_S = 0.3
 
 
 def send_ipc_command(cmd: str, port: int = DEFAULT_IPC_PORT, timeout: float = 1.5) -> Optional[str]:
@@ -133,6 +143,7 @@ class SingleInstanceIpcServer:
         self.on_other = on_other
         self._server_sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
+        self._pool: Optional[DaemonPool] = None
         self._running = False
 
     def start(self) -> bool:
@@ -143,6 +154,8 @@ class SingleInstanceIpcServer:
             sock.bind(("127.0.0.1", self.port))
             sock.listen(5)
             self._server_sock = sock
+            if self._pool is None:
+                self._pool = DaemonPool(IPC_WORKERS, "IpcClient")
             self._running = True
             self._thread = threading.Thread(target=self._serve, name="IpcServerThread", daemon=True)
             self._thread.start()
@@ -160,6 +173,9 @@ class SingleInstanceIpcServer:
             except Exception:
                 pass
             self._server_sock = None
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown()                 # connections already taken are still answered
 
     def _serve(self) -> None:
         while self._running and self._server_sock:
@@ -167,8 +183,33 @@ class SingleInstanceIpcServer:
                 conn, _ = self._server_sock.accept()
             except Exception:
                 break
+            pool = self._pool
+            try:
+                if pool is None:
+                    raise RuntimeError("stopped")
+                pool.submit(self._handle_client, conn)
+            except RuntimeError:            # stopped meanwhile (the pool is shut): drop the connection
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                break
 
-            threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+    @staticmethod
+    def _close_after_reply(conn: socket.socket) -> None:
+        """Wait (up to CLOSE_GRACE_S) for the client's close before ours: the side that closes first keeps the
+        TIME_WAIT, so it stays with the client. Anything the client still sends is read and dropped."""
+        deadline = time.monotonic() + CLOSE_GRACE_S
+        try:
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                conn.settimeout(left)
+                if not conn.recv(4096):
+                    break
+        except OSError:                     # timeout, or the client reset the connection
+            pass
 
     @staticmethod
     def _read_line(conn: socket.socket) -> str:
@@ -193,57 +234,61 @@ class SingleInstanceIpcServer:
                 if not data:
                     return
                 conn.settimeout(REPLY_TIMEOUT_S)
-
-                cmd = data.upper()
-                name, *args = data.split()
-                name = name.upper()
-                if name in REST_OF_LINE:
-                    args = data.split(None, REST_OF_LINE[name])[1:]
-                if name in COMMANDS_WITH_ARGS:
-                    if name not in QUIET_COMMANDS:
-                        log.info(f"Received IPC command: {name}")
-                    reply = '{"ok": false, "error": "not supported"}'
-                    if self.on_command:
-                        try:
-                            reply = self.on_command(name, args)
-                        except Exception as e:
-                            log.warning(f"Error in on_command {name}: {e}")
-                            reply = '{"ok": false, "error": "internal error"}'
-                    conn.sendall(f"{reply}\n".encode("utf-8"))
-                elif cmd == "SHOW":
-                    log.info("Received IPC command: SHOW")
-                    if self.on_show:
-                        try:
-                            self.on_show()
-                        except Exception as e:
-                            log.warning(f"Error in on_show: {e}")
-                    conn.sendall(b"OK\n")
-                elif cmd == "RESTART":
-                    log.info("Received IPC command: RESTART")
-                    if self.on_restart:
-                        try:
-                            self.on_restart()
-                        except Exception as e:
-                            log.warning(f"Error in on_restart: {e}")
-                    conn.sendall(b"OK\n")
-                elif cmd in ("REFRESH", "UPDATE_CLAUDE", "UPDATE_VENDOR_C"):
-                    log.info(f"Received IPC command: {cmd}")
-                    if self.on_refresh:
-                        try:
-                            self.on_refresh()
-                        except Exception as e:
-                            log.warning(f"Error in on_refresh: {e}")
-                    conn.sendall(b"OK\n")
-                elif cmd == "PING":
-                    conn.sendall(b"PONG\n")
-                else:
-                    reply = None
-                    if self.on_other:
-                        try:
-                            reply = self.on_other(name, data)
-                        except Exception as e:
-                            log.warning(f"Error in on_other {name}: {e}")
-                            reply = None
-                    conn.sendall(f"{reply if reply else 'UNKNOWN'}\n".encode("utf-8"))
+                self._answer(conn, data)
+                self._close_after_reply(conn)
         except Exception:
             pass
+
+    def _answer(self, conn: socket.socket, data: str) -> None:
+        """One request line -> its one-line reply sent on conn (an exception goes to _handle_client)."""
+        cmd = data.upper()
+        name, *args = data.split()
+        name = name.upper()
+        if name in REST_OF_LINE:
+            args = data.split(None, REST_OF_LINE[name])[1:]
+        if name in COMMANDS_WITH_ARGS:
+            if name not in QUIET_COMMANDS:
+                log.info(f"Received IPC command: {name}")
+            reply = '{"ok": false, "error": "not supported"}'
+            if self.on_command:
+                try:
+                    reply = self.on_command(name, args)
+                except Exception as e:
+                    log.warning(f"Error in on_command {name}: {e}")
+                    reply = '{"ok": false, "error": "internal error"}'
+            conn.sendall(f"{reply}\n".encode("utf-8"))
+        elif cmd == "SHOW":
+            log.info("Received IPC command: SHOW")
+            if self.on_show:
+                try:
+                    self.on_show()
+                except Exception as e:
+                    log.warning(f"Error in on_show: {e}")
+            conn.sendall(b"OK\n")
+        elif cmd == "RESTART":
+            log.info("Received IPC command: RESTART")
+            if self.on_restart:
+                try:
+                    self.on_restart()
+                except Exception as e:
+                    log.warning(f"Error in on_restart: {e}")
+            conn.sendall(b"OK\n")
+        elif cmd in ("REFRESH", "UPDATE_CLAUDE", "UPDATE_VENDOR_C"):
+            log.info(f"Received IPC command: {cmd}")
+            if self.on_refresh:
+                try:
+                    self.on_refresh()
+                except Exception as e:
+                    log.warning(f"Error in on_refresh: {e}")
+            conn.sendall(b"OK\n")
+        elif cmd == "PING":
+            conn.sendall(b"PONG\n")
+        else:
+            reply = None
+            if self.on_other:
+                try:
+                    reply = self.on_other(name, data)
+                except Exception as e:
+                    log.warning(f"Error in on_other {name}: {e}")
+                    reply = None
+            conn.sendall(f"{reply if reply else 'UNKNOWN'}\n".encode("utf-8"))

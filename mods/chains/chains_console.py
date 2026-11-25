@@ -69,6 +69,7 @@ import chains_watcher  # noqa: E402
 import settings_manager  # noqa: E402
 from chains_texts import t  # noqa: E402
 from vless2socks.ipc_server import env_port, mod_port_var, request_show_running_instance  # noqa: E402
+from vless2socks import ephemeral_guard  # noqa: E402
 
 CHROME_WAIT_S = 25.0                               # "◎ Chrome" of a stopped chain: wait for it to come up
 
@@ -542,6 +543,33 @@ class ChainsConsole:
                 time.sleep(WATCH_S)
         self._start_watcher()
         threading.Thread(target=watch, daemon=True, name="chains-watch").start()
+        try:                                       # 19.11.2026: the ephemeral port guard (one per machine: this mod)
+            ephemeral_guard.start(on_pressure=self._ephemeral_pressure, log=log)
+        except Exception as e:
+            log(f"ephemeral guard: {e}")
+
+    def _ephemeral_pressure(self, report: dict) -> None:
+        """ephemeral_guard (19.11.2026): at critical (90 % of the dynamic ports) restart the greediest chain xray the
+        standard way (Watcher.restart_chains) - one chain per call, the same chain at most every 15 min; xray-direct
+        :NNNN belongs to gui.py and is only reported. Without admin rights the guard closes nothing itself."""
+        if report.get("level") != "critical":
+            return
+        watcher = getattr(self, "watcher", None)
+        if watcher is None:
+            return
+        now = time.monotonic()
+        last = self.__dict__.setdefault("_eph_restart_at", {})
+        for c in report.get("culprits") or []:
+            role = str(c.get("role") or "")
+            if not role.startswith("chain-"):
+                continue
+            cid = role.split(".", 1)[0]               # chain-35.front / chain-35.unit-2 -> chain-35
+            if now - last.get(cid, -1e9) < 900:
+                continue
+            last[cid] = now
+            watcher.restart_chains([cid], why=f"reason=ephemeral: {report.get('pct')}% ports, {role} pid "
+                                              f"{c.get('pid')} holds {c.get('ports')}")
+            break
 
     def _start_watcher(self) -> None:
         """The Watcher (kill_orphans, the chains) starts only after the previous copy of the mod is gone (17.11.2026:

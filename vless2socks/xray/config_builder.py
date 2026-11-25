@@ -12,7 +12,14 @@ import copy
 from typing import Any
 
 from ..config import AppConfig
-from ..url import AmneziaWGServer, OpenVPNServer, SocksServer, VlessServer, WireGuardServer
+from ..url import (
+    AmneziaWGServer,
+    OpenVPNServer,
+    SocksServer,
+    VlessServer,
+    WireGuardServer,
+    is_xray_wg_compatible,
+)
 
 __all__ = ["build_xray_config", "describe_config", "redact_config", "apply_system_tun", "system_tun_mode"]
 
@@ -169,7 +176,12 @@ def ensure_direct_xray(src=None):
         return None
 
 
-def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[str, Any]:
+def build_xray_config(
+    config: AppConfig,
+    *,
+    legacy_vnext: bool = False,
+    awg_engine: str = "",
+) -> dict[str, Any]:
     """Собрать полный конфиг xray для текущих настроек.
 
     :param legacy_vnext: старая форма outbound с вложенностью ``vnext``/``users``.
@@ -177,11 +189,25 @@ def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[
         лежит бинарник постарше. Ошибиться форматом нельзя — xray просто
         откажется читать конфиг, поэтому :class:`XrayProcess` при отказе
         пробует вторую форму автоматически.
+    :param awg_engine: движок AmneziaWG (``"xray-native"`` строит нативный
+        ``wireguard`` outbound прямо в xray; остальные ходят в локальный SOCKS5
+        внешнего движка ``mihomo`` / ``awg-wireproxy``). Если не задан, берётся
+        из ``config.extra["awg_engine"]``.
     """
+    eff_awg_engine = str(
+        awg_engine
+        or getattr(config, "awg_engine", "")
+        or (getattr(config, "extra", None) or {}).get("awg_engine", "")
+        or ""
+    ).strip().lower()
+    use_awg_native = isinstance(config.server, AmneziaWGServer) and eff_awg_engine == "xray-native"
+
     if isinstance(config.server, SocksServer):
         primary_outbound = _socks_outbound(config.server)
+    elif use_awg_native:
+        primary_outbound = _amneziawg_native_outbound(config.server)
     elif isinstance(config.server, AmneziaWGServer):
-        # До WireGuardServer: это его наследник, но протокол xray не знает (amneziawg.py)
+        # До WireGuardServer: это его наследник, внешний движок (mihomo / awg-wireproxy)
         primary_outbound = _amneziawg_outbound(config.server)
     elif isinstance(config.server, WireGuardServer):
         primary_outbound = _wireguard_outbound(config.server)
@@ -191,15 +217,15 @@ def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[
         primary_outbound = _vless_outbound(config.server, legacy_vnext=legacy_vnext)
 
     send_through = getattr(config, "send_through", "")
-    # WireGuard тоже (08.11.2026): без моста узел с On-Bridge шёл напрямую и не получал handshake там, где
-    # провайдер блокирует WireGuard. AmneziaWG - нет: он подключается из своего mihomo, не из xray.
+    # WireGuard и xray-native AmneziaWG используют мост через dialerProxy в самом xray;
+    # внешний AWG (mihomo / awg-wireproxy) подключается к мосту сам.
     bridge_via = (getattr(config, "bridge_via", "")
                   if isinstance(config.server, (VlessServer, SocksServer, WireGuardServer))
-                  and not isinstance(config.server, AmneziaWGServer) else "")
+                  and (not isinstance(config.server, AmneziaWGServer) or use_awg_native) else "")
     if isinstance(config.server, OpenVPNServer):
         pass  # выход задаёт привязка к адаптеру туннеля, физический IP её бы сломал
-    elif isinstance(config.server, AmneziaWGServer):
-        pass  # outbound идёт в 127.0.0.1 (mihomo): с физического IP туда не подключиться
+    elif isinstance(config.server, AmneziaWGServer) and not use_awg_native:
+        pass  # outbound идёт в 127.0.0.1 (mihomo/wireproxy): с физического IP туда не подключиться
     elif bridge_via:
         # Bridge: к серверу узла идём через локальный SOCKS5 узла-моста (bridge.py); свой сокет
         # outbound не открывает, привязка к адаптеру не нужна - её делает сам мост
@@ -309,6 +335,16 @@ def build_xray_config(config: AppConfig, *, legacy_vnext: bool = False) -> dict[
         dns = {
             "servers": list(config.server.dns or _DEFAULT_SPLIT_DNS),
             "queryStrategy": "UseIPv4",
+        }
+    elif use_awg_native and dns is None:
+        has_ipv6 = _local_addresses_have_ipv6(config.server)
+        dns_servers: list[Any] = list(_filter_awg_dns(getattr(config.server, "dns", None), has_ipv6=has_ipv6))
+        endpoint_host = _endpoint_domain(config.server)
+        if endpoint_host:
+            dns_servers.insert(0, {"address": "localhost", "domains": [f"full:{endpoint_host}"]})
+        dns = {
+            "servers": dns_servers,
+            "queryStrategy": "UseIP" if has_ipv6 else "UseIPv4",
         }
 
     res = {
@@ -506,6 +542,103 @@ def _wireguard_outbound(server: WireGuardServer) -> dict[str, Any]:
         "protocol": "wireguard",
         "settings": wg_settings,
     }
+
+
+def _local_addresses_have_ipv6(server: Any) -> bool:
+    import ipaddress
+
+    for addr in getattr(server, "local_address", None) or []:
+        try:
+            if ipaddress.ip_interface(str(addr).strip()).ip.version == 6:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _filter_awg_dns(dns_list: Any, *, has_ipv6: bool) -> list[str]:
+    out: list[str] = []
+    for raw in dns_list or []:
+        item = str(raw or "").strip()
+        if not item:
+            continue
+        if not has_ipv6 and ":" in item:
+            continue
+        if item not in out:
+            out.append(item)
+    return out or ["1.1.1.1", "8.8.8.8"]
+
+
+def _amneziawg_native_outbound(server: AmneziaWGServer) -> dict[str, Any]:
+    """Нативный Xray ``wireguard`` outbound для совместимого профиля AmneziaWG (без mihomo)."""
+    if not is_xray_wg_compatible(server):
+        raise ValueError(
+            "AmneziaWG: профиль несовместим с xray-native "
+            "(используются ненулевые S1..S4, нестандартные H1..H4, I1..I5 или AWG 3.x)"
+        )
+    keepalive = int(server.keep_alive) if getattr(server, "keep_alive", 0) else 25
+    raw_mtu = int(getattr(server, "mtu", 0) or 0)
+    mtu = min(raw_mtu, 1420) if raw_mtu > 0 else 1280
+    has_ipv6 = _local_addresses_have_ipv6(server)
+    host = str(server.address).strip().strip("[]")
+    ep_host = f"[{host}]" if ":" in host else host
+
+    peer: dict[str, Any] = {
+        "publicKey": server.peer_public_key,
+        "endpoint": f"{ep_host}:{int(server.port)}",
+        "keepAlive": keepalive,
+    }
+    if server.preshared_key:
+        peer["preSharedKey"] = server.preshared_key
+    if getattr(server, "allowed_ips", None):
+        peer["allowedIPs"] = list(server.allowed_ips)
+
+    wg_settings: dict[str, Any] = {
+        "secretKey": server.secret_key,
+        "address": list(server.local_address),
+        "peers": [peer],
+        "mtu": mtu,
+        "noKernelTun": True,
+        "domainStrategy": "ForceIP" if has_ipv6 else "ForceIPv4",
+    }
+    if server.reserved:
+        wg_settings["reserved"] = list(server.reserved)
+
+    outbound: dict[str, Any] = {
+        "tag": "proxy",
+        "protocol": "wireguard",
+        "settings": wg_settings,
+    }
+
+    awg = getattr(server, "awg", None) or {}
+    try:
+        jc = int(str(awg.get("Jc", "0")).strip() or "0")
+    except ValueError:
+        jc = 0
+    if jc > 0:
+        try:
+            jmin = max(1, int(str(awg.get("Jmin", "1")).strip() or "1"))
+        except ValueError:
+            jmin = 1
+        try:
+            jmax = max(jmin, int(str(awg.get("Jmax", str(max(jmin, 3)))).strip() or str(max(jmin, 3))))
+        except ValueError:
+            jmax = max(jmin, 3)
+        count = min(jc, 10)
+        outbound["streamSettings"] = {
+            "finalmask": {
+                "udp": [
+                    {
+                        "type": "noise",
+                        "settings": {
+                            "reset": 0,
+                            "noise": [{"rand": f"{jmin}-{jmax}", "delay": "0"} for _ in range(count)],
+                        },
+                    }
+                ]
+            }
+        }
+    return outbound
 
 
 def _amneziawg_outbound(server: AmneziaWGServer) -> dict[str, Any]:

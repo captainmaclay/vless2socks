@@ -82,6 +82,8 @@ def _unlink(path: Path) -> None:
 class PrivateAWG:
     """One private mihomo with one AmneziaWG proxy of a reserved hop: `start(url, via_port)` -> its SOCKS5 port."""
 
+    engine = "mihomo"
+
     def __init__(self, chain_dir: Path, name: str, exe: Optional[Path] = None, popen=subprocess.Popen,
                  port_open: Callable[[int], bool] = _port_open, clock: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], None] = time.sleep, bind_interface: Optional[str] = None) -> None:
@@ -98,6 +100,10 @@ class PrivateAWG:
         self.bind_interface = bind_interface
         self.interface = ""
         self.route = ""
+
+    @property
+    def bind_interface_used(self) -> str:
+        return self.interface
 
     def _exe(self) -> Path:
         if self.exe is None:

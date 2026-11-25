@@ -251,11 +251,13 @@ class Health:
         except Exception:
             return 0.0
 
-    def probe(self, instances: list, timeout_s: float = 30.0) -> None:
+    def probe(self, instances: list, timeout_s: float = 30.0, *,
+              extra_running_keys: Optional[Iterable[str]] = None) -> None:
         """Rate-limited server probes of the candidates (server_health.check_pool): a running proxy - a request
         through its local SOCKS (source "socks"), an idle TLS / Reality server - TCP connect + TLS handshake
-        ("tls"), an idle SOCKS5 server - its greeting ("greet"); a plain connect ("tcp") counts for availability
-        only (spec §27.3 / §27.5 / §28). Results land in the health store. Blocks (worker thread) until every
+        ("tls"), an idle SOCKS5 server - its greeting ("greet"), an idle WireGuard / AmneziaWG server -
+        Noise_IKpsk2 UDP handshake ("awg_hs"); a plain connect ("tcp") counts for availability only
+        (spec §27.3 / §27.5 / §28). Results land in the health store. Blocks (worker thread) until every
         queued instance answered or timeout_s passed."""
         if not instances:
             return
@@ -274,7 +276,10 @@ class Health:
                 cond.notify_all()
 
         try:
-            queued = sh.check_pool(list(instances), on_result=on_result)   # non-blocking, rate-limited
+            queued = sh.check_pool(list(instances), on_result=on_result,
+                                   extra_running_keys=extra_running_keys)   # non-blocking, rate-limited
+        except TypeError:
+            queued = sh.check_pool(list(instances), on_result=on_result)
         except Exception:
             return
         want = len(queued or ())
@@ -307,6 +312,7 @@ class Snapshot:
     running: set = field(default_factory=set)     # sids of every running proxy (any scope)
     pinned: set = field(default_factory=set)      # sids of always-watched proxies (never stopped by rotation)
     insts: dict = field(default_factory=dict)     # sid -> instance (for probing / starting)
+    busy_awg_keys: set = field(default_factory=set)  # server_keys of ALL running/transitioning/reserved AWG nodes
 
 
 def snapshot(instances: Iterable[Any], scope: str, scope_ws: Any, health: Health,
@@ -318,19 +324,33 @@ def snapshot(instances: Iterable[Any], scope: str, scope_ws: Any, health: Health
     snap = Snapshot(scope=scope or "", cands=[])
     instances = list(instances)
     chain_sids = chain_nodes(instances)
+    sh_mod = Health._module()
     for inst in instances:
         sid = member_id(inst)
         running = bool(getattr(inst, "running", False))
+        transitioning = bool(getattr(inst, "is_transitioning", False))
+        reserved = _reserved(inst)
         if running:
             snap.running.add(sid)
+        cfg = getattr(inst, "cfg", {}) or {}
+        kind = kind_of_cfg(cfg)
+        if kind == AWG and (running or transitioning or reserved):
+            hk = health.key(inst)
+            if hk:
+                snap.busy_awg_keys.add(hk)
+            if sh_mod is not None:
+                try:
+                    sk = str(sh_mod.server_key(inst) or "")
+                    if sk:
+                        snap.busy_awg_keys.add(sk)
+                except Exception:
+                    pass
         if node_backoff.is_stoplisted(inst):
             snap.pinned.add(sid)            # stop-list: never picked, never stopped by the rotation
             continue
         if is_pinned(inst, chain_sids):
             snap.pinned.add(sid)
             continue
-        cfg = getattr(inst, "cfg", {}) or {}
-        kind = kind_of_cfg(cfg)
         if not kind or (scope_ws is not None and not workspaces.contains(scope_ws, cfg)):
             continue
         try:
@@ -342,7 +362,7 @@ def snapshot(instances: Iterable[Any], scope: str, scope_ws: Any, health: Health
         snap.cands.append(Cand(
             sid=sid, kind=kind, key=health.key(inst), running=running,
             healthy=running and bool(getattr(inst, "healthy", True)),
-            transitioning=bool(getattr(inst, "is_transitioning", False)),
+            transitioning=transitioning,
             manual_stop=bool(getattr(inst, "_manual_stop", False)),
             revive_attempts=int(attempts(inst) or 0)))
     return snap
@@ -522,12 +542,19 @@ def missing(snap_cands: Sequence[Cand], scope_state: dict, limit_by_kind: dict) 
     return out
 
 
-def probe_list(cands: Sequence[Cand], scope_state: dict, limit_by_kind: dict, health: Health) -> list:
-    """Economical replenishment: the few non-running, non-member candidates worth a TCP check - PROBE_FACTOR per
-    missing place, best stored score first."""
+def probe_list(cands: Sequence[Cand], scope_state: dict, limit_by_kind: dict, health: Health,
+               *, busy_awg_keys: Iterable[str] = ()) -> list:
+    """Economical replenishment: the few non-running, non-member candidates worth a server probe - PROBE_FACTOR
+    per missing place, best stored score first. Interleaves kinds so stopped AWG candidates (probed via
+    server_health awg_hs handshake) are never starved by VLESS under MAX_PROBES, deduplicates AWG endpoints,
+    and skips any AWG endpoint with a running / transitioning / reserved instance."""
     need = missing(cands, scope_state, limit_by_kind)
+    by_sid = {c.sid: c for c in cands}
     taken = set(m for k in KINDS for m in scope_state["members"].get(k, [])) | set(scope_state["pending"])
-    out = []
+    taken_awg_keys = {by_sid[s].key for s in taken if s in by_sid and by_sid[s].kind == AWG and by_sid[s].key}
+    taken_awg_keys |= {c.key for c in cands if c.kind == AWG and (c.running or c.transitioning) and c.key}
+    taken_awg_keys |= {str(k) for k in (busy_awg_keys or ()) if k}
+    per_kind: list[list[str]] = []
     for kind in KINDS:
         n = need.get(kind, 0)
         if n <= 0:
@@ -535,8 +562,29 @@ def probe_list(cands: Sequence[Cand], scope_state: dict, limit_by_kind: dict, he
         pool = [c for c in cands if c.kind == kind and c.sid not in taken and not c.running
                 and not c.transitioning and not c.manual_stop]
         pool.sort(key=lambda c: rank_key(c, health.stats(c.key), health.score(c.key)))
-        out += [c.sid for c in pool[:n * PROBE_FACTOR]]
-    return out[:MAX_PROBES]
+        picked: list[str] = []
+        seen_keys = set(taken_awg_keys) if kind == AWG else set()
+        want = n * PROBE_FACTOR
+        for c in pool:
+            if kind == AWG and c.key:
+                if c.key in seen_keys:
+                    continue
+                seen_keys.add(c.key)
+            picked.append(c.sid)
+            if len(picked) >= want:
+                break
+        if picked:
+            per_kind.append(picked)
+    out: list[str] = []
+    idx = 0
+    while len(out) < MAX_PROBES and any(idx < len(lst) for lst in per_kind):
+        for lst in per_kind:
+            if idx < len(lst):
+                out.append(lst[idx])
+                if len(out) >= MAX_PROBES:
+                    break
+        idx += 1
+    return out
 
 
 def compute_plan(snap: Snapshot, scope_state: dict, started: Iterable[str], limit_by_kind: dict,
@@ -582,6 +630,33 @@ def compute_plan(snap: Snapshot, scope_state: dict, started: Iterable[str], limi
                 drop(sid, "failed")
             elif sid not in kept[kind]:
                 kept[kind].append(sid)
+    # 2b. deduplicate kept AWG members/pending by server_key (endpoint host:port): two configs on the
+    # same server must not occupy multiple rotation slots simultaneously
+    if len(kept[AWG]) > 1:
+        by_awg_key: dict[str, list[str]] = {}
+        for sid in kept[AWG]:
+            c = by_sid.get(sid)
+            k = c.key if c is not None else ""
+            if k:
+                by_awg_key.setdefault(k, []).append(sid)
+        for _k, group in by_awg_key.items():
+            if len(group) <= 1:
+                continue
+            # keep the best one (running+healthy first, then higher score, non-pending preferred on tie)
+            group_sorted = sorted(
+                group,
+                key=lambda s: (
+                    0 if (by_sid[s].running and by_sid[s].healthy) else 1,
+                    0 if (s not in pending or s in plan.promote) else 1,
+                    -scores.get(s, 0.0),
+                ),
+            )
+            for dup_sid in group_sorted[1:]:
+                if dup_sid in kept[AWG]:
+                    kept[AWG].remove(dup_sid)
+                if dup_sid in plan.promote:
+                    plan.promote.remove(dup_sid)
+                drop(dup_sid, "duplicate_endpoint")
     # 3. limit lowered: the worst ones go (pending first)
     for kind in KINDS:
         limit = max(0, int(limit_by_kind.get(kind, 0)))
@@ -602,7 +677,13 @@ def compute_plan(snap: Snapshot, scope_state: dict, started: Iterable[str], limi
             continue
         pool = [c for c in snap.cands if c.kind == kind and c.sid not in taken and eligible(c, stats[c.sid])]
         pool.sort(key=lambda c: rank_key(c, stats[c.sid], scores[c.sid]))
-        for c in pool[:need]:
+        used_keys = {by_sid[s].key for s in kept[kind] if s in by_sid and by_sid[s].key} if kind == AWG else set()
+        added = 0
+        for c in pool:
+            if kind == AWG and c.key:
+                if c.key in used_keys:
+                    continue
+                used_keys.add(c.key)
             filled = True
             plan.kinds[c.sid] = kind
             kept[kind].append(c.sid)
@@ -612,6 +693,9 @@ def compute_plan(snap: Snapshot, scope_state: dict, started: Iterable[str], limi
             else:
                 plan.start.append(c.sid)
                 plan.reasons[c.sid] = "fill"
+            added += 1
+            if added >= need:
+                break
     # 5. hysteresis: one voluntary swap when a candidate clearly beats the worst settled member
     if not filled and not plan.drop and now - float(scope_state.get("last_swap") or 0.0) >= SWAP_COOLDOWN_S:
         best_swap = None
@@ -622,7 +706,12 @@ def compute_plan(snap: Snapshot, scope_state: dict, started: Iterable[str], limi
             if not settled:
                 continue
             worst = min(settled, key=lambda s: scores.get(s, 0.0))
+            other_awg_keys = (
+                {by_sid[s].key for s in kept[AWG] if s != worst and s in by_sid and by_sid[s].key}
+                if kind == AWG else set()
+            )
             pool = [c for c in snap.cands if c.kind == kind and c.sid not in taken
+                    and not (kind == AWG and c.key and c.key in other_awg_keys)
                     and eligible(c, stats[c.sid]) and int(stats[c.sid].get("samples") or 0) >= SWAP_MIN_SAMPLES]
             if not pool:
                 continue
@@ -688,9 +777,13 @@ class RotationEngine:
             sc = json.loads(json.dumps(st.scope(snap.scope)))   # a copy: the GUI thread may apply meanwhile
             started = set(st.started)
         lim = limits()
-        to_probe = probe_list(snap.cands, sc, lim, self.health)
+        busy = set(getattr(snap, "busy_awg_keys", ()) or ())
+        to_probe = probe_list(snap.cands, sc, lim, self.health, busy_awg_keys=busy)
         if to_probe:
-            self.health.probe([snap.insts[s] for s in to_probe if s in snap.insts])
+            self.health.probe(
+                [snap.insts[s] for s in to_probe if s in snap.insts],
+                extra_running_keys=busy,
+            )
         return compute_plan(snap, sc, started, lim, self.health, now)
 
     @staticmethod
@@ -726,12 +819,23 @@ def extra_reserve(snap: Snapshot, scope_state: dict, n: int, health: Health) -> 
     running, eligible - best first by rank_key over both kinds (the order the rotation fills its places in)."""
     if n <= 0:
         return []
+    by_sid = {c.sid: c for c in snap.cands}
     taken = {s for k in KINDS for s in (scope_state.get("members") or {}).get(k, [])}
     taken |= set(scope_state.get("pending") or {})
+    used_awg_keys = {by_sid[s].key for s in taken if s in by_sid and by_sid[s].kind == AWG and by_sid[s].key}
     stats = {c.sid: health.stats(c.key) for c in snap.cands}
     pool = [c for c in snap.cands if c.sid not in taken and not c.running and eligible(c, stats[c.sid])]
     pool.sort(key=lambda c: rank_key(c, stats[c.sid], health.score(c.key)))
-    return [c.sid for c in pool[:n]]
+    out: list[str] = []
+    for c in pool:
+        if c.kind == AWG and c.key:
+            if c.key in used_awg_keys:
+                continue
+            used_awg_keys.add(c.key)
+        out.append(c.sid)
+        if len(out) >= n:
+            break
+    return out
 
 
 def startup_extras(instances: Iterable[Any], scope: str, scope_ws: Any, health: Optional[Health] = None,

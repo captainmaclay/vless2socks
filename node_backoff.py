@@ -10,9 +10,9 @@ restarting nodes that never come up (dead AmneziaWG / VLESS servers) - forever, 
   per-proxy auto-reconnect and the self-recovery restart skip it, and the Auto-Rotation does not pick it
   (auto_rotation.snapshot). After the pause the Watcher has FAIL_LIMIT more tries, then the next, longer pause.
   A stable run (whoever started it) or a manual start by the user (``manual_start``) clears the pause and the level.
-  Never paused automatically: the always-watched flags (SystemProxy / WorkProxy / Bridge / TelegramProxy) - they
-  carry the system traffic; and nothing is paused while no node at all runs healthy (the network is down: every
-  node fails the same way).
+  Never paused automatically: SystemProxy / WorkProxy - they carry the system traffic; a Bridge / TelegramProxy only
+  while it is the last one of its flag still tried (19.11.2026, see _exempt); and nothing is paused while no node at
+  all runs healthy (the network is down: every node fails the same way).
 * Stop-list (manual). Nodes the Watcher and the Auto-Rotation never touch at all: not started, not revived, not
   restarted, not picked, not stopped by the rotation. A manual start by the user still works (the node stays on the
   list). Chains (the chains mod, IPC NODE_START) are not governed by it.
@@ -38,7 +38,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 import settings_manager
 
@@ -393,13 +393,50 @@ def set_stoplisted(sid: str, on: bool, name: str = "", port: int = 0, note: str 
     return True
 
 
-def _exempt(inst: Any) -> bool:
-    """Never paused automatically: the always-watched flags (system / work / bridge / Telegram traffic)."""
+def _exempt(inst: Any, insts: Sequence[Any] = (), st: Optional[HoldState] = None, now: Optional[float] = None) -> bool:
+    """Never paused automatically by `sweep`.
+
+    * SystemProxy / WorkProxy: always (the system / work traffic rides them).
+    * Bridge / TelegramProxy (19.11.2026): only the last one of its flag still tried - no other node of that flag is
+      left that is neither on the stop-list nor paused. Before, every bridge / Telegram node was exempt and 9 dead
+      bridges were restarted in a loop forever ("try 29 without a stable run"); now the dead ones pause like any node
+      (a paused bridge is out of the chains' bridge pool too), a live one of the flag keeps them pausing, and at least
+      one bridge / Telegram node is always tried. When its pause ends, a returning node takes the "last" role over.
+    """
     try:
         import proxy_watcher
-        return bool(proxy_watcher.always_watched(inst))
+        if not proxy_watcher.always_watched(inst):
+            return False
+        if bool(inst.is_system_proxy()) or proxy_watcher._is_work(inst):
+            return True
+        st = state() if st is None else st
+        now = time.time() if now is None else now
+        for is_flag in (proxy_watcher._is_bridge, proxy_watcher._is_telegram):
+            if is_flag(inst) and not _others_of_flag_tried(inst, insts, is_flag, st, now):
+                return True
+        return False
     except Exception:
         return False
+
+
+def _others_of_flag_tried(inst: Any, insts: Sequence[Any], is_flag: Callable[[Any], bool], st: HoldState,
+                          now: float) -> bool:
+    """Is any other node of the flag still tried (or running healthy): not on the stop-list and not paused?"""
+    me = sid_of(inst)
+    for x in insts:
+        sid = sid_of(x)
+        if x is inst or not sid or sid == me or sid in st.stoplist:
+            continue
+        try:
+            if not is_flag(x):
+                continue
+        except Exception:
+            continue
+        e = st.nodes.get(sid)
+        if e is not None and e["until"] > now:
+            continue
+        return True
+    return False
 
 
 def sweep(instances: Iterable[Any], now: Optional[float] = None) -> list[str]:
@@ -440,7 +477,7 @@ def sweep(instances: Iterable[Any], now: Optional[float] = None) -> list[str]:
                               f"({FAIL_LIMIT} tries)")
                 continue
             if (e["fails"] < FAIL_LIMIT or sid in st.stoplist or healthy or getattr(inst, "is_transitioning", False)
-                    or now - e["last_start"] < START_GRACE_S or not net_ok or _exempt(inst)):
+                    or now - e["last_start"] < START_GRACE_S or not net_ok or _exempt(inst, insts, st, now)):
                 continue
             step = PAUSE_STEPS_S[min(e["level"], len(PAUSE_STEPS_S) - 1)]
             e["until"] = now + step

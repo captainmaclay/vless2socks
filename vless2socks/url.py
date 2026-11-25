@@ -17,6 +17,8 @@ __all__ = [
     "WireGuardServer",
     "AmneziaWGServer",
     "AWG_KEYS",
+    "validate_awg_params",
+    "is_xray_wg_compatible",
     "OpenVPNServer",
     "parse_openvpn_url",
     "parse_vless_url",
@@ -486,10 +488,16 @@ class WireGuardServer:
                 dedup_ips.append(ip)
         self.allowed_ips = dedup_ips
 
-        try:
-            self.mtu = int(self.mtu or 1420)
-        except (TypeError, ValueError):
-            self.mtu = 1420
+        if isinstance(self, AmneziaWGServer):
+            try:
+                self.mtu = max(0, int(self.mtu or 0))
+            except (TypeError, ValueError):
+                self.mtu = 0
+        else:
+            try:
+                self.mtu = int(self.mtu or 1420)
+            except (TypeError, ValueError):
+                self.mtu = 1420
 
         try:
             self.keep_alive = int(self.keep_alive or 0)
@@ -613,6 +621,122 @@ def parse_awg_text(text: str) -> dict[str, str]:
     return awg_params_from(pairs)
 
 
+_AWG3_KEYS = frozenset({
+    "HeaderProtectionKey", "ContentPaddingAddition", "RekeyAfterTime", "RekeyTimeout",
+    "RejectAfterTime", "KeepaliveTimeout", "MaxHandshakeAttempts", "RandomTrailers", "DisableCookies",
+})
+_AWG_UINT32_MAX = 0xFFFFFFFF
+_AWG_NONNEG_INT_KEYS = ("Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4")
+_AWG_H_KEYS = ("H1", "H2", "H3", "H4")
+_AWG_I_KEYS = ("I1", "I2", "I3", "I4", "I5")
+
+
+def _parse_nonneg_int(raw: Any) -> int | None:
+    s = str(raw if raw is not None else "").strip()
+    if not s or not s.isdigit():
+        return None
+    return int(s)
+
+
+def _parse_h_range(raw: Any) -> tuple[int, int] | None:
+    """Разобрать H1..H4: целое uint32 либо диапазон 'lo-hi' (AWG 2.0)."""
+    s = str(raw if raw is not None else "").strip()
+    if not s:
+        return None
+    if "-" in s:
+        lo_s, sep, hi_s = s.partition("-")
+        if not sep or "-" in hi_s:
+            return None
+        lo = _parse_nonneg_int(lo_s)
+        hi = _parse_nonneg_int(hi_s)
+        if lo is None or hi is None or lo > hi or hi > _AWG_UINT32_MAX:
+            return None
+        return lo, hi
+    val = _parse_nonneg_int(s)
+    if val is None or val > _AWG_UINT32_MAX:
+        return None
+    return val, val
+
+
+def validate_awg_params(awg: dict[str, Any] | None) -> list[str]:
+    """Проверить параметры AmneziaWG (Jc/Jmin/Jmax, S1..S4, H1..H4). Возвращает список ошибок."""
+    if not awg:
+        return []
+    params = awg_params_from(awg)
+    errors: list[str] = []
+
+    parsed_ints: dict[str, int] = {}
+    for key in _AWG_NONNEG_INT_KEYS:
+        if key not in params:
+            continue
+        val = _parse_nonneg_int(params[key])
+        if val is None:
+            errors.append(f"{key} должен быть неотрицательным целым числом (получено: {params[key]!r})")
+        else:
+            parsed_ints[key] = val
+
+    if "Jmin" in parsed_ints and "Jmax" in parsed_ints and parsed_ints["Jmin"] > parsed_ints["Jmax"]:
+        errors.append(f"Jmin ({parsed_ints['Jmin']}) больше Jmax ({parsed_ints['Jmax']})")
+
+    s1 = parsed_ints.get("S1", 0)
+    s2 = parsed_ints.get("S2", 0)
+    if (s1 > 0 or s2 > 0) and (s1 + 56 == s2):
+        errors.append(f"S1 + 56 ({s1 + 56}) совпадает с S2 ({s2}): пакеты handshake станут неразличимы")
+
+    h_ranges: dict[str, tuple[int, int]] = {}
+    any_h_present = any(k in params for k in _AWG_H_KEYS)
+    for idx, key in enumerate(_AWG_H_KEYS, start=1):
+        if key in params:
+            rng = _parse_h_range(params[key])
+            if rng is None:
+                errors.append(f"{key} должен быть uint32 или диапазоном lo-hi (получено: {params[key]!r})")
+            else:
+                h_ranges[key] = rng
+        elif any_h_present:
+            h_ranges[key] = (idx, idx)
+
+    keys_list = [k for k in _AWG_H_KEYS if k in h_ranges]
+    for i in range(len(keys_list)):
+        ka = keys_list[i]
+        lo_a, hi_a = h_ranges[ka]
+        for j in range(i + 1, len(keys_list)):
+            kb = keys_list[j]
+            lo_b, hi_b = h_ranges[kb]
+            if lo_a <= hi_b and lo_b <= hi_a:
+                errors.append(f"пересечение заголовков {ka} ({lo_a}-{hi_a}) и {kb} ({lo_b}-{hi_b})")
+
+    return errors
+
+
+def is_xray_wg_compatible(server: WireGuardServer) -> bool:
+    """True, если профиль можно поднять нативным wireguard outbound Xray без mihomo.
+
+    Допускается чистый WireGuard и профили без модификации заголовков/размера пакетов
+    (S1..S4 отсутствуют или 0, H1..H4 отсутствуют или стандартные 1/2/3/4, I1..I5 пусты,
+    нет ключей AWG 3.x). Jc/Jmin/Jmax допускаются (через finalmask.udp noise или чистый WG).
+    """
+    awg = getattr(server, "awg", None) or {}
+    if not awg:
+        return True
+    params = awg_params_from(awg)
+    if _AWG3_KEYS & set(params):
+        return False
+    for key in _AWG_I_KEYS:
+        if params.get(key):
+            return False
+    for key in ("S1", "S2", "S3", "S4"):
+        if key in params:
+            val = _parse_nonneg_int(params[key])
+            if val is None or val != 0:
+                return False
+    for idx, key in enumerate(_AWG_H_KEYS, start=1):
+        if key in params:
+            rng = _parse_h_range(params[key])
+            if rng != (idx, idx):
+                return False
+    return True
+
+
 @dataclass
 class AmneziaWGServer(WireGuardServer):
     """WireGuard с обфускацией AmneziaWG. xray его не знает: туннель держит mihomo.
@@ -621,8 +745,9 @@ class AmneziaWGServer(WireGuardServer):
     ссылки, .conf с параметрами обфускации и движок (vless2socks/amneziawg.py).
     """
 
+    mtu: int = 0
     awg: dict[str, str] = field(default_factory=dict)
-    #: Порт локального SOCKS5 mihomo; выставляет туннель при старте (amneziawg.py).
+    #: Порт локального SOCKS5 внешнего движка (mihomo / awg-wireproxy); выставляется при старте.
     local_socks_port: int = 0
 
     def __post_init__(self) -> None:
@@ -639,6 +764,10 @@ class AmneziaWGServer(WireGuardServer):
         base = super().to_url()
         base = "amneziawg://" + base[len("wireguard://"):]
         body, hash_, frag = base.partition("#")
+        # WireGuardServer.to_url() пропускает mtu == 1420 (свой дефолт), но для AmneziaWGServer
+        # неуказанный mtu = 0 (-> 1280), поэтому явный mtu=1420 нужно сохранить в ссылке.
+        if self.mtu == 1420 and "&mtu=" not in body and "?mtu=" not in body:
+            body = f"{body}&mtu=1420"
         extra = "&".join(f"{k}={quote(v, safe='')}" for k, v in self.awg.items())
         if extra:
             body = f"{body}&{extra}"
@@ -647,9 +776,11 @@ class AmneziaWGServer(WireGuardServer):
     def to_conf(self) -> str:
         """Текст .conf как у awg-quick / клиента Amnezia: параметры обфускации в [Interface]."""
         text = super().to_conf()
-        if not self.awg:
-            return text
         head, sep, tail = text.partition("\n\n[Peer]")
+        if self.mtu == 1420 and "\nMTU = " not in head:
+            head = head + "\nMTU = 1420"
+        if not self.awg:
+            return head + sep + tail
         awg_lines = "".join(f"\n{k} = {v}" for k, v in self.awg.items())
         return head + awg_lines + sep + tail
 
@@ -743,12 +874,15 @@ def parse_amneziawg_url(url: str, *, strict: bool = True) -> AmneziaWGServer:
             break
     else:
         raise ConfigError("ссылка должна начинаться с amneziawg:// или awg://")
+    qpairs = parse_qsl(urlsplit(url).query, keep_blank_values=True)
+    params_lower = {k.lower(): v for k, v in qpairs}
+    mtu_explicit = bool(params_lower.get("mtu", "").strip().isdigit())
     wg = parse_wireguard_url("wireguard://" + url[len(scheme):], strict=strict)
-    awg = awg_params_from(parse_qsl(urlsplit(url).query, keep_blank_values=True))
-    return _as_amneziawg(wg, awg)
+    awg = awg_params_from(qpairs)
+    return _as_amneziawg(wg, awg, mtu_explicit=mtu_explicit)
 
 
-def _as_amneziawg(wg: WireGuardServer, awg: dict[str, str]) -> AmneziaWGServer:
+def _as_amneziawg(wg: WireGuardServer, awg: dict[str, str], *, mtu_explicit: bool = False) -> AmneziaWGServer:
     return AmneziaWGServer(
         address=wg.address,
         port=wg.port,
@@ -757,7 +891,7 @@ def _as_amneziawg(wg: WireGuardServer, awg: dict[str, str]) -> AmneziaWGServer:
         local_address=list(wg.local_address),
         allowed_ips=list(wg.allowed_ips),
         preshared_key=wg.preshared_key,
-        mtu=wg.mtu,
+        mtu=wg.mtu if mtu_explicit else 0,
         reserved=list(wg.reserved),
         keep_alive=wg.keep_alive,
         dns=list(wg.dns),
@@ -854,10 +988,13 @@ def parse_wireguard_conf(
 
     preshared_key = peer.get("presharedkey", "").strip()
 
+    raw_mtu = iface.get("mtu", "").strip()
+    mtu_explicit = bool(raw_mtu)
     try:
-        mtu = int(iface.get("mtu", 1420))
+        mtu = int(raw_mtu) if mtu_explicit else 1420
     except (ValueError, TypeError):
         mtu = 1420
+        mtu_explicit = False
 
     try:
         keepalive = int(peer.get("persistentkeepalive", peer.get("keepalive", 0)))
@@ -882,7 +1019,7 @@ def parse_wireguard_conf(
     # отдаёт их в нижнем регистре, канон восстановит awg_params_from). Это AmneziaWG:
     # обычным WireGuard такой сервер не ответит.
     awg = awg_params_from(iface.items())
-    return _as_amneziawg(wg, awg) if awg else wg
+    return _as_amneziawg(wg, awg, mtu_explicit=mtu_explicit) if awg else wg
 
 
 @dataclass

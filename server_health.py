@@ -48,7 +48,8 @@ except Exception:  # pragma: no cover - the module is used without the package o
 
 __all__ = ["server_key", "HealthStore", "get_store", "probe_tcp", "probe_tls", "probe_socks5_greet",
            "probe_via_socks", "probe_target", "probe_spec", "AsyncChecker", "get_checker", "check_pool",
-           "STORE_FILE", "TRUSTED_PING_SOURCES", "MIN_PLAUSIBLE_MS"]
+           "STORE_FILE", "TRUSTED_PING_SOURCES", "MIN_PLAUSIBLE_MS",
+           "SRC_SOCKS", "SRC_TLS", "SRC_GREET", "SRC_TCP", "SRC_AWG"]
 
 STORE_FILE = APP_DIR / "runtime" / "server_health.json"
 #: samples kept per server
@@ -72,8 +73,9 @@ MAX_KEYS = 5000
 SRC_SOCKS = "socks"      # through the local SOCKS of a running proxy: real round trip through the server
 SRC_TLS = "tls"          # idle TLS / Reality server: TCP connect + the first TLS record of the server
 SRC_GREET = "greet"      # idle SOCKS5 server: TCP connect + its SOCKS5 greeting answer
+SRC_AWG = "awg_hs"       # idle WireGuard / AmneziaWG server: cryptographic Noise_IKpsk2 UDP handshake
 SRC_TCP = "tcp"          # idle, plain TCP connect: a TUN local stack completes it - availability only
-TRUSTED_PING_SOURCES = frozenset({SRC_SOCKS, SRC_TLS, SRC_GREET})
+TRUSTED_PING_SOURCES = frozenset({SRC_SOCKS, SRC_TLS, SRC_GREET, SRC_AWG})
 #: a latency below this to a non-LAN address is a local stack (app TUN, fake-ip), not the server
 MIN_PLAUSIBLE_MS = 2.0
 
@@ -205,18 +207,44 @@ def _tls_of_url(url: str) -> tuple[bool, str]:
     return tls, (m.group(1) if m else "")
 
 
+def _raw_url_of(inst_or_cfg: Any) -> str:
+    if isinstance(inst_or_cfg, str):
+        return inst_or_cfg.strip()
+    cfg = _cfg_of(inst_or_cfg)
+    url = str(cfg.get("url", "") or "").strip()
+    if url:
+        return url
+    for field in ("conf", "wg_conf", "awg_conf"):
+        text = cfg.get(field)
+        if isinstance(text, str) and "[interface]" in text.lower():
+            return text.strip()
+    return ""
+
+
 def probe_spec(inst_or_cfg: Any) -> tuple[str, str, int, str] | None:
-    """How the server of a proxy that is not running is probed: ``(source, host, port, sni)`` - SRC_TLS for a
-    TLS / Reality server (probe_tls), SRC_GREET for a SOCKS5 server (probe_socks5_greet), SRC_TCP otherwise
-    (plain connect: availability only, and not even that under an app TUN); None like probe_target."""
+    """How the server of a proxy that is not running is probed: ``(source, host, port, extra)`` - SRC_TLS for a
+    TLS / Reality server (probe_tls, extra=sni), SRC_GREET for a SOCKS5 server (probe_socks5_greet),
+    SRC_AWG for a WireGuard / AmneziaWG server with valid keys (awg_probe.probe_awg_handshake, extra=url/conf),
+    SRC_TCP otherwise (plain connect: availability only, and not even that under an app TUN); None when unprobeable."""
     ep = _endpoint(inst_or_cfg)
-    if not ep or ep[3] == "udp":
+    if not ep:
         return None
-    scheme, host, port, _net = ep
+    scheme, host, port, net = ep
+    if net == "udp":
+        if scheme in _UDP_SCHEMES:
+            raw = _raw_url_of(inst_or_cfg)
+            if raw:
+                try:
+                    from vless2socks.awg_probe import can_probe_handshake
+                    if can_probe_handshake(raw):
+                        return SRC_AWG, host, port, raw
+                except Exception:
+                    pass
+        return None
     if scheme == "socks5":
         return SRC_GREET, host, port, ""
-    url = inst_or_cfg if isinstance(inst_or_cfg, str) else str(_cfg_of(inst_or_cfg).get("url", "") or "")
-    tls, sni = _tls_of_url(url.strip()) if url.strip() else (False, "")
+    url = _raw_url_of(inst_or_cfg)
+    tls, sni = _tls_of_url(url) if url else (False, "")
     return (SRC_TLS if tls else SRC_TCP), host, port, sni
 
 
@@ -564,14 +592,27 @@ def probe_socks5_greet(host: str, port: int, timeout: float = 2.0) -> tuple[bool
 
 
 def probe_via_socks(socks_host: str, socks_port: int, timeout: float = 4.0,
-                    server_host: str = "") -> tuple[bool, float | None]:
+                    server_host: str = "", *, proto: str = "",
+                    require_tls: bool = False) -> tuple[bool, float | None]:
     """Through the local SOCKS5 of a running proxy: CONNECT to a fast target and a real request / answer
     (tunnel_probe.PING_TARGETS: HTTP HEAD to 1.1.1.1:80, else DNS over TCP) - the time from the CONNECT to the
-    answer is the round trip through the server. The local SOCKS itself is not in the time (xray answers the
-    CONNECT before reaching the server, the answer must come back through it). (ok, ms); ms below
-    MIN_PLAUSIBLE_MS for a non-LAN ``server_host`` is dropped."""
-    from vless2socks.tunnel_probe import PING_TARGETS, _exchange, _recv_some
+    answer is the round trip through the server. For AmneziaWG / WireGuard nodes (or when ``require_tls=True``),
+    uses ``tunnel_probe.probe_awg_tunnel`` (HTTP quorum + real TLS handshake) instead of ``PING_TARGETS`` so
+    half-dead AWG tunnels never record fake trusted pings. (ok, ms); ms below MIN_PLAUSIBLE_MS for a non-LAN
+    ``server_host`` is dropped."""
     host = "127.0.0.1" if socks_host in ("", "0.0.0.0", "::", "[::]") else socks_host
+    norm_proto = str(proto or "").strip().lower()
+    if require_tls or norm_proto in ("awg", "amneziawg", "wg", "wireguard"):
+        from vless2socks.tunnel_probe import probe_awg_tunnel
+        try:
+            res = probe_awg_tunnel(int(socks_port), host=host, timeout=timeout, check_udp=False)
+        except Exception:
+            return False, None
+        if not res.get("ok"):
+            return False, None
+        ms = res.get("ms")
+        return True, plausible_ms(float(ms) if ms is not None else None, server_host or "0.0.0.0")
+    from vless2socks.tunnel_probe import PING_TARGETS, _exchange, _recv_some
     for target_ip, target_port in PING_TARGETS:
         try:
             with socket.create_connection((host, int(socks_port)), timeout=timeout) as s:
@@ -735,10 +776,24 @@ POOL_MAX_PER_CYCLE = 6
 POOL_MIN_INTERVAL_S = 300.0
 
 
+def _is_active_or_reserved(inst: Any) -> bool:
+    """True if the instance is running, transitioning (starting/stopping), or chain-reserved."""
+    if getattr(inst, "running", False) or getattr(inst, "is_transitioning", False):
+        return True
+    res = getattr(inst, "is_reserved", None)
+    try:
+        if callable(res) and res() is True:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def check_pool(instances: Iterable[Any], on_result: Callable[[Any, bool, float | None], None] | None = None,
                *, max_per_cycle: int = POOL_MAX_PER_CYCLE, min_interval_s: float = POOL_MIN_INTERVAL_S,
                timeout: float = 2.0, store: HealthStore | None = None,
-               checker: AsyncChecker | None = None, socks_timeout: float = 4.0) -> list[Any]:
+               checker: AsyncChecker | None = None, socks_timeout: float = 4.0,
+               extra_running_keys: Iterable[str] | None = None) -> list[Any]:
     """Latency / availability probes of the servers of the pool, rate-limited: a server probed within
     ``min_interval_s`` is skipped, the longest unprobed go first, at most ``max_per_cycle`` per call, one
     probe per server. Non-blocking: returns the instances whose probe was queued.
@@ -748,14 +803,26 @@ def check_pool(instances: Iterable[Any], on_result: Callable[[Any, bool, float |
       server. Only a success is recorded (up / down of a running proxy is the GUI sweep's), a failure only
       counts for the rate limit. Rate limit by the last SRC_SOCKS sample (the sweep records every few s).
     - not running: probe_spec - TLS / Reality: probe_tls (SRC_TLS); SOCKS5 server: probe_socks5_greet
-      (SRC_GREET); else a plain connect (SRC_TCP, latency not trusted); a connect faster than MIN_PLAUSIBLE_MS
-      to a non-LAN address is the local stack of an app TUN - it proves nothing and is not recorded.
-    - UDP servers (wg / awg / OpenVPN over UDP) are skipped."""
+      (SRC_GREET); stopped WireGuard / AmneziaWG: awg_probe.probe_awg_handshake (SRC_AWG, trusted RTT -
+      NEVER run when any instance on the same server_key is running, transitioning, or chain-reserved, or
+      listed in ``extra_running_keys``); else a plain connect (SRC_TCP, latency not trusted); a connect
+      faster than MIN_PLAUSIBLE_MS to a non-LAN address is the local stack of an app TUN - it proves nothing
+      and is not recorded.
+    - OpenVPN over UDP and incomplete WG/AWG links without keys are skipped."""
     checker = checker if checker is not None else get_checker()
     store = store if store is not None else checker._store()      # results are recorded in the checker's store
     now = time.time()
     picked: dict[str, tuple[float, Any, tuple]] = {}
     insts = list(instances)
+    running_keys: set[str] = {str(k) for k in (extra_running_keys or ()) if k}
+    for i in insts:
+        if _is_active_or_reserved(i):
+            try:
+                k = server_key(i)
+                if k:
+                    running_keys.add(k)
+            except Exception:
+                pass
     # running proxies first: a server one of them is on is measured through it, not probed from outside
     for inst in sorted(insts, key=lambda i: not getattr(i, "running", False)):
         try:
@@ -767,12 +834,21 @@ def check_pool(instances: Iterable[Any], on_result: Callable[[Any, bool, float |
                 if listen is None:
                     continue
                 last = store.last_ts(key, SRC_SOCKS)
-                plan: tuple = (SRC_SOCKS, listen[0], listen[1], probe_target(inst) or ("", 0))
+                ep = _endpoint(inst)
+                srv_host = ep[1] if ep else ""
+                srv_port = ep[2] if ep else 0
+                srv_proto = ep[0] if ep else ""
+                plan: tuple = (SRC_SOCKS, listen[0], listen[1], (srv_host, srv_port, srv_proto))
             else:
+                if _is_active_or_reserved(inst):
+                    continue                                       # transitioning or chain-reserved: never probe
                 spec = probe_spec(inst)
                 if spec is None:
                     continue
-                last = max((t for t in (store.stats(key)["last_check_ts"], store.last_ts(key, SRC_TCP))
+                if spec[0] == SRC_AWG and key in running_keys:
+                    continue                                       # never disturb an active/reserved AWG/WG session
+                last = max((t for t in (store.stats(key)["last_check_ts"], store.last_ts(key, SRC_TCP),
+                                        store.last_ts(key, SRC_AWG))
                             if t is not None), default=None)
                 plan = spec
         except Exception:
@@ -793,11 +869,26 @@ def check_pool(instances: Iterable[Any], on_result: Callable[[Any, bool, float |
         source, host, port = plan[0], plan[1], plan[2]
         key = server_key(inst)
         if source == SRC_SOCKS:
-            ok, ms = probe_via_socks(host, port, timeout=socks_timeout, server_host=plan[3][0])
+            srv_host, _srv_port, srv_proto = plan[3]
+            ok, ms = probe_via_socks(host, port, timeout=socks_timeout, server_host=srv_host, proto=srv_proto)
             if not ok:
                 store.note_attempt(key, SRC_SOCKS)
                 return None
             return True, ms, SRC_SOCKS
+        if source == SRC_AWG:
+            if _is_active_or_reserved(inst):
+                return None
+            from vless2socks.awg_probe import probe_awg_handshake
+            res = probe_awg_handshake(plan[3], timeout=timeout)
+            ok = res.get("ok")
+            if ok is None:
+                store.note_attempt(key, SRC_AWG)
+                return None
+            if not ok:
+                return False, None, SRC_AWG
+            raw_ms = res.get("ms")
+            ms = plausible_ms(float(raw_ms) if raw_ms is not None else None, host)
+            return True, ms, SRC_AWG
         if source == SRC_TLS:
             ok, ms = probe_tls(host, port, sni=plan[3], timeout=timeout)
             return ok, ms, SRC_TLS

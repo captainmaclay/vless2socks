@@ -111,6 +111,7 @@ from typing import Any, Callable, Optional
 
 import chains_failover
 import chains_model
+import chains_shared_vless
 import chains_texts
 import chains_units
 import chains_on_demand
@@ -125,6 +126,23 @@ IDLE_INTERVAL = INTERVAL                          # 19.11.2026: back to 20 s alw
 HEALTHY_RECHECK_S = 0.0                           # 19.11.2026: 0 - a full probe every step as before
 RESERVE_RECHECK_S = 0.0                           # 19.11.2026: 0 - the parallel members every step as before
 START_GAP = 60.0
+# 19.11.2026 (double restart of chain-30: autopick, then 10-20 s later "sig_changed: hop 1: pool" - 69 of 159 restarts a
+# day): the hop keys below are left out of the restart signature (sig_chain). chain_runtime.build_chain_config takes
+# no hop key at all (only the hop count and the chain port) - what a hop dials comes in as its URLs / candidate URLs /
+# sockets, already in the signature. These keys only choose WHICH proxy the hop gets (its "ref" stays in) or are the
+# stored pool shown in the windows: "pool" (the last computed pool; hops 2..N - their candidates are hashed as
+# candidate_urls), "pool_exclude" / "pref" / "bridge_src" (how hop 1 of a service chain computes
+# its bridge pool), "sets" / "set" (the favorites the pool is computed from).
+SIG_SKIP_HOP_KEYS = frozenset({"pool", "pool_exclude", "pref", "bridge_src", "sets", "set"})
+
+
+def sig_chain(chain: dict) -> dict:
+    """The chain as the restart signature sees it: every hop without SIG_SKIP_HOP_KEYS (a shallow copy - the chain
+    itself is not changed)."""
+    out = dict(chain or {})
+    out["hops"] = [{k: v for k, v in (h or {}).items() if k not in SIG_SKIP_HOP_KEYS}
+                   for h in (chain or {}).get("hops") or []]
+    return out
 
 
 def step_interval() -> float:
@@ -148,6 +166,7 @@ PROBE_BUDGET_S = 15.0                             # lost packets) - every try of
 NODE_SETTLE_S = 15.0                              # wait for the exit node to settle (before / after NODE_RESTART)
 NODE_POLL_S = 0.5
 SOCKET_SCHEME = "socket:"                         # == chain_runtime.SOCKET_SCHEME: a candidate = a node's own socket
+MAIN_PAR_ID = getattr(chains_model, "MAIN_PARALLEL_ID", "@main")  # runtime-only hop-1 parallel Main Node member
 FAST_GAIN_PCT = chains_model.FAST_GAIN_PCT        # "fast": faster by more than 30 %
 FAST_GAIN_MS = chains_model.FAST_GAIN_MS          # ... and by more than 100 ms
 FAST_HOLD_S = chains_model.FAST_HOLD_S            # ... at most every 300 s per hop (a failure: at once)
@@ -250,6 +269,7 @@ class Watcher:
         # chain id -> {hop index: [(sid, probe port), ...]}: "Резервный узел" in parallel - the hop's own proxy first
         # (par-<k>-0), then its parallel reserve nodes (par-<k>-<j>); probed by _check for their own health
         self.par_ports: dict[str, dict] = {}
+        self._par_main_ports: dict[str, int] = {}  # chain id -> Main Node socket port used on level 0 (ordinary parallel_main)
         self._par_act: dict[str, dict] = {}       # chain id -> {hop index: sid of the member carrying the level}
         self._bad_bridges: dict[str, dict] = {}   # chain id -> {bridge sid: clock} - alive, but did not carry the node
         self.manual: set[str] = set()            # started by hand: kept up although not needed
@@ -308,6 +328,7 @@ class Watcher:
         # failover sub-chains (15.8 C): `units` - keyword arguments of chains_units.Units (tests: no threads, fakes)
         # one bridge - one unit / plain hop 1 over every chain of the mod (chains_units.BridgeClaims, 17.11.2026)
         self.bridges = chains_units.BridgeClaims(clock)
+        self.shared_vless = chains_shared_vless.SharedVlessCoordinator(clock=clock, now_text=now_text)
         self.units = chains_units.Units(self, **(units or {}))
         self.system_tun_port = system_tun_port or chains_model.system_tun_port
         # the nodes started on demand and stopping the unused ones (chains_on_demand, 17.11.2026): the book is kept
@@ -445,7 +466,9 @@ class Watcher:
         with self._step_lock:
             self._stop_chain(cid)
             self.bridges.release(cid)                  # no longer kept: its bridges are free (17.11.2026)
+            self._sv().clear_source(cid)
             self._put(cid, running=False, ok=None, error="")
+            self._sv_publish(cid)
             try:
                 service = chains_model.is_service(chains_model.find(self.load(), cid) or {})
             except Exception:
@@ -540,6 +563,7 @@ class Watcher:
         self.started_hops.pop(cid, None)
         self.cand_ports.pop(cid, None)
         self.par_ports.pop(cid, None)
+        self.__dict__.get("_par_main_ports", {}).pop(cid, None)
         self._restart_why.pop(cid, None)          # a reason of a restart that will not come (stopped)
         with self._lock:                          # an exit trigger of a chain we stop is moot (no busy pause forever)
             self._trig.discard(cid)
@@ -556,7 +580,9 @@ class Watcher:
             for cid in list(self.procs) + self.units.ids():
                 self._stop_chain(cid)
                 self.bridges.release(cid)                  # no longer kept: its bridges are free (17.11.2026)
+                self._sv().clear_source(cid)
                 self._put(cid, running=False)
+                self._sv_publish(cid)
         self._store()
 
     def wanted(self, data: dict, apps: dict) -> list[str]:
@@ -643,12 +669,15 @@ class Watcher:
                 if cid not in keep and cid not in self._busy:   # a busy one: stopped by a step after it ends
                     self._stop_chain(cid)
                     self.bridges.release(cid)                  # no longer kept: its bridges are free (17.11.2026)
+                    self._sv().clear_source(cid)
                     self._put(cid, running=False)
+                    self._sv_publish(cid)
                     # its donors (§2.3) go too: a stopped recipient never keeps a proxy lent (no restart)
                     self._donor_drop(cid, reason="donor_drop", why="цепочка остановлена", restart=False)
             with self._lock:
                 for cid in [c for c in self.chain_state if c not in ids]:
                     del self.chain_state[cid]
+                    self._sv().clear_source(cid)
             with self._lock:
                 if not self._boot_done:
                     self._boot_want = set(keep)
@@ -667,10 +696,24 @@ class Watcher:
                     self._remember(mine)
                     own[cid] = mine
                 self._run_parallel(own, jobs, nodes, apps)
+                try:
+                    data = self.load()
+                    self._remember(data)
+                    self._step_data = data
+                except Exception as e:                         # noqa: BLE001 - keep existing snapshot on load error
+                    self.log(f"step reload: {type(e).__name__}: {e}")
             else:
                 for cid in jobs:
                     self._keep_one(data, cid, nodes, apps)
             self._boot_report()
+            try:
+                self._shared_vless_signals(data, nodes)
+            except Exception as e:                             # noqa: BLE001 - never costs the step
+                self.log(f"shared_vless signals: {type(e).__name__}: {e}")
+            try:
+                self._shared_vless_converge(data, nodes, apps)
+            except Exception as e:                             # noqa: BLE001 - never costs the step
+                self.log(f"shared_vless converge: {type(e).__name__}: {e}")
             try:
                 self._od_tick()
             except Exception as e:
@@ -1066,10 +1109,14 @@ class Watcher:
             extra["bridge_dests"] = dict(bridge_dests)
         if par:                                        # "Резервный узел" in parallel: a member added / gone restarts
             dons = {i: (self._donor_of(cid, str(i)) or {}).get("sid") for i in par}
-            extra["parallel_urls"] = [f"{i}:donor:{sid}:{u}" if (j == len(items) - 1 and sid == dons.get(i))
-                                      else f"{i}:{sid}:{u}" for i, items in sorted(par.items())
-                                      for j, (sid, u) in enumerate(items)]
-        sig = self.rt.signature(chain, via, urls, exit_port=exit_p, bridge_port=bridge, node_hop=ni or None,
+            extra["parallel_urls"] = [
+                f"{i}:main:{sid}:{u}" if (i == 0 and j == 0 and sid == MAIN_PAR_ID)
+                else f"{i}:donor:{sid}:{u}" if (j == len(items) - 1 and sid == dons.get(i))
+                else f"{i}:{sid}:{u}"
+                for i, items in sorted(par.items())
+                for j, (sid, u) in enumerate(items)
+            ]
+        sig = self.rt.signature(sig_chain(chain), via, urls, exit_port=exit_p, bridge_port=bridge, node_hop=ni or None,
                                 candidate_urls=cand_urls, **extra)
         restarted = False
         if self._privates_dead(cid):                  # a private mihomo died: the chain starts again with it
@@ -1077,7 +1124,7 @@ class Watcher:
             self._restart_why[cid] = "reason=proc_exit: a private AmneziaWG copy exited"
             self.sigs.pop(cid, None)
         if not self.is_running(cid) or self.sigs.get(cid) != sig:
-            parts = self._plain_parts(chain, via, urls, exit_p, bridge, ni, cand_urls, extra)
+            parts = self._plain_parts(sig_chain(chain), via, urls, exit_p, bridge, ni, cand_urls, extra)
             why = self._restart_why.pop(cid, "")
             old = self.procs.get(cid)
             if why:
@@ -1124,10 +1171,18 @@ class Watcher:
             kw = {k: v for k, v in extra.items() if k not in ("private", "parallel_urls")}
             run_par: dict = {}
             par_ports: dict = {}
+            par_main_port = 0
             for i, items in sorted(par.items()):
                 p0 = self.rt.free_port()
                 members = [(sid, url, self.rt.free_port()) for sid, url in items]
-                run_par[i] = {"probe": p0, "members": [(url, pp) for _s, url, pp in members]}
+                spec: dict = {"probe": p0, "members": [(url, pp) for _s, url, pp in members]}
+                if i == 0 and items and items[0][0] == MAIN_PAR_ID:
+                    spec["parallel_main"] = True
+                    try:
+                        par_main_port = int(str(items[0][1]).split(":", 1)[1])
+                    except (ValueError, IndexError):
+                        par_main_port = 0
+                run_par[i] = spec
                 par_ports[i] = [(str(chain["hops"][i].get("ref") or ""), p0)] + [(sid, pp) for sid, _u, pp in members]
             if run_par:
                 kw["parallel"] = run_par
@@ -1160,6 +1215,10 @@ class Watcher:
             self.started_hops[cid] = self._hops_key(chain)
             self.cand_ports[cid] = cand_ports
             self.par_ports[cid] = par_ports
+            if par_main_port:
+                self.__dict__.setdefault("_par_main_ports", {})[cid] = par_main_port
+            else:
+                self.__dict__.get("_par_main_ports", {}).pop(cid, None)
             self.via[cid] = via
             if launch:
                 why = self._start_privates(cid, launch, rbridges, len(chain["hops"]))
@@ -1233,6 +1292,10 @@ class Watcher:
             items = []
             if sids and not chains_model.parallel_problem(chain, i):
                 items = self._level_members(chain, i, h, sids, rsvs, by_sid, nodes, apps)
+            if i == 0 and hop1 and not ni:
+                mport = self._parallel_main_port(chain, data, nodes)
+                if mport and all(s != MAIN_PAR_ID for s, _u in items):
+                    items.insert(0, (MAIN_PAR_ID, f"{SOCKET_SCHEME}{mport}"))
             key = donor_key if (i == 0 and donor_key) else (None if first_only else str(i))
             got = self._donor_member(chain, i, key, by_sid, nodes, apps) if key else None
             if got and all(s != got[0] for s, _u in items):
@@ -1240,6 +1303,49 @@ class Watcher:
             if items:
                 out[i] = items
         return out
+
+    def _parallel_main_port(self, chain: dict, data: Optional[dict] = None, nodes: Optional[list] = None) -> int:
+        """Local SOCKS port of the Main Node for ordinary chains with `parallel_main` on hop 1, 0 when off / missing
+        / would form a cycle."""
+        if not chain or chains_model.is_system_tun(chain) or not chains_model.parallel_main(chain):
+            return 0
+        try:
+            if not chains_model.system_tun_on():
+                return 0
+        except Exception:                              # noqa: BLE001
+            return 0
+        if data is None:
+            data = self.__dict__.get("_step_data")
+        if data is None and callable(self.__dict__.get("load")):
+            try:
+                data = self.load()
+            except Exception:                          # noqa: BLE001
+                data = None
+        if data is None:
+            return 0
+        main = chains_model.system_tun_chain(data)
+        cid = str(chain.get("id") or "")
+        if main is None or (cid and str(main.get("id") or "") == cid):
+            return 0
+        reach = getattr(chains_model, "_main_reach_problem", None)
+        if reach is not None:
+            try:
+                if reach(data, chain):
+                    return 0
+            except Exception:                          # noqa: BLE001
+                return 0
+        if cid and nodes:
+            by_sid = {str(n.get("sid") or ""): n for n in nodes if isinstance(n, dict)}
+            for sid in chains_model.system_tun_current_sids(data):
+                cb = chains_model.chain_bridge_of(by_sid.get(sid))
+                if cb and str(cb.get("chain") or "") == cid:
+                    return 0
+        try:
+            port_fn = self.__dict__.get("system_tun_port") or chains_model.system_tun_port
+            port = int(port_fn() or 0)
+        except Exception:                              # noqa: BLE001
+            return 0
+        return port if 1 <= port <= 65535 else 0
 
     def _rsvs(self) -> dict:
         """{slot: the reserve chain | False | None} of this step (slot 1 - self.reserve_rc, as before)."""
@@ -1280,8 +1386,8 @@ class Watcher:
                 if not port:
                     continue
                 if i == 0 and self._hop1_claims(chain):
-                    holder = self.bridges.holder(sid)
-                    if holder is not None and holder.cid != cid:
+                    shared_ok = chains_units._shared_vless_ok(chain, sid, nodes)
+                    if any(h.cid != cid and not (shared_ok and h.shared) for h in self.bridges.holders(sid)):
                         continue                   # a bridge is never shared (BridgeClaims, 17.11.2026)
                 if node.get("running"):
                     items.append((sid, f"{SOCKET_SCHEME}{int(port)}"))
@@ -1406,9 +1512,24 @@ class Watcher:
             v.pop("donor", None)
         return st
 
-    def _donor_lent(self) -> set:
+    def _donor_lent(self, exclude_shared_vless_nodes: Optional[list] = None,
+                    data: Optional[dict] = None) -> set:
         with self._dlock():
-            return {str(d.get("sid")) for ds in self._dd("_donors").values() for d in ds.values()}
+            donors_copy = {cid: dict(ds) for cid, ds in self._dd("_donors").items()}
+        if exclude_shared_vless_nodes is None:
+            return {str(d.get("sid")) for ds in donors_copy.values() for d in ds.values()}
+        out: set = set()
+        for cid, ds in donors_copy.items():
+            ch = chains_model.find(data, cid) if data else None
+            is_mr = self._is_main_or_reserve(ch) if ch is not None else True
+            for d in ds.values():
+                sid = str(d.get("sid") or "")
+                if not sid:
+                    continue
+                if is_mr and self._is_vless_node(exclude_shared_vless_nodes, sid):
+                    continue
+                out.add(sid)
+        return out
 
     def _donor_bad_now(self, k: tuple) -> set:
         now = self.clock()
@@ -1433,7 +1554,9 @@ class Watcher:
                 st.pop("donor", None)
 
     def _donor_restart(self, cid: str, why: str) -> None:
-        self._dd("_restart_why")[cid] = why
+        rw = self._dd("_restart_why")
+        if not (why.startswith("reason=donor_drop:") and str(rw.get(cid) or "").startswith("reason=shared_vless_converge")):
+            rw[cid] = why
         self._dd("sigs").pop(cid, None)
         with self._dlock():
             self.__dict__.setdefault("_force", set()).add(cid)
@@ -1457,6 +1580,7 @@ class Watcher:
                 self._dd("_alive_since").pop((cid, k), None)
                 self._dd("_dead_since").pop((cid, k), None)
         for k, d in gone:
+            self._sv().clear_donor(cid, hop=d.get("index"), unit=d.get("unit"))
             self.log(f"{cid}: donor {self._donor_where(k, d)}: {d.get('sid')} from {d.get('from')} left"
                      + (f" ({why})" if why else "") + f"; reason={reason}")
         if gone and restart:
@@ -1465,6 +1589,7 @@ class Watcher:
                                      + (f" ({why})" if why else ""))
         if gone:
             self._donor_publish(cid)
+            self._sv_publish(cid)
         return gone
 
     def _donor_assign(self, cid: str, key: str, index: int, unit: Optional[str], dead_for: float,
@@ -1489,8 +1614,16 @@ class Watcher:
             except Exception:                          # noqa: BLE001
                 apps = None
         k = (cid, key)
+        skip_bad = tuple(sorted(self._donor_bad_now(k)))
+        lent_all = tuple(sorted(self._donor_lent()))
         pick = pick_fn(data, chain, index, nodes, apps, self._donor_states(), unit=unit,
-                       skip=tuple(sorted(self._donor_bad_now(k))), lent=tuple(sorted(self._donor_lent())))
+                       skip=skip_bad, lent=lent_all)
+        if (not pick or not pick.get("sid")) and self._sv_enabled() and self._is_main_or_reserve(chain):
+            # Main/Reserve VLESS donor sharing fallback: when no distinct donor exists, share a working VLESS donor
+            lent_non_shared = tuple(sorted(self._donor_lent(exclude_shared_vless_nodes=nodes, data=data)))
+            if set(lent_non_shared) != set(lent_all):
+                pick = pick_fn(data, chain, index, nodes, apps, self._donor_states(), unit=unit,
+                               skip=skip_bad, lent=lent_non_shared)
         now = self.clock()
         if not pick or not pick.get("sid"):
             said = self._dd("_donor_none_at")
@@ -1599,6 +1732,7 @@ class Watcher:
                 self._dd("_dead_since").pop((cid, "0"), None)   # it carries: its rotation timer goes
             d.update(ok=True, active=True)
             self._donor_publish(cid)
+        self._note_ready_donors(cid)
 
     def _donor_cap(self, cid: str) -> Optional[float]:
         """The back-off of a failed recipient while a level waits for its donor: at most DONOR_HOLD_S (the donor
@@ -1745,6 +1879,8 @@ class Watcher:
                 st = self.chain_state.get(cid)
                 if st is not None:
                     st.pop("par", None)
+                    if unit is None:
+                        st.pop("parallel", None)
             self.__dict__.setdefault("_par_act", {}).pop(cid, None)
             return
         flat = [p for items in ports.values() for _s, p in items]
@@ -1755,17 +1891,49 @@ class Watcher:
             return
         out = {}
         acts = {}
+        par_main_state: Optional[dict] = None
         for i, items in sorted(ports.items()):
             rows = []
             for j, (sid, p) in enumerate(items):
                 ok, ms = res.get(int(p), (False, None))
-                rows.append({"sid": sid, "ok": bool(ok), "ms": ms if ok else None, "main": j == 0})
-            # priority failover (18.11.2026): the member that carries the level now - the first one alive, as the
-            # chain's xray ladder (chain_runtime._add_levels); "active" on that row only
-            act = chains_model.par_active(rows)
-            acts[str(i)] = rows[act]["sid"] if rows else ""
-            for j, r in enumerate(rows):
-                r["active"] = j == act
+                row = {"sid": sid, "ok": bool(ok), "ms": ms if ok else None, "main": j == 0}
+                if int(i) == 0 and j == 1 and sid == MAIN_PAR_ID:
+                    row["main_parallel"] = True
+                rows.append(row)
+            is_par_main = int(i) == 0 and len(rows) >= 2 and rows[1]["sid"] == MAIN_PAR_ID
+            if is_par_main:
+                own_ok, main_ok = bool(rows[0]["ok"]), bool(rows[1]["ok"])
+                if own_ok or main_ok:
+                    for j, r in enumerate(rows):
+                        r["active"] = (j == 0 and own_ok) or (j == 1 and main_ok)
+                    if own_ok and main_ok:
+                        acts[str(i)] = f"{rows[0]['sid']}+{MAIN_PAR_ID}"
+                    else:
+                        acts[str(i)] = rows[0]["sid"] if own_ok else MAIN_PAR_ID
+                else:
+                    act = chains_model.par_active(rows)
+                    acts[str(i)] = rows[act]["sid"] if rows else ""
+                    for j, r in enumerate(rows):
+                        r["active"] = j == act
+                mport = int(self.__dict__.get("_par_main_ports", {}).get(cid) or 0)
+                if not mport:
+                    try:
+                        port_fn = self.__dict__.get("system_tun_port") or chains_model.system_tun_port
+                        mport = int(port_fn() or 0)
+                    except Exception:                  # noqa: BLE001
+                        mport = 0
+                par_main_state = {
+                    "main": {"alive": main_ok, "ms": rows[1]["ms"], "port": mport or None,
+                             "in_front": True, "off": None},
+                    "bridge": {"alive": own_ok, "ms": rows[0]["ms"], "unit_id": unit},
+                }
+            else:
+                # priority failover (18.11.2026): the member that carries the level now - the first one alive, as the
+                # chain's xray ladder (chain_runtime._add_levels); "active" on that row only
+                act = chains_model.par_active(rows)
+                acts[str(i)] = rows[act]["sid"] if rows else ""
+                for j, r in enumerate(rows):
+                    r["active"] = j == act
             out[str(i)] = rows
             key = f"u:{unit}" if (unit and int(i) == 0) else str(i)
             d = self._donor_of(cid, key)
@@ -1787,8 +1955,605 @@ class Watcher:
                 self.log(f"{cid}: reserve node level: {moved}")
                 with self._lock:
                     self._ip_at.pop(cid, None)
-        self._put(cid, par=out)
+        if par_main_state is not None:
+            self._put(cid, par=out, parallel=par_main_state)
+        else:
+            if unit is None:
+                with self._lock:
+                    st = self.chain_state.get(cid)
+                    if st is not None:
+                        st.pop("parallel", None)
+            self._put(cid, par=out)
         self._donor_publish(cid)
+        if self.state_of(cid).get("ok") is True:
+            self._note_ready_donors(cid)
+
+    # ── Main + Reserve shared VLESS coordination, preference, stability signals & gradual convergence ──
+    def _sv(self) -> chains_shared_vless.SharedVlessCoordinator:
+        sv = self.__dict__.get("shared_vless")
+        if sv is None:
+            clock = self.__dict__.get("clock") or time.monotonic
+            now_text = self.__dict__.get("now_text") or _now_text
+            sv = chains_shared_vless.SharedVlessCoordinator(clock=clock, now_text=now_text)
+            self.shared_vless = sv
+        return sv
+
+    @staticmethod
+    def _sv_enabled() -> bool:
+        fn = getattr(chains_model, "main_reserve_shared_vless_enabled", None)
+        if fn is None:
+            return False
+        try:
+            return bool(fn())
+        except Exception:                                  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _is_main_or_reserve(chain: Optional[dict]) -> bool:
+        if not chain:
+            return False
+        fn = getattr(chains_model, "is_main_or_reserve", None)
+        if fn is not None:
+            try:
+                return bool(fn(chain))
+            except Exception:                              # noqa: BLE001
+                return False
+        try:
+            return bool(chains_model.is_system_tun(chain) or chains_model.reserve_slot(chain))
+        except Exception:                                  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _is_vless_node(nodes: list, sid: Any) -> bool:
+        sid = str(sid or "")
+        if not sid:
+            return False
+        fn = getattr(chains_model, "is_vless_node", None)
+        if fn is not None:
+            try:
+                return bool(fn(nodes, sid))
+            except Exception:                              # noqa: BLE001
+                return False
+        return _proto(nodes, sid).lower() == "vless"
+
+    def _sv_states(self) -> dict:
+        with self._dlock():
+            return {cid: dict(v) for cid, v in (self.__dict__.get("chain_state") or {}).items()
+                    if isinstance(v, dict)}
+
+    def _sv_publish(self, cid: str) -> None:
+        """Update STATE[cid]['shared_vless'] when active; remove the key cleanly when idle / disabled."""
+        sv_state = self._sv().state_for(cid, now=self.clock()) if self._sv_enabled() else None
+        if sv_state:
+            self._put(cid, shared_vless=sv_state)
+            return
+        with self._dlock():
+            st = (self.__dict__.get("chain_state") or {}).get(cid)
+            if st is not None:
+                st.pop("shared_vless", None)
+
+    def _note_ready_donors(self, cid: str) -> None:
+        """Arm convergence when a donor on Main/Reserve has confirmed end-to-end ok=True."""
+        if not self._sv_enabled():
+            return
+        data = self.__dict__.get("_step_data")
+        if data is None:
+            try:
+                data = self.load()
+            except Exception:                              # noqa: BLE001
+                data = None
+        chain = chains_model.find(data or {}, cid)
+        if not self._is_main_or_reserve(chain):
+            return
+        nodes = list(self.__dict__.get("nodes") or [])
+        now = self.clock()
+        sv = self._sv()
+        armed_any = False
+        for _k, d in self.donors_of(cid).items():
+            sid = str(d.get("sid") or "")
+            if d.get("ok") is True and sid and self._is_vless_node(nodes, sid):
+                sv.note_donor_ready(cid, sid, int(d.get("index") or 0), d.get("unit"), now=now)
+                armed_any = True
+        if armed_any:
+            self._sv_publish(cid)
+
+    def _on_subchain_switch(self, cid: str, uid: str, sid: str) -> None:
+        """Arm convergence when a Main/Reserve front switches to an eligible subchain riding VLESS `sid`."""
+        if not self._sv_enabled() or not sid:
+            return
+        run = self.units.runs.get(cid) if hasattr(self, "units") else None
+        chain = run.chain if run is not None and run.chain else None
+        if chain is None:
+            data = self.__dict__.get("_step_data")
+            if data is None:
+                try:
+                    data = self.load()
+                except Exception:                          # noqa: BLE001
+                    data = None
+            chain = chains_model.find(data or {}, cid)
+        if not self._is_main_or_reserve(chain):
+            return
+        nodes = list(run.nodes if (run is not None and run.nodes) else (self.__dict__.get("nodes") or []))
+        if not self._is_vless_node(nodes, sid):
+            return
+        self._sv().note_subchain_switch(cid, uid, sid, now=self.clock())
+        self._sv_publish(cid)
+
+    def _preferred_vless_sids(self, cid: str, data: Optional[dict] = None,
+                              nodes: Optional[list] = None) -> list[str]:
+        """Working VLESS sids preferred for Main/Reserve repicks: signaled Reserve sids first, then working peer
+        Main/Reserve VLESS proxies, then armed convergence targets and other working VLESS proxies."""
+        if not self._sv_enabled():
+            return []
+        if data is None:
+            data = self.__dict__.get("_step_data")
+            if data is None:
+                try:
+                    data = self.load()
+                except Exception:                          # noqa: BLE001
+                    data = None
+        chain = chains_model.find(data or {}, cid)
+        if not self._is_main_or_reserve(chain):
+            return []
+        nodes = list(self.__dict__.get("nodes") or []) if nodes is None else list(nodes)
+        sv = self._sv()
+        out: list[str] = []
+        sig_sids = [s for s in sv.signaled_sids(exclude_cid=cid) if self._is_vless_node(nodes, s)]
+        for s in sig_sids:
+            if s not in out:
+                out.append(s)
+        work_fn = getattr(chains_model, "working_vless_proxies", None)
+        if work_fn is not None and data:
+            try:
+                rows = list(work_fn(data, self._sv_states(), nodes, skip_cid=cid, signaled=sig_sids) or [])
+            except Exception:                              # noqa: BLE001
+                rows = []
+            for r in rows:
+                s = str((r or {}).get("sid") or "")
+                if s and s not in out and self._is_vless_node(nodes, s):
+                    out.append(s)
+        for ent in sv.armed_targets(exclude_cid=cid, now=self.clock()):
+            s = str(ent.get("sid") or "")
+            if s and s not in out and self._is_vless_node(nodes, s):
+                out.append(s)
+        return out
+
+    def _active_vless_of(self, cid: str, chain: dict, st: dict,
+                         nodes: list) -> tuple[str, int, Optional[str], Optional[int], bool]:
+        """Extract active working VLESS `(sid, hop, unit, ms, from_donor)` of running `ok=True` chain `cid`.
+        Never misattributes a donor-carried unit/hop to its dead stored `ref`."""
+        run = self.units.runs.get(cid) if hasattr(self, "units") else None
+        if run is not None and self.units.running(cid):
+            with run.lock:
+                uid = run.active
+                h = run.health.get(uid) if uid else None
+                ur = run.units.get(uid) if uid else None
+                eligible = bool(uid and h is not None and h.eligible() and ur is not None)
+                u_ref = str(ur.ref or "") if ur is not None else ""
+                u_ms = h.ms if h is not None else None
+            if eligible:
+                # Donor on this active unit takes precedence: never leak dead ur.ref while donor carries it
+                d_u = self._donor_of(cid, f"u:{uid}")
+                if d_u is not None:
+                    dsid = str(d_u.get("sid") or "")
+                    if d_u.get("ok") is True and self._is_vless_node(nodes, dsid):
+                        dms = d_u.get("ms") if d_u.get("ms") is not None else u_ms
+                        return dsid, 0, uid, dms, True
+                    return "", 0, None, None, False
+                # Active parallel/donor row on hop 0 takes precedence if carrying traffic
+                par0 = (st.get("par") or {}).get("0") or []
+                act_par = next((r for r in par0 if isinstance(r, dict) and r.get("active")), None)
+                if act_par is not None:
+                    if act_par.get("ok"):
+                        rsid = str(act_par.get("sid") or "")
+                        if self._is_vless_node(nodes, rsid):
+                            rms = act_par.get("ms") if act_par.get("ms") is not None else u_ms
+                            return rsid, 0, uid, rms, bool(act_par.get("donor"))
+                    return "", 0, None, None, False
+                if u_ref and self._is_vless_node(nodes, u_ref):
+                    return u_ref, 0, uid, u_ms, False
+            return "", 0, None, None, False
+        if not st.get("running") or st.get("ok") is not True:
+            return "", 0, None, None, False
+        hops_ok = st.get("hops")
+        if isinstance(hops_ok, list) and hops_ok and not all(x is True for x in hops_ok):
+            return "", 0, None, None, False
+        # Front chain represented via state only (e.g. units list in state)
+        for urow in st.get("units") or []:
+            if isinstance(urow, dict) and urow.get("active") and urow.get("ok") is True and not urow.get("kill"):
+                uid = str(urow.get("id") or "")
+                d_u = (self._donor_of(cid, f"u:{uid}") if uid else None) or (
+                    (st.get("donor") or {}).get(f"u:{uid}") if uid and isinstance(st.get("donor"), dict) else None)
+                if isinstance(d_u, dict) and d_u.get("sid"):
+                    dsid = str(d_u.get("sid") or "")
+                    if d_u.get("ok") is True and self._is_vless_node(nodes, dsid):
+                        return dsid, 0, uid or None, d_u.get("ms") if d_u.get("ms") is not None else urow.get("ms"), True
+                    return "", 0, None, None, False
+                usid = str(urow.get("ref") or "")
+                if self._is_vless_node(nodes, usid):
+                    return usid, 0, uid or None, urow.get("ms"), False
+                return "", 0, None, None, False
+        # Plain chain: check active "via" donor on hop 0 (never leak dead hops[0]["ref"] while donor is present)
+        d0 = self._donor_of(cid, "0")
+        if d0 is not None and d0.get("mode") == "via":
+            dsid = str(d0.get("sid") or "")
+            if d0.get("ok") is True and self._is_vless_node(nodes, dsid):
+                return dsid, 0, None, st.get("ping_ms"), True
+            return "", 0, None, None, False
+        # Plain chain: check active parallel/donor row on hop 0
+        par0 = (st.get("par") or {}).get("0") or []
+        act_par = next((r for r in par0 if isinstance(r, dict) and r.get("active")), None)
+        if act_par is not None:
+            if act_par.get("ok"):
+                rsid = str(act_par.get("sid") or "")
+                if self._is_vless_node(nodes, rsid):
+                    rms = act_par.get("ms") if act_par.get("ms") is not None else st.get("ping_ms")
+                    return rsid, 0, None, rms, bool(act_par.get("donor"))
+            return "", 0, None, None, False
+        # Plain chain: fallback direct set
+        fb = self._fb_sid.get(cid) if hasattr(self, "_fb_sid") else None
+        if fb and self._is_vless_node(nodes, fb):
+            return str(fb), 0, None, st.get("ping_ms"), False
+        # Plain chain: hop 0 ref (when state records `via`, verify it matches ref0's port so stale ok never leaks)
+        hops = chain.get("hops") or []
+        if hops:
+            ref0 = str((hops[0] or {}).get("ref") or "")
+            if ref0 and self._is_vless_node(nodes, ref0):
+                st_via = int(st.get("via") or 0)
+                if st_via:
+                    node0 = next((n for n in nodes if str(n.get("sid") or "") == ref0), None)
+                    p0 = int(_port(node0) or 0) if node0 is not None else 0
+                    if p0 and st_via != p0:
+                        return "", 0, None, None, False
+                return ref0, 0, None, st.get("ping_ms"), False
+        return "", 0, None, None, False
+
+    def _shared_vless_signals(self, data: Optional[dict] = None, nodes: Optional[list] = None,
+                              only_cid: str = "") -> list[dict]:
+        """Observe enabled Reserve chains (Р1 / Р2) and dispatch stability signals to donors & subchains."""
+        sv = self._sv()
+        if not self._sv_enabled():
+            cleared = sv.clear_all()
+            for cid in cleared:
+                self._sv_publish(cid)
+            return []
+        if data is None:
+            data = self.__dict__.get("_step_data")
+            if data is None:
+                try:
+                    data = self.load()
+                except Exception:                          # noqa: BLE001
+                    return []
+        nodes = list(self.__dict__.get("nodes") or []) if nodes is None else list(nodes)
+        now = self.clock()
+        emitted: list[dict] = []
+        rslot_fn = getattr(chains_model, "reserve_slot", None)
+        if rslot_fn is None:
+            return []
+        chains = [c for c in (data or {}).get("chains", []) if isinstance(c, dict)]
+        for chain in chains:
+            cid = str(chain.get("id") or "")
+            if not cid or (only_cid and cid != only_cid):
+                continue
+            slot = int(rslot_fn(chain) or 0)
+            if not slot:
+                continue
+            if not self._slot_on(chain):
+                sv.clear_source(cid)
+                self._sv_publish(cid)
+                continue
+            st = self.state_of(cid)
+            run = self.units.runs.get(cid) if hasattr(self, "units") else None
+            if run is not None:
+                running = self.units.running(cid)
+                with run.lock:
+                    act = run.health.get(run.active) if run.active else None
+                    chain_ok = bool(running and act is not None and act.eligible())
+            else:
+                running = bool(st.get("running"))
+                hops_ok = st.get("hops")
+                chain_ok = bool(running and st.get("ok") is True
+                                and (not isinstance(hops_ok, list) or not hops_ok or all(x is True for x in hops_ok)))
+            if running and chain_ok:
+                active_sid, hop, unit, ms, from_donor = self._active_vless_of(cid, chain, st, nodes)
+            else:
+                active_sid, hop, unit, ms, from_donor = "", 0, None, None, False
+            sig = sv.observe_reserve(
+                cid, slot, running=running, chain_ok=chain_ok, active_sid=active_sid,
+                hop=hop, unit=unit, ms=ms, from_donor=from_donor, now=now,
+            )
+            self._sv_publish(cid)
+            if sig is not None:
+                sig_sid = str(sig["sid"])
+                self.log(f"{cid}: reserve stable ({int(sig['stable_for'])} s, chain up on {sig_sid})"
+                         " -> signal to donors and subchains; reason=reserve_stable_signal")
+                # 1. Clear bad-marks for the newly proven-working VLESS proxy across bridges, donors, and units
+                with self._lock:
+                    for marks in list(self._bad_bridges.values()):
+                        if isinstance(marks, dict):
+                            marks.pop(sig_sid, None)
+                with self._dlock():
+                    for marks in list(self._dd("_donor_bad").values()):
+                        if isinstance(marks, dict):
+                            marks.pop(sig_sid, None)
+                    said = self._dd("_donor_none_at")
+                    rcp = set(self.__dict__.get("_donor_rcp") or ())
+                    for k in [k for k in said if not rcp or k[0] in rcp]:
+                        del said[k]
+                # 2. Signal subchains of all running Main/Reserve front chains (wake sleeping repicks + clear bad)
+                if hasattr(self, "units"):
+                    for rcid, rrun in list(self.units.runs.items()):
+                        if not self._is_main_or_reserve(rrun.chain):
+                            continue
+                        self.units.wake_repicks(rrun, clear_bad_sid=sig_sid)
+                # 3. Unblock backed-off / down Main/Reserve plain peers and wake Watcher immediately
+                with self._lock:
+                    for ch_other in chains:
+                        ocid = str(ch_other.get("id") or "")
+                        if not ocid or ocid == cid or not self._is_main_or_reserve(ch_other):
+                            continue
+                        ost = self.chain_state.get(ocid) or {}
+                        if ost.get("ok") is not True or ocid in self._retry_at:
+                            self._retry_at.pop(ocid, None)
+                            self._force.add(ocid)
+                try:
+                    self.wake()
+                except Exception:                          # noqa: BLE001
+                    pass
+                emitted.append(sig)
+        return emitted
+
+    def _shared_vless_tick(self, cid: str) -> None:
+        """Hook called at the end of Units.tick(cid) for Reserve signals, e2e tracking, and in-flight confirm."""
+        if not self._sv_enabled():
+            return
+        run = self.units.runs.get(cid) if hasattr(self, "units") else None
+        if run is None:
+            return
+        with run.lock:
+            chain = run.chain
+            if not chain or not self._is_main_or_reserve(chain):
+                return
+            nodes = list(run.nodes or self.__dict__.get("nodes") or [])
+            act_uid = run.active
+            act_h = run.health.get(act_uid) if act_uid else None
+            act_eligible = bool(act_uid and act_h is not None and act_h.eligible())
+            act_ms = act_h.ms if act_h is not None else None
+        now = self.clock()
+        sv = self._sv()
+        # If the active unit is carried by a hop-1 donor and just confirmed e2e eligible, mark donor ok=True & arm!
+        if act_eligible and act_uid:
+            d = self._donor_of(cid, f"u:{act_uid}")
+            if d is not None:
+                with self._dlock():
+                    d["ok"] = True
+                    d["active"] = True
+                    if act_ms is not None:
+                        d["ms"] = act_ms
+                self._donor_publish(cid)
+                self._note_ready_donors(cid)
+        st = self.state_of(cid)
+        active_sid, _hop, _unit, _ms, from_donor = self._active_vless_of(cid, chain, st, nodes)
+        sv.observe_e2e(cid, active_sid, bool(active_sid), now=now)
+        infl = sv.in_flight
+        if (infl is not None and infl.get("cid") == cid and act_eligible
+                and active_sid == infl.get("target_sid") and not from_donor):
+            sv.confirm_switch(cid, True, now=now)
+            self._sv_publish(cid)
+        rslot_fn = getattr(chains_model, "reserve_slot", None)
+        if rslot_fn is not None and int(rslot_fn(chain) or 0):
+            data = self.__dict__.get("_step_data")
+            if data is None:
+                try:
+                    data = self.load()
+                except Exception:                          # noqa: BLE001
+                    data = {"chains": [chain]}
+            self._shared_vless_signals(data=data, nodes=nodes, only_cid=cid)
+
+    def _shared_vless_converge(self, data: Optional[dict] = None, nodes: Optional[list] = None,
+                               apps: Any = None) -> Optional[dict]:
+        """Gradual staggered convergence of running Main/Reserve chains onto proven-working VLESS proxies.
+        Starts at most ONE switch per pass, only after end-to-end connectivity is confirmed + held."""
+        sv = self._sv()
+        if not self._sv_enabled():
+            cleared = sv.clear_all()
+            for c in cleared:
+                self._sv_publish(c)
+            return None
+        if data is None:
+            data = self.__dict__.get("_step_data")
+            if data is None:
+                try:
+                    data = self.load()
+                except Exception:                          # noqa: BLE001
+                    return None
+        nodes = list(self.__dict__.get("nodes") or []) if nodes is None else list(nodes)
+        now = self.clock()
+        states = self._sv_states()
+        chains = [c for c in (data or {}).get("chains", []) if isinstance(c, dict)]
+
+        # 1. Track e2e readiness for every running Main/Reserve chain and confirm any completed in-flight switch
+        active_map: dict[str, tuple[str, int, Optional[str], Optional[int], bool]] = {}
+        for ch in chains:
+            cid = str(ch.get("id") or "")
+            if not cid or not self._is_main_or_reserve(ch):
+                continue
+            st = states.get(cid) or {}
+            act = self._active_vless_of(cid, ch, st, nodes)
+            active_map[cid] = act
+            sv.observe_e2e(cid, act[0], bool(act[0]), now=now)
+
+        infl = sv.in_flight
+        if infl is not None:
+            ic = str(infl.get("cid") or "")
+            tsid = str(infl.get("target_sid") or "")
+            started_at = float(infl.get("started_at") or 0.0)
+            act_ic = active_map.get(ic)
+            if act_ic is not None and act_ic[0] == tsid and not act_ic[4]:
+                is_ic_front = hasattr(self, "units") and ic in self.units.runs and self.units.running(ic)
+                if is_ic_front:
+                    sv.confirm_switch(ic, True, now=now)
+                    self._sv_publish(ic)
+                else:
+                    # Plain chain: require a NEW post-switch check on target_sid's port (never confirm stale ok!)
+                    checked_at = self._checked_at.get(ic)
+                    st_ic = states.get(ic) or {}
+                    st_via = int(st_ic.get("via") or 0)
+                    tnode = next((n for n in nodes if str(n.get("sid") or "") == tsid), None)
+                    tport = int(_port(tnode) or 0) if tnode is not None else 0
+                    if checked_at is not None and checked_at > started_at and (not tport or not st_via or st_via == tport):
+                        sv.confirm_switch(ic, True, now=now)
+                        self._sv_publish(ic)
+
+        target_fn = getattr(chains_model, "shared_vless_target", None)
+        if target_fn is None:
+            return None
+
+        def _call_target(ch_arg, unit_arg, triggers):
+            try:
+                return target_fn(data, ch_arg, 0, states, nodes=nodes, apps_data=apps,
+                                 unit=unit_arg, signaled=triggers, only_sids=triggers)
+            except TypeError:                              # older model without only_sids
+                res = target_fn(data, ch_arg, 0, states, nodes=nodes, apps_data=apps,
+                                unit=unit_arg, signaled=triggers)
+                return res if (res is not None and str(res.get("sid") or "") in triggers) else None
+
+        # 2. Evaluate Main/Reserve chains that already have confirmed end-to-end connectivity
+        for ch in chains:
+            cid = str(ch.get("id") or "")
+            if not cid or not self._is_main_or_reserve(ch):
+                continue
+            if not self._slot_on(ch):
+                continue
+            st = states.get(cid) or {}
+            run = self.units.runs.get(cid) if hasattr(self, "units") else None
+            is_front = run is not None and self.units.running(cid)
+            run_order: list[str] = []
+            if is_front:
+                with run.lock:
+                    act_uid = run.active
+                    act_h = run.health.get(act_uid) if act_uid else None
+                    act_ur = run.units.get(act_uid) if act_uid else None
+                    chain_e2e_ok = bool(act_uid and act_h is not None and act_h.eligible())
+                    cur_ref = str(act_ur.ref or "") if act_ur is not None else ""
+                    run_order = list(run.order)
+                has_donor = bool(self._donor_of(cid, f"u:{act_uid}")) if act_uid else False
+            else:
+                act_uid = None
+                hops_ok = st.get("hops")
+                chain_e2e_ok = bool(st.get("running") and st.get("ok") is True
+                                    and (not isinstance(hops_ok, list) or not hops_ok
+                                         or all(x is True for x in hops_ok)))
+                cur_ref = str(((ch.get("hops") or [{}])[0]).get("ref") or "")
+                has_donor = bool(self._donor_of(cid, "0"))
+            if not chain_e2e_ok:
+                continue
+
+            sig_sids = [s for s in sv.signaled_sids(exclude_cid=cid) if self._is_vless_node(nodes, s)]
+            armed_all = sv.armed_targets(now=now)
+            armed_sids = [str(a["sid"]) for a in armed_all if self._is_vless_node(nodes, a.get("sid"))]
+            trigger_sids = list(dict.fromkeys(sig_sids + armed_sids))
+            if not trigger_sids:
+                continue
+
+            # Pick convergence target: for front chains check active unit AND standby units' pools!
+            target = None
+            if is_front:
+                check_units = ([act_uid] if act_uid else []) + [u for u in run_order if u != act_uid]
+                for u_try in check_units:
+                    cand_t = _call_target(ch, u_try, trigger_sids)
+                    if cand_t is not None and cand_t.get("in_pool"):
+                        target = cand_t
+                        break
+            else:
+                cand_t = _call_target(ch, None, trigger_sids)
+                if cand_t is not None and cand_t.get("in_pool"):
+                    target = cand_t
+
+            if target is None and has_donor:
+                own_armed = [a for a in armed_all if a.get("cid") == cid and a.get("kind") == "donor"
+                             and int(a.get("hop") or 0) == 0]
+                for a in own_armed:
+                    asid = str(a.get("sid") or "")
+                    if not asid or asid == cur_ref or not self._is_vless_node(nodes, asid):
+                        continue
+                    node_a = next((n for n in nodes if str(n.get("sid") or "") == asid), None)
+                    port_a = _port(node_a) if node_a and node_a.get("running") else 0
+                    if not port_a:
+                        continue
+                    if is_front:
+                        check_units = ([act_uid] if act_uid else []) + [u for u in run_order if u != act_uid]
+                        in_any = any(asid in {c["sid"] for c in chains_failover.bridge_pool(
+                            ch, nodes, apps, data, uid=u_try)} for u_try in check_units)
+                    else:
+                        in_any = asid in {c["sid"] for c in chains_model.pool_candidates(
+                            ch, 0, nodes=nodes, apps_data=apps, data=data) if not c["why"]}
+                    if in_any:
+                        target = {"sid": asid, "from_cid": cid, "from_name": ch.get("name") or cid,
+                                  "from_hop": 0, "from_unit": act_uid, "ms": None, "peer": True,
+                                  "signaled": False, "from_donor": True, "in_pool": True, "port": int(port_a)}
+                        break
+            if target is None or not target.get("in_pool"):
+                continue
+            target_sid = str(target.get("sid") or "")
+            target_port = int(target.get("port") or 0)
+            if not target_sid or not target_port:
+                continue
+            act_cur = active_map.get(cid)
+            if (cur_ref == target_sid or (act_cur is not None and act_cur[0] == target_sid and not act_cur[4])) and not has_donor:
+                continue
+            # Never touch locked / non-auto hop 0 on a plain chain
+            if not is_front:
+                h0 = (ch.get("hops") or [{}])[0]
+                if h0.get("lock") or not chains_model.hop_auto(h0):
+                    continue
+            t_since = sv.target_e2e_since(target_sid)
+            reason = ("reserve_stable_signal" if target_sid in sig_sids
+                      else "donor_ready" if target.get("from_donor") else "subchain_switch")
+            ok_go, _why = sv.try_begin_switch(
+                cid, target_sid, now, chain_e2e_ok=True, target_e2e_since=t_since, reason=reason, states=states,
+            )
+            if not ok_go:
+                continue
+            self._sv_publish(cid)
+
+            if is_front:
+                ok_sw, how = self.units.converge_unit(cid, target_sid, target_port, nodes, apps, data, reason=reason)
+                if not ok_sw:
+                    sv.cancel_switch(cid)
+                    self._sv_publish(cid)
+                    continue
+                if how in ("switched_existing", "converged_standby"):
+                    sv.confirm_switch(cid, True, now=now)
+                    self._sv_publish(cid)
+                self.log(f"{cid}: shared VLESS converge -> {target_sid} ({how}, from {target.get('from_cid')});"
+                         " reason=shared_vless_converge")
+                return {"cid": cid, "target_sid": target_sid, "how": how, "reason": reason}
+
+            # Plain chain: verify target answers locally, update hop 0 ref with shared claim, force clean restart
+            ok_p, _ms_p = self._probe(target_port, VIA_PROBE_S)
+            if not ok_p:
+                sv.cancel_switch(cid)
+                self._sv_publish(cid)
+                continue
+            if not self._set_hop_ref(cid, 0, target_sid, data):
+                sv.cancel_switch(cid)
+                self._sv_publish(cid)
+                continue
+            self._restart_why[cid] = f"reason=shared_vless_converge: hop 1 {cur_ref} -> {target_sid} ({reason})"
+            self.sigs.pop(cid, None)
+            with self._lock:
+                self._force.add(cid)
+            self._retry_at.pop(cid, None)
+            self._fails.pop(cid, None)
+            self.log(f"{cid}: shared VLESS converge hop 1 {cur_ref} -> {target_sid} (from {target.get('from_cid')});"
+                     " reason=shared_vless_converge")
+            try:
+                self.wake()
+            except Exception:                              # noqa: BLE001
+                pass
+            return {"cid": cid, "target_sid": target_sid, "how": "plain_restart", "reason": reason}
+        return None
 
     @staticmethod
     def _plain_parts(chain: dict, via, urls: list, exit_p, bridge, ni, cand_urls: list, extra: dict) -> dict:
@@ -1926,9 +2691,12 @@ class Watcher:
         except Exception:                              # noqa: BLE001 - never costs the chain
             return ""
 
-    def _held_by_others(self, chain: dict) -> set:
+    def _held_by_others(self, chain: dict, nodes: Optional[list] = None) -> set:
         """The bridges other units / chains of the mod hold (never picked for hop 1 of this plain chain)."""
-        return self.bridges.busy_set(str(chain.get("id") or ""), "") if self._hop1_claims(chain) else set()
+        if not self._hop1_claims(chain):
+            return set()
+        shared_sids = chains_units._shared_vless_sids(chain, self.nodes or [] if nodes is None else nodes)
+        return self.bridges.busy_set(str(chain.get("id") or ""), "", shared_sids=shared_sids)
 
     def _claim_hop1(self, chain: dict) -> str:
         """Hop 1 of the plain chain claims its stored bridge: "" - it holds it (free / its own / it outranks the
@@ -1940,7 +2708,8 @@ class Watcher:
         sid = str(first.get("ref") or "")
         if self._fb_sid.get(cid) and self.bridges.owned(cid, "") == self._fb_sid[cid]:
             return ""                                  # on the fallback direct set (memory only): it holds that one
-        got, other = self.bridges.claim(sid, cid, "", self._who(chain), self._rank(chain))
+        shared = chains_units._shared_vless_ok(chain, sid, self.nodes or [])
+        got, other = self.bridges.claim(sid, cid, "", self._who(chain), self._rank(chain), shared=shared)
         if got and other is not None:
             self.log(f"{cid}: bridge {sid} was held by {other.who} too - it stays with this chain (the main node / a"
                      f" manual hop outranks); {other.who} re-picks; reason=bridge_taken")
@@ -1961,7 +2730,7 @@ class Watcher:
         try:
             if not self._hop1_claims(chain) or not chains_model.hop_auto(chain["hops"][0]):
                 return False
-            busy = self._held_by_others(chain)
+            busy = self._held_by_others(chain, nodes)
             usable = [c["sid"] for c in chains_model.pool_candidates(chain, 0, nodes=nodes, apps_data=apps, data=data)
                       if not c["why"] and c["port"]]
             return bool(usable) and all(s in busy for s in usable)
@@ -1992,8 +2761,11 @@ class Watcher:
             self.log(f"{cid}: auto-pick hop {index + 1}: the hop was pinned / changed meanwhile - left as it is")
             return False
         if index == 0 and self._hop1_claims(chain):
-            # never a bridge another unit / chain of the mod holds (BridgeClaims, 17.11.2026)
-            got, other = self.bridges.claim(sid, cid, "", self._who(chain), self._rank(chain), steal=False)
+            # never a bridge another unit / chain of the mod holds (BridgeClaims, 17.11.2026);
+            # Main/Reserve may co-hold VLESS bridges when enabled
+            shared = chains_units._shared_vless_ok(chain, sid, self.nodes or [])
+            got, other = self.bridges.claim(sid, cid, "", self._who(chain), self._rank(chain),
+                                            steal=False, shared=shared)
             if not got:
                 self.log(f"{cid}: auto-pick hop 1: {sid} is held by {other.who if other else '?'} - not taken;"
                          " reason=bridge_taken")
@@ -2008,10 +2780,11 @@ class Watcher:
 
     def _repick_hop1(self, data: dict, chain: dict, nodes: list, apps) -> Optional[int]:
         """Hop 1 (auto) does not answer: the running pool proxies are probed through their local ports, the lowest
-        ping wins and becomes the hop (saved). Returns its port, None when none answers."""
+        ping wins (with preferred working VLESS proxies ranked ahead for Main/Reserve) and becomes the hop (saved).
+        Returns its port, None when none answers."""
         cid = chain["id"]
         current = chain["hops"][0].get("ref")
-        bad = self._bad(cid) | self._held_by_others(chain)       # + the bridges other units / chains hold (17.11.2026)
+        bad = self._bad(cid) | self._held_by_others(chain, nodes)       # + the bridges other units / chains hold
         # probed outside the pick lock, IN PARALLEL (fix 17.11.2026): one by one a dead candidate costs up to
         # PROBE_BUDGET_S (3 tries), and a big pool of running dead proxies (the main node on "Главный узел -
         # прямые", 76 proxies, most cut by the provider) kept hop 1 down for minutes before the live one was reached
@@ -2023,25 +2796,28 @@ class Watcher:
                 for ok, ms in [res.get(port, (False, None))] if ok]
         if not live:
             return None
+        pref = self._preferred_vless_sids(cid, data=data, nodes=nodes)
+        pref_rank = {s: idx for idx, s in enumerate(pref)}
         with self._pick_lock:                          # the pick: on the data as stored NOW (another chain may
             self._fresh(data)                          # have taken a favorites bridge while we probed)
             chain = chains_model.find(data, cid) or chain
-            busy = self._held_by_others(chain)
+            busy = self._held_by_others(chain, nodes)
             free = {c["sid"] for c in chains_model.pool_candidates(chain, 0, nodes=nodes, apps_data=apps, data=data)
                     if not c["why"] and c["sid"] not in busy}
             live = [x for x in live if x[1] in free]
             if not live:
                 return None
-            best = min(live, key=lambda x: x[0])
+            best = min(live, key=lambda x: (x[1] not in pref_rank, pref_rank.get(x[1], 10 ** 9), x[0]))
             self._set_hop_ref(cid, 0, best[1], data)
         return int(best[2])
 
     def _fallback_via(self, data: dict, chain: dict, nodes: list, apps) -> Optional[int]:
         """The main node on the user's own sets and every proxy of them is dead (decision of the user 17.11.2026):
         hop 1 rides a proxy of the service direct set meanwhile - the current fallback first, then the running
-        members probed in parallel (the lowest ping wins), the stopped ones are started on demand for the next step.
-        The fallback lives in memory only: the ref in settings.json stays the user's (no _set_hop_ref). Members of
-        the hop's own pool are skipped (already tried by the re-pick). Returns its port, None - none answers."""
+        members probed in parallel (preferred working VLESS first, then lowest ping wins), the stopped ones are
+        started on demand for the next step. The fallback lives in memory only: the ref in settings.json stays the
+        user's (no _set_hop_ref). Members of the hop's own pool are skipped (already tried by the re-pick). Returns
+        its port, None - none answers."""
         cid = chain["id"]
         try:
             own = set(chains_model.effective_pool(chain["hops"][0], nodes)) | {str(chain["hops"][0].get("ref") or "")}
@@ -2051,7 +2827,7 @@ class Watcher:
         except Exception as e:
             self.log(f"{cid}: fallback direct set: {type(e).__name__}: {e}")
             cands = []
-        bad = self._bad(cid) | self._held_by_others(chain)       # never a bridge another unit / chain holds (17.11.2026)
+        bad = self._bad(cid) | self._held_by_others(chain, nodes)       # never a bridge another unit / chain holds
         cur = self._fb_sid.get(cid)
         run = {c["sid"]: int(c["port"]) for c in cands if c["running"] and c["sid"] not in bad}
         if cur in run:
@@ -2062,9 +2838,12 @@ class Watcher:
         res = self._probe_many([p for _s, p in want], VIA_PROBE_S)
         live = [(ms or 0, sid, port) for sid, port in want for ok, ms in [res.get(port, (False, None))] if ok]
         if live:
-            _ms, sid, port = min(live, key=lambda x: x[0])
+            pref = self._preferred_vless_sids(cid, data=data, nodes=nodes)
+            pref_rank = {s: idx for idx, s in enumerate(pref)}
+            _ms, sid, port = min(live, key=lambda x: (x[1] not in pref_rank, pref_rank.get(x[1], 10 ** 9), x[0]))
+            shared = chains_units._shared_vless_ok(chain, sid, nodes)
             if self._hop1_claims(chain) and not self.bridges.claim(sid, cid, "", self._who(chain), self._rank(chain),
-                                                                   steal=False)[0]:
+                                                                   steal=False, shared=shared)[0]:
                 return None                            # taken by another chain meanwhile: the next step
             self._fb_sid[cid] = sid
             self.log(f"{cid}: hop 1 - no proxy of the user's own sets answers: the fallback direct set {sid} :{port}"
@@ -2322,7 +3101,7 @@ class Watcher:
         parallel; the best one takes the place by _fast_switch. Returns the port to use."""
         cid = chain["id"]
         current = str(chain["hops"][0].get("ref") or "")
-        bad = self._bad(cid) | self._held_by_others(chain)       # + the bridges other units / chains hold (17.11.2026)
+        bad = self._bad(cid) | self._held_by_others(chain, nodes)       # + the bridges other units / chains hold (17.11.2026)
         items = [(c["sid"], int(c["port"])) for c in chains_model.pool_candidates(chain, 0, nodes=nodes,
                                                                                   apps_data=apps, data=data)
                  if not c["why"] and c["running"] and c["port"] and c["sid"] != current and c["sid"] not in bad
@@ -2854,7 +3633,7 @@ class Watcher:
             return
         cid = chain["id"]
         now = self.clock()
-        bad = self._bad(cid) | self._held_by_others(chain)       # never a bridge another unit / chain holds (17.11.2026)
+        bad = self._bad(cid) | self._held_by_others(chain, nodes)       # never a bridge another unit / chain holds (17.11.2026)
         od = self.__dict__.setdefault("_on_demand_at", {})     # sid -> clock of its on-demand start
         ref = str((chain.get("hops") or [{}])[0].get("ref") or "")     # started by _keep_up itself
         stopped = [c for c in cands if not c["running"] and c["sid"] not in bad and c["sid"] != ref]
@@ -2966,6 +3745,7 @@ class Watcher:
         self._stop.set()
         self._wake.set()
         self.stop_all()
+        chains_units.shutdown_many_pool()          # 19.11.2026: the shared probe pool of Units._many
 
 
 def _text(key: str, **kw: Any) -> str:

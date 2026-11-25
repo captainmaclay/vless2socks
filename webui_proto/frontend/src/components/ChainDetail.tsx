@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { Check, Compass, Copy, CopyPlus, Globe, Layers, Link2, Loader2, MoreHorizontal, Pencil, Play, Plus, RotateCcw, RotateCw, ShieldCheck, Square, Trash2, AppWindow } from "lucide-react";
+import { Check, Compass, Copy, CopyPlus, Globe, Layers, Link2, Loader2, MoreHorizontal, Pencil, Play, Plus, RotateCcw, RotateCw, Settings, ShieldCheck, Square, Trash2, TriangleAlert, AppWindow } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -35,6 +36,7 @@ export function ChainDetail({ chain }: { chain: Chain }) {
   const act = useAct();
   const ui = useUi();
   const data = useAppState().data;
+  const [chainSettingsOpen, setChainSettingsOpen] = useState(false);
   /** subs added by "Стандартная отказоустойчивость" (meta.max_subs = STANDARD_UNITS - 1); "＋ Сабцепочка" has no limit */
   const stdSubs = data?.meta?.max_subs ?? 2;
   const nodes = data?.nodes ?? [];
@@ -52,12 +54,34 @@ export function ChainDetail({ chain }: { chain: Chain }) {
   /** the chain runs as a front + units (chains_watcher: a chain with sub-chains) - the duplication through the VPS acts
    * only then; a mode left on is still shown (to switch it off) */
   const hasSubs = chain.has_subchains ?? units.length > 0;
-  /** "Главный ∥ мост" + "Прямой режим" on any chain but the main node (18.11.2026): without sub-chains it runs as a
-   * front with one unit (chains_failover.solo_front); its two paths need an exit node (a node hop) */
-  const parAllowed = !!data?.system_tun?.enabled && !chain.system_tun;
+  /** 2 toggles ("Through Главный TUN" + "Параллельный Главный узел") on every chain except the main node itself,
+   * always visible even when System TUN is off (turning either on auto-enables Main Node & TUN and starts the chain) */
+  const parAllowed = !chain.system_tun;
+  const throughOn = chain.through_main ?? (!!data?.system_tun?.enabled && !chain.tun_bypass && !chain.parallel_main);
+  const throughBlockers = chain.through_main_blockers ?? [];
   const nodeMode = hasExitNode(chain);
   const route = chain.par_route ?? null;
   const parDefault = !!chain.service && chain.parallel_main_source === "default";
+  const toggleThroughMain = (v: boolean) =>
+    void act(
+      () => api.setThroughMain(chain.id, v),
+      (r) => {
+        const auto = (r as Chain | undefined)?.automation;
+        if (auto?.warnings?.length) toast.warning(auto.warnings.join("; "));
+        if (!v) return T.through_main_off(chain.name);
+        return auto?.actions?.length ? T.through_main_on_actions(chain.name, auto.actions) : T.through_main_on(chain.name);
+      },
+    );
+  const toggleParallelMain = (v: boolean) =>
+    void act(
+      () => api.setParallelMain(chain.id, v),
+      (r) => {
+        const auto = (r as Chain | undefined)?.automation;
+        if (auto?.warnings?.length) toast.warning(auto.warnings.join("; "));
+        if (!v) return T.par_off(chain.name);
+        return auto?.actions?.length ? T.par_on_actions(chain.name, auto.actions) : T.par_on(chain.name);
+      },
+    );
   const dup = chain.dup_vps;
   const showDup = !!chain.service && !chain.system_tun && !!dup && (hasSubs || dup.enabled);
   const dupBlocked = !!dup && !dup.ready && !dup.enabled;
@@ -102,6 +126,7 @@ export function ChainDetail({ chain }: { chain: Chain }) {
             {chain.service && !chain.system_tun && !chain.reserve_node && (<><span>·</span><Tip text={T.service_tip}><span className="text-peach">{T.service(serviceNode)}</span></Tip></>)}
             {chain.standard && (<><span>·</span><span className="text-ok">{T.std_toggle_n(units.length || stdSubs + 1)}</span></>)}
             {chain.tun_bypass && !chain.system_tun && (<><span>·</span><Tip text={T.bypass_tip}><span data-testid="chain-detail-direct" className="text-peach">↗ {T.bypass}{data?.system_tun?.enabled ? "" : ` (${T.bypass_off_note})`}</span></Tip></>)}
+            {chain.allow_ru_by && (<><span>·</span><Tip text={T.chain_allow_ru_by_badge_tip}><span data-testid="chain-detail-allow-ru-by" className="text-peach">{T.chain_allow_ru_by_badge}</span></Tip></>)}
           </div>
           {chain.system_tun && <SysTunPlaque st={sysTun} chain={chain} className="mt-1" />}
           {slot > 0 && !chain.system_tun && <RsvChainPlaque chain={chain} slot={slot || 1} className="mt-1" />}
@@ -122,13 +147,19 @@ export function ChainDetail({ chain }: { chain: Chain }) {
               {T.auto}
             </label>
           </Tip>
-          {data?.system_tun?.enabled && (
-            <Tip text={chain.system_tun ? T.direct_mode_main : chain.parallel_main ? T.direct_mode_par : chain.service ? T.direct_mode_tip_bridge : T.direct_mode_tip}>
-              <label data-testid="direct-mode" data-on={chain.tun_bypass ? "1" : "0"}
-                className={cn("flex h-8 items-center gap-2 rounded-md border bg-card px-2.5 text-[13px]", chain.system_tun || chain.parallel_main ? "cursor-not-allowed opacity-60" : "cursor-pointer")}>
-                <Switch data-testid="switch-direct-mode" checked={!!chain.tun_bypass} disabled={!!chain.system_tun || !!chain.parallel_main}
-                  onCheckedChange={(v) => void act(() => api.setTunBypass(chain.id, v), v ? T.bypass_on(chain.name) : T.bypass_off(chain.name))} />
-                {T.direct_mode}
+          {parAllowed && (
+            <Tip text={T.through_main_tip}>
+              <label data-testid="through-main" data-on={throughOn ? "1" : "0"}
+                className="flex h-8 cursor-pointer items-center gap-2 rounded-md border bg-card px-2.5 text-[13px]">
+                <Switch data-testid="switch-through-main" checked={throughOn} onCheckedChange={toggleThroughMain} />
+                {T.through_main}
+                {throughOn && throughBlockers.length > 0 && (
+                  <Tip text={throughBlockers.map((b) => b.text).join("; ")}>
+                    <span data-testid="through-main-warn" className="inline-flex items-center text-slow">
+                      <TriangleAlert className="size-3.5" />
+                    </span>
+                  </Tip>
+                )}
               </label>
             </Tip>
           )}
@@ -136,17 +167,11 @@ export function ChainDetail({ chain }: { chain: Chain }) {
             <Tip text={T.par_tip}>
               <label data-testid="parallel-main" data-on={chain.parallel_main ? "1" : "0"}
                 className="flex h-8 cursor-pointer items-center gap-2 rounded-md border bg-card px-2.5 text-[13px]">
-                <Switch data-testid="switch-parallel-main" checked={!!chain.parallel_main}
-                  onCheckedChange={(v) => void act(() => api.setParallelMain(chain.id, v), v ? T.par_on(chain.name) : T.par_off(chain.name))} />
+                <Switch data-testid="switch-parallel-main" checked={!!chain.parallel_main} onCheckedChange={toggleParallelMain} />
                 {T.par_mode}
                 {parDefault && (
                   <Tip text={T.par_src_default_tip}>
                     <span data-testid="parallel-main-default" className="text-[11px] text-muted-foreground">{T.par_src_default}</span>
-                  </Tip>
-                )}
-                {!!chain.parallel_main && !nodeMode && (
-                  <Tip text={T.par_no_node_tip}>
-                    <span data-testid="parallel-main-no-node" className="text-[11px] text-muted-foreground">{T.par_no_node}</span>
                   </Tip>
                 )}
                 {!!chain.parallel_main && nodeMode && route && (
@@ -173,6 +198,12 @@ export function ChainDetail({ chain }: { chain: Chain }) {
           <Tip text={T.copy_tip}><Button size="sm" variant="outline" data-testid="btn-clone" onClick={() => a.clone(chain)}><CopyPlus />{T.copy}</Button></Tip>
           <Tip text={T.capps_btn_tip}>
             <Button size="sm" variant="outline" data-testid="btn-apps" onClick={() => ui.openApps(chain.id)}><AppWindow />{nApps ? `App.exe · ${nApps}` : "App.exe"}</Button>
+          </Tip>
+          <Tip text={T.chain_settings_tip}>
+            <Button size="icon-sm" variant={chain.allow_ru_by ? "secondary" : "outline"} data-testid="btn-chain-settings"
+              aria-label={T.chain_settings_tip} onClick={() => setChainSettingsOpen(true)}>
+              <Settings />
+            </Button>
           </Tip>
           <DropdownMenu>
             <DropdownMenuTrigger asChild><Button size="icon-sm" variant="outline" data-testid="btn-chain-menu"><MoreHorizontal /></Button></DropdownMenuTrigger>
@@ -265,7 +296,46 @@ export function ChainDetail({ chain }: { chain: Chain }) {
         </div>
         {slot > 0 && <ReserveBlock chain={chain} slot={slot || 1} />}
       </div>
+      <ChainSettingsDialog chain={chain} open={chainSettingsOpen} onOpenChange={setChainSettingsOpen} />
     </section>
+  );
+}
+
+function ChainSettingsDialog({ chain, open, onOpenChange }: { chain: Chain; open: boolean; onOpenChange: (v: boolean) => void }) {
+  const act = useAct();
+  const nonRuBy = !chain.allow_ru_by;
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent data-testid="dlg-chain-settings" className="sm:max-w-[480px]">
+        <DialogHeader>
+          <DialogTitle>{T.chain_settings_title(chain.name)}</DialogTitle>
+        </DialogHeader>
+        <section data-testid="chain-geo-section" data-allow-ru-by={chain.allow_ru_by ? "1" : "0"}
+          className="flex flex-col gap-2 rounded-xl border bg-card p-4">
+          <label className="flex cursor-pointer items-center gap-3">
+            <span className="flex-1 text-sm font-semibold">{T.chain_non_ru_by_label}</span>
+            <Switch
+              data-testid="switch-chain-non-ru-by"
+              checked={nonRuBy}
+              onCheckedChange={(checked) =>
+                void act(
+                  () => api.setAllowRuBy(chain.id, !checked),
+                  checked ? T.chain_non_ru_by_on(chain.name) : T.chain_non_ru_by_off(chain.name),
+                )
+              }
+            />
+          </label>
+          <DialogDescription data-testid="chain-geo-hint" className="text-xs">
+            {nonRuBy ? T.chain_non_ru_by_hint_on : T.chain_non_ru_by_hint_off}
+          </DialogDescription>
+        </section>
+        <DialogFooter>
+          <Button variant="secondary" data-testid="btn-chain-settings-close" onClick={() => onOpenChange(false)}>
+            {T.sets_close}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

@@ -115,7 +115,7 @@ def check_parameters(config: AppConfig, backend: str = "") -> CheckResult:
         from .amneziawg import find_mihomo
         exe = find_mihomo()
         notes = [
-            f"сервер:    {server.address}:{server.port}",
+            f"сервер:    {server.address}:{server.port} (UDP)",
             f"протокол:  amneziawg ({', '.join(server.awg) or 'без обфускации'})",
             f"адрес:     {', '.join(server.local_address)}",
             f"peer key:  {_mask_secret(server.peer_public_key)}",
@@ -123,6 +123,21 @@ def check_parameters(config: AppConfig, backend: str = "") -> CheckResult:
         ]
         if server.remark:
             notes.insert(0, f"профиль:   {server.remark}")
+        try:
+            from . import awg_backends
+            avail = [b["id"] for b in awg_backends.available_backends() if b.get("installed")]
+            if avail:
+                notes.append(f"движки:    {', '.join(avail)}")
+        except Exception:
+            pass
+        warnings = []
+        try:
+            from .url import validate_awg_params
+            warnings = list(validate_awg_params(server.awg) or [])
+        except Exception:
+            pass
+        if warnings:
+            return CheckResult("Параметры ссылки", Status.WARN, "; ".join(warnings), notes=notes)
         return CheckResult("Параметры ссылки", Status.OK, "AmneziaWG сервер", notes=notes)
 
     if isinstance(server, WireGuardServer):
@@ -683,6 +698,308 @@ async def check_xray_run(
     return results
 
 
+def _free_port_pair(host: str = "127.0.0.1", offset: int = 10000) -> int:
+    """Найти свободный порт p <= 65535 - offset так, чтобы и p, и p + offset были свободны."""
+    import random
+
+    max_p = 65535 - int(offset)
+    for _ in range(64):
+        cand = random.randint(12000, min(50000, max_p))
+        s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s1.bind((host, cand))
+            s2.bind((host, cand + int(offset)))
+            return cand
+        except OSError:
+            continue
+        finally:
+            s1.close()
+            s2.close()
+    # Запасной линейный проход
+    for cand in range(20000, max_p + 1):
+        s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s1.bind((host, cand))
+            s2.bind((host, cand + int(offset)))
+            return cand
+        except OSError:
+            continue
+        finally:
+            s1.close()
+            s2.close()
+    raise OSError("нет свободной пары портов (p, p+10000)")
+
+
+def _awg_via_and_bind(config: AppConfig) -> tuple[str, str]:
+    """Извлечь bridge_via и bind_interface из AppConfig / config.extra."""
+    extra = getattr(config, "extra", None)
+    extra_dict = extra if isinstance(extra, dict) else {}
+    via = str(getattr(config, "bridge_via", "") or extra_dict.get("bridgeVia")
+              or extra_dict.get("bridge_via") or "").strip()
+    bind_iface = str(getattr(config, "bind_interface", "") or extra_dict.get("bind_interface")
+                     or extra_dict.get("awg_bind_interface") or "").strip()
+    return via, bind_iface
+
+
+def _parse_host_port(addr: str) -> tuple[str, int]:
+    text = str(addr or "").strip()
+    if not text:
+        return "", 0
+    if text.startswith("["):
+        h, _, rest = text[1:].partition("]")
+        p_s = rest.lstrip(":")
+        return (h, int(p_s)) if p_s.isdigit() else ("", 0)
+    h, sep, p_s = text.rpartition(":")
+    if sep and p_s.isdigit():
+        return (h or "127.0.0.1"), int(p_s)
+    return "", 0
+
+
+async def check_awg_handshake(config: AppConfig) -> CheckResult:
+    """Tier-1: прямое криптографическое UDP-рукопожатие AmneziaWG (Noise_IKpsk2)."""
+    from .awg_probe import probe_awg_handshake
+
+    loop = asyncio.get_running_loop()
+    timeout = min(max(float(getattr(config, "connect_timeout", 5.0) or 5.0), 3.0), 10.0)
+    via, _bind_iface = _awg_via_and_bind(config)
+    via_host, via_port = _parse_host_port(via)
+    send_through = str(getattr(config, "send_through", "") or "").strip()
+    bind_ip = "" if (not send_through or send_through.lower() == "auto") else send_through
+    started = time.monotonic()
+    res = await loop.run_in_executor(
+        None,
+        lambda: probe_awg_handshake(
+            config.server,
+            timeout=timeout,
+            bind_ip=bind_ip,
+            bypass_tun=(not via_port),
+            via_socks_port=via_port,
+            via_socks_host=via_host or "127.0.0.1",
+        ),
+    )
+    elapsed = time.monotonic() - started
+    ok = res.get("ok")
+    if ok is True:
+        ms = res.get("ms")
+        rtt = f", RTT {ms} мс" if ms is not None else ""
+        return CheckResult(
+            "Рукопожатие AmneziaWG (UDP)",
+            Status.OK,
+            f"сервер ответил ({res.get('detail') or 'ok'}){rtt}",
+            elapsed=elapsed,
+            data=res,
+        )
+    if ok is None:
+        return CheckResult(
+            "Рукопожатие AmneziaWG (UDP)",
+            Status.WARN,
+            f"пропущено: {res.get('detail') or res.get('error') or 'не поддерживается'}",
+            hint="Прямая проверка UDP-рукопожатия для этого профиля недоступна; продолжаем запуск движка.",
+            elapsed=elapsed,
+            data=res,
+        )
+    err = res.get("error") or res.get("detail") or "нет ответа"
+    return CheckResult(
+        "Рукопожатие AmneziaWG (UDP)",
+        Status.FAIL,
+        f"{config.server.address}:{config.server.port}/udp — {err}",
+        hint=(
+            "Сервер не прошёл Noise_IKpsk2 UDP-рукопожатие. Проверьте порт UDP, "
+            "ключи (PrivateKey/PublicKey/PresharedKey), параметры обфускации "
+            "(Jc/Jmin/Jmax/S1..S3/H1..H4/I1..I5) или фильтрацию UDP провайдером."
+        ),
+        elapsed=elapsed,
+        data=res,
+    )
+
+
+async def check_awg_run(config: AppConfig) -> list[CheckResult]:
+    """Поднять движок AmneziaWG (через awg_backends / mihomo) и проверить HTTP + TLS + UDP."""
+    from .tunnel_probe import probe_awg_tunnel
+
+    server = config.server
+    extra = getattr(config, "extra", None)
+    extra_eng = extra.get("awg_engine") if isinstance(extra, dict) else ""
+    preferred = str(getattr(config, "awg_engine", "") or extra_eng or "auto").strip() or "auto"
+    via, bind_iface = _awg_via_and_bind(config)
+    bind_arg = bind_iface if bind_iface else None
+    tunnel = None
+    engine_name = "mihomo"
+    port = 0
+    started = time.monotonic()
+    start_errors: list[str] = []
+
+    try:
+        try:
+            from . import awg_backends
+        except ImportError:
+            awg_backends = None  # type: ignore[assignment]
+
+        if awg_backends is not None:
+            try:
+                engines = list(awg_backends.fallback_order(
+                    preferred, server, via=via, bind_interface=bind_iface
+                ))
+            except Exception as exc:  # noqa: BLE001 - explicit --awg-engine errors must NOT fall back silently
+                return [
+                    CheckResult(
+                        "Запуск AmneziaWG",
+                        Status.FAIL,
+                        f"движок {preferred} недоступен: {exc}",
+                        hint=str(exc),
+                        elapsed=time.monotonic() - started,
+                    ),
+                    CheckResult("Туннель AmneziaWG (HTTP+TLS)", Status.SKIP, "движок не запущен"),
+                    CheckResult("UDP через туннель", Status.SKIP, "движок не запущен"),
+                ]
+            if not engines:
+                return [
+                    CheckResult(
+                        "Запуск AmneziaWG",
+                        Status.FAIL,
+                        f"нет подходящих движков AmneziaWG для режима {preferred}",
+                        elapsed=time.monotonic() - started,
+                    ),
+                    CheckResult("Туннель AmneziaWG (HTTP+TLS)", Status.SKIP, "движок не запущен"),
+                    CheckResult("UDP через туннель", Status.SKIP, "движок не запущен"),
+                ]
+        else:
+            engines = ["mihomo"]
+
+        for eng in engines:
+            if eng == "xray-native":
+                # xray-native запускается через XrayProcess на паре портов (p, p + 10000) <= 65535
+                try:
+                    from .backend import resolve_backend
+                    from .xray import XrayProcess
+                    free_p = _free_port_pair("127.0.0.1", 10000)
+                    choice = resolve_backend(config)
+                    probe_cfg = AppConfig(
+                        server=server,
+                        listen_host="127.0.0.1",
+                        listen_port=free_p,
+                        xray_path=choice.xray_path,
+                        bridge_via=via,
+                        send_through=getattr(config, "send_through", ""),
+                    )
+                    if isinstance(getattr(probe_cfg, "extra", None), dict):
+                        probe_cfg.extra["awg_engine"] = "xray-native"
+                    else:
+                        setattr(probe_cfg, "extra", {"awg_engine": "xray-native"})
+                    proc = XrayProcess(probe_cfg, xray_path=choice.xray_path, restart=False)
+                    await proc.start()
+                    tunnel = proc
+                    engine_name = "xray-native"
+                    port = free_p
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    start_errors.append(f"{eng}: {exc}")
+                    continue
+
+            try:
+                if awg_backends is not None and hasattr(awg_backends, "create_backend"):
+                    cand = awg_backends.create_backend(eng, server, via=via, bind_interface=bind_arg)
+                elif awg_backends is not None and eng == "awg-wireproxy" and hasattr(awg_backends, "AwgWireproxyBackend"):
+                    cand = awg_backends.AwgWireproxyBackend(server)
+                else:
+                    from .amneziawg import AmneziaWGTunnel
+                    cand = AmneziaWGTunnel(server, via=via, bind_interface=bind_arg)
+                port = await cand.start()
+                tunnel = cand
+                engine_name = str(getattr(cand, "engine", eng) or eng)
+                break
+            except Exception as exc:  # noqa: BLE001
+                start_errors.append(f"{eng}: {exc}")
+                continue
+
+        if tunnel is None or not port:
+            return [
+                CheckResult(
+                    "Запуск AmneziaWG",
+                    Status.FAIL,
+                    "не удалось запустить движок AmneziaWG",
+                    hint="\n".join(start_errors) if start_errors else "Нет доступных движков AmneziaWG.",
+                    elapsed=time.monotonic() - started,
+                ),
+                CheckResult("Туннель AmneziaWG (HTTP+TLS)", Status.SKIP, "движок не запущен"),
+                CheckResult("UDP через туннель", Status.SKIP, "движок не запущен"),
+            ]
+
+        results = [
+            CheckResult(
+                "Запуск AmneziaWG",
+                Status.OK,
+                f"движок {engine_name}, локальный SOCKS5 127.0.0.1:{port}",
+                elapsed=time.monotonic() - started,
+            )
+        ]
+
+        loop = asyncio.get_running_loop()
+        probe_started = time.monotonic()
+        probe = await loop.run_in_executor(
+            None, lambda: probe_awg_tunnel(port, host="127.0.0.1", timeout=8.0, check_udp=True)
+        )
+        probe_elapsed = time.monotonic() - probe_started
+
+        tail_fn = getattr(tunnel, "log_tail", None)
+        tail_lines = tail_fn() if callable(tail_fn) else (list(tail_fn) if tail_fn else [])
+        tail_hint = ("\nПоследние строки лога:\n" + "\n".join(tail_lines[-10:])) if tail_lines else ""
+
+        if probe.get("ok"):
+            ms = probe.get("ms")
+            rtt = f", TLS RTT {ms} мс" if ms is not None else ""
+            results.append(
+                CheckResult(
+                    "Туннель AmneziaWG (HTTP+TLS)",
+                    Status.OK,
+                    f"HTTP-кворум и реальный TLS прошли{rtt}",
+                    elapsed=probe_elapsed,
+                    data=probe,
+                )
+            )
+        else:
+            stage = probe.get("stage") or "?"
+            err = probe.get("error") or "нет ответа"
+            results.append(
+                CheckResult(
+                    "Туннель AmneziaWG (HTTP+TLS)",
+                    Status.FAIL,
+                    f"обрыв на этапе {stage}: {err}",
+                    hint=(
+                        "Движок поднялся, но сквозной трафик не проходит (возможно, неверный MTU, "
+                        "маршрутизация через TUN или сервер не выпускает наружу)." + tail_hint
+                    ),
+                    elapsed=probe_elapsed,
+                    data=probe,
+                )
+            )
+
+        udp_ok = probe.get("udp_ok")
+        if udp_ok is True:
+            results.append(CheckResult("UDP через туннель", Status.OK, "UDP DNS через SOCKS5 работает"))
+        elif udp_ok is False:
+            results.append(
+                CheckResult(
+                    "UDP через туннель",
+                    Status.WARN if probe.get("ok") else Status.FAIL,
+                    probe.get("error") or "UDP DNS через туннель не ответил",
+                    hint="TCP/HTTPS работает, но UDP (голос Discord, QUIC) не проходит.",
+                )
+            )
+        else:
+            results.append(CheckResult("UDP через туннель", Status.SKIP, "пропущено после обрыва HTTP/TLS"))
+
+        return results
+    finally:
+        if tunnel is not None:
+            try:
+                await tunnel.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 # ------------------------------------------------------------------ сценарий
 
 
@@ -695,6 +1012,7 @@ async def run_diagnostics(
 ) -> list[CheckResult]:
     """Прогнать все проверки по порядку, пропуская зависимые после падения."""
     from .backend import XRAY
+    from .url import AmneziaWGServer
 
     results: list[CheckResult] = []
 
@@ -703,6 +1021,22 @@ async def run_diagnostics(
     params_result = check_parameters(config, backend)
     results.append(params_result)
     results.append(check_listen_port(config))
+
+    if isinstance(config.server, AmneziaWGServer):
+        awg_tail = ("Рукопожатие AmneziaWG (UDP)", "Запуск AmneziaWG",
+                    "Туннель AmneziaWG (HTTP+TLS)", "UDP через туннель")
+        dns = await check_dns(config)
+        results.append(dns)
+        if dns.failed:
+            _skip(results, awg_tail, "нет IP-адреса сервера")
+            return results
+        hs = await check_awg_handshake(config)
+        results.append(hs)
+        if hs.failed:
+            _skip(results, awg_tail[1:], "нет ответа на UDP handshake")
+            return results
+        results.extend(await check_awg_run(config))
+        return results
 
     tail = (
         ("Запуск xray", "HTTP через туннель")

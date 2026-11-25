@@ -27,6 +27,8 @@ def client(tmp_path_factory):
     # "Резервный узел 2" off and "Донор прокси вне очереди" on (their defaults) whatever the live settings hold
     server.B.set_(server.RESERVE2_KEY, {"enabled": False, "default_all": False})
     server.B.set_(server.DONOR_KEY, True)
+    server.B.set_(server.SPEED_KEY, "max")
+    server.chain_speed.invalidate()
     _d = server.load_data()
     _d["chains"] = [ch for ch in _d["chains"] if not ch.get("reserve_node")]
     server.cm.save(_d, server.B.set_)
@@ -357,7 +359,8 @@ def test_patch_tun_bypass_of_a_service_onbridge_chain(client):
     locked), kept over a reload, the chain then goes past the main node (via_main None); the main node -> 409."""
     c, _ = client
     s = c.get("/api/state").json()
-    svc = next((ch for ch in s["chains"] if ch.get("service") and not ch.get("system_tun")), None)
+    svc = next((ch for ch in s["chains"]
+                if ch.get("service") and not ch.get("system_tun") and not ch.get("parallel_main")), None)
     if svc is None:
         pytest.skip("no service On-Bridge chain in the sandbox")
     cid, hops = svc["id"], [h["ref"] for h in svc["hops"]]
@@ -1898,6 +1901,102 @@ def test_donor_sandbox_pick_views_and_release(par_client):
         _rsv2_reset(server)
 
 
+def test_shared_vless_settings_state_and_sharing(par_client):
+    """⚙ "Общие VLESS-прокси Главного и Резервного узла": GET / PUT /api/settings/main_reserve_shared_vless
+    ({enabled}, default True, 422 on non-bool), state main_reserve_shared_vless, Chain.shared_vless passthrough
+    from runtime STATE[cid]["shared_vless"], /api/sandbox/reset restores True, and Main+Р1 VLESS sharing behavior."""
+    c, server, made = par_client
+    _rsv2_reset(server)
+    main_id, keep = _main_clean(server)
+    try:
+        # default True
+        assert c.get("/api/settings/main_reserve_shared_vless").json() == {"enabled": True}
+        s = _rsv_state(c)
+        assert s["main_reserve_shared_vless"] is True
+        assert all(ch.get("shared_vless") is None for ch in s["chains"])
+
+        # strict bool validation -> 422
+        for bad in ({"enabled": "yes"}, {"enabled": 1}, {"enabled": None}, {}):
+            assert c.put("/api/settings/main_reserve_shared_vless", json=bad).status_code == 422, bad
+
+        # toggle False / True reflected in settings and /api/state
+        assert c.put("/api/settings/main_reserve_shared_vless", json={"enabled": False}).json() == {"enabled": False}
+        assert server.B.get(server.SHARED_VLESS_KEY) is False
+        assert _rsv_state(c)["main_reserve_shared_vless"] is False
+        assert c.put("/api/settings/main_reserve_shared_vless", json={"enabled": True}).json() == {"enabled": True}
+        assert server.B.get(server.SHARED_VLESS_KEY) is True
+        assert _rsv_state(c)["main_reserve_shared_vless"] is True
+
+        # Chain.shared_vless populated from runtime STATE[cid]["shared_vless"]
+        rid = _rsv_state(c)["reserve_chain"]
+        assert c.post(f"/api/chains/{rid}/hops", json={"index": 0, "kind": "proxy", "ref": "PV-6"}).status_code == 200
+        _mock_up(server, rid, 1)
+        server.B.rt.shared_vless[rid] = {
+            "stable_since": "2026-11-24T00:10:00Z", "signaled_at": "2026-11-24T00:10:15Z",
+            "signaled_sid": "PV-6", "converging_to": None, "state": "signaled",
+        }
+        rc_view = next(x for x in _rsv_state(c)["chains"] if x["id"] == rid)
+        assert rc_view["shared_vless"] == {
+            "stable_since": "2026-11-24T00:10:00Z", "signaled_at": "2026-11-24T00:10:15Z",
+            "signaled_sid": "PV-6", "converging_to": None, "state": "signaled",
+        }
+        # live from_view passthrough (ISO string timestamps + numeric fallback + empty string -> None)
+        rt_live = server.rtm.from_view(
+            {"id": rid, "hops": [{"kind": "proxy", "ref": "PV-6"}]},
+            {"id": rid, "running": True, "ok": True, "hops": [{"ref": "PV-6", "ok": True}]},
+            {"running": True, "shared_vless": {
+                "stable_since": "2026-11-24T00:10:00Z", "signaled_at": "2026-11-24T00:10:15Z",
+                "signaled_sid": "PV-6", "converging_to": None, "state": "signaled",
+            }},
+        )
+        assert rt_live["shared_vless"] == {
+            "stable_since": "2026-11-24T00:10:00Z", "signaled_at": "2026-11-24T00:10:15Z",
+            "signaled_sid": "PV-6", "converging_to": None, "state": "signaled",
+        }
+        rt_live_num = server.rtm.from_view(
+            {"id": rid, "hops": [{"kind": "proxy", "ref": "PV-6"}]},
+            {"id": rid, "running": True, "ok": True, "hops": [{"ref": "PV-6", "ok": True}]},
+            {"running": True, "shared_vless": {
+                "stable_since": 10.0, "signaled_at": "",
+                "signaled_sid": "PV-6", "converging_to": "PV-1", "state": "converging",
+            }},
+        )
+        assert rt_live_num["shared_vless"] == {
+            "stable_since": 10.0, "signaled_at": None,
+            "signaled_sid": "PV-6", "converging_to": "PV-1", "state": "converging",
+        }
+        assert server.rtm.from_view(
+            {"id": rid, "hops": [{"kind": "proxy", "ref": "PV-6"}]},
+            {"id": rid, "running": True, "ok": True, "hops": [{"ref": "PV-6", "ok": True}]},
+            {"running": True},
+        )["shared_vless"] is None
+
+        # Main + Р1 VLESS candidate sharing behavior when enabled vs disabled
+        assert c.put(f"/api/chains/{main_id}/hops/0", json={"kind": "proxy", "ref": "PV-1"}).status_code == 200
+        sv_set = c.post("/api/sets", json={"name": "SV-Test", "types": ["vless"], "proxies": ["PV-1", "PV-6"]})
+        assert sv_set.status_code == 200, sv_set.text
+        sv_set_id = sv_set.json()["id"]
+        assert c.post(f"/api/chains/{rid}/hops/0/sets", json={"set_ids": [sv_set_id]}).status_code == 200
+        data = server.load_data()
+        nodes = server.load_nodes()
+        r_chain = server.cm.find(data, rid)
+        # Main holds PV-1; Р1 (favorites bridge hop 1) can share PV-1 when enabled, blocked when disabled
+        assert c.put("/api/settings/main_reserve_shared_vless", json={"enabled": True}).status_code == 200
+        assert server.cm.bridge_taken(data, r_chain, "PV-1", nodes=nodes) == ""
+        assert c.put("/api/settings/main_reserve_shared_vless", json={"enabled": False}).status_code == 200
+        assert server.cm.bridge_taken(data, r_chain, "PV-1", nodes=nodes) != ""
+
+        # /api/sandbox/reset restores main_reserve_shared_vless back to True and clears mock shared_vless
+        assert c.post("/api/sandbox/reset").status_code == 200
+        assert c.get("/api/settings/main_reserve_shared_vless").json() == {"enabled": True}
+        assert server.B.rt.shared_vless == {}
+    finally:
+        server.B.set_(server.SHARED_VLESS_KEY, True)
+        server.B.rt.shared_vless.clear()
+        _main_back(server, keep)
+        _rsv2_reset(server)
+
+
 # ── ⚙ "Скорость проверок" (speed presets, 19.11.2026) ──
 def _speed_paths():
     root = Path(__file__).resolve().parents[2]
@@ -2001,6 +2100,333 @@ def test_chains_speed_api(client):
         server._SPEED_RUNNING.clear()
 
 
+# ── "Through Главный TUN" & "Параллельный Главный узел" automation (25.11.2026) ──
+def test_through_main_automation_from_systun_off(client):
+    """PATCH {through_main: true} when system_tun is off: auto-enables system_tun, clears parallel_main & tun_bypass,
+    sets auto=true, starts main + target chain, returns via_main non-null and automation.actions;
+    PATCH {through_main: false}: sets tun_bypass=true, via_main becomes null; 422 on non-bool, 409 on contradictions."""
+    c, server = client
+    v = _vless(c)
+    if len(v) < 3:
+        pytest.skip("not enough vless nodes in the copied instances")
+    orig_st = server.systun_settings()
+    cid = None
+    try:
+        assert c.put("/api/settings/system_tun", json={"enabled": False}).status_code == 200
+        # pick a proxy not held by main node hop 1 so via_main is active
+        main_c = server.systun_chain(server.load_data())
+        main_ref = str(((main_c or {}).get("hops") or [{}])[0].get("ref") or "")
+        entry = next((s for s in v if s != main_ref), v[0])
+        cid = c.post("/api/chains", json={"hops": [{"kind": "proxy", "ref": entry}]}).json()["id"]
+        assert c.patch(f"/api/chains/{cid}", json={"tun_bypass": True, "enabled": False}).status_code == 200
+        before = next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)
+        assert before["through_main"] is False and before["via_main"] is None and before["through_main_blockers"] == []
+        # validation: 422 non-bool, 409 contradictions
+        assert c.patch(f"/api/chains/{cid}", json={"through_main": "yes"}).status_code == 422
+        assert c.patch(f"/api/chains/{cid}", json={"through_main": None}).status_code == 422
+        assert c.patch(f"/api/chains/{cid}", json={"through_main": True, "parallel_main": True}).status_code == 409
+        assert c.patch(f"/api/chains/{cid}", json={"through_main": True, "tun_bypass": True}).status_code == 409
+        # enable through_main from system_tun OFF + tun_bypass ON + auto OFF
+        r = c.patch(f"/api/chains/{cid}", json={"through_main": True})
+        assert r.status_code == 200, r.text
+        ch = r.json()
+        assert c.get("/api/settings/system_tun").json()["enabled"] is True
+        assert ch["through_main"] is True and ch["tun_bypass"] is False and ch["parallel_main"] is False
+        assert ch["enabled"] is True and ch["state"] == "up"
+        assert ch["via_main"] is not None and ch["via_main"]["state"] == "up"
+        assert ch["through_main_blockers"] == []
+        auto = ch["automation"]
+        assert isinstance(auto["actions"], list) and isinstance(auto["warnings"], list)
+        assert "включён Главный узел (System TUN)" in auto["actions"]
+        assert "снят прямой режим (мимо TUN)" in auto["actions"]
+        assert "включён автозапуск цепочки" in auto["actions"]
+        # turn off through_main -> direct mode (tun_bypass=True), via_main None
+        r2 = c.patch(f"/api/chains/{cid}", json={"through_main": False})
+        assert r2.status_code == 200, r2.text
+        ch2 = r2.json()
+        assert ch2["through_main"] is False and ch2["tun_bypass"] is True and ch2["via_main"] is None
+        assert ch2["through_main_blockers"] == []
+    finally:
+        if cid:
+            c.delete(f"/api/chains/{cid}")
+        c.put("/api/settings/system_tun", json={"enabled": orig_st["enabled"]})
+
+
+def test_parallel_main_automation_and_mutual_exclusivity(client):
+    """PATCH {parallel_main: true} on an ordinary 1-hop chain when system_tun is off: auto-enables system_tun,
+    sets parallel_main=true, tun_bypass=true, through_main=false, starts chain & main node, returns parallel_paths
+    and automation.actions; mutually exclusive with through_main."""
+    c, server = client
+    v = _vless(c)
+    if len(v) < 2:
+        pytest.skip("not enough vless nodes in the copied instances")
+    orig_st = server.systun_settings()
+    cid = None
+    try:
+        assert c.put("/api/settings/system_tun", json={"enabled": False}).status_code == 200
+        main_c = server.systun_chain(server.load_data())
+        main_ref = str(((main_c or {}).get("hops") or [{}])[0].get("ref") or "")
+        entry = next((s for s in v if s != main_ref), v[0])
+        cid = c.post("/api/chains", json={"hops": [{"kind": "proxy", "ref": entry}]}).json()["id"]
+        # parallel_main ON from systun OFF on an ordinary 1-hop chain
+        r = c.patch(f"/api/chains/{cid}", json={"parallel_main": True})
+        assert r.status_code == 200, r.text
+        ch = r.json()
+        assert c.get("/api/settings/system_tun").json()["enabled"] is True
+        assert ch["parallel_main"] is True and ch["tun_bypass"] is True and ch["through_main"] is False
+        assert ch["via_main"] is None and ch["state"] == "up" and ch["enabled"] is True
+        pp = ch["parallel_paths"]
+        assert pp is not None and pp["main"]["alive"] is True and pp["bridge"]["alive"] is True
+        assert "включён Главный узел (System TUN)" in ch["automation"]["actions"]
+        # switch to through_main ON -> automatically turns off parallel_main
+        r2 = c.patch(f"/api/chains/{cid}", json={"through_main": True})
+        assert r2.status_code == 200, r2.text
+        ch2 = r2.json()
+        assert ch2["through_main"] is True and ch2["parallel_main"] is False and ch2["tun_bypass"] is False
+        assert ch2["via_main"] is not None and ch2["parallel_paths"] is None
+        assert "выключен параллельный режим" in ch2["automation"]["actions"]
+        # switch back to parallel_main ON -> turns off through_main
+        r3 = c.patch(f"/api/chains/{cid}", json={"parallel_main": True})
+        assert r3.status_code == 200, r3.text
+        ch3 = r3.json()
+        assert ch3["parallel_main"] is True and ch3["through_main"] is False and ch3["tun_bypass"] is True
+        assert ch3["via_main"] is None and ch3["parallel_paths"] is not None
+    finally:
+        if cid:
+            c.delete(f"/api/chains/{cid}")
+        c.put("/api/settings/system_tun", json={"enabled": orig_st["enabled"]})
+
+
+def test_through_main_main_node_and_reserve_cycle_refused(par_client):
+    """Main node refuses through_main true/false (409); reserve chain in a cycle with main node refuses
+    through_main: true and parallel_main: true (409) without toggling system_tun on."""
+    c, server, _made = par_client
+    _rsv2_reset(server)
+    mid, keep = _main_clean(server)
+    orig_st = server.systun_settings()
+    try:
+        assert c.patch(f"/api/chains/{mid}", json={"through_main": True}).status_code == 409
+        assert c.patch(f"/api/chains/{mid}", json={"through_main": False}).status_code == 409
+        r1 = _rsv_state(c)["reserve_chain"]
+        assert c.post(f"/api/chains/{mid}/hops/0/parallel", json={"sid": "@reserve"}).status_code == 200
+        assert c.put("/api/settings/system_tun", json={"enabled": False}).status_code == 200
+        bad = c.patch(f"/api/chains/{r1}", json={"through_main": True})
+        assert bad.status_code == 409, bad.text
+        assert c.get("/api/settings/system_tun").json()["enabled"] is False
+        bad2 = c.patch(f"/api/chains/{r1}", json={"parallel_main": True})
+        assert bad2.status_code == 409, bad2.text
+        assert c.get("/api/settings/system_tun").json()["enabled"] is False
+    finally:
+        c.put("/api/settings/system_tun", json={"enabled": orig_st["enabled"]})
+        _main_back(server, keep)
+        _rsv2_reset(server)
+
+
+def test_through_main_blockers_and_main_parallel_filtering(client, monkeypatch):
+    """through_main_blockers reports tun_stopped / node_tun_bypass / awg_bound / main_conflict when through_main is
+    active; parallel_json & par_carrier strip internal '@main' so it is never duplicated as a reserve card;
+    live parallel_paths_json synthesizes ordinary chain paths from hop 0 par '@main' or main chain state."""
+    _, server = client
+    monkeypatch.setattr(server, "systun_settings", lambda: {"enabled": True, "port": 1888, "tun_name": "v2s-system"})
+    monkeypatch.setattr(server, "_bypass_nodes", lambda: [])
+    data, nodes = _via_world()
+    c_ok = server.cm.find(data, "c-ok")
+    c_flag = server.cm.find(data, "c-flag")
+    c_awg = server.cm.find(data, "c-awg")
+    c_bypass = server.cm.find(data, "c-bypass")
+    # tun_stopped blocker
+    monkeypatch.setattr(server, "systun_tun_state", lambda: "stopped")
+    codes = {b["code"] for b in server.through_main_blockers_json(c_ok, data, nodes, {})}
+    assert "tun_stopped" in codes
+    # running TUN: no blockers for c-ok, node_tun_bypass for c-flag, empty for c-bypass (through_main is False)
+    monkeypatch.setattr(server, "systun_tun_state", lambda: "running")
+    assert server.through_main_blockers_json(c_ok, data, nodes, {}) == []
+    assert any(b["code"] == "node_tun_bypass" for b in server.through_main_blockers_json(c_flag, data, nodes, {}))
+    assert server.through_main_blockers_json(c_bypass, data, nodes, {}) == []
+    # awg_bound blocker
+    get = server.B.get
+    monkeypatch.setattr(server.B, "get", lambda k, d=None: "auto-physical" if k == "awg_bind_interface" else get(k, d))
+    assert any(b["code"] == "awg_bound" and not b["fixable"]
+               for b in server.through_main_blockers_json(c_awg, data, nodes, {}))
+    # parallel_json & par_carrier filter out "@main"
+    h0 = {"kind": "proxy", "ref": "T1", "parallel": ["@main", "T2"]}
+    p_both_ok = {"par": [{"sid": "T1", "ok": True, "ms": 30, "main": True, "active": True},
+                         {"sid": "@main", "ok": True, "ms": 40, "main": False, "active": True},
+                         {"sid": "T2", "ok": True, "ms": 55, "main": False, "active": False}]}
+    rows = server.parallel_json(h0, nodes, {}, p_both_ok, None)
+    assert [r["sid"] for r in rows] == ["T2"] and rows[0]["in_use"] is False
+    assert server.par_carrier(p_both_ok) == 0
+    # when own proxy is dead and @main carries traffic, reserve T2 must NOT be in_use
+    p_main_only = {"par": [{"sid": "T1", "ok": False, "ms": None, "main": True, "active": False},
+                           {"sid": "@main", "ok": True, "ms": 42, "main": False, "active": True},
+                           {"sid": "T2", "ok": True, "ms": 55, "main": False, "active": False}]}
+    rows_m = server.parallel_json(h0, nodes, {}, p_main_only, None)
+    assert rows_m[0]["in_use"] is False and server.par_carrier(p_main_only) == 0
+    # when BOTH own proxy and @main are dead, reserve T2 (index 1 after filtering @main) IS in_use
+    p_rsv = {"par": [{"sid": "T1", "ok": False, "ms": None, "main": True, "active": False},
+                     {"sid": "@main", "ok": False, "ms": None, "main": False, "active": False},
+                     {"sid": "T2", "ok": True, "ms": 55, "main": False, "active": True}]}
+    rows_r = server.parallel_json(h0, nodes, {}, p_rsv, None)
+    assert rows_r[0]["in_use"] is True and server.par_carrier(p_rsv) == 1
+    # live parallel_paths_json synthesis for an ordinary 1-hop chain from hop 0 par "@main"
+    plain_par = {"id": "c-ord", "parallel_main": True, "hops": [{"kind": "proxy", "ref": "T1"}]}
+    rt_live = {"state": "up", "mock": False, "parallel_paths": None,
+               "hops": [{"index": 0, "status": "ok", "ping_ms": 30, "par": p_both_ok["par"]}]}
+    pp = server.parallel_paths_json(plain_par, rt_live, data)
+    assert pp == {"main": {"alive": True, "ms": 40}, "bridge": {"alive": True, "ms": 30, "unit_id": None}}
+
+
+def test_through_main_live_automation_graceful(client, monkeypatch):
+    """Live mode PATCH {through_main: true}: calls host IPC settings.system_tun_retry and mod start/restart;
+    host/mod failures never return 500 and are reported in automation.warnings."""
+    c, server = client
+    v = _vless(c)
+    if len(v) < 2:
+        pytest.skip("not enough vless nodes in the copied instances")
+    orig_st = server.systun_settings()
+    cid = None
+    try:
+        assert c.put("/api/settings/system_tun", json={"enabled": True}).status_code == 200
+        main_c = server.systun_chain(server.load_data())
+        main_ref = str(((main_c or {}).get("hops") or [{}])[0].get("ref") or "")
+        entry = next((s for s in v if s != main_ref), v[0])
+        cid = c.post("/api/chains", json={"hops": [{"kind": "proxy", "ref": entry}]}).json()["id"]
+        assert c.patch(f"/api/chains/{cid}", json={"tun_bypass": True}).status_code == 200
+
+        calls = []
+
+        class _FakeHost:
+            def __init__(self, fail=False):
+                self.fail = fail
+
+            def call(self, op, args):
+                calls.append(("host", op, args))
+                if self.fail:
+                    from main_ui import ctx as mctx
+                    raise mctx.HostError("down", "host_down")
+                return {"ok": True, "cleared_bypass": list(args.get("clear_node_bypass") or [])}
+
+        class _FakeMod:
+            def __init__(self, fail=False):
+                self.fail = fail
+
+            def refresh(self):
+                calls.append(("mod", "refresh"))
+                return True
+
+            def start(self, x):
+                calls.append(("mod", "start", x))
+                if self.fail:
+                    raise server.ModError("down")
+                return ""
+
+            def restart(self, xs):
+                calls.append(("mod", "restart", xs))
+                if self.fail:
+                    raise server.ModError("down")
+                return {"ok": True, "queued": xs}
+
+        from main_ui import ctx as mctx
+        monkeypatch.setattr(server, "live", lambda: True)
+        monkeypatch.setattr(server, "systun_tun_state", lambda: "stopped")
+        monkeypatch.setattr(server, "_instances_flags", lambda: ({entry}, set()))
+        monkeypatch.setattr(server, "after_write", lambda: None)
+        monkeypatch.setattr(server.cm, "save_merged",
+                            lambda base, mine, prefer="theirs", get=None, set_=None: server.cm.save(mine, server.B.set_))
+        monkeypatch.setattr(mctx, "host", lambda: _FakeHost(fail=False))
+        monkeypatch.setattr(server.B, "mod", _FakeMod(fail=False))
+
+        r = c.patch(f"/api/chains/{cid}", json={"through_main": True})
+        assert r.status_code == 200, r.text
+        auto = r.json()["automation"]
+        host_calls = [x for x in calls if x[0] == "host"]
+        assert len(host_calls) == 1 and host_calls[0][1] == "settings.system_tun_retry"
+        assert host_calls[0][2]["clear_node_bypass"] == [entry]
+        assert host_calls[0][2]["urgent_sids"] == [entry]
+        assert any("перезапущен адаптер TUN" in a for a in auto["actions"])
+        assert any("мимо TUN" in a for a in auto["actions"])
+        assert any(x[0] == "mod" and x[1] in ("start", "restart") and (x[2] == cid or x[2] == [cid]) for x in calls)
+
+        # host + mod unreachable -> still 200, never 500, warnings populated
+        monkeypatch.setattr(mctx, "host", lambda: _FakeHost(fail=True))
+        monkeypatch.setattr(server.B, "mod", _FakeMod(fail=True))
+        r2 = c.patch(f"/api/chains/{cid}", json={"through_main": True})
+        assert r2.status_code == 200, r2.text
+        w = r2.json()["automation"]["warnings"]
+        assert any("vless2socks" in s for s in w) and any("Цепочек" in s for s in w)
+    finally:
+        monkeypatch.undo()
+        if cid:
+            c.delete(f"/api/chains/{cid}")
+        c.put("/api/settings/system_tun", json={"enabled": orig_st["enabled"]})
+
+
+def test_tun_allow_tethering_adapters_setting(par_client, monkeypatch):
+    """⚙ System TUN tethering adapters: GET/PUT /api/settings/tun_allow_tethering_adapters
+    (default False, 422 on non-bool), state.tun_allow_tethering_adapters, live retry IPC
+    (never 500 on host error), and /api/sandbox/reset returning False."""
+    c, server, _ = par_client
+    orig = server.B.get(server.TUN_TETHERING_KEY, False)
+    try:
+        # ensure clean default False
+        server.B.set_(server.TUN_TETHERING_KEY, False)
+        assert c.get("/api/settings/tun_allow_tethering_adapters").json() == {"enabled": False}
+        assert c.get("/api/state").json()["tun_allow_tethering_adapters"] is False
+
+        # strict bool validation -> 422
+        for bad in ({"enabled": "yes"}, {"enabled": 1}, {"enabled": None}, {}):
+            assert c.put("/api/settings/tun_allow_tethering_adapters", json=bad).status_code == 422, bad
+
+        # toggle True / False reflected in settings and /api/state
+        assert c.put("/api/settings/tun_allow_tethering_adapters", json={"enabled": True}).json() == {"enabled": True}
+        assert server.B.get(server.TUN_TETHERING_KEY) is True
+        assert c.get("/api/settings/tun_allow_tethering_adapters").json() == {"enabled": True}
+        assert c.get("/api/state").json()["tun_allow_tethering_adapters"] is True
+
+        assert c.put("/api/settings/tun_allow_tethering_adapters", json={"enabled": False}).json() == {"enabled": False}
+        assert server.B.get(server.TUN_TETHERING_KEY) is False
+        assert c.get("/api/state").json()["tun_allow_tethering_adapters"] is False
+
+        # live mode: enabling while system_tun enabled & TUN stopped triggers settings.system_tun_retry
+        calls = []
+
+        class _FakeHost:
+            def __init__(self, fail=False):
+                self.fail = fail
+
+            def call(self, op, args=None):
+                calls.append((op, args))
+                if self.fail:
+                    raise RuntimeError("host down")
+                return {"ok": True}
+
+        from main_ui import ctx as mctx
+        monkeypatch.setattr(server, "live", lambda: True)
+        monkeypatch.setattr(server, "after_write", lambda: None)
+        monkeypatch.setattr(server, "systun_settings", lambda: {"enabled": True, "port": 1888, "tun_name": "v2s-system"})
+        monkeypatch.setattr(server, "systun_tun_state", lambda: "stopped")
+        monkeypatch.setattr(mctx, "host", lambda: _FakeHost(fail=False))
+
+        r_live = c.put("/api/settings/tun_allow_tethering_adapters", json={"enabled": True})
+        assert r_live.status_code == 200 and r_live.json() == {"enabled": True}
+        assert calls == [("settings.system_tun_retry", {"force_tick": True})]
+
+        # host error -> still 200, never 500
+        monkeypatch.setattr(mctx, "host", lambda: _FakeHost(fail=True))
+        r_err = c.put("/api/settings/tun_allow_tethering_adapters", json={"enabled": True})
+        assert r_err.status_code == 200 and r_err.json() == {"enabled": True}
+        monkeypatch.undo()
+
+        # /api/sandbox/reset returns tun_allow_tethering_adapters to False
+        assert c.put("/api/settings/tun_allow_tethering_adapters", json={"enabled": True}).json() == {"enabled": True}
+        assert c.post("/api/sandbox/reset").status_code == 200
+        assert c.get("/api/settings/tun_allow_tethering_adapters").json() == {"enabled": False}
+        assert c.get("/api/state").json()["tun_allow_tethering_adapters"] is False
+    finally:
+        monkeypatch.undo()
+        server.B.set_(server.TUN_TETHERING_KEY, orig)
+
+
 # the model (part A) and the watcher (part C) tests of RESERVE2_DONOR_CONTRACT.md ride in this run
 try:
     from test_reserve2_donor_model import *  # noqa
@@ -2010,3 +2436,11 @@ try:
     from test_donor_watcher import *  # noqa
 except Exception:
     pass
+
+# the model and watcher tests of SHARED_VLESS_MAIN_RESERVE_CONTRACT.md ride in this run
+from test_shared_vless_model import *  # noqa: F401, F403
+from test_shared_vless_watcher import *  # noqa: F401, F403
+
+# Through Главный TUN + Parallel Main Node on hop 1 (25.11.2026)
+from test_through_main_model import *  # noqa: F401, F403
+from test_parallel_hop1_runtime import *  # noqa: F401, F403

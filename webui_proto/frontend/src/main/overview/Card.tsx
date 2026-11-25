@@ -19,7 +19,7 @@ import { api, badgeCls, colorCls, copyText, OV_KEY, useRun, type CardRow, type C
 import { confirmYes, deleteProxiesFlow, newGroupFlow, prompt } from "./dialogs";
 import { TUN_BYPASS, TUN_BYPASS_OFF_NOTE, TunBypassMark, useSysTunOn } from "../shared/systun";
 
-export const DOT_CLS: Record<Dot, string> = { up: "bg-ok", starting: "bg-slow", unhealthy: "bg-slow", down: "bg-dead" };
+export const DOT_CLS: Record<Dot, string> = { up: "bg-ok", starting: "bg-slow", unhealthy: "bg-destructive ring-2 ring-destructive/30", down: "bg-dead" };
 
 export function useRefresh() {
   const qc = useQueryClient();
@@ -74,6 +74,7 @@ export const ProxyCard = memo(function ProxyCard({ r, selectMode, selected, onSe
   const t = `ov-card-${r.sid}`;
   const toggleCls = r.toggle.state === "stop" ? "destructive" : r.toggle.state === "busy" ? "secondary" : "success";
   const ip = r.ip;
+  const isUnhealthy = r.dot === "unhealthy" || !!r.unhealthy;
   return (
     <ContextMenu onOpenChange={setMenuOpen}>
       <ContextMenuTrigger asChild>
@@ -81,14 +82,16 @@ export const ProxyCard = memo(function ProxyCard({ r, selectMode, selected, onSe
           draggable={drag?.draggable} onDragStart={drag?.onDragStart} onDragOver={drag?.onDragOver}
           onDrop={(e) => { e.preventDefault(); drag?.onDrop(); }} onDragEnd={drag?.onDragEnd}
           className={cn("group/card flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border bg-card px-3 py-2 shadow-xs transition-colors",
-            selected && "border-primary/60 bg-primary/5", drag?.over && "border-t-2 border-t-primary", drag?.dragging && "opacity-50")}>
+            selected && "border-primary/60 bg-primary/5", !selected && isUnhealthy && "border-destructive/40", drag?.over && "border-t-2 border-t-primary", drag?.dragging && "opacity-50")}>
           <div className="flex min-w-0 flex-1 basis-[420px] flex-col gap-1">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {selectMode && (
                 <input type="checkbox" className="size-4 accent-[var(--primary)]" checked={selected} onChange={() => onSelect(r.sid)}
                   data-testid={`${t}-check`} aria-label="Выбрать" />
               )}
-              <span className={cn("size-2.5 shrink-0 rounded-full", DOT_CLS[r.dot])} data-testid={`${t}-dot`} data-state={r.dot} />
+              <Tip text={isUnhealthy ? (r.upstream_reason || "Нет подключения") : undefined}>
+                <span className={cn("size-2.5 shrink-0 rounded-full", DOT_CLS[r.dot])} data-testid={`${t}-dot`} data-state={r.dot} />
+              </Tip>
               <button type="button" className="text-xs text-muted-foreground tabular hover:text-primary" data-testid={`${t}-order`}
                 onClick={() => reorderProxy(r.sid, r.name, String(r.order), refresh)}>{r.order_text}</button>
               <span className="truncate font-medium" data-testid={`${t}-name`} onDoubleClick={() => renameProxy(r.sid, r.port, r.name, refresh)}>{r.name}</span>
@@ -97,6 +100,11 @@ export const ProxyCard = memo(function ProxyCard({ r, selectMode, selected, onSe
                 <button type="button" className="text-muted-foreground opacity-60 hover:opacity-100" data-testid={`${t}-rename`}
                   onClick={() => renameProxy(r.sid, r.port, r.name, refresh)}><Pencil className="size-3.5" /></button>
               </Tip>
+              {r.awg_active_engine && (
+                <span data-testid={`${t}-awg-engine`} className="rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-secondary-foreground whitespace-nowrap">
+                  {r.awg_active_engine}
+                </span>
+              )}
               {r.badges.map((b, i) => (
                 <span key={i} data-testid={`${t}-badge-${b.kind}`} onClick={b.click ? () => followClick(b.click) : undefined}
                   className={cn("rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap", badgeCls(b.color), b.click && "cursor-pointer hover:underline")}>
@@ -123,6 +131,11 @@ export const ProxyCard = memo(function ProxyCard({ r, selectMode, selected, onSe
                 </span>
               )}
             </div>
+            {isUnhealthy && (
+              <div data-testid={`${t}-unhealthy`} className="truncate text-[11px] font-medium text-destructive" title={r.upstream_reason || "Нет подключения"}>
+                ⚠ Нет подключения{r.upstream_reason ? `: ${r.upstream_reason}` : ""}
+              </div>
+            )}
           </div>
           <div className="flex shrink-0 items-center gap-1">
             <Tip text={r.reserved || undefined}>

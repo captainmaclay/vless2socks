@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState, type CSSProperties } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import {
   Background, BackgroundVariant, Handle, MarkerType, Position, ReactFlow, ReactFlowProvider, useReactFlow,
   type Edge, type Node, type NodeProps,
@@ -683,17 +683,19 @@ function flowStyle(role: FlowRole, color: string, up: boolean, w: number): CSSPr
 /** The deepest stack of the chain: the graph grows down by it. */
 export const stackDepth = (chain: Chain) => Math.max(0, ...chain.hops.map((h) => (h.index === 0 && routeOf(chain) ? 0 : ladderOf(h).length + (donorOf(chain, h) ? 1 : 0))));
 
-/** "Главный ∥ мост" (Chain.parallel_main): ПК -> {main node, bridge} stacked in one column -> the exit node; both paths
- * active at once - each edge live (animated) while its path is alive, red dashed while dead. */
+/** "Параллельный Главный узел" (Chain.parallel_main): ПК -> {main node, hop 1} stacked in one column -> next hop (or
+ * Интернет for 1-hop chains); both paths active at once - each edge live (animated) while alive, red dashed while dead. */
 function buildParallel(chain: Chain, via: ViaMain, rsv: RsvOpts): { nodes: Node[]; edges: Edge[] } {
   const nodes: Node[] = [];
   const mid = HOP_H / 2;
   const at = (n: Omit<Node, "position">, x: number, y: number) =>
     nodes.push({ ...n, position: { x, y }, draggable: false, selectable: false } as Node);
   const pp = chain.parallel_paths;
+  const single = chain.hops.length === 1;
   const last = chain.hops[chain.hops.length - 1];
   const h0 = chain.hops[0];
-  const par: ParMain = { alive: pp?.main ? pp.main.alive : null, ms: pp?.main?.ms ?? null, end: last.label };
+  const parEnd = single ? "" : (hasExitNode(chain) ? last.label : chain.hops[1].label);
+  const par: ParMain = { alive: pp?.main ? pp.main.alive : null, ms: pp?.main?.ms ?? null, end: parEnd };
   let x = 0;
   at({ id: "pc", type: "end", data: { kind: "pc", chain } }, x, mid - END_H / 2);
   x += END_W + GAP * 2;
@@ -734,21 +736,40 @@ function buildParallel(chain: Chain, via: ViaMain, rsv: RsvOpts): { nodes: Node[
   };
   edge("p-pc-main", "pc", "main", mainSt, "main");
   edge("p-pc-bridge", "pc", "h0", bridgeSt, "bridge");
-  edge("p-main-end", "main", `h${last.index}`, mainSt, "main");
-  edge("p-bridge-next", "h0", "h1", bridgeSt, "bridge");
-  // the reserve nodes of a level: an edge from every card of the level before, to every card of the level after
-  for (const id of level[0].slice(1)) { edge(`r-pc-${id}`, "pc", id, cardStatus(nodes, id) ?? "unknown"); edge(`r-${id}-h1`, id, "h1", bridgeSt); }
-  for (let i = 1; i < chain.hops.length - 1; i++) {
-    for (const a of level[i]) for (const b of level[i + 1]) {
-      if (a === `h${i}` && b === `h${i + 1}`) edge(`e-h${i}`, a, b, hs(chain.hops[i + 1].status));
-      else edge(`r-${a}-${b}`, a, b, cardStatus(nodes, b) ?? "unknown");
+  if (single) {
+    edge("p-main-end", "main", "addR", mainSt, "main");
+    edge("p-bridge-next", "h0", "addR", bridgeSt, "bridge");
+    for (const id of level[0].slice(1)) {
+      const st = cardStatus(nodes, id) ?? "unknown";
+      edge(`r-pc-${id}`, "pc", id, st);
+      edge(`r-${id}-addR`, id, "addR", st);
     }
+    const exitSt: HopStatus = mainSt === "dead" && bridgeSt === "dead" ? "dead"
+      : (mainSt === "ok" || bridgeSt === "ok") ? "ok"
+      : (mainSt === "slow" || bridgeSt === "slow") ? "slow"
+      : hs(last.status);
+    edge("e-net", "addR", "net", exitSt);
+  } else {
+    const mainTarget = hasExitNode(chain) ? `h${last.index}` : "h1";
+    edge("p-main-end", "main", mainTarget, mainSt, "main");
+    edge("p-bridge-next", "h0", "h1", bridgeSt, "bridge");
+    // the reserve nodes of a level: an edge from every card of the level before, to every card of the level after
+    for (const id of level[0].slice(1)) { edge(`r-pc-${id}`, "pc", id, cardStatus(nodes, id) ?? "unknown"); edge(`r-${id}-h1`, id, "h1", bridgeSt); }
+    for (let i = 1; i < chain.hops.length - 1; i++) {
+      for (const a of level[i]) for (const b of level[i + 1]) {
+        if (a === `h${i}` && b === `h${i + 1}`) edge(`e-h${i}`, a, b, hs(chain.hops[i + 1].status));
+        else edge(`r-${a}-${b}`, a, b, cardStatus(nodes, b) ?? "unknown");
+      }
+    }
+    for (const id of level[1]?.slice(1) ?? []) {
+      edge(`r-h0-${id}`, "h0", id, cardStatus(nodes, id) ?? "unknown");
+      if (!hasExitNode(chain)) edge(`r-main-${id}`, "main", id, cardStatus(nodes, id) ?? "unknown");
+    }
+    for (const id of level[last.index].slice(1)) edge(`r-${id}-addR`, id, "addR", cardStatus(nodes, id) ?? "unknown");
+    const exitSt: HopStatus = mainSt === "dead" && bridgeSt === "dead" ? "dead" : hs(last.status);
+    edge("e-addR", `h${last.index}`, "addR", exitSt);
+    edge("e-net", "addR", "net", exitSt);
   }
-  for (const id of level[1]?.slice(1) ?? []) edge(`r-h0-${id}`, "h0", id, cardStatus(nodes, id) ?? "unknown");
-  for (const id of level[last.index].slice(1)) edge(`r-${id}-addR`, id, "addR", cardStatus(nodes, id) ?? "unknown");
-  const exitSt: HopStatus = mainSt === "dead" && bridgeSt === "dead" ? "dead" : hs(last.status);
-  edge("e-addR", `h${last.index}`, "addR", exitSt);
-  edge("e-net", "addR", "net", exitSt);
   return { nodes, edges };
 }
 
@@ -836,14 +857,13 @@ function useVia(chain: Chain): ViaMain | null {
   }, [v, found, mState, mCountry, mPing]);
 }
 
-/** "Главный ∥ мост" is drawn: the flag on and a bridge + an exit node (hops >= 2). */
-/** the two paths need an exit node (a node hop, or the exit is the socket of a node riding its On-Bridge chain - then
- * that chain must run the mode too): an ordinary chain without one keeps "Главный ∥ мост" stored only */
+/** "Параллельный Главный узел": works on any chain (1-hop, ordinary multi-hop, On-Bridge); for a socket-exit chain
+ * riding another chain (par_route), that On-Bridge chain must have parallel_main on too. */
 const isParallel = (chain: Chain) =>
-  !!chain.parallel_main && chain.hops.length >= 2 && hasExitNode(chain) && (!chain.par_route || chain.par_route.parallel);
+  !!chain.parallel_main && chain.hops.length >= 1 && (!chain.par_route || chain.par_route.parallel);
 
-/** The main node for "Главный ∥ мост": Chain.via_main when the backend gives it, else made from the main node chain
- * (GET /api/state "system_tun" + the chain list); null - no main node (the column is not drawn). */
+/** The main node for "Параллельный Главный узел": Chain.via_main when the backend gives it, else made from the main
+ * node chain (GET /api/state "system_tun" + the chain list); null - no main node (the column is not drawn). */
 function useParMain(chain: Chain, via: ViaMain | null): ViaMain | null {
   const data = useAppState().data;
   const on = isParallel(chain);
@@ -854,6 +874,7 @@ function useParMain(chain: Chain, via: ViaMain | null): ViaMain | null {
     const m = data?.chains?.find((c) => (st?.chain ? c.id === st.chain : c.system_tun));
     if (!m) return null;
     const last = chain.hops[chain.hops.length - 1];
+    if (!last) return null;
     const h = m.hops[0];
     return {
       chain: m.id, name: m.name, port: st?.port ?? m.local_socks ?? 0, state: m.state, exit_ip: m.exit_ip, exit_country: m.exit_country,
@@ -864,7 +885,7 @@ function useParMain(chain: Chain, via: ViaMain | null): ViaMain | null {
   }, [on, via, data, chain.hops]);
 }
 
-function Graph({ chain }: { chain: Chain }) {
+function Graph({ chain, height, boxRef }: { chain: Chain; height: number; boxRef: RefObject<HTMLDivElement | null> }) {
   const via0 = useVia(chain);
   const parVia = useParMain(chain, via0);
   const via = isParallel(chain) ? null : via0;
@@ -883,16 +904,37 @@ function Graph({ chain }: { chain: Chain }) {
     }
     return g;
   }, [chain, via, parVia, rsvOn, pick, rf]);
-  const shape = `${chain.id}:${chain.unit ?? ""}:${chain.hops.length}:${via ? 1 : 0}:${parVia ? 1 : 0}:${rsvOn ? 1 : 0}:${chain.par_route?.bridge ? 1 : 0}:${chain.hops.map((h) => `${(h.parallel ?? []).length}${donorOf(chain, h) ? "d" : ""}`).join(",")}`;
+  const shape = `${chain.id}:${chain.unit ?? ""}:${height}:${chain.hops.length}:${via ? 1 : 0}:${parVia ? 1 : 0}:${rsvOn ? 1 : 0}:${chain.par_route?.bridge ? 1 : 0}:${chain.hops.map((h) => `${(h.parallel ?? []).length}${donorOf(chain, h) ? "d" : ""}`).join(",")}`;
   useEffect(() => {
-    const t = requestAnimationFrame(() => void rf.fitView({ padding: 0.06, maxZoom: 1, duration: 250 }));
-    return () => cancelAnimationFrame(t);
+    let t2 = 0;
+    const t1 = requestAnimationFrame(() => {
+      t2 = requestAnimationFrame(() => void rf.fitView({ padding: 0.06, maxZoom: 1, duration: 200 }));
+    });
+    return () => {
+      cancelAnimationFrame(t1);
+      if (t2) cancelAnimationFrame(t2);
+    };
   }, [shape, rf]);
   useEffect(() => {
-    const on = () => void rf.fitView({ padding: 0.06, maxZoom: 1 });
-    window.addEventListener("resize", on);
-    return () => window.removeEventListener("resize", on);
-  }, [rf]);
+    let t1 = 0, t2 = 0;
+    const fit = () => {
+      cancelAnimationFrame(t1);
+      if (t2) cancelAnimationFrame(t2);
+      t1 = requestAnimationFrame(() => {
+        t2 = requestAnimationFrame(() => void rf.fitView({ padding: 0.06, maxZoom: 1 }));
+      });
+    };
+    window.addEventListener("resize", fit);
+    const el = boxRef.current;
+    const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(fit) : null;
+    if (el && ro) ro.observe(el);
+    return () => {
+      window.removeEventListener("resize", fit);
+      ro?.disconnect();
+      cancelAnimationFrame(t1);
+      if (t2) cancelAnimationFrame(t2);
+    };
+  }, [rf, boxRef]);
   return (
     <ReactFlow
       nodes={nodes}
@@ -922,10 +964,11 @@ export function ChainGraph({ chain }: { chain: Chain }) {
   const depth = stackDepth(chain);
   // the stacks of reserve nodes ("Резервный узел") and the "＋" under every hop make the scheme taller
   const height = (par ? 260 : 180) + 40 + depth * (RSV_H + RSV_GAP);
+  const boxRef = useRef<HTMLDivElement>(null);
   return (
-    <div data-testid="chain-graph" data-parallel={par ? "1" : "0"} data-rsv={depth} style={{ height }} className="w-full overflow-hidden rounded-xl border bg-[var(--flow-bg)]">
+    <div ref={boxRef} data-testid="chain-graph" data-parallel={par ? "1" : "0"} data-rsv={depth} style={{ height }} className="w-full shrink-0 overflow-hidden rounded-xl border bg-[var(--flow-bg)]">
       <ReactFlowProvider>
-        <Graph chain={chain} />
+        <Graph chain={chain} height={height} boxRef={boxRef} />
       </ReactFlowProvider>
     </div>
   );

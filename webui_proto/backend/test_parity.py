@@ -47,6 +47,7 @@ KNOWN_UNROUTED = {"app.ping"}                     # ctx.IpcHost.up() sends it ra
 # (/api/settings/system_tun*), not to a tab of main_ui: server.py calls direct_* through the IPC and has its own sandbox
 # (the imitated probe); get / set / bypass are served by server.py locally and stay on the host for other clients
 SERVER_ROUTED = {"settings.system_tun_get", "settings.system_tun_set", "settings.system_tun_bypass",
+                 "settings.system_tun_retry",
                  "settings.system_tun_direct_refresh", "settings.system_tun_direct_add",
                  "settings.system_tun_direct_remove"}
 

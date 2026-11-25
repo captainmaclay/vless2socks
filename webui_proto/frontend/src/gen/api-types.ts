@@ -73,13 +73,14 @@ export interface paths {
         /**
          * Patch Chain
          * @description {enabled?} - the "авто" checkbox of the card (chain["auto"]); the main node - settings "system_tun" "enabled"
-         *     (as PUT /api/settings/system_tun: one switch, no "on here, off in ⚙" contradiction, 17.11.2026); {parallel_main?}
-         *     - "Главный ∥ мост" (chains_model.set_parallel_main, before tun_bypass: the mode keeps the chain direct - "Прямой
-         *     режим" + "Главный ∥ мост" on any chain, 18.11.2026; 409 for the main node; null - back to settings
-         *     "parallel_main_default"); {tun_bypass?} - "Напрямую, мимо TUN" (chains_model.set_tun_bypass;
-         *     409 for the main node - it always goes directly - and for "off" while "Главный ∥ мост" is on); {dup_vps?} -
-         *     "Дублирование через VPS": the chain id in dup_vps.json "chains" (409 on: not a service On-Bridge chain / no
-         *     sub-chains / the VPS settings not ready - the text names the problems; off - always).
+         *     (as PUT /api/settings/system_tun: one switch, no "on here, off in ⚙" contradiction, 17.11.2026); {through_main?}
+         *     - "Through Главный TUN": true automates enabling system_tun, clearing parallel_main / tun_bypass / node tun_bypass,
+         *     retrying TUN and starting main + chain (returns Chain + automation: {actions, warnings}); false sets tun_bypass;
+         *     {parallel_main?} - "Параллельный Главный узел" (chains_model.set_parallel_main, before tun_bypass; true also
+         *     auto-enables system_tun, retries TUN if needed and starts main + chain, returning automation: {actions, warnings};
+         *     409 for the main node / reserve cycle; null - back to settings "parallel_main_default"); {tun_bypass?} -
+         *     "Напрямую, мимо TUN" (chains_model.set_tun_bypass; 409 for the main node and for "off" while parallel_main is on);
+         *     {dup_vps?} - "Дублирование через VPS": the chain id in dup_vps.json "chains".
          */
         patch: operations["patch_chain_api_chains__cid__patch"];
         trace?: never;
@@ -922,6 +923,56 @@ export interface paths {
          *     donor (sandbox: the mock drops them). 422 - not a bool.
          */
         put: operations["put_donor_nodes_api_settings_donor_nodes_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/main_reserve_shared_vless": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Main Reserve Shared Vless
+         * @description ⚙ "Общие VLESS-прокси Главного и Резервного узла": settings "main_reserve_shared_vless" -> {enabled} (no key - true).
+         */
+        get: operations["get_main_reserve_shared_vless_api_settings_main_reserve_shared_vless_get"];
+        /**
+         * Put Main Reserve Shared Vless
+         * @description {enabled: bool} - settings "main_reserve_shared_vless" (SHARED_VLESS_MAIN_RESERVE_CONTRACT.md): allow Main and
+         *     Reserve nodes (System TUN, Р1, Р2) to share and gradually converge on working VLESS proxies. 422 - not a bool.
+         */
+        put: operations["put_main_reserve_shared_vless_api_settings_main_reserve_shared_vless_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/tun_allow_tethering_adapters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Tun Allow Tethering Adapters
+         * @description ⚙ System TUN: settings "tun_allow_tethering_adapters" -> {enabled} (no key - false).
+         */
+        get: operations["get_tun_allow_tethering_adapters_api_settings_tun_allow_tethering_adapters_get"];
+        /**
+         * Put Tun Allow Tethering Adapters
+         * @description {enabled: bool} - settings "tun_allow_tethering_adapters": allow System TUN to route via USB/Wi-Fi tethering
+         *     adapters. 422 - not a bool.
+         */
+        put: operations["put_tun_allow_tethering_adapters_api_settings_tun_allow_tethering_adapters_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -6029,6 +6080,116 @@ export interface operations {
         };
     };
     put_donor_nodes_api_settings_donor_nodes_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_main_reserve_shared_vless_api_settings_main_reserve_shared_vless_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    put_main_reserve_shared_vless_api_settings_main_reserve_shared_vless_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_tun_allow_tethering_adapters_api_settings_tun_allow_tethering_adapters_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    put_tun_allow_tethering_adapters_api_settings_tun_allow_tethering_adapters_put: {
         parameters: {
             query?: never;
             header?: never;

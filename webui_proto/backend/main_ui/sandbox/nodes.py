@@ -8,6 +8,7 @@ the nodes in their seed(), but must not rename these.
 from __future__ import annotations
 
 import copy
+import time
 
 from main_ui.sandbox import sb_op
 
@@ -27,6 +28,7 @@ def _n(i: int, name: str, cc: str, proto: str, *, running=False, groups=(), syst
         "key_hash": f"k{i:04d}" if proto in ("wireguard", "amneziawg") else "",
         "groups": list(groups), "workspaces": [], "ip_shown": f"203.0.113.{10 + i}" if running else "",
         "ip_at": "", "ip_confirmed": running, "chain_bridge": None, "onbridge_chain": None, "reserved": None,
+        "awg_engine": "", "awg_active_engine": "", "awg_probe": None, "upstream_reason": "", "_awg_probe_done": False,
     }
 
 
@@ -74,10 +76,50 @@ def nodes_states(state, args):
                        for n in state["nodes"]]}
 
 
-def _set_running(n: dict, on: bool) -> None:
-    n["running"] = n["healthy"] = on
+def _set_running(n: dict, on: bool, *, settings_engine: str = "auto") -> None:
+    if not on:
+        n["running"] = n["healthy"] = False
+        n["ip"] = n["ip_shown"] = ""
+        n["ip_confirmed"] = False
+        n["awg_active_engine"] = ""
+        n["awg_probe"] = None
+        n["upstream_reason"] = ""
+        n["_awg_probe_done"] = False
+        return
     i = int(n["sid"].split("-")[1])
-    n["ip"] = n["ip_shown"] = f"203.0.113.{10 + i}" if on else ""
+    if n.get("proto") == "amneziawg":
+        eff = str(n.get("awg_engine") or "").strip().lower() or str(settings_engine or "auto").strip().lower()
+        if eff == "awg-wireproxy":
+            n["running"] = True
+            n["healthy"] = False
+            n["_awg_probe_done"] = True
+            n["awg_active_engine"] = "awg-wireproxy"
+            n["upstream_reason"] = "TLS timeout (www.google.com)"
+            n["awg_probe"] = {
+                "ok": False, "tcp_http_ok": True, "tls_ok": False, "udp_ok": None,
+                "ms": None, "stage": "tls", "error": "TLS timeout (www.google.com)", "checked_at": time.time(),
+            }
+            n["ip"] = n["ip_shown"] = ""
+            n["ip_confirmed"] = False
+            return
+        active = "xray-native" if eff == "xray-native" else "mihomo"
+        n["running"] = True
+        n["healthy"] = True
+        n["_awg_probe_done"] = True
+        n["awg_active_engine"] = active
+        n["upstream_reason"] = ""
+        n["awg_probe"] = {
+            "ok": True, "tcp_http_ok": True, "tls_ok": True, "udp_ok": True,
+            "ms": 42, "stage": "ok", "error": "", "checked_at": time.time(),
+        }
+        n["ip"] = n["ip_shown"] = f"203.0.113.{10 + i}"
+        return
+    n["running"] = n["healthy"] = True
+    n["ip"] = n["ip_shown"] = f"203.0.113.{10 + i}"
+
+
+def _settings_awg_engine(state: dict) -> str:
+    return str(((state.get("settings") or {}).get("values") or {}).get("awg_engine") or "auto")
 
 
 @sb_op("nodes.start")
@@ -88,7 +130,7 @@ def nodes_start(state, args):
         raise HostError(f"узел зарезервирован цепочкой {n['reserved'].get('name', '')}", "reserved")
     if (n.get("_hold") or {}).get("hold") == "pause":   # a start by the user clears the Watcher back-off pause
         n.pop("_hold", None)
-    _set_running(n, True)
+    _set_running(n, True, settings_engine=_settings_awg_engine(state))
     return {"node": public(n)}
 
 
@@ -102,7 +144,7 @@ def nodes_stop(state, args):
 @sb_op("nodes.restart")
 def nodes_restart(state, args):
     n = find(state, args["sid"])
-    _set_running(n, True)
+    _set_running(n, True, settings_engine=_settings_awg_engine(state))
     return {"node": public(n)}
 
 

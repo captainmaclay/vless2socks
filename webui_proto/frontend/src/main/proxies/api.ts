@@ -10,10 +10,23 @@ export const PROTOS: { key: Proto; title: string }[] = [
   { key: "amneziawg", title: "AmneziaWG" }, { key: "openvpn", title: "OpenVPN" },
 ];
 export type NodeState = "stopped" | "starting" | "running" | "stopping" | "error" | "reserved";
+export type AwgEngineChoice = "" | "auto" | "mihomo" | "xray-native" | "awg-wireproxy";
+export interface AwgProbe {
+  ok: boolean;
+  tcp_http_ok: boolean;
+  tls_ok: boolean;
+  udp_ok: boolean | null;
+  ms: number | null;
+  stage: string;
+  error: string;
+  checked_at: number;
+}
 
 export interface Row {
   sid: string; name: string; order: number; port: number; flag: string; country: string; proto: Proto | "";
   has_url: boolean; state: NodeState; running: boolean; healthy: boolean; transitioning: boolean;
+  unhealthy?: boolean; upstream_reason?: string;
+  awg_engine?: AwgEngineChoice; awg_active_engine?: string; awg_probe?: AwgProbe | null;
   system_proxy: boolean; work_proxy: boolean; telegram_proxy: boolean; bridge: boolean; onbridge: boolean;
   reserved: boolean; groups: string[]; killswitch: boolean;
   /** "Напрямую, мимо TUN" (instances.json "tun_bypass") */
@@ -98,7 +111,8 @@ export function useSetNode() {
 }
 
 const ROW_KEYS: (keyof Row)[] = ["sid", "name", "order", "port", "flag", "country", "proto", "has_url", "state", "running", "healthy",
-  "transitioning", "system_proxy", "work_proxy", "telegram_proxy", "bridge", "onbridge", "reserved", "groups", "killswitch", "tun_bypass", "hold", "hold_until", "hold_text"];
+  "transitioning", "unhealthy", "upstream_reason", "awg_engine", "awg_active_engine", "awg_probe",
+  "system_proxy", "work_proxy", "telegram_proxy", "bridge", "onbridge", "reserved", "groups", "killswitch", "tun_bypass", "hold", "hold_until", "hold_text"];
 const pickRow = (r: Row): Row => Object.fromEntries(ROW_KEYS.map((k) => [k, r[k]])) as unknown as Row;
 
 export const api = {
@@ -186,12 +200,12 @@ export async function withPinned<T>(run: (confirm: boolean) => Promise<T>): Prom
   }
 }
 
-export const STATUS_TEXT = (n: Pick<Detail, "state" | "port" | "http_port" | "reserved">): string => {
+export const STATUS_TEXT = (n: Pick<Detail, "state" | "port" | "http_port" | "reserved" | "unhealthy">): string => {
+  if (n.state === "error" || (n.unhealthy && n.state !== "stopped" && n.state !== "stopping")) return "Нет подключения";
   switch (n.state) {
     case "running": return `Работает: SOCKS5 :${n.port} | HTTP :${n.http_port}`;
-    case "starting": return "SOCKS5 — запускается...";
+    case "starting": return "Проверка…";
     case "stopping": return "Остановка...";
-    case "error": return "SOCKS5 — ошибка";
     case "reserved": return `🔒 зарезервирован цепочкой ${n.reserved?.name ?? ""}`.trim();
     default: return "SOCKS5 — остановлен";
   }

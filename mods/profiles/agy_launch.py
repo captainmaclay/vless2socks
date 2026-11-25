@@ -9,6 +9,9 @@ profiles console starts it in a new console window.
 1. The classic IP check of the pinned SystemProxy (verify_and_notify.py, toast; failure -> [BLOCKED]).
 2. No other agy and no Antigravity desktop app may run: agy keeps its Google sign-in in ONE Windows credential
    (Credential Manager "gemini:antigravity") shared by every agy and the desktop app, so only one may use it.
+   Exception - a second chat of the SAME profile (19.11.2026): the credential already holds profile N's sign-in
+   (state.json "active" = N with live "holders"), so this launcher joins - kills nothing, swaps nothing, adds itself
+   to "holders"; on exit only the last holder gives the credential back (step 3), the others just save the token.
 3. The sign-in of profile N goes into that credential for the session: the credential found there (the desktop
    app's) is saved aside, profile N's own (DPAPI-encrypted in .agy-N) is put in; after agy exits profile N's
    sign-in is saved back and the desktop app's restored. A session cut short (console closed) is repaired at the
@@ -197,6 +200,79 @@ def write_state(state: Optional[dict[str, Any]]) -> None:
     path.write_text(json.dumps(state), encoding="utf-8")
 
 
+class state_lock:
+    """Exclusive lock on STATE_DIR/state.lock around every read-modify-write of state.json and the credential
+    (two launchers of one profile start / exit at the same time)."""
+
+    def __init__(self, timeout_s: float = 30.0):
+        self.timeout_s = timeout_s
+        self._f = None
+
+    def __enter__(self):
+        import msvcrt
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self._f = open(STATE_DIR / "state.lock", "a+b")
+        for _ in range(int(self.timeout_s * 10)):
+            try:
+                self._f.seek(0)
+                msvcrt.locking(self._f.fileno(), msvcrt.LK_NBLCK, 1)
+                return self
+            except OSError:
+                time.sleep(0.1)
+        self._f.close()
+        raise TimeoutError("state.lock занят другим лаунчером agy")
+
+    def __exit__(self, *exc):
+        import msvcrt
+        try:
+            self._f.seek(0)
+            msvcrt.locking(self._f.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        self._f.close()
+        return False
+
+
+def me_marker() -> dict[str, int]:
+    return agy_herdr.process_marker(os.getpid())
+
+
+def live_holders(st: dict[str, Any], alive: Callable[[Optional[dict]], bool] = None) -> list[dict]:
+    """state.json "holders" (launchers whose agy uses the credential now) without dead ones."""
+    alive = alive or agy_herdr.marker_alive
+    return [h for h in (st.get("holders") or []) if isinstance(h, dict) and alive(h)]
+
+
+def try_join(pid: int, me: dict, alive: Callable[[Optional[dict]], bool] = None) -> bool:
+    """A chat of profile N is already running with N's sign-in in the credential: join it (call under state_lock)."""
+    st = read_state()
+    if st.get("active") is None or int(st["active"]) != int(pid):
+        return False
+    holders = [h for h in live_holders(st, alive) if h.get("pid") != me.get("pid")]
+    if not holders:
+        return False
+    st["holders"] = holders + [me]
+    write_state(st)
+    return True
+
+
+def leave(pid: int, me: dict, cred: Cred, alive: Callable[[Optional[dict]], bool] = None) -> bool:
+    """Drop this launcher from "holders" (call under state_lock). True = it was the last one: the caller gives the
+    credential back (end). Others are still running: keep the credential, save the current token to .agy-N."""
+    st = read_state()
+    if st.get("active") is None or int(st["active"]) != int(pid):
+        return True                                       # not ours any more (taken over / repaired) - end() as before
+    rest = [h for h in live_holders(st, alive) if h.get("pid") != me.get("pid")]
+    if not rest:
+        return True
+    st["holders"] = rest
+    write_state(st)
+    cur = cred.read()
+    if cur is not None and not same(cur, load_slot(None)):
+        save_slot(pid, cur)
+    return False
+
+
 def begin(pid: int, cred: Cred) -> bool:
     """Put profile N's sign-in into the shared credential. True = it has one, False = first sign-in."""
     cur = cred.read()
@@ -206,7 +282,7 @@ def begin(pid: int, cred: Cred) -> bool:
             save_slot(int(st["active"]), cur)
     else:                                                # cur is the desktop app's (or nobody's)
         save_slot(None, cur)
-    write_state({"active": int(pid), "at": int(time.time())})
+    write_state({"active": int(pid), "at": int(time.time()), "holders": [me_marker()]})
     mine = load_slot(pid)
     if mine is not None:
         cred.write(mine)
@@ -354,13 +430,16 @@ def _read_json(path: Path) -> Optional[dict[str, Any]]:
         return None
 
 
-def launcher_marker(pid: int) -> Path:
-    return STATE_DIR / f"launcher_{int(pid)}.json"
+def launcher_marker(pid: int, launcher_pid: Optional[int] = None) -> Path:
+    """One marker per launcher (several chats of one profile, 19.11.2026): launcher_N_<launcher pid>.json."""
+    return STATE_DIR / f"launcher_{int(pid)}_{int(launcher_pid or os.getpid())}.json"
 
 
 def launcher_running(pid: int, alive: Callable[[Optional[dict]], bool] = agy_herdr.marker_alive) -> bool:
-    """A launcher of profile N is running now (its marker names a live process)."""
-    return alive(_read_json(launcher_marker(pid)))
+    """A launcher of profile N is running now (one of its markers names a live process; launcher_N.json - the
+    single marker of launchers started before 19.11.2026)."""
+    paths = [STATE_DIR / f"launcher_{int(pid)}.json", *STATE_DIR.glob(f"launcher_{int(pid)}_*.json")]
+    return any(alive(_read_json(p)) for p in paths)
 
 
 def mark_takeover(pid: int, now: Callable[[], float] = time.time) -> None:
@@ -523,6 +602,13 @@ def _main(pid: int, extra: list[str]) -> int:
         return blocked(f"нет {AGY_EXE} (установка: https://antigravity.google/cli/install.ps1)")
     if verify_ip(pid, port) != 0:
         return blocked("IP verification failed. Launch aborted to prevent leak!")
+    me = me_marker()
+    with state_lock():
+        joined = try_join(pid, me)
+    if joined:
+        log_event(pid, "joined: another chat of this profile is running - nothing killed")
+        print(f"Ещё один чат agy Profile-{pid}: вход Google уже у этого профиля, другие чаты не трогаю.")
+        return _session(pid, port, extra, me, signed_in=True)
     others = running_others()
     if others:
         print("Запущены другие agy / Antigravity (у них общий вход Google с этим agy): " + ", ".join(others))
@@ -538,12 +624,18 @@ def _main(pid: int, extra: list[str]) -> int:
             return blocked("не удалось завершить: " + ", ".join(left))
         print("Другие agy / Antigravity завершены.")
         wait_session_handback()
-    workdir = sp.agy_workdir(pid)
-    workdir.mkdir(parents=True, exist_ok=True)
     sp.agy_home(pid).mkdir(parents=True, exist_ok=True)
     ensure_skills(pid)
+    with state_lock():
+        signed_in = begin(pid, Cred())
+    return _session(pid, port, extra, me, signed_in)
+
+
+def _session(pid: int, port: int, extra: list[str], me: dict, signed_in: bool) -> int:
+    """agy of this launcher; on exit the last chat of the profile gives the credential back."""
+    workdir = sp.agy_workdir(pid)
+    workdir.mkdir(parents=True, exist_ok=True)
     cred = Cred()
-    signed_in = begin(pid, cred)
     try:
         if not signed_in:
             print(f"Первый вход agy для Profile-{pid}: откройте ссылку, которую покажет agy, в «◎ Chrome» этого "
@@ -551,14 +643,19 @@ def _main(pid: int, extra: list[str]) -> int:
                   "Если вдруг откроется обычный браузер Windows - закройте его, не входите.")
         rc = run_agy(pid, port, extra, workdir)
     finally:
-        for _ in range(10):                              # agy's children may hold the credential a moment
-            if not running_others():
-                break
-            time.sleep(0.5)
-        end(pid, cred)
-    left = running_others()
-    if left:
-        print(f"[WARN] после выхода ещё работают: {', '.join(left)}")
+        with state_lock():
+            last = leave(pid, me, cred)
+            if last:
+                for _ in range(10):                      # agy's children may hold the credential a moment
+                    if not running_others():
+                        break
+                    time.sleep(0.5)
+                end(pid, cred)
+        log_event(pid, "credential given back" if last else "left, other chats of this profile keep the credential")
+    if last:
+        left = running_others()
+        if left:
+            print(f"[WARN] после выхода ещё работают: {', '.join(left)}")
     return rc
 
 

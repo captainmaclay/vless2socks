@@ -148,6 +148,7 @@ function ModsMenu({ lang }: { lang?: string }) {
   // RESERVE2_DONOR_CONTRACT.md - read each on its own: an older backend without them keeps the rest of the block
   const [rsv2, setRsv2] = useState<boolean | null>(null);
   const [donor, setDonor] = useState<boolean | null>(null);
+  const [sharedVless, setSharedVless] = useState<boolean | null>(null);
   const load = async () => {
     try {
       setOn((await getWatchdog()).on);
@@ -164,22 +165,40 @@ function ModsMenu({ lang }: { lang?: string }) {
     }
     chainsApi.getReserve2().then((r) => setRsv2(!!r.enabled), () => setRsv2(null));
     chainsApi.getDonorNodes().then((r) => setDonor(!!r.enabled), () => setDonor(null));
+    chainsApi.getSharedVless().then((r) => setSharedVless(!!r.enabled), () => setSharedVless(null));
   };
-  const flipChains = async (what: "sys" | "rsv" | "rsv2" | "donor", v: boolean) => {
-    const set = { sys: setSys, rsv: setRsv, rsv2: setRsv2, donor: setDonor }[what];
+  const flipChains = async (what: "sys" | "rsv" | "rsv2" | "donor" | "sharedVless", v: boolean) => {
+    const set = { sys: setSys, rsv: setRsv, rsv2: setRsv2, donor: setDonor, sharedVless: setSharedVless }[what];
     set(v);
     try {
       if (what === "sys") set(!!(await chainsApi.putSystemTun({ enabled: v })).enabled);
       else if (what === "rsv") set((await chainsApi.putParallelNodes(v)).enabled);
       else if (what === "rsv2") set((await chainsApi.putReserve2(v)).enabled);
-      else set((await chainsApi.putDonorNodes(v)).enabled);
-      const msg = { sys: [tx.systun_on, tx.systun_off], rsv: [tx.rsv_on, tx.rsv_off], rsv2: [tx.rsv2_on, tx.rsv2_off], donor: [tx.donor_on, tx.donor_off] }[what];
+      else if (what === "donor") set((await chainsApi.putDonorNodes(v)).enabled);
+      else set((await chainsApi.putSharedVless(v)).enabled);
+      const msg = {
+        sys: [tx.systun_on, tx.systun_off],
+        rsv: [tx.rsv_on, tx.rsv_off],
+        rsv2: [tx.rsv2_on, tx.rsv2_off],
+        donor: [tx.donor_on, tx.donor_off],
+        sharedVless: [tx.shared_vless_on, tx.shared_vless_off],
+      }[what];
       toast.success(v ? msg[0] : msg[1]);
       void qc.invalidateQueries({ queryKey: CHAINS_STATE_KEY });
     } catch (e) {
       set(!v);
       toast.error(errText(e));
     }
+  };
+  // «открыть» of a reserve node (19.11.2026, e2e main.mods#2/2): the state straight from the backend, put into the
+  // cache before the chain opens - not qc.fetchQuery: flipChains' invalidateQueries (cancelRefetch) cancelled that
+  // in-flight fetch, the open fell back to the alias over the stale state (switch still off) and App dropped it
+  const openReserve = (slot: 1 | 2) => {
+    const alias = slot === 2 ? RSV2_ID : RSV_ID;
+    void fetchState().then((st) => {
+      qc.setQueryData(CHAINS_STATE_KEY, st);
+      openChain(reserveOf(st as AppState, slot).cid ?? alias);
+    }, () => openChain(alias));
   };
   const flip = async (v: boolean) => {
     setBusy(true);
@@ -231,8 +250,7 @@ function ModsMenu({ lang }: { lang?: string }) {
                     onClick={(e) => {
                       e.preventDefault();
                       // the reserve service chain by its cid (RSV_ID while the state does not know it yet - App resolves it)
-                      void qc.fetchQuery({ queryKey: CHAINS_STATE_KEY, queryFn: fetchState, staleTime: 0 })
-                        .then((st) => openChain(reserveOf(st as AppState).cid ?? RSV_ID), () => openChain(RSV_ID));
+                      openReserve(1);
                     }}>{tx.rsv_open}</button>}
                 </span>
                 <span className="block text-xs text-muted-foreground" data-testid="mods-rsv-hint">{tx.rsv_hint}</span>
@@ -246,8 +264,7 @@ function ModsMenu({ lang }: { lang?: string }) {
                     {rsv && rsv2 && <button type="button" data-testid="mods-rsv2-open" className="ml-1.5 cursor-pointer text-xs text-primary hover:underline"
                       onClick={(e) => {
                         e.preventDefault();
-                        void qc.fetchQuery({ queryKey: CHAINS_STATE_KEY, queryFn: fetchState, staleTime: 0 })
-                          .then((st) => openChain(reserveOf(st as AppState, 2).cid ?? RSV2_ID), () => openChain(RSV2_ID));
+                        openReserve(2);
                       }}>{tx.rsv_open}</button>}
                   </span>
                   <span className={cn("block text-xs", rsv ? "text-muted-foreground" : "text-slow")} data-testid="mods-rsv2-hint">{rsv ? tx.rsv2_hint : tx.rsv2_need_main}</span>
@@ -262,6 +279,15 @@ function ModsMenu({ lang }: { lang?: string }) {
                   <span className="block text-xs text-muted-foreground" data-testid="mods-donor-hint">{tx.donor_hint}</span>
                 </span>
                 <Switch data-testid="mods-donor" checked={donor} aria-label={tx.donor} onCheckedChange={(v) => void flipChains("donor", v)} />
+              </label>
+            )}
+            {sharedVless !== null && (
+              <label className="flex cursor-pointer items-start gap-2" data-testid="mods-shared-vless-row" data-on={sharedVless ? "1" : "0"}>
+                <span className="flex-1">
+                  <span className="block text-[13px]">{tx.shared_vless}</span>
+                  <span className="block text-xs text-muted-foreground" data-testid="mods-shared-vless-hint">{tx.shared_vless_hint}</span>
+                </span>
+                <Switch data-testid="mods-shared-vless" checked={sharedVless} aria-label={tx.shared_vless} onCheckedChange={(v) => void flipChains("sharedVless", v)} />
               </label>
             )}
           </div>

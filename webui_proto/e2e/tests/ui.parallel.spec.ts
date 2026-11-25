@@ -53,10 +53,10 @@ test("«Главный ∥ мост»: switch on a chain with sub-chains, stacke
   await page.getByTestId("btn-sub-add").click();
   await expect(page.getByTestId("units-panel")).toBeVisible();
   const pm = page.getByTestId("parallel-main");
-  await expect(pm).toContainText("Главный ∥ мост");
+  await expect(pm).toContainText("Параллельный Главный узел");
   await expect(pm).toHaveAttribute("data-on", "0");
   await pm.hover();
-  await expect(page.getByRole("tooltip").first()).toContainText("главный узел и мост работают одновременно до конечного узла");
+  await expect(page.getByRole("tooltip").first()).toContainText("Главный узел встаёт на один уровень со звеном 1");
   const d = L(page).detail();
   await expect(d.getByTestId("chain-graph")).toHaveAttribute("data-parallel", "0");
   await expect(d.getByTestId("par-badge")).toHaveCount(0);
@@ -151,56 +151,56 @@ test("«Главный ∥ мост» по умолчанию: ⚙ switch -> a c
   expect(errs).toEqual([]);
 });
 
-test("«Прямой режим» + «Главный ∥ мост» on any chain: ordinary chains and an On-Bridge chain without sub-chains", async ({ page }) => {
+test("«Through Главный TUN» + «Параллельный Главный узел» on any chain: ordinary chains and an On-Bridge chain without sub-chains", async ({ page }) => {
   const errs = watchConsole(page);
   await open(page);
   // every chain but the main node has both switches
   for (const cid of ["chain-1", "chain-2", "chain-3", "chain-4"]) {
     await selectChain(page, cid);
-    await expect(page.getByTestId("direct-mode")).toBeVisible();
+    await expect(page.getByTestId("through-main")).toBeVisible();
     await expect(page.getByTestId("parallel-main")).toBeVisible();
   }
   await selectChain(page, "chain-0");
+  await expect(page.getByTestId("through-main")).toHaveCount(0);
   await expect(page.getByTestId("parallel-main")).toHaveCount(0);
 
-  // an ordinary chain without an exit node: "Прямой режим" first, then "Главный ∥ мост" - both on, kept
+  // an ordinary chain without an exit node: turning off "Through Главный TUN", then on "Параллельный Главный узел" -> stacked column!
   await selectChain(page, "chain-2");
-  const dm = page.getByTestId("direct-mode");
+  const tm = page.getByTestId("through-main");
   const pm = page.getByTestId("parallel-main");
-  await expect(dm).toHaveAttribute("data-on", "0");
-  await page.getByTestId("switch-direct-mode").click();
-  await expect(dm).toHaveAttribute("data-on", "1");
+  await expect(tm).toHaveAttribute("data-on", "1");
+  await page.getByTestId("switch-through-main").click();
+  await expect(tm).toHaveAttribute("data-on", "0");
   await page.getByTestId("switch-parallel-main").click();
   await expect(pm).toHaveAttribute("data-on", "1");
-  await expect(dm).toHaveAttribute("data-on", "1");
-  await expect(page.getByTestId("switch-direct-mode")).toBeDisabled();      // the mode keeps the chain direct
-  await expect(page.getByTestId("parallel-main-no-node")).toHaveText("нет конечного узла");
+  await expect(tm).toHaveAttribute("data-on", "0");
+  await expect(page.getByTestId("parallel-main-no-node")).toHaveCount(0);
   await expect(page.getByTestId("parallel-main-default")).toHaveCount(0);
   await expect(page.getByTestId("btn-parallel-reset")).toHaveCount(0);
-  await expect(L(page).detail().getByTestId("chain-graph")).toHaveAttribute("data-parallel", "0");
+  await expectStacked(page);
   await expect(L(page).row("chain-2").getByTestId("chain-direct")).toBeVisible();
   await selectChain(page, "chain-1");                                       // kept when coming back
   await selectChain(page, "chain-2");
   await expect(pm).toHaveAttribute("data-on", "1");
-  await expect(dm).toHaveAttribute("data-on", "1");
-  // "Главный ∥ мост" first on another ordinary chain: "Прямой режим" comes on with it
+  await expect(tm).toHaveAttribute("data-on", "0");
+  // "Параллельный Главный узел" on another ordinary chain: mutually exclusive with Through Главный TUN
   await selectChain(page, "chain-1");
-  await expect(dm).toHaveAttribute("data-on", "0");
+  await expect(tm).toHaveAttribute("data-on", "1");
   await page.getByTestId("switch-parallel-main").click();
   await expect(pm).toHaveAttribute("data-on", "1");
-  await expect(dm).toHaveAttribute("data-on", "1");
-  // off: "Прямой режим" free again (chain-1 had none of its own)
+  await expect(tm).toHaveAttribute("data-on", "0");
+  await expectStacked(page);
+  // off: back to Through Главный TUN (chain-1 had no own tun_bypass)
   await page.getByTestId("switch-parallel-main").click();
   await expect(pm).toHaveAttribute("data-on", "0");
-  await expect(dm).toHaveAttribute("data-on", "0");
-  await expect(page.getByTestId("switch-direct-mode")).toBeEnabled();
+  await expect(tm).toHaveAttribute("data-on", "1");
 
-  // an On-Bridge chain WITHOUT sub-chains (an exit node): both on, the stacked column, no note
+  // an On-Bridge chain WITHOUT sub-chains (an exit node): stacked column, no note
   await selectChain(page, "chain-4");
   await expect(page.getByTestId("units-panel")).toHaveCount(0);
   await page.getByTestId("switch-parallel-main").click();
   await expect(pm).toHaveAttribute("data-on", "1");
-  await expect(dm).toHaveAttribute("data-on", "1");
+  await expect(tm).toHaveAttribute("data-on", "0");
   await expect(page.getByTestId("parallel-main-no-node")).toHaveCount(0);
   await expectStacked(page);
   expect(errs).toEqual([]);
@@ -227,7 +227,7 @@ test("«Главный ∥ мост» on a clone of an On-Bridge chain (exit = t
 
   await page.getByTestId("switch-parallel-main").click();
   await expect(pm).toHaveAttribute("data-on", "1");
-  await expect(page.getByTestId("switch-direct-mode")).toBeDisabled();
+  await expect(page.getByTestId("through-main")).toHaveAttribute("data-on", "0");
   await expect(page.getByTestId("parallel-main-no-node")).toHaveCount(0);
   const note = page.getByTestId("parallel-main-route");
   await expect(note).toHaveText("через On-Bridge узла");

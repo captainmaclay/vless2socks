@@ -14,7 +14,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { errText, useMainEvent } from "../api";
 import { openChain } from "../mods/api";
-import { api, askConfirm, HOLD_TIP, isCode, PROTOS, QK, STATUS_TEXT, useGroups, useNode, useSetNode, withPinned, type Detail, type HoldAction, type Proto } from "./api";
+import { api, askConfirm, HOLD_TIP, isCode, PROTOS, QK, STATUS_TEXT, useGroups, useNode, useSetNode, withPinned, type AwgEngineChoice, type Detail, type HoldAction, type NodeState, type Proto } from "./api";
 import { DeleteDialog, IpHistoryDialog, NewGroupDialog, OnBridgeDialog } from "./NodeDialogs";
 import { UpstreamEditor, type EditorKind } from "./UpstreamDialogs";
 import { ErrorLine, MENU_ITEM, Section, SecretField, StatusDot, listenError } from "./ui";
@@ -37,6 +37,7 @@ export function NodePanel({ sid, onDeleted, onMigrate }: { sid: string; onDelete
         <Killswitch n={n} />
         <Flags n={n} onOnBridge={() => setDlg("onbridge")} onMigrate={onMigrate} onNewGroup={() => setDlg("group")} />
       </div>
+      {n.proto === "amneziawg" && <AwgSection n={n} />}
       <Upstream n={n} onEdit={(k) => setDlg(k)} />
       <NodeLog sid={sid} />
       {dlg === "iphist" && <IpHistoryDialog sid={sid} name={n.name} onClose={() => setDlg(null)} />}
@@ -70,13 +71,17 @@ function Header({ n, onDelete }: { n: Detail; onDelete: () => void }) {
     } finally { setBusy(false); }
   };
   const on = n.running || n.state === "starting";
+  const effectiveState: NodeState = n.state === "error" || (n.unhealthy && n.state !== "stopped" && n.state !== "stopping") ? "error" : n.state;
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border bg-card/40 p-3">
       <div className="flex min-w-0 flex-1 flex-col gap-1.5">
         <div className="flex items-center gap-2">
-          <StatusDot state={n.state} testid="node-status-dot" />
-          <span className="text-sm font-medium" data-testid="node-status-text" data-state={n.state}>{STATUS_TEXT(n)}</span>
+          <StatusDot state={effectiveState} testid="node-status-dot" />
+          <span className={cn("text-sm font-medium", effectiveState === "error" && "text-destructive")} data-testid="node-status-text" data-state={effectiveState}>{STATUS_TEXT(n)}</span>
         </div>
+        {(effectiveState === "error" || n.unhealthy) && n.upstream_reason && (
+          <div className="text-xs text-destructive" data-testid="node-awg-error">{n.upstream_reason}</div>
+        )}
         {n.reserve_reason && <div className="text-xs text-peach" data-testid="node-reserve-reason">{n.reserve_reason}</div>}
         <HoldLine n={n} />
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
@@ -383,6 +388,75 @@ function GroupMenu({ n, onNew }: { n: Detail; onNew: () => void }) {
         <button type="button" className={MENU_ITEM} data-testid="node-group-new" onClick={() => { setOpen(false); onNew(); }}>➕ Новая группа…</button>
       </PopoverContent>
     </Popover>
+  );
+}
+
+// ── AmneziaWG: engine selector, active backend badge, real HTTP/TLS/UDP probe strip ──
+function AwgSection({ n }: { n: Detail }) {
+  const setNode = useSetNode();
+  const [busy, setBusy] = useState(false);
+  const probe = n.awg_probe;
+  const changeEngine = async (val: AwgEngineChoice) => {
+    setBusy(true);
+    try {
+      const r = await api.patch(n.sid, { awg_engine: val });
+      setNode(r.node);
+      if (n.running) toast.info("Движок сохранён — перезапустите узел для применения");
+    } catch (e) {
+      toast.error(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const probeBadge = (label: string, ok: boolean | null, testid: string) => {
+    const val = ok === true ? "1" : ok === false ? "0" : "na";
+    const cls = ok === true
+      ? "bg-ok/15 text-ok"
+      : ok === false
+        ? "bg-destructive/15 text-destructive"
+        : "bg-muted text-muted-foreground";
+    const mark = ok === true ? "✓" : ok === false ? "✕" : "—";
+    return (
+      <span data-testid={testid} data-ok={val} className={cn("rounded px-1.5 py-0.5 font-mono text-[11px] font-medium", cls)}>
+        {label} {mark}
+      </span>
+    );
+  };
+  return (
+    <Section title="AmneziaWG" testid="node-awg-block">
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        <label className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-muted-foreground">Движок:</span>
+          <select data-testid="node-awg-engine" value={n.awg_engine ?? ""} disabled={busy}
+            onChange={(e) => void changeEngine(e.target.value as AwgEngineChoice)}
+            className="h-8 max-w-full rounded-md border bg-background px-2 text-xs outline-none focus-visible:ring-[3px] focus-visible:ring-ring/40">
+            <option value="">По умолчанию (из настроек)</option>
+            <option value="auto">Авто (подбор и резерв)</option>
+            <option value="mihomo">Mihomo (Clash Meta)</option>
+            <option value="xray-native">Xray Native</option>
+            <option value="awg-wireproxy">amneziawg-go (awg-wireproxy)</option>
+          </select>
+        </label>
+        {n.running && n.awg_active_engine && (
+          <Badge variant="secondary" data-testid="node-awg-active-engine" className="font-mono text-xs">
+            движок: {n.awg_active_engine}
+          </Badge>
+        )}
+      </div>
+      {probe && (
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5" data-testid="node-awg-probe" data-ok={probe.ok ? "1" : "0"}>
+          {probeBadge("HTTP", probe.tcp_http_ok, "node-awg-probe-http")}
+          {probeBadge("TLS", probe.tls_ok, "node-awg-probe-tls")}
+          {probeBadge("UDP", probe.udp_ok, "node-awg-probe-udp")}
+          {probe.ms != null && (
+            <span className="font-mono text-xs text-muted-foreground" data-testid="node-awg-probe-ms">{probe.ms} мс</span>
+          )}
+          {!probe.ok && probe.error && (
+            <span className="text-xs text-destructive" data-testid="node-awg-probe-error">{probe.error}</span>
+          )}
+        </div>
+      )}
+    </Section>
   );
 }
 

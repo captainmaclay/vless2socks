@@ -97,7 +97,9 @@ test("proxies: rename and reorder (inline), order validation", async ({ page }) 
   const p = await open(page, "Proxy-3");
   await p.getByTestId("node-name-edit").click();
   await p.getByTestId("node-name-input").fill("Хельсинки мост");
+  const renamed = page.waitForResponse((resp) => resp.request().method() === "PATCH" && resp.url().endsWith("/api/main/proxies/Proxy-3"), { timeout: 20_000 });
   await p.getByTestId("node-name-input").press("Enter");
+  expect((await renamed).ok()).toBe(true);
   await expect(p.getByTestId("node-name")).toHaveText("Хельсинки мост");
   await expect(page.getByTestId("proxies-tab-Proxy-3")).toContainText("Хельсинки мост");
   await p.getByTestId("node-order-edit").click();
@@ -108,7 +110,9 @@ test("proxies: rename and reorder (inline), order validation", async ({ page }) 
   await p.getByTestId("node-order-save").click();
   await expect(p.getByTestId("node-order-error")).toHaveText("Введите число");
   await p.getByTestId("node-order-input").fill("1,5");
+  const reordered = page.waitForResponse((resp) => resp.request().method() === "PATCH" && resp.url().endsWith("/api/main/proxies/Proxy-3"), { timeout: 20_000 });
   await p.getByTestId("node-order-save").click();
+  expect((await reordered).ok()).toBe(true);
   await expect(p.getByTestId("node-order")).toHaveText("#1.5");
   const ids = await page.locator('[data-testid^="proxies-tab-"]').evaluateAll((els) => els.map((e) => e.getAttribute("data-testid")!.slice(12)));
   expect(ids.slice(0, 3)).toEqual(["Proxy-1", "Proxy-3", "Proxy-2"]);

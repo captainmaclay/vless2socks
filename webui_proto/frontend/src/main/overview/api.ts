@@ -14,6 +14,22 @@ export interface CardRow {
   transitioning: boolean; reserved: string; system_proxy: boolean;
   /** "Напрямую, мимо TUN" (instances.json "tun_bypass") - the ↗ mark */
   tun_bypass?: boolean;
+  healthy?: boolean;
+  unhealthy?: boolean;
+  upstream_reason?: string;
+  proto?: string;
+  awg_engine?: string;
+  awg_active_engine?: string;
+  awg_probe?: {
+    ok: boolean;
+    tcp_http_ok: boolean;
+    tls_ok: boolean;
+    udp_ok: boolean | null;
+    ms: number | null;
+    stage: string;
+    error: string;
+    checked_at: number;
+  } | null;
 }
 export interface HeaderRow {
   kind: "header"; key: string; section: string; icon: string; name: string; count_text: string; count: number;

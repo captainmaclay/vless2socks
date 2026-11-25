@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Globe2, Loader2, Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2, TriangleAlert, X } from "lucide-react";
+import { ChevronDown, Globe2, Loader2, Plus, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert, X } from "lucide-react";
 import { toast } from "sonner";
 import { ChainSpeedSection } from "@/components/ChainSpeed";
 import { Button } from "@/components/ui/button";
@@ -66,6 +66,7 @@ export function SettingsDialog({ state }: { state: AppState }) {
         <ParallelNodesSection state={state} />
         <Reserve2Section state={state} />
         <DonorSection state={state} />
+        <SharedVlessSection state={state} />
         <ParallelDefaultSection state={state} />
         <ChainSpeedSection state={state} />
         <section className="flex flex-col gap-2 rounded-xl border bg-card p-4">
@@ -85,11 +86,56 @@ export function SettingsDialog({ state }: { state: AppState }) {
             </Button>
           </div>
         </section>
+        <AdvancedSection state={state} />
         <DialogFooter>
           <Button variant="secondary" onClick={() => openSettings(false)}>{T.sets_close}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** ⚙ "Расширенные настройки": collapsible section for advanced TUN / network options. */
+function AdvancedSection({ state }: { state: AppState }) {
+  const activeCount = state.tun_allow_tethering_adapters ? 1 : 0;
+  return (
+    <details data-testid="chains-advanced-section" className="group rounded-xl border bg-card">
+      <summary
+        data-testid="chains-advanced-toggle"
+        className="flex cursor-pointer list-none items-center gap-2 p-4 text-sm font-semibold select-none [&::-webkit-details-marker]:hidden"
+      >
+        <SlidersHorizontal className="size-4 shrink-0 text-muted-foreground" />
+        <span className="flex-1">{T.chains_advanced_head}</span>
+        {activeCount > 0 && (
+          <span data-testid="chains-advanced-badge" className="text-xs font-normal text-muted-foreground tabular">
+            · {activeCount}
+          </span>
+        )}
+        <ChevronDown className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180" />
+      </summary>
+      <div className="flex flex-col gap-3 border-t px-4 pt-3 pb-4">
+        <TunTetheringRow state={state} />
+      </div>
+    </details>
+  );
+}
+
+/** ⚙ "Разрешить USB-тетеринг / PdaNet для TUN": settings "tun_allow_tethering_adapters" (no key - off). */
+function TunTetheringRow({ state }: { state: AppState }) {
+  const act = useAct();
+  const on = !!state.tun_allow_tethering_adapters;
+  return (
+    <div data-testid="tun-tethering-section" data-on={on ? "1" : "0"} className="flex flex-col gap-2">
+      <label className="flex cursor-pointer items-center gap-2">
+        <span className="flex-1 text-sm font-semibold">{T.tun_tethering_setting}</span>
+        <Switch
+          data-testid="tun-tethering-switch"
+          checked={on}
+          onCheckedChange={(v) => void act(() => api.putTunTethering(v), v ? T.tun_tethering_on : T.tun_tethering_off)}
+        />
+      </label>
+      <p data-testid="tun-tethering-hint" className="text-xs text-muted-foreground">{T.tun_tethering_hint}</p>
+    </div>
   );
 }
 
@@ -143,6 +189,22 @@ function DonorSection({ state }: { state: AppState }) {
           onCheckedChange={(v) => void act(() => api.putDonorNodes(v), v ? T.donor_on : T.donor_off)} />
       </label>
       <p data-testid="donor-hint" className="text-xs text-muted-foreground">{T.donor_hint}</p>
+    </section>
+  );
+}
+
+/** ⚙ "Общие VLESS-прокси Главного и Резервного": settings "main_reserve_shared_vless" (no key - on). */
+function SharedVlessSection({ state }: { state: AppState }) {
+  const act = useAct();
+  const on = state.main_reserve_shared_vless !== false;
+  return (
+    <section data-testid="shared-vless-section" data-on={on ? "1" : "0"} className="flex flex-col gap-2 rounded-xl border bg-card p-4">
+      <label className="flex cursor-pointer items-center gap-2">
+        <span className="flex-1 text-sm font-semibold">{T.shared_vless_setting}</span>
+        <Switch data-testid="shared-vless-switch" checked={on}
+          onCheckedChange={(v) => void act(() => api.putSharedVless(v), v ? T.shared_vless_on : T.shared_vless_off)} />
+      </label>
+      <p data-testid="shared-vless-hint" className="text-xs text-muted-foreground">{T.shared_vless_hint}</p>
     </section>
   );
 }

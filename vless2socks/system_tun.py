@@ -371,6 +371,7 @@ class SystemTunManager:
         self.dir = Path(base_dir or runtime_dir())
         self.exe = exe
         self.error = ""
+        self._error_at = 0.0
         self._starting_since = 0.0
         #: подменяется в тестах: (url, body, headers, timeout) -> (код ответа, текст)
         self.http_put: Callable[[str, bytes, dict[str, str], float], tuple[int, str]] = _http_put
@@ -405,9 +406,14 @@ class SystemTunManager:
         if state == "running":
             self._starting_since = 0.0
             self.error = ""
-        error = msg if state == "stopped" else ""
-        if state == "stopped" and not error:
-            error = self.error
+            self._error_at = 0.0
+        if state == "stopped":
+            if self.error and self._error_at >= ts:
+                error = self.error
+            else:
+                error = msg or self.error
+        else:
+            error = ""
         port = int(spec.get("socks_port") or 0)
         running = state == "running"
         return {
@@ -426,6 +432,7 @@ class SystemTunManager:
     # ── запуск ──
     def _fail(self, text: str) -> bool:
         self.error = text
+        self._error_at = time.time()
         self._starting_since = 0.0
         log.warning("системный TUN: %s", text)
         return False
@@ -435,7 +442,7 @@ class SystemTunManager:
         True - помощник запущен; дождаться адаптера - wait_started()."""
         if sys.platform != "win32":
             return self._fail("системный TUN сделан только для Windows")
-        from .amneziawg import AmneziaWGError, ensure_mihomo, physical_interface
+        from .amneziawg import AmneziaWGError, allow_tethering_enabled, ensure_mihomo, physical_interface
         try:
             exe = Path(self.exe) if self.exe else ensure_mihomo()
         except AmneziaWGError as exc:
@@ -443,7 +450,10 @@ class SystemTunManager:
         egress = str(spec.egress or "").strip() or physical_interface(force=True)
         if not egress:
             # без физического выхода DIRECT ушёл бы в наш же TUN (петля) - не поднимаем
-            return self._fail("не найден физический интерфейс (Wi-Fi / Ethernet) с выходом в интернет")
+            msg = "не найден физический интерфейс (Wi-Fi / Ethernet) с выходом в интернет"
+            if not allow_tethering_enabled():
+                msg += " (для USB-тетеринга / PdaNet включите опцию в ⚙ → Расширенные настройки)"
+            return self._fail(msg)
         if self.status(probe=False)["state"] in ("running", "starting"):
             self.stop(wait=8.0)
         spec = SystemTunSpec(socks_port=int(spec.socks_port), tun_name=spec.tun_name or TUN_NAME,
@@ -485,11 +495,14 @@ class SystemTunManager:
         log.info("системный TUN %s: весь IPv4 -> SOCKS5 127.0.0.1:%s; DIRECT через %s; прямые программы: %s",
                  spec.tun_name, spec.socks_port, egress, ", ".join(_program_paths(spec.direct_programs)) or "-")
         self.error = ""
+        self._error_at = 0.0
         rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", args, str(self.dir), 0)
         if rc <= 32:
             if rc == 5:
                 return self._fail("запрос прав администратора (UAC) отклонён — без них TUN не создать")
             return self._fail(f"не удалось запустить помощник TUN (код {rc})")
+        self.error = ""
+        self._error_at = 0.0
         self._starting_since = time.time()
         return True
 

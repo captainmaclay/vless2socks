@@ -281,19 +281,25 @@ export const T = {
   direct_mode_main: "Прямой режим: главный узел всегда идёт напрямую",
   direct_mode_par: "Прямой режим: в режиме «Главный ∥ мост» цепочка всегда идёт напрямую - главный узел работает рядом с мостом, а не перед ним",
   direct_badge: "прямой",
+  // "Through Главный TUN" + "Параллельный Главный узел": 2 toggles in the chain header
+  through_main: "Through Главный TUN",
+  through_main_tip: "Главный узел (System TUN) становится первым звеном перед цепочкой: при включении автоматически включает Главный узел, снимает блокирующие флаги и запускает цепочку; выключение переводит цепочку в прямой режим (мимо TUN)",
+  through_main_on: (n: string) => `"${n}": Through Главный TUN включён`,
+  through_main_on_actions: (_n: string, actions: string[]) => `Through Главный TUN включён: ${actions.join(", ")}`,
+  through_main_off: (_n: string) => "Through Главный TUN выключен (прямой режим, мимо TUN)",
   // the main node as the first link of a chain (Chain.via_main, 17.11.2026)
   via_badge: "TUN",
   via_title: "Главный узел",
-  via_tip: (port: number, entry: string) => `Трафик цепочки идёт через главный узел: узел звена 1 «${entry}» выходит к своему серверу через системный TUN (v2s-system → :${port}). Чтобы цепочка шла мимо, включите «Прямой режим»`,
+  via_tip: (port: number, entry: string) => `Трафик цепочки идёт через главный узел: узел звена 1 «${entry}» выходит к своему серверу через системный TUN (v2s-system → :${port}). Чтобы цепочка шла мимо, выключите «Through Главный TUN»`,
   via_through: (name: string) => `через цепочку «${name}»`,
   via_now: (n: string) => `выход: ${n}`,
   via_down: "главный узел не работает - цепочка может не работать",
   via_down_short: "главный узел не работает",
   via_starting: "TUN поднимается",
   via_open: "Щелчок - открыть главный узел",
-  // "Главный ∥ мост" (On-Bridge chains, 17.11.2026): the main node and the bridge work at once up to the exit node
-  par_mode: "Главный ∥ мост",
-  par_tip: "главный узел и мост работают одновременно до конечного узла; при смене моста трафик держит главный узел. Включает и «Прямой режим»",
+  // "Параллельный Главный узел": the main node stands on level 1 alongside hop 1 (any chain)
+  par_mode: "Параллельный Главный узел",
+  par_tip: "Главный узел встаёт на один уровень со звеном 1 (параллельно): оба пути работают одновременно; при включении Главный узел (System TUN) и цепочка запускаются автоматически",
   par_no_node: "нет конечного узла",
   par_no_node_tip: "У цепочки нет конечного узла (звена-узла, к серверу которого ведёт мост): «Главный ∥ мост» сохранён и включает «Прямой режим», а параллельные пути заработают, когда у цепочки появится конечный узел",
   par_route: "через On-Bridge узла",
@@ -458,11 +464,25 @@ export const T = {
   rc_donors_head: "Доноры сейчас",
   rc_donor_line: (role: string) => `${role}:`,
   donor_total: (p: string, c: string, role: string) => `через донора «${p}» из «${c}» (${role})`,
-  par_main_tip: (end: string) => `Главный узел работает параллельно с мостом: оба ведут к конечному узлу «${end}», трафик распределяется по обоим`,
+  // "Общие VLESS-прокси Главного и Резервного"
+  shared_vless_setting: "Общие VLESS-прокси Главного и Резервного",
+  shared_vless_hint: "Главный и Резервные узлы могут занимать одни и те же рабочие VLESS-прокси, постепенно переключаться на них после настройки связи до конечной точки и передавать сигнал донорам и сабцепочкам при устойчивой работе",
+  shared_vless_on: "Общие VLESS-прокси Главного и Резервного включены",
+  shared_vless_off: "Общие VLESS-прокси Главного и Резервного выключены",
+  // ⚙ "Расширенные настройки"
+  chains_advanced_head: "Расширенные настройки",
+  tun_tethering_setting: "Разрешить USB-тетеринг / PdaNet для TUN",
+  tun_tethering_hint: "Если Wi-Fi и Ethernet отключены, Системный TUN (v2s-system) и AWG смогут использовать активный адаптер USB-тетеринга / PdaNet Broadband с маршрутом по умолчанию 0.0.0.0/0. Виртуальные адаптеры VPN, TUN, Hyper-V и VMware по-прежнему исключены.",
+  tun_tethering_on: "USB-тетеринг / PdaNet для TUN разрешён",
+  tun_tethering_off: "USB-тетеринг / PdaNet для TUN запрещён",
+  par_main_tip: (end: string) => (end
+    ? `Главный узел работает параллельно с первым звеном: оба ведут к «${end}», трафик распределяется по обоим`
+    : "Главный узел работает параллельно с первым звеном цепочки: трафик распределяется по обоим"),
   par_dead: "путь не работает - трафик идёт по второму",
   par_units_note: "главный узел работает параллельно со всеми единицами",
-  par_on: (n: string) => `"${n}": главный узел ∥ мост`,
-  par_off: (n: string) => `"${n}": только мост`,
+  par_on: (n: string) => `"${n}": Параллельный Главный узел включён`,
+  par_on_actions: (_n: string, actions: string[]) => `Параллельный Главный узел включён: ${actions.join(", ")}`,
+  par_off: (n: string) => `"${n}": Параллельный Главный узел выключен`,
   par_src_default: "по умолчанию",
   par_src_default_tip: "значение берётся из ⚙ «Главный ∥ мост по умолчанию»; переключатель здесь задаст своё значение цепочки",
   par_reset: "Сбросить к умолчанию",
@@ -513,7 +533,7 @@ export const T = {
   fo_sets_now: (names: string) => `Наборы: ${names}`,
   fo_sets_none: "Наборы: -",
   fo_sets_choose: "Выбрать…",
-  fo_sets_hint: "Используются по умолчанию при создании сабцепочек и для Стандартной отказоустойчивости цепочек SystemProfile; мосты из России и Беларуси не берутся",
+  fo_sets_hint: "Используются по умолчанию при создании сабцепочек и для Стандартной отказоустойчивости цепочек SystemProfile; узлы из России и Беларуси не берутся, пока не разрешены в ⚙ цепочки",
   fo_sets_title: "Bridge отказоустойчивости: наборы избранного",
   fo_sets_saved: (names: string) => `Bridge отказоустойчивости: ${names}`,
   dd_head: "Копии AmneziaWG",
@@ -553,6 +573,16 @@ export const T = {
   update_ask: "Обновить мод \"Цепочки\" сейчас?",
   update_ask_text: "Все цепочки будут переподняты: соединения через них прервутся на несколько секунд.",
   update_started: "Обновляю мод - окно откроется заново",
+  // per-chain ⚙ settings dialog
+  chain_settings_tip: "Настройки цепочки",
+  chain_settings_title: (name: string) => `Настройки цепочки · ${name}`,
+  chain_non_ru_by_label: "Исключить узлы из России и Беларуси",
+  chain_non_ru_by_hint_on: "Включено: для всех звеньев, мостов, сабцепочек и резервов этой цепочки узлы из России и Беларуси исключаются (Cloudflare WARP не блокируется).",
+  chain_non_ru_by_hint_off: "Выключено: для всех звеньев, мостов, сабцепочек и резервов этой цепочки разрешены любые узлы, включая Россию и Беларусь.",
+  chain_non_ru_by_on: (name: string) => `${name}: узлы из России и Беларуси исключены`,
+  chain_non_ru_by_off: (name: string) => `${name}: разрешены узлы из России и Беларуси`,
+  chain_allow_ru_by_badge: "RU/BY разрешены",
+  chain_allow_ru_by_badge_tip: "В ⚙ этой цепочки отключён запрет узлов с IP в России и Беларуси",
 };
 
 export const PROTO_TITLES: Record<string, string> = {
@@ -601,6 +631,10 @@ export const MODS_MENU_T = {
     donor_hint: "Если у Главного или Резервного узла звено мертво (свой прокси и все резервы), временно взять живой прокси другой цепочки; вернуть, когда своё проработает минуту",
     donor_on: "Донор прокси вне очереди включён",
     donor_off: "Донор прокси вне очереди выключен",
+    shared_vless: "Общие VLESS-прокси Главного и Резервного",
+    shared_vless_hint: "Главный и Резервные узлы могут занимать одни и те же рабочие VLESS-прокси, постепенно переключаться на них после настройки связи и передавать сигнал донорам и сабцепочкам",
+    shared_vless_on: "Общие VLESS-прокси Главного и Резервного включены",
+    shared_vless_off: "Общие VLESS-прокси Главного и Резервного выключены",
   },
   en: {
     menu: "Mods settings",
@@ -627,6 +661,10 @@ export const MODS_MENU_T = {
     donor_hint: "When a hop of the main node or a reserve node is dead (its proxy and every reserve), borrow a live proxy of another chain for a while; give it back once its own works for a minute",
     donor_on: "Out-of-turn donor proxy on",
     donor_off: "Out-of-turn donor proxy off",
+    shared_vless: "Shared Main & Reserve VLESS proxies",
+    shared_vless_hint: "Main and Reserve nodes may share working VLESS proxies, gradually converge on them after endpoint setup, and signal donors and sub-chains once stable",
+    shared_vless_on: "Shared Main & Reserve VLESS proxies on",
+    shared_vless_off: "Shared Main & Reserve VLESS proxies off",
   },
 };
 export const modsMenuT = (lang?: string) => (lang === "en" ? MODS_MENU_T.en : MODS_MENU_T.ru);

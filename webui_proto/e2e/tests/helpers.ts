@@ -97,6 +97,13 @@ export const TID = {
   donorHint: "donor-hint",
   modsDonorRow: "mods-donor-row",
   modsDonor: "mods-donor",
+  // «Общие VLESS-прокси Главного и Резервного»
+  sharedVlessSection: "shared-vless-section",
+  sharedVlessSwitch: "shared-vless-switch",
+  sharedVlessHint: "shared-vless-hint",
+  modsSharedVlessRow: "mods-shared-vless-row",
+  modsSharedVless: "mods-shared-vless",
+  modsSharedVlessHint: "mods-shared-vless-hint",
 } as const;
 
 export const L = (page: Page) => {

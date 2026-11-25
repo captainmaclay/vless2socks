@@ -97,6 +97,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="показать сгенерированный конфиг xray (без UUID и паролей) и выйти",
     )
     p.add_argument(
+        "--awg-engine",
+        choices=["auto", "mihomo", "xray-native", "awg-wireproxy"],
+        default=None,
+        help="движок AmneziaWG: auto (по умолчанию), mihomo, xray-native, awg-wireproxy",
+    )
+    p.add_argument(
+        "--tun-bypass",
+        action="store_true",
+        default=False,
+        help="направлять прямой UDP AmneziaWG мимо System TUN через физический интерфейс",
+    )
+    p.add_argument(
+        "--bind-interface",
+        metavar="NAME",
+        default=None,
+        help="сетевой интерфейс для прямого UDP AmneziaWG (auto-physical или имя адаптера)",
+    )
+    p.add_argument(
         "--init-config", metavar="FILE",
         help="записать шаблон config.json и выйти",
     )
@@ -178,20 +196,147 @@ async def run_server(config: AppConfig) -> int:
     return await _run_with_python(config)
 
 
+def _read_raw_config_dict(path: str | Path | None) -> dict:
+    """Прочитать исходный JSON-словарь config.json для опций, которых нет в полях AppConfig."""
+    if not path:
+        return {}
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _apply_awg_options(config: AppConfig, args=None, raw_cfg: dict | None = None) -> None:
+    """Перенести опции AmneziaWG (CLI + JSON) в ``config.extra``."""
+    raw = raw_cfg if isinstance(raw_cfg, dict) else {}
+    extra = config.extra
+
+    cli_engine = getattr(args, "awg_engine", None) if args is not None else None
+    cfg_engine = raw.get("awg_engine") or raw.get("awgEngine")
+    if cli_engine:
+        extra["awg_engine"] = str(cli_engine).strip().lower()
+    elif cfg_engine and not extra.get("awg_engine"):
+        extra["awg_engine"] = str(cfg_engine).strip().lower()
+
+    cli_bypass = bool(getattr(args, "tun_bypass", False)) if args is not None else False
+    cfg_bypass = bool(raw.get("tun_bypass") or raw.get("tunBypass"))
+    sys_mode = str(raw.get("system_tun_mode") or raw.get("systemTunMode") or extra.get("system_tun_mode") or "").strip().lower()
+    if cli_bypass or cfg_bypass or sys_mode == "direct":
+        extra["tun_bypass"] = True
+    if sys_mode:
+        extra["system_tun_mode"] = sys_mode
+
+    cli_bind = getattr(args, "bind_interface", None) if args is not None else None
+    cfg_bind = raw.get("bind_interface")
+    if cfg_bind is None:
+        cfg_bind = raw.get("bindInterface")
+    if cfg_bind is None:
+        cfg_bind = raw.get("awg_bind_interface")
+    if cli_bind is not None:
+        extra["bind_interface"] = str(cli_bind).strip()
+    elif cfg_bind is not None and "bind_interface" not in extra:
+        extra["bind_interface"] = str(cfg_bind).strip()
+
+
+async def start_awg_backend(config: AppConfig, *, base_dir: str | Path | None = None):
+    """Подобрать и запустить движок AmneziaWG с учётом ``awg_engine``, ``tun_bypass`` и ``bind_interface``.
+
+    При ``awg_engine == "auto"`` автоматически пробует следующий движок из ``fallback_order``,
+    если предыдущий не смог подняться. Печатает маркер ``AWG_ENGINE=<engine>`` в stdout.
+    """
+    from vless2socks import amneziawg, awg_backends
+
+    via = str(getattr(config, "bridge_via", "") or "").strip()
+    extra = getattr(config, "extra", None) or {}
+    preferred = str(
+        extra.get("awg_engine") or getattr(config, "awg_engine", "") or awg_backends.DEFAULT_ENGINE
+    ).strip().lower()
+    tun_bypass = bool(
+        extra.get("tun_bypass")
+        or getattr(config, "tun_bypass", False)
+        or str(extra.get("system_tun_mode") or getattr(config, "system_tun_mode", "")).strip().lower() == "direct"
+    )
+    explicit_bind = (
+        extra.get("bind_interface")
+        if "bind_interface" in extra
+        else getattr(config, "bind_interface", None)
+    )
+    explicit_bind_str = str(explicit_bind or "").strip()
+
+    # Не подставляем bind_interface из tun_bypass до fallback_order:
+    # awg-wireproxy обходит System TUN по имени процесса (direct_programs), а xray-native — через sendThrough=auto.
+    # Явный пользовательский bind_interface по-прежнему передаётся в fallback_order и отклоняет неподдерживающие движки.
+    candidates = awg_backends.fallback_order(
+        preferred,
+        config.server,
+        via=via,
+        bind_interface=explicit_bind_str,
+        base_dir=base_dir,
+    )
+    if not candidates:
+        if preferred == "auto":
+            # Даём mihomo шанс доскачать бинарник через ensure_mihomo() или выдать понятную ошибку.
+            candidates = ["mihomo"]
+        else:
+            raise AmneziaWGError(f"движок AmneziaWG «{preferred}» недоступен")
+
+    supports_bind_map = {
+        b["id"]: bool(b.get("supports_bind"))
+        for b in awg_backends.available_backends(base_dir=base_dir)
+    }
+
+    last_exc: Exception | None = None
+    for idx, eng in enumerate(candidates):
+        if supports_bind_map.get(eng, False):
+            if not via and tun_bypass and not explicit_bind_str:
+                eng_bind = amneziawg.BIND_AUTO
+            else:
+                eng_bind = explicit_bind
+        else:
+            eng_bind = None
+
+        backend = awg_backends.create_backend(
+            eng,
+            config.server,
+            via=via,
+            bind_interface=eng_bind,
+            base_dir=base_dir,
+        )
+        try:
+            await backend.start()
+        except (AmneziaWGError, OSError) as exc:
+            last_exc = exc
+            if preferred == "auto" and idx + 1 < len(candidates):
+                log.warning(
+                    "AmneziaWG: движок %s не запустился (%s) — переключаюсь на %s",
+                    eng, exc, candidates[idx + 1],
+                )
+                continue
+            if isinstance(exc, AmneziaWGError):
+                raise
+            raise AmneziaWGError(str(exc)) from None
+
+        if isinstance(config.extra, dict):
+            config.extra["awg_engine"] = backend.engine
+        print(f"AWG_ENGINE={backend.engine}", flush=True)
+        log.info("AWG_ENGINE=%s", backend.engine)
+        return backend
+
+    raise AmneziaWGError(str(last_exc or "не удалось запустить ни один движок AmneziaWG"))
+
+
 @contextlib.asynccontextmanager
 async def openvpn_tunnel(config: AppConfig):
     """Поднять туннель до xray, если он нужен, иначе ничего.
 
-    OpenVPN: xray привязывается к адаптеру туннеля. AmneziaWG: xray ходит в SOCKS5
-    mihomo на 127.0.0.1 (xray этот протокол не знает, см. amneziawg.py).
+    OpenVPN: xray привязывается к адаптеру туннеля. AmneziaWG: поднимается один из
+    движков ``awg_backends`` (``mihomo``, ``xray-native`` или ``awg-wireproxy``).
     """
     from vless2socks.url import AmneziaWGServer, OpenVPNServer
 
     if isinstance(config.server, AmneziaWGServer):
-        from vless2socks.amneziawg import AmneziaWGTunnel
-
-        awg = AmneziaWGTunnel(config.server, via=getattr(config, "bridge_via", "") or "")
-        await awg.start()
+        awg = await start_awg_backend(config)
         try:
             yield awg
         finally:
@@ -279,11 +424,12 @@ async def _run_with_xray(config: AppConfig, choice, tunnel=None) -> int:
     supervisor = asyncio.ensure_future(process.supervise())
     try:
         # Event-driven (CPU 19.11.2026): wake on the stop event / xray's supervisor ending; the 0.5 s tick only
-        # while a tunnel (OpenVPN / AmneziaWG) is watched - its done() is a poll, and a broken tunnel must exit fast.
-        tick = 0.5 if tunnel is not None else IDLE_TICK_S
+        # while an external tunnel (OpenVPN / AmneziaWG) is watched - its done() is a poll, and a broken tunnel must exit fast.
+        watch_tunnel = tunnel is not None and not getattr(tunnel, "is_in_process", False)
+        tick = 0.5 if watch_tunnel else IDLE_TICK_S
         while not stop.is_set() and not supervisor.done():
-            if tunnel is not None and tunnel.done():
-                label = "AmneziaWG" if type(tunnel).__name__ == "AmneziaWGTunnel" else "OpenVPN"
+            if watch_tunnel and tunnel.done():
+                label = "AmneziaWG" if (type(tunnel).__name__ == "AmneziaWGTunnel" or hasattr(tunnel, "engine")) else "OpenVPN"
                 log.error("%s: туннель оборвался (%s)", label, (tunnel.log_tail() or ["—"])[-1])
                 return 2
             await _wait_any(stop.wait(), supervisor, timeout=tick)
@@ -530,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Подробности: запустите с --doctor", file=sys.stderr)
         return 1
 
+    _apply_awg_options(config, args=args, raw_cfg=_read_raw_config_dict(args.config))
     setup_logging(config.log_level)
 
     if args.print_xray_config:

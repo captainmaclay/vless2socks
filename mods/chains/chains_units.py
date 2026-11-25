@@ -72,7 +72,7 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -106,7 +106,33 @@ POOL_SWEEPS = 2
 # until the sweep ends (released at once) or this long (a sweep that died)
 RESERVE_S = 60.0
 _POOL_SWEEP = threading.BoundedSemaphore(POOL_SWEEPS)
+# 19.11.2026: Units._many took a NEW ThreadPoolExecutor on every tick of every chain (threads made and joined every
+# ~2 s per chain); now one lazy pool per mod process, shared by every Units, closed by shutdown_many_pool() when the
+# mod stops (Watcher.stop). Each call still runs at most `workers` of its ports at once (its own window), so the
+# parallelism of one call is as before; the cap leaves room for POOL_SWEEPS whole-pool sweeps and the ticks at once.
+MANY_MAX_WORKERS = POOL_SWEEPS * POOL_WORKERS + 32
+_MANY_POOL: Optional[ThreadPoolExecutor] = None
+_MANY_LOCK = threading.Lock()
+
+
+def _many_pool() -> ThreadPoolExecutor:
+    """The shared probe pool of _many, made on first use (again after shutdown_many_pool)."""
+    global _MANY_POOL
+    with _MANY_LOCK:
+        if _MANY_POOL is None:
+            _MANY_POOL = ThreadPoolExecutor(max_workers=MANY_MAX_WORKERS, thread_name_prefix="chains-many")
+        return _MANY_POOL
+
+
+def shutdown_many_pool() -> None:
+    """The mod stops: the shared pool takes no more work, its threads end after the probes in flight (no wait)."""
+    global _MANY_POOL
+    with _MANY_LOCK:
+        pool, _MANY_POOL = _MANY_POOL, None
+    if pool is not None:
+        pool.shutdown(wait=False)
 SOCKET_SCHEME = "socket:"
+_MAIN_PAR_ID = getattr(chains_model, "MAIN_PARALLEL_ID", "@main")
 ON_DEMAND_GAP_S = 60.0                           # lean startup: a bridge started on demand is not started again
                                                  # (and the next ones wait) for this long while NODE_LIST shows it
                                                  # stopped
@@ -152,10 +178,10 @@ ALL_BUSY = "все мосты пула заняты другими цепочк�
 
 
 class _Claim:
-    __slots__ = ("cid", "uid", "who", "rank", "since")
+    __slots__ = ("cid", "uid", "who", "rank", "since", "shared")
 
-    def __init__(self, cid: str, uid: str, who: str, rank: tuple, since: float) -> None:
-        self.cid, self.uid, self.who, self.rank, self.since = cid, uid, who, rank, since
+    def __init__(self, cid: str, uid: str, who: str, rank: tuple, since: float, shared: bool = False) -> None:
+        self.cid, self.uid, self.who, self.rank, self.since, self.shared = cid, uid, who, rank, since, bool(shared)
 
 
 class BridgeClaims:
@@ -165,6 +191,9 @@ class BridgeClaims:
     - the units of every Units run (uid) and hop 1 of every plain chain the Watcher keeps (uid ""). A unit in
     killswitch keeps its bridge. Every pick (re-pick, on-demand, auto-pick of a plain hop 1, a new sub) skips the
     bridges held by another owner; an owner holds one bridge (a new claim releases its old one).
+    Exception (Main + Reserve shared VLESS): claims with `shared=True` from DIFFERENT chains (`c.cid != cid`) may
+    co-hold the same VLESS bridge without evicting each other; same-chain units and non-shared claims stay strictly
+    single-owner.
     A conflict that is already there (two stored refs on one bridge - an old run, an edit, the main node's plan) is
     settled by `rank` (smaller wins: the main node (System TUN), a manual / locked hop, the active unit), a tie - the
     one that holds it already (it took it first); the loser re-picks (Units: killswitch + re-pick, reason
@@ -175,17 +204,28 @@ class BridgeClaims:
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self.clock = clock
         self._lock = threading.RLock()
-        self._by_sid: dict[str, _Claim] = {}
-        self._resv: dict[str, _Claim] = {}          # sid -> the sweep that probes it now (`since` - its deadline)
+        self._by_sid: dict[str, list[_Claim]] = {}
+        self._resv: dict[str, list[_Claim]] = {}    # sid -> sweeps probing it now (`since` - deadline)
+
+    def _resv_list(self, sid: str) -> list[_Claim]:
+        lst = self._resv.get(sid)
+        if not lst:
+            return []
+        now = self.clock()
+        alive = [r for r in lst if now < r.since]
+        if not alive:
+            self._resv.pop(sid, None)
+            return []
+        if len(alive) != len(lst):
+            self._resv[sid] = alive
+        return alive
 
     def _resv_of(self, sid: str) -> Optional[_Claim]:
-        r = self._resv.get(sid)
-        if r is not None and self.clock() >= r.since:
-            del self._resv[sid]
-            return None
-        return r
+        lst = self._resv_list(sid)
+        return lst[0] if lst else None
 
-    def reserve(self, sids: list, cid: str, uid: str = "", who: str = "", ttl: float = RESERVE_S) -> list:
+    def reserve(self, sids: list, cid: str, uid: str = "", who: str = "", ttl: float = RESERVE_S,
+                shared: bool = False, shared_sids: Optional[set] = None) -> list:
         """A re-pick sweep of (cid, uid) takes the bridges of `sids` that nobody else holds or reserves - for the
         probes of its sweep (no other pick may take them meanwhile). Returns those it reserved (order kept)."""
         out = []
@@ -195,86 +235,153 @@ class BridgeClaims:
                 sid = str(sid or "")
                 if not sid:
                     continue
-                cur = self._by_sid.get(sid)
-                if cur is not None and (cur.cid, cur.uid) != (cid, uid):
+                is_sh = bool(shared or (shared_sids and sid in shared_sids))
+                cur = self._by_sid.get(sid) or []
+                others = [c for c in cur if (c.cid, c.uid) != (cid, uid)]
+                if others and not (is_sh and all(c.shared and c.cid != cid for c in others)):
                     continue
-                r = self._resv_of(sid)
-                if r is not None and (r.cid, r.uid) != (cid, uid):
+                rlist = self._resv_list(sid)
+                rothers = [r for r in rlist if (r.cid, r.uid) != (cid, uid)]
+                if rothers and not (is_sh and all(r.shared and r.cid != cid for r in rothers)):
                     continue
-                self._resv[sid] = _Claim(cid, uid, who or f"{cid}/{uid or 'hop 1'}", (), until)
+                kept = [r for r in rothers if is_sh and r.shared and r.cid != cid]
+                self._resv[sid] = kept + [_Claim(cid, uid, who or f"{cid}/{uid or 'hop 1'}", (), until, shared=is_sh)]
                 out.append(sid)
         return out
 
     def unreserve(self, cid: str, uid: str = "") -> None:
         with self._lock:
-            for s in [s for s, r in self._resv.items() if (r.cid, r.uid) == (cid, uid)]:
-                del self._resv[s]
+            for s in list(self._resv):
+                kept = [r for r in self._resv[s] if (r.cid, r.uid) != (cid, uid)]
+                if kept:
+                    self._resv[s] = kept
+                else:
+                    del self._resv[s]
 
-    def reserved_by_others(self, cid: str, uid: str = "") -> set:
+    def reserved_by_others(self, cid: str, uid: str = "", shared_sids: Optional[set] = None) -> set:
         with self._lock:
-            return {s for s in list(self._resv) if (r := self._resv_of(s)) is not None and (r.cid, r.uid) != (cid, uid)}
+            out: set = set()
+            for s in list(self._resv):
+                is_sh = bool(shared_sids and s in shared_sids)
+                for r in self._resv_list(s):
+                    if (r.cid, r.uid) == (cid, uid):
+                        continue
+                    if is_sh and r.shared and r.cid != cid:
+                        continue
+                    out.add(s)
+                    break
+            return out
+
+    def holders(self, sid: str) -> list[_Claim]:
+        with self._lock:
+            return list(self._by_sid.get(str(sid or "")) or ())
 
     def holder(self, sid: str) -> Optional[_Claim]:
         with self._lock:
-            return self._by_sid.get(str(sid or ""))
+            lst = self._by_sid.get(str(sid or ""))
+            return lst[0] if lst else None
 
     def owned(self, cid: str, uid: str = "") -> str:
         """The bridge (cid, uid) holds ("" - none)."""
         with self._lock:
-            return next((s for s, c in self._by_sid.items() if (c.cid, c.uid) == (cid, uid)), "")
-
-    def busy(self, sid: str, cid: str, uid: str = "") -> str:
-        """Why (cid, uid) may not take `sid` ("" - free or its own): "мост занят: <who>"."""
-        c = self.holder(sid)
-        if c is None or (c.cid, c.uid) == (cid, uid):
-            with self._lock:
-                r = self._resv_of(str(sid or ""))
-            if r is not None and (r.cid, r.uid) != (cid, uid) and c is None:
-                return f"мост проверяет: {r.who}"
+            for s, lst in self._by_sid.items():
+                if any((c.cid, c.uid) == (cid, uid) for c in lst):
+                    return s
             return ""
-        return f"мост занят: {c.who}"
 
-    def busy_set(self, cid: str, uid: str = "") -> set:
+    def busy(self, sid: str, cid: str, uid: str = "", shared: bool = False) -> str:
+        """Why (cid, uid) may not take `sid` ("" - free or its own / co-holdable): "мост занят: <who>"."""
+        sid = str(sid or "")
+        with self._lock:
+            cur = self._by_sid.get(sid) or []
+            others = [c for c in cur if (c.cid, c.uid) != (cid, uid)]
+            if others:
+                blockers = [c for c in others if not (shared and c.shared and c.cid != cid)]
+                if blockers:
+                    return f"мост занят: {blockers[0].who}"
+            mine = any((c.cid, c.uid) == (cid, uid) for c in cur)
+            if not mine:
+                rothers = [r for r in self._resv_list(sid)
+                           if (r.cid, r.uid) != (cid, uid) and not (shared and r.shared and r.cid != cid)]
+                if rothers:
+                    return f"мост проверяет: {rothers[0].who}"
+            return ""
+
+    def busy_set(self, cid: str, uid: str = "", shared_sids: Optional[set] = None) -> set:
         """Every bridge held by another owner than (cid, uid), or reserved by another owner's re-pick sweep."""
         with self._lock:
-            return ({s for s, c in self._by_sid.items() if (c.cid, c.uid) != (cid, uid)}
-                    | self.reserved_by_others(cid, uid))
+            out: set = set()
+            for s, lst in self._by_sid.items():
+                is_sh = bool(shared_sids and s in shared_sids)
+                for c in lst:
+                    if (c.cid, c.uid) == (cid, uid):
+                        continue
+                    if is_sh and c.shared and c.cid != cid:
+                        continue
+                    out.add(s)
+                    break
+            return out | self.reserved_by_others(cid, uid, shared_sids=shared_sids)
 
-    def claim(self, sid: str, cid: str, uid: str = "", who: str = "", rank: tuple = (), steal: bool = True) -> tuple:
-        """(cid, uid) takes `sid` (its old bridge is released): (True, None) - it was free / its own; (True, the
-        evicted claim) - held by another owner of a worse rank (a conflict that was there - the stored ref of the
-        claimant is that bridge: the claimant wins); (False, the holder) - held by another owner (an equal or better
-        rank: the holder keeps it). `steal` False (a pick of a NEW bridge): never from another owner."""
+    def _drop_owner(self, cid: str, uid: str, keep_sid: str = "") -> None:
+        for s in list(self._by_sid):
+            if s == keep_sid:
+                continue
+            kept = [c for c in self._by_sid[s] if (c.cid, c.uid) != (cid, uid)]
+            if kept:
+                self._by_sid[s] = kept
+            else:
+                del self._by_sid[s]
+
+    def claim(self, sid: str, cid: str, uid: str = "", who: str = "", rank: tuple = (),
+              steal: bool = True, shared: bool = False) -> tuple:
+        """(cid, uid) takes `sid` (its old bridge is released): (True, None) - it was free / its own / co-held;
+        (True, the evicted claim) - held by another owner of a worse rank (a conflict that was there - the stored ref
+        of the claimant is that bridge: the claimant wins); (False, the holder) - held by another owner (an equal or
+        better rank: the holder keeps it). `steal` False (a pick of a NEW bridge): never from another owner.
+        `shared` True: may co-hold with other chains' `shared=True` claims without evicting them."""
         sid = str(sid or "")
         if not sid:
             return False, None
         with self._lock:
-            cur = self._by_sid.get(sid)
-            if cur is not None and (cur.cid, cur.uid) != (cid, uid) and (not steal or not tuple(rank) < tuple(cur.rank)):
-                return False, cur
-            r = self._resv_of(sid)
-            if cur is None and r is not None and (r.cid, r.uid) != (cid, uid) and not steal:
-                return False, r                          # another sweep probes it now: a new pick never takes it
-            for s in [s for s, c in self._by_sid.items() if (c.cid, c.uid) == (cid, uid) and s != sid]:
-                del self._by_sid[s]
-            mine = cur is not None and (cur.cid, cur.uid) == (cid, uid)
-            self._by_sid[sid] = _Claim(cid, uid, who or f"{cid}/{uid or 'hop 1'}", tuple(rank),
-                                       cur.since if mine else self.clock())
-            return True, (None if cur is None or mine else cur)
+            cur = list(self._by_sid.get(sid) or [])
+            mine = next((c for c in cur if (c.cid, c.uid) == (cid, uid)), None)
+            others = [c for c in cur if (c.cid, c.uid) != (cid, uid)]
+            keep = [c for c in others if (shared and c.shared and c.cid != cid)]
+            blockers = [c for c in others if not (shared and c.shared and c.cid != cid)]
+            if blockers:
+                if not steal:
+                    return False, blockers[0]
+                loser = next((c for c in blockers if not tuple(rank) < tuple(c.rank)), None)
+                if loser is not None:
+                    return False, loser
+            if not mine and not steal:
+                rothers = [r for r in self._resv_list(sid)
+                           if (r.cid, r.uid) != (cid, uid) and not (shared and r.shared and r.cid != cid)]
+                if rothers:
+                    return False, rothers[0]             # another sweep probes it now: a new pick never takes it
+            self._drop_owner(cid, uid, keep_sid=sid)
+            new_claim = _Claim(cid, uid, who or f"{cid}/{uid or 'hop 1'}", tuple(rank),
+                               mine.since if mine is not None else self.clock(), shared=bool(shared))
+            self._by_sid[sid] = keep + [new_claim]
+            return True, (blockers[0] if blockers else None)
 
     def release(self, cid: str, uid: Optional[str] = None) -> None:
         """The bridges of chain `cid` (uid None - every unit and its hop 1; else that unit / "" - the plain hop 1)."""
         with self._lock:
-            for s in [s for s, c in self._by_sid.items() if c.cid == cid and (uid is None or c.uid == uid)]:
-                del self._by_sid[s]
+            for s in list(self._by_sid):
+                kept = [c for c in self._by_sid[s] if not (c.cid == cid and (uid is None or c.uid == uid))]
+                if kept:
+                    self._by_sid[s] = kept
+                else:
+                    del self._by_sid[s]
 
     def snapshot(self) -> dict:
         with self._lock:
-            return {s: (c.cid, c.uid) for s, c in self._by_sid.items()}
+            return {s: (lst[0].cid, lst[0].uid) for s, lst in self._by_sid.items() if lst}
 
     def reservations(self) -> dict:
         with self._lock:
-            return {s: (r.cid, r.uid) for s in list(self._resv) if (r := self._resv_of(s)) is not None}
+            return {s: (lst[0].cid, lst[0].uid) for s in list(self._resv) if (lst := self._resv_list(s))}
 
 
 def claim_rank(chain: Optional[dict], hop: Optional[dict], active: bool) -> tuple:
@@ -431,6 +538,8 @@ class _Run:
         self.node_watch: Optional[float] = None
         self.stop = threading.Event()
         self.kick = threading.Event()             # wakes the loop at once (an xray exited, a failure, stop)
+        self.repick_wake = threading.Event()      # wakes sleeping repick workers (e.g. reserve_stable_signal)
+        self.repick_events: dict[str, threading.Event] = {}
         self.probed_now = False                   # this tick probed something (_publish: a verdict)
         self.par_probed_at: Optional[float] = None
         self.thread: Optional[threading.Thread] = None
@@ -817,7 +926,10 @@ class Units:
             return
         run.stop.set()
         run.kick.set()
+        run.repick_wake.set()
         with run.lock:
+            for ev in list(run.repick_events.values()):
+                ev.set()
             for u in list(run.units.values()):
                 self._stop_unit(run, u)
             run.units.clear()
@@ -831,7 +943,7 @@ class Units:
                     self.w._put(cid, dup_vps=None)
                 except Exception:
                     pass
-        if run.parallel:
+        if run.parallel or (run.chain and chains_model.parallel_main(run.chain)):
             try:
                 self.w._put(cid, parallel=None)          # no front - no parallel paths shown
             except Exception:
@@ -1076,9 +1188,15 @@ class Units:
                 # donor carries it - not closed again (19.11.2026: closed on every keep, each donor blamed in turn)
                 continue
             if not via and not h.kill:                           # its bridge left the pool / is not running
+                why_rejected = ""
+                if not holds[uid] and not cand:
+                    mine = u["ref"] if claimed[uid][0] else ""
+                    why_rejected = chains_failover.bridge_reject_reason(
+                        chain, u["ref"], nodes, apps, data, uid=uid, keep_taken=mine
+                    )
                 self._killswitch(run, ur, h, f"мост {u['ref']}: {holds[uid]} - вне пула, подбирает другой"
-                                 if holds[uid] else "мост не в пуле, занят или не запущен" if not cand
-                                 else "мост не запущен")
+                                 if holds[uid] else (why_rejected or "мост не в пуле, занят или не запущен")
+                                 if not cand else "мост не запущен")
                 continue
             if via:
                 ur.via = via
@@ -1142,8 +1260,9 @@ class Units:
             hop = chains_failover.unit_hop(chain, uid)
         except KeyError:
             hop = (chain.get("hops") or [{}])[0]
+        shared = _shared_vless_ok(chain, sid, run.nodes)
         got, other = self.claims.claim(sid, run.cid, uid, self._who(run, uid),
-                                       claim_rank(chain, hop, run.active == uid), steal=steal)
+                                       claim_rank(chain, hop, run.active == uid), steal=steal, shared=shared)
         if got and other is not None:
             self.log(f"{run.cid}: {uid}: bridge {sid} was held by {other.who} too - it stays with {uid} (the main node"
                      f" / a manual hop / the active unit outranks); {other.who} re-picks; reason={R_BRIDGE_TAKEN}")
@@ -1160,10 +1279,10 @@ class Units:
         run = self.runs.get(cid)
         if run is not None and run.chain and not _claims_on(run.chain):
             return True, None
-        c = self.claims.holder(sid)
-        if c is not None and (c.cid, c.uid) == (cid, uid):
+        holders = self.claims.holders(sid)
+        if any((c.cid, c.uid) == (cid, uid) for c in holders):
             return True, None
-        return False, c
+        return False, (holders[0] if holders else None)
 
     def _lost(self, run: _Run, ur: _Unit) -> Optional[_Claim]:
         """Another owner holds the bridge of this (auto) unit now (it outranked it): that holder, else None."""
@@ -1189,8 +1308,11 @@ class Units:
             extra["bridge_dests"] = {b["ni"]: list(b.get("unit_dests") or b["dests"])}
         upar = self._unit_par(run, ur)
         if upar:
-            extra["parallel_urls"] = [f"{i}:{sid}:{u}" for i, items in sorted(upar.items())
-                                      for sid, u in items]
+            extra["parallel_urls"] = [
+                f"{i}:main:{sid}:{u}" if (i == 0 and j == 0 and sid == _MAIN_PAR_ID) else f"{i}:{sid}:{u}"
+                for i, items in sorted(upar.items())
+                for j, (sid, u) in enumerate(items)
+            ]
         sig = self.rt.signature(uchain, ur.via, b.get("urls") or [], exit_port=b.get("exit_p"),
                                 bridge_port=ur.bridge_port if b.get("exit_p") else None,
                                 node_hop=b.get("ni") or None, **extra)
@@ -1215,8 +1337,10 @@ class Units:
                     "socket hops": str(sorted((b.get("sockets") or {}).items())),
                     "node server": str(b.get("unit_dests") or b.get("dests") or ""),
                     # "Резервный узел": hops 2..N shared + hop 1 of THIS unit (its own list)
-                    "parallel": hashlib.sha256("\n".join(f"{i}:{sid}:{u}" for i, items in sorted(
-                        self._unit_par(run, ur).items()) for sid, u in items).encode("utf-8")).hexdigest()[:8],
+                    "parallel": hashlib.sha256("\n".join(
+                        f"{i}:main:{sid}:{u}" if (i == 0 and j == 0 and sid == _MAIN_PAR_ID) else f"{i}:{sid}:{u}"
+                        for i, items in sorted(self._unit_par(run, ur).items())
+                        for j, (sid, u) in enumerate(items)).encode("utf-8")).hexdigest()[:8],
                     "killswitch": "on" if ur.kill else "off"})
         return out
 
@@ -1286,10 +1410,14 @@ class Units:
                     continue
                 p0 = self.rt.free_port()
                 members = [(sid, url, self.rt.free_port()) for sid, url in items]
-                run_par[i] = {"probe": p0, "members": [(url, pp) for _s, url, pp in members]}
+                spec: dict = {"probe": p0, "members": [(url, pp) for _s, url, pp in members]}
+                if i == 0 and items[0][0] == _MAIN_PAR_ID:
+                    spec["parallel_main"] = True
+                run_par[i] = spec
                 ref = ur.ref if i == 0 else str(((run.chain.get("hops") or [])[i] or {}).get("ref") or "")
                 par_ports[i] = [(ref, p0)] + [(sid, pp) for sid, _u, pp in members]
-            kw["parallel"] = run_par
+            if run_par:
+                kw["parallel"] = run_par
         try:
             cfg = self.rt.build_chain_config(self._unit_chain(run, ur), ur.via, b.get("urls") or [], probes,
                                              exit_port=b.get("exit_p"),
@@ -1551,16 +1679,55 @@ class Units:
 
     def _par_state(self, run: _Run) -> Optional[dict]:
         """The live state of both paths (STATE "parallel"; None - the mode is off): main - the main node's socket,
-        bridge - the bridge participant (its unit's health)."""
-        if not run.parallel:
+        bridge - the bridge participant (its unit's health). Also covers ordinary sub-chain chains (`not run.bridge`)
+        whose hop-1 level runs `parallel_main` inside each unit's xray."""
+        if run.parallel:
+            uid = run.par_bridge[0] if run.par_bridge else None
+            h = run.health.get(uid) if uid else None
+            b_alive = None if h is None or (h.ok is None and not h.kill) else bool(h.eligible() and h.ok)
+            return {"main": {"alive": run.main_ok if run.par_main_port else False, "ms": run.main_ms,
+                             "port": run.par_main_port or None, "in_front": run.main_in_front,
+                             "off": run.par_main_why or None},
+                    "bridge": {"alive": b_alive, "ms": h.ms if h is not None and b_alive else None, "unit_id": uid}}
+        if run.bridge or not (run.chain and chains_model.parallel_main(run.chain)):
             return None
-        uid = run.par_bridge[0] if run.par_bridge else None
+        uid = run.active or (run.order[0] if run.order else None)
+        par1 = ((run.build or {}).get("par1") or {}).get(uid or "") or []
+        mport = 0
+        if par1 and par1[0][0] == _MAIN_PAR_ID:
+            try:
+                mport = int(str(par1[0][1]).split(":", 1)[1])
+            except (ValueError, IndexError):
+                mport = 0
+        try:
+            st = self.w.state_of(run.cid) if hasattr(self.w, "state_of") else {}
+        except Exception:                                  # noqa: BLE001
+            st = {}
+        par0 = (st.get("par") or {}).get("0") or []
+        main_row = next((r for r in par0 if isinstance(r, dict) and r.get("sid") == _MAIN_PAR_ID), None)
+        own_row = par0[0] if par0 and isinstance(par0[0], dict) else None
+        if main_row is not None:
+            if not mport:
+                try:
+                    port_fn = getattr(self.w, "system_tun_port", None) or chains_model.system_tun_port
+                    mport = int(port_fn() or 0)
+                except Exception:                          # noqa: BLE001
+                    mport = 0
+            main_ok = bool(main_row.get("ok"))
+            own_ok = bool(own_row.get("ok")) if own_row is not None else None
+            return {
+                "main": {"alive": main_ok, "ms": main_row.get("ms") if main_ok else None,
+                         "port": mport or None, "in_front": True, "off": None},
+                "bridge": {"alive": own_ok, "ms": own_row.get("ms") if own_ok else None, "unit_id": uid},
+            }
+        if not mport:
+            return None
         h = run.health.get(uid) if uid else None
         b_alive = None if h is None or (h.ok is None and not h.kill) else bool(h.eligible() and h.ok)
-        return {"main": {"alive": run.main_ok if run.par_main_port else False, "ms": run.main_ms,
-                         "port": run.par_main_port or None, "in_front": run.main_in_front,
-                         "off": run.par_main_why or None},
-                "bridge": {"alive": b_alive, "ms": h.ms if h is not None and b_alive else None, "unit_id": uid}}
+        return {
+            "main": {"alive": None, "ms": None, "port": mport, "in_front": True, "off": None},
+            "bridge": {"alive": b_alive, "ms": h.ms if h is not None and b_alive else None, "unit_id": uid},
+        }
 
     @staticmethod
     def _api_detail(h) -> str:
@@ -1707,6 +1874,12 @@ class Units:
             self._node_watch(run)
             self._dup_watch(run)
             self._publish(run)
+        sv_tick = getattr(self.w, "_shared_vless_tick", None)
+        if sv_tick is not None:
+            try:
+                sv_tick(cid)
+            except Exception as e:                          # noqa: BLE001 - never costs the tick
+                self.log(f"{cid}: shared_vless: {type(e).__name__}: {e}")
 
     def _donor_tick(self, run: _Run) -> None:
         """(г) the donor "вне очереди" (RESERVE2_DONOR_CONTRACT.md §2.3) of a front chain: hop 1 is dead when no unit
@@ -1828,8 +2001,26 @@ class Units:
             return self._shared_measure(p, target) if p in shared else self.measure(p, target)
         if len(ports) == 1 or not self.threads:
             return {p: one(p) for p in ports}
-        with ThreadPoolExecutor(max_workers=min(workers, len(ports))) as ex:
-            return dict(zip(ports, ex.map(one, ports)))
+        # 19.11.2026: the shared pool (_many_pool) instead of a new one per call - at most `workers` of this call at
+        # once (a window as max_workers was), every port waited for, the results in the order of `ports`, the first
+        # failure in that order raised (as ex.map did)
+        limit = max(1, min(int(workers or 1), len(ports)))
+        futs: dict = {}
+        running: set = set()
+        left = iter(ports)
+        pool = _many_pool()
+        for p in left:
+            try:
+                f = pool.submit(one, p)
+            except RuntimeError:                   # the pool was shut down meanwhile (mod stop): a fresh one
+                pool = _many_pool()
+                f = pool.submit(one, p)
+            futs[p] = f
+            running.add(f)
+            if len(running) >= limit:
+                _done, running = wait(running, return_when=FIRST_COMPLETED)
+        wait(running)
+        return {p: futs[p].result() for p in ports}
 
     def _killswitch(self, run: _Run, ur: _Unit, h, why: str, diag: Optional[tuple] = None) -> None:
         """The unit is closed at once (its ports -> blackhole), the front leaves it, its bridge is re-picked.
@@ -2000,6 +2191,29 @@ class Units:
         if node and node[2] in UDP_NODES and not restarted:
             run.node_watch = self.w.clock() + NODE_WATCH_S
             run.node_watch_why = f"the switch {old} -> {new}"
+        ur_new = run.units.get(new)
+        h_new = run.health.get(new)
+        if ur_new is not None and ur_new.ref and h_new is not None and h_new.eligible():
+            donor_of = getattr(self.w, "_donor_of", None)
+            has_donor = bool(donor_of is not None and donor_of(run.cid, f"u:{new}") is not None)
+            if not has_donor:
+                arm_sid = ur_new.ref
+                st_now = self.w.state_of(run.cid) if hasattr(self.w, "state_of") else {}
+                par0 = (st_now.get("par") or {}).get("0") or []
+                act_par = next((r for r in par0 if isinstance(r, dict) and r.get("active")), None)
+                if act_par is not None:
+                    if act_par.get("donor"):
+                        arm_sid = ""
+                    elif act_par.get("ok") is True and act_par.get("sid"):
+                        arm_sid = str(act_par.get("sid") or "")
+                    elif act_par.get("ok") is False:
+                        arm_sid = ""
+                on_sw = getattr(self.w, "_on_subchain_switch", None)
+                if arm_sid and on_sw is not None:
+                    try:
+                        on_sw(run.cid, new, arm_sid)
+                    except Exception as e:                      # noqa: BLE001 - never costs the switch
+                        self.log(f"{run.cid}: shared_vless subchain switch: {type(e).__name__}: {e}")
 
     def _node_watch(self, run: _Run) -> None:
         """A WireGuard / AmneziaWG node after a switch: back by itself (its own socket answers) or restarted."""
@@ -2029,17 +2243,39 @@ class Units:
         if not self.threads or uid in run.repicking or run.stop.is_set():
             return
         run.repicking.add(uid)
+        ev = threading.Event()
+        run.repick_events[uid] = ev
 
         def work():
             try:
                 while not run.stop.is_set():
                     if self.repick(run.cid, uid):
                         return
-                    if run.stop.wait(REPICK_S):
+                    ev.wait(REPICK_S)
+                    ev.clear()
+                    if run.stop.is_set():
                         return
             finally:
-                run.repicking.discard(uid)
+                with run.lock:
+                    run.repicking.discard(uid)
+                    if run.repick_events.get(uid) is ev:
+                        run.repick_events.pop(uid, None)
         threading.Thread(target=work, daemon=True, name=f"chains-repick-{run.cid}-{uid}").start()
+
+    def wake_repicks(self, run: _Run, clear_bad_sid: str = "") -> None:
+        """Wake the front loop and any sleeping repick workers of `run`; start repicks for idle killed units."""
+        with run.lock:
+            if clear_bad_sid:
+                for marks in list(run.bad.values()):
+                    if isinstance(marks, dict):
+                        marks.pop(clear_bad_sid, None)
+            run.kick.set()
+            run.repick_wake.set()
+            for ev in list(run.repick_events.values()):
+                ev.set()
+            for uid, uh in list(run.health.items()):
+                if uh.kill and uid not in run.repicking:
+                    self._start_repick(run, uid)
 
     def _start_more(self, run: _Run, uid: str, full: list, bad: set) -> None:
         """Lean startup (chains_model.lean_reserve, 16.11.2026): the Watcher keeps up only the bridges the units ride
@@ -2104,8 +2340,9 @@ class Units:
             now = self.w.clock()
             bad = {s for s, at in (run.bad.get(uid) or {}).items() if now - at < BAD_S}
             # the bridges every other unit / chain holds (its own units too, in killswitch as well): never taken
-            # (BridgeClaims, decision of the user 17.11.2026)
-            busy = self.claims.busy_set(cid, uid) if _claims_on(chain) else set()
+            # (BridgeClaims, decision of the user 17.11.2026); Main/Reserve may share VLESS proxies when enabled
+            shared_sids = _shared_vless_sids(chain, nodes)
+            busy = self.claims.busy_set(cid, uid, shared_sids=shared_sids) if _claims_on(chain) else set()
             mine = ur.ref if self._held(cid, uid, ur.ref)[0] else ""
             hold = _unit_hold(chain, uid)            # its own bridge held by the Watcher: out of its pool (19.11.2026)
         held: list = []
@@ -2133,15 +2370,32 @@ class Units:
                               f"{cid}: {uid} repick: all {len(held)} bridges of its pool are held by other chains /"
                               f" units - none taken, stays in killswitch; reason={R_POOL_EMPTY}")
                 else:
+                    why_rejected = ""
+                    if not hold and not full and not held and ur.ref:
+                        why_rejected = chains_failover.bridge_reject_reason(
+                            chain, ur.ref, nodes, apps, data, uid=uid, keep_taken=mine
+                        )
                     h.error = "killswitch: нет живого моста в пуле" + (
                         f" ({len(held)} заняты другими цепочками - запускает свободные)" if held else "") + (
-                        f"; {ur.ref}: {hold} - вне пула до снятия блока" if hold else "")
+                        f"; {ur.ref}: {hold} - вне пула до снятия блока" if hold else "") + (
+                        f"; {why_rejected}" if why_rejected else "")
                     self._say(run, uid, R_POOL_EMPTY, f"{cid}: {uid} repick: no running free bridge in its pool"
                                                       + (f" ({len(held)} held by other chains / units)" if held
-                                                         else "") + f"; reason={R_POOL_EMPTY}")
+                                                         else "")
+                                                      + (f" ({why_rejected})" if why_rejected else "")
+                                                      + f"; reason={R_POOL_EMPTY}")
             return False
         # a server target: the handshake through the candidate's own socket; else generate_204 through it
         cand_target = target if target and target[0] == "server" else ("probe", 0)
+        # Main/Reserve shared VLESS preference: signaled Reserve / working peer VLESS proxies tried before full sweep
+        preferred: list[str] = []
+        pref_fn = getattr(self.w, "_preferred_vless_sids", None)
+        if pref_fn is not None:
+            try:
+                preferred = list(pref_fn(cid, data=data, nodes=nodes) or [])
+            except Exception:                              # noqa: BLE001 - never costs the repick
+                preferred = []
+        pref_rank = {s: idx for idx, s in enumerate(preferred)}
         # its own bridge first, alone: answers - no sweep of the whole pool (17.11.2026)
         own = next((c for c in pool if int(c["port"]) == int(ur.via or 0) and c["sid"] not in bad), None)
         good = []
@@ -2149,10 +2403,19 @@ class Units:
             ok, ms = self.measure(int(own["port"]), cand_target)
             if ok:
                 good = [(ms, own)]
+        if not good and pref_rank:
+            pref_cands = [c for c in pool if c["sid"] in pref_rank and c["sid"] not in bad
+                          and (own is None or c["sid"] != own["sid"])]
+            pref_cands.sort(key=lambda c: pref_rank[c["sid"]])
+            if pref_cands:
+                res_pref = self._many([int(c["port"]) for c in pref_cands], cand_target)
+                good = [(res_pref.get(int(c["port"]), (False, None))[1], c) for c in pref_cands
+                        if res_pref.get(int(c["port"]), (False, None))[0]]
         if not good:
             # the free bridges are reserved for this sweep: no other unit / chain probes or takes them meanwhile
             if _claims_on(chain):
-                mine_now = set(self.claims.reserve([c["sid"] for c in pool], cid, uid, self._who(run, uid)))
+                mine_now = set(self.claims.reserve([c["sid"] for c in pool], cid, uid, self._who(run, uid),
+                                                   shared_sids=shared_sids))
                 others = len(pool) - len(mine_now)
                 pool = [c for c in pool if c["sid"] in mine_now]
                 if not pool:
@@ -2176,7 +2439,9 @@ class Units:
                                                    f" ({names}); reason={R_POOL_SILENT}")
             return False
         old_ref = ur.ref
-        good.sort(key=lambda x: (x[1]["sid"] in bad, x[0] if x[0] is not None else 10 ** 9))
+        good.sort(key=lambda x: (x[1]["sid"] in bad, x[1]["sid"] not in pref_rank,
+                                 pref_rank.get(x[1]["sid"], 10 ** 9),
+                                 x[0] if x[0] is not None else 10 ** 9))
         for _ms, c in good[:3]:
             with run.lock:
                 if run.stop.is_set() or run.units.get(uid) is not ur:
@@ -2241,6 +2506,137 @@ class Units:
         if run.repick_said.get(uid) != key:
             run.repick_said[uid] = key
             self.log(msg)
+
+    def converge_unit(self, cid: str, target_sid: str, target_port: int, nodes: list, apps,
+                      data: Optional[dict] = None, reason: str = "shared_vless_converge") -> tuple[bool, str]:
+        """Gradually converge a running front/units chain `cid` onto working VLESS `target_sid`.
+        Zero-downtime when a standby unit already rides `target_sid` or can be prepared closed and verified e2e
+        before switching the front. Never writes a ref outside the unit's pool."""
+        run = self.runs.get(cid)
+        if run is None or not _alive(run.front):
+            return False, "not_running"
+        with run.lock:
+            act_uid = run.active
+            act_h = run.health.get(act_uid) if act_uid else None
+            if not act_uid or act_h is None or not act_h.eligible():
+                return False, "chain_not_e2e_ready"
+            act_ur = run.units.get(act_uid)
+            if act_ur is not None and act_ur.ref == target_sid:
+                return False, "already_on_target"
+            # Case A: another unit already rides `target_sid` and is eligible -> switch front with zero downtime
+            for uid in run.order:
+                if uid == act_uid:
+                    continue
+                ur_o = run.units.get(uid)
+                h_o = run.health.get(uid)
+                if (ur_o is not None and ur_o.ref == target_sid and h_o is not None and h_o.eligible()
+                        and _alive(ur_o.proc) and self._lost(run, ur_o) is None):
+                    self._switch_to(run, uid, ("shared_vless_converge",
+                                               f"{uid} already rides working VLESS {target_sid} ({reason})"))
+                    self._publish(run, store=True)
+                    return True, "switched_existing"
+            # Case B: choose a non-active unit (prefer one already referencing target_sid or in killswitch)
+            chain = run.chain
+            same_u = next((uid for uid in run.order if uid != act_uid and run.units.get(uid)
+                           and run.units[uid].ref == target_sid), None)
+            cand_uids: list[str] = []
+            if same_u:
+                cand_uids.append(same_u)
+            for uid in run.order:
+                if uid != act_uid and uid not in cand_uids and run.health.get(uid) and run.health[uid].kill:
+                    cand_uids.append(uid)
+            for uid in run.order:
+                if uid != act_uid and uid not in cand_uids:
+                    cand_uids.append(uid)
+            if not cand_uids:
+                cand_uids.append(act_uid)
+            pick_uid = None
+            for uid in cand_uids:
+                if uid not in run.units or uid not in run.health or uid in run.repicking:
+                    continue
+                if manual_hop(_unit_hop(chain, uid)):
+                    continue
+                keep = target_sid if run.units[uid].ref == target_sid else ""
+                try:
+                    pool_sids = {c["sid"] for c in chains_failover.bridge_pool(
+                        chain, nodes, apps, data, uid=uid, keep_taken=keep)}
+                except Exception:                          # noqa: BLE001
+                    pool_sids = set()
+                if target_sid in pool_sids:
+                    pick_uid = uid
+                    break
+            if pick_uid is None:
+                return False, "not_in_pool"
+            ur = run.units[pick_uid]
+            h = run.health[pick_uid]
+            target = run.target
+            is_solo = (pick_uid == act_uid)
+            old_ref, old_via = ur.ref, ur.via
+            was_kill = bool(h.kill)
+        if is_solo:
+            cand_target = target if target and target[0] == "server" else ("probe", 0)
+            ok_p, _ms_p = self.measure(int(target_port), cand_target)
+            if not ok_p:
+                return False, "probe_failed"
+
+        def _rollback_locked() -> None:
+            if old_ref and ur.ref != old_ref:
+                self._edit(cid, lambda d, ch, u=pick_uid, s=old_ref: chains_failover.set_ref(ch, u, s))
+                ur.ref = old_ref
+                self._claim(run, run.chain, pick_uid, old_ref, steal=False)
+            elif ur.ref != old_ref:
+                ur.ref = old_ref
+                self.claims.release(cid, pick_uid)
+            ur.via = old_via
+            h.kill = was_kill
+            if old_via:
+                self._start_unit(run, ur, was_kill)
+            elif was_kill:
+                self._stop_unit(run, ur)
+                ur.kill = True
+
+        with run.lock:
+            if run.stop.is_set() or run.units.get(pick_uid) is not ur or pick_uid in run.repicking:
+                return False, "stopped"
+            got, _other = self._claim(run, run.chain, pick_uid, target_sid, steal=False)
+            if not got:
+                return False, "claim_busy"
+            if ur.ref != target_sid:
+                self._edit(cid, lambda d, ch, u=pick_uid, s=target_sid: chains_failover.set_ref(ch, u, s))
+                ur.ref = target_sid
+            ur.via = int(target_port)
+            if is_solo:
+                if not self._start_unit(run, ur, False):
+                    _rollback_locked()
+                    return False, "start_failed"
+                # Force a fresh end-to-end probe on target_sid before tick() may confirm in_flight
+                h.ok, h.ms, h.fails, h.fail_since = None, None, 0, None
+                ur.probed_at = None
+                run.kick.set()
+                self.log(f"{cid}: {pick_uid}: converged hop 1 {old_ref} -> {target_sid} (:{target_port});"
+                         f" reason=shared_vless_converge ({reason})")
+                self._publish(run, store=True)
+                return True, "converged_solo"
+            if not self._start_unit(run, ur, True):
+                _rollback_locked()
+                return False, "start_failed"
+            probe_port = self._probe_port(run, ur)
+        ok_e2e, ms_e2e = self.measure(probe_port, target) if probe_port else (False, None)
+        with run.lock:
+            if run.stop.is_set() or run.units.get(pick_uid) is not ur:
+                return False, "stopped"
+            if not ok_e2e:
+                run.bad.setdefault(pick_uid, {})[target_sid] = self.w.clock()
+                _rollback_locked()
+                return False, "e2e_failed"
+            chains_failover.lift(h, ms_e2e)
+            if not self._start_unit(run, ur, False):
+                _rollback_locked()
+                return False, "start_failed"
+            self._switch_to(run, pick_uid, ("shared_vless_converge",
+                                            f"{pick_uid} converged onto working VLESS {target_sid} ({ms_e2e} ms, {reason})"))
+            self._publish(run, store=True)
+            return True, "converged_standby"
 
     # ── "Дублирование через VPS" (udp_dup of the chain) ──
     def _dup_settings(self) -> dict:
@@ -2480,6 +2876,39 @@ def _claims_on(chain: Optional[dict]) -> bool:
     """The units of this chain hold their bridges (BridgeClaims): not a chain that rides a node's own socket (its hop
     1 carries none of its traffic - chains_model.rides_node_socket, as bridge_holders)."""
     return not chains_model.rides_node_socket(chain)
+
+
+def _shared_vless_ok(chain: Optional[dict], sid: str, nodes: Any = ()) -> bool:
+    """Main / Reserve (Р1 / Р2) may co-hold the same VLESS proxy when main_reserve_shared_vless is enabled."""
+    if not chain or not sid:
+        return False
+    en_fn = getattr(chains_model, "main_reserve_shared_vless_enabled", None)
+    mr_fn = getattr(chains_model, "is_main_or_reserve", None)
+    vl_fn = getattr(chains_model, "is_vless_node", None)
+    if en_fn is None or mr_fn is None or vl_fn is None:
+        return False
+    try:
+        return bool(en_fn() and mr_fn(chain) and vl_fn(nodes, str(sid)))
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
+def _shared_vless_sids(chain: Optional[dict], nodes: Any = ()) -> set[str]:
+    """Every VLESS sid in `nodes` that `chain` may co-hold with other Main / Reserve chains."""
+    if not chain or not nodes:
+        return set()
+    en_fn = getattr(chains_model, "main_reserve_shared_vless_enabled", None)
+    mr_fn = getattr(chains_model, "is_main_or_reserve", None)
+    vl_fn = getattr(chains_model, "is_vless_node", None)
+    if en_fn is None or mr_fn is None or vl_fn is None:
+        return set()
+    try:
+        if not (en_fn() and mr_fn(chain)):
+            return set()
+        return {str(n.get("sid") or "") for n in nodes if isinstance(n, dict) and n.get("sid")
+                and vl_fn(nodes, str(n.get("sid")))}
+    except Exception:                                      # noqa: BLE001
+        return set()
 
 
 def _unit_hop(chain: Optional[dict], uid: str) -> dict:

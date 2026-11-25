@@ -105,7 +105,7 @@ def _tick(state: dict) -> None:
     for sid, g in list(tab["globe"].items()):
         if g["state"] == "checking" and now >= g["until"]:
             n = next((x for x in state["nodes"] if x["sid"] == sid), None)
-            ok = bool(n and n.get("running"))
+            ok = bool(n and n.get("running") and (n.get("proto") != "amneziawg" or n.get("healthy")))
             if ok:
                 n["ip_confirmed"] = True
                 n["_ip_at"] = now
@@ -114,7 +114,9 @@ def _tick(state: dict) -> None:
             else:
                 tab["globe"][sid] = {"state": "fail", "until": now + 2.0}
                 if n:
-                    _log(state, sid, f"🌐 [Проверка связи] {n['name']} :{n['port']}: узел остановлен")
+                    n["ip_confirmed"] = False
+                    why = n.get("upstream_reason") or ("туннель не отвечает" if n.get("running") else "узел остановлен")
+                    _log(state, sid, f"🌐 [Проверка связи] {n['name']} :{n['port']}: {why}")
         elif g["state"] == "fail" and now >= g["until"]:
             tab["globe"].pop(sid, None)
     for sid, k in tab["ks"].items():
@@ -177,7 +179,11 @@ def _state_of(n: dict) -> str:
     if n.get("transitioning"):
         return "starting"
     if n.get("running"):
-        return "running" if n.get("healthy") else "starting"
+        if n.get("healthy"):
+            return "running"
+        if n.get("_awg_probe_done") or n.get("upstream_reason") or n.get("_state") == "error":
+            return "error"
+        return "starting"
     if n.get("reserved"):
         return "reserved"
     return "error" if n.get("_state") == "error" else "stopped"
@@ -189,11 +195,20 @@ def _proto(n) -> str:
 
 
 def _row(state, n: dict) -> dict:
+    proto = _proto(n)
+    is_awg = proto == "amneziawg"
+    probe = n.get("awg_probe") if is_awg else None
     return {
         "sid": n["sid"], "name": n.get("name") or n["sid"], "order": float(n.get("order", 0)), "port": n["port"],
-        "flag": n.get("flag", ""), "country": n.get("country", ""), "proto": _proto(n),
+        "flag": n.get("flag", ""), "country": n.get("country", ""), "proto": proto,
         "has_url": bool(n.get("_url")), "state": _state_of(n), "running": bool(n.get("running")),
-        "healthy": bool(n.get("healthy")), "transitioning": bool(n.get("transitioning")),
+        "healthy": bool(n.get("healthy")),
+        "unhealthy": bool(n.get("running") and not n.get("healthy")),
+        "upstream_reason": str(n.get("upstream_reason") or ""),
+        "awg_engine": str(n.get("awg_engine") or "") if is_awg else "",
+        "awg_active_engine": str(n.get("awg_active_engine") or "") if is_awg else "",
+        "awg_probe": copy.deepcopy(probe) if isinstance(probe, dict) else None,
+        "transitioning": bool(n.get("transitioning")),
         "system_proxy": bool(n.get("system_proxy")), "work_proxy": bool(n.get("work_proxy")),
         "telegram_proxy": bool(n.get("telegram_proxy")), "bridge": bool(n.get("bridge")),
         "onbridge": n["sid"] in state["proxies"]["onbridge"], "reserved": bool(n.get("reserved")),
@@ -296,7 +311,15 @@ def proxies_checks(state, args):
         n = next((x for x in state["nodes"] if x["sid"] == sid), None)
         if n is None:
             continue
-        out[sid] = {"state": _state_of(n), "globe": tab["globe"].get(sid, {}).get("state", "idle"),
+        proto = _proto(n)
+        is_awg = proto == "amneziawg"
+        probe = n.get("awg_probe") if is_awg else None
+        out[sid] = {"state": _state_of(n), "healthy": bool(n.get("healthy")),
+                    "unhealthy": bool(n.get("running") and not n.get("healthy")),
+                    "upstream_reason": str(n.get("upstream_reason") or ""),
+                    "awg_active_engine": str(n.get("awg_active_engine") or "") if is_awg else "",
+                    "awg_probe": copy.deepcopy(probe) if isinstance(probe, dict) else None,
+                    "globe": tab["globe"].get(sid, {}).get("state", "idle"),
                     "ks": (tab["ks"].get(sid) or {}).get("state", ""), "geo": _geo_text(n), "ip": _ip_summary(n),
                     "seq": tab["seq"].get(sid, 0), "flag": n.get("flag", "")}
     return {"checks": out}
@@ -383,6 +406,14 @@ def proxies_update(state, args):
                 n["tun_bypass"] = True
             else:
                 n.pop("tun_bypass", None)
+        if "awg_engine" in args:
+            raw_eng = args["awg_engine"]
+            if raw_eng is not None and not isinstance(raw_eng, str):
+                raise WebError("движок AmneziaWG: auto, mihomo, xray-native или awg-wireproxy", "bad_args")
+            val = str(raw_eng or "").strip().lower()
+            if val not in hp.AWG_ENGINE_CHOICES:
+                raise WebError("движок AmneziaWG: auto, mihomo, xray-native или awg-wireproxy", "bad_args")
+            n["awg_engine"] = val
         if "bridge" in args:
             n["bridge"] = n["bridge_node"] = hp._bool(args["bridge"])
         if "groups" in args:
@@ -421,17 +452,25 @@ def _set_url(state, n, url: str, confirm: bool) -> bool:
 
 
 def _start(state, n) -> None:
-    from main_ui.sandbox.nodes import _set_running
+    from main_ui.sandbox.nodes import _set_running, _settings_awg_engine
     if (n.get("_hold") or {}).get("hold") == "pause":     # a start by the user clears the back-off pause
         n.pop("_hold", None)
         _log(state, n["sid"], "👁 [Watcher] пауза снята: узел запущен пользователем (песочница)")
-    _set_running(n, True)
-    n["_state"] = ""
-    n["_ip_at"] = time.time()
-    n["ip_confirmed"] = True
-    if not n.get("country"):
-        n["country"], n["flag"] = "NL", "🇳🇱"
-    _log(state, n["sid"], f"готов: SOCKS5 127.0.0.1:{n['port']} | HTTP :{n['port'] + 10000} (песочница)")
+    _set_running(n, True, settings_engine=_settings_awg_engine(state))
+    if n.get("healthy"):
+        n["_state"] = ""
+        n["_ip_at"] = time.time()
+        n["ip_confirmed"] = True
+        if not n.get("country"):
+            n["country"], n["flag"] = "NL", "🇳🇱"
+        _log(state, n["sid"], f"готов: SOCKS5 127.0.0.1:{n['port']} | HTTP :{n['port'] + 10000} (песочница)")
+        if n.get("proto") == "amneziawg":
+            _log(state, n["sid"], f"AWG_ENGINE={n.get('awg_active_engine') or 'mihomo'}")
+            _log(state, n["sid"], f"✓ [AmneziaWG] туннель подтверждён ({n.get('awg_active_engine')}, TLS ✓, UDP ✓, 42 мс)")
+    else:
+        n["_state"] = "error"
+        n["ip_confirmed"] = False
+        _log(state, n["sid"], f"✕ [AmneziaWG] проверка туннеля не пройдена (tls): {n.get('upstream_reason')}")
 
 
 @sb_op("proxies.apply")
@@ -535,6 +574,7 @@ def _new_node(state, name: str, url: str = "", port: int | None = None, order=No
         "chain_bridge": None, "onbridge_chain": None, "reserved": None,
         "_url": url, "killswitch": False, "_lock": "", "_tag": {"text": "", "color": ""}, "_state": "", "_sub": "",
         "_ip_at": 0, "_ovpn": None, "_geo": "",
+        "awg_engine": "", "awg_active_engine": "", "awg_probe": None, "upstream_reason": "", "_awg_probe_done": False,
     }
     n["proto"] = _proto(n)
     state["nodes"].append(n)

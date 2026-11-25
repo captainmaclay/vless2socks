@@ -129,7 +129,7 @@ e2e: `e2e/tests/main.settings.spec.ts` (11 тестов: карточки, ст�
 On-Bridge, синхронизация с треем, выход с подтверждением, локализация, шапка/RestartServices/журнал).
 unittest: `tests/test_host_web_settings.py` (19).
 
-## Главный узел: набор "Главный узел - прямые" (16.11.2026)
+## Главный узел: набор "Главный узел - прямые" и retry TUN (16–25.11.2026)
 Блок настроек главного узла живёт в окне Цепочек (⚙, `components/Settings.tsx`), эндпоинты - в `backend/server.py`
 (не `/api/main`): `GET /api/settings/system_tun` (поля `direct_set`, `direct_candidates`),
 `POST /api/settings/system_tun/direct/refresh`, `POST /api/settings/system_tun/direct {sid}`,
@@ -137,7 +137,14 @@ unittest: `tests/test_host_web_settings.py` (19).
 раздел "Main node", пункт "Direct set". Запись в live идёт через ops хоста `settings.system_tun_direct_refresh /
 _direct_add / _direct_remove` (host_web/settings.py), чтение - локально из settings и `runtime/system_tun_direct.json`.
 
-## Цепочки и Приложения: ключи settings.json вне /options (18-19.11.2026)
+### Операция хоста `settings.system_tun_retry` (25.11.2026)
+Сервер-маршрутизируемая операция хоста (`host_web/settings.py`, `tk=True`, не danger; вызывается из `backend/server.py`,
+внесена в `SERVER_ROUTED` в `webui_proto/backend/test_parity.py`, без маршрута в `/api/main`):
+- **Аргументы**: `{enable?: bool, clear_node_bypass?: list[str], force_tick?: bool (по умолчанию true), urgent_sids?: list[str]}` (неверные типы -> `bad_args`).
+- **Поведение**: при непустом `clear_node_bypass` снимает per-node флаг `tun_bypass` в `instances.json` (`app.clear_node_tun_bypass`); при `enable: true` и выключенном System TUN включает его (`system_tun_set`); вызывает `app.system_tun_retry()` (сбрасывает блокировку попыток старта TUN); сбрасывает cooldown переподключения узлов (`app.system_tun_force_rebind` - для всех при только что включённом TUN или пустом списке целей, иначе для объединения `urgent_sids` и очищенных `cleared_bypass`); при `force_tick: true` планирует немедленный `app._system_tun_tick()`.
+- **Ответ**: `{ok: true, enabled: bool, retried: true, cleared_bypass: list[str], system_tun: system_tun_snapshot}`.
+
+## Цепочки и Приложения: ключи settings.json вне /options (18-23.11.2026)
 Эти ключи не входят в VALUES `/api/main/options` и в карточки вкладки Настройки: их пишет бэкенд окна Цепочек
 (`backend/server.py`, live - через `server.B`, после записи REFRESH моду chains) или раздел мода Приложения
 (`main_ui/mod_apps.py`). Включаются в ⚙ окна Цепочек (`components/Settings.tsx`), в ⚙ ряда модов (api_mods.md) и в ⚙
@@ -147,6 +154,35 @@ _direct_add / _direct_remove` (host_web/settings.py), чтение - локал�
 | parallel_nodes | bool / true (нет ключа) | `GET/PUT /api/settings/parallel_nodes` | «Резервный узел» (Р1) и общий выключатель резервов (RESERVE_CHAIN_CONTRACT.md) |
 | reserve2 | `{enabled: bool, default_all: bool}` / оба false | `GET/PUT /api/settings/reserve2` `{enabled}`; `PUT /api/reserve?n=2 {default_all}` | «Резервный узел 2» (`"@reserve2"`), служебная цепочка `reserve_node: 2`; итог «вкл» = `parallel_nodes` AND `reserve2.enabled`; в ⚙ стоит сразу после «Резервного узла» и недоступен, пока тот выключен (RESERVE2_DONOR_CONTRACT.md §1) |
 | donor_nodes | bool / true (нет ключа; выключает только явный false) | `GET/PUT /api/settings/donor_nodes`, `GET /api/donors` | «Донор прокси вне очереди» - только Главному узлу и включённым Р1/Р2; от `parallel_nodes` не зависит (RESERVE2_DONOR_CONTRACT.md §2) |
+| main_reserve_shared_vless | bool / true (нет ключа; выключает только явный false) | `GET/PUT /api/settings/main_reserve_shared_vless` | «Общие VLESS-прокси Главного и Резервного» - совместное занятие VLESS Главным и Р1/Р2, постепенное схождение после подтверждённого e2e и сигналы устойчивости резервов донорам и сабцепочкам (SHARED_VLESS_MAIN_RESERVE_CONTRACT.md) |
 | apps_chain_clone | bool / false (только настоящий true) | `GET/PUT /api/main/mod/apps/chain_clone` | Приложения: выбор обычной цепочки даёт приложению личную копию со своим портом; в ⚙ раздела - инверсией «Подключать к цепочке без дубля» (api_mod_apps.md) |
-Все `PUT` принимают `{enabled: bool}` и отвечают `{enabled}`; не bool -> 422. Формы ответов и mock - `webui_proto/API.md`
-(«Reserve node chain», «Reserve node 2», «Out-of-queue donor») и api_mod_apps.md.
+| chains_speed_preset | str / "max" (нет ключа или неизвестное значение - "max") | `GET/PUT /api/settings/chains_speed` `{preset}`; `POST /api/settings/chains_speed/apply` | Пресет скорости проверок цепочек max / fast / eco / min (19.11.2026; раздел ниже) |
+Все `PUT`, кроме `chains_speed` (`{preset: id}`, неизвестный -> 422), принимают `{enabled: bool}` и отвечают `{enabled}`;
+не bool -> 422. Формы ответов и mock - `webui_proto/API.md` («Reserve node chain», «Reserve node 2», «Out-of-queue
+donor», «Shared VLESS for Main & Reserve nodes», «Speed presets») и api_mod_apps.md.
+
+## Цепочки: пресеты скорости проверок (19.11.2026)
+Слайдер «Скорость проверок» в ⚙ окна Цепочек. Источник правды - таблица `_TABLE` в `vless2socks/chain_speed.py`
+(под слайдером - `summary()`); ответ `GET /api/settings/chains_speed`: `{preset, default:"max", presets, pending_restart,
+stale}`.
+| id | Название | Проба активного пути, с | Резервы, с | observatory | front burstObservatory | Шаг Watcher, с | CPU, % всех ядер |
+|---|---|---|---|---|---|---|---|
+| max | Максимальная | 10 | 10 | 5s | 10s | 20 | 5-22 |
+| fast | Быстрая | 20 | 30 | 5s | 10s | 20 | 4-20 |
+| eco | Экономная | 30 | 150 | 10s | 20s | 30 | 3-18 |
+| min | Минимальная | 60 | 600 | 30s | 30s | 60 | 2-16 |
+- 19.11.2026: observatory у max 5s (было 2s), окно исключения молчащего участника уровня «Резервный узел» -
+  observatory + таймаут 5 с = 10 с (было 7). CPU - оценки по замеру 19.11.2026 (живая система, ~20 единиц), нижняя
+  граница - спокойная сеть, верхняя - нестабильная; от стабильности сети зависят сильнее, чем от пресета. Подробные
+  замеры - `webui_proto/docs/CPU_PROFILE.md`.
+- max и fast совпадают по observatory (5s) и front (10s): переход между ними цепочки устаревшими не делает, разница -
+  только частота проб.
+- Применение: пробы активного пути / резервов и шаг Watcher читаются на лету (кэш `chain_speed.CACHE_S` 2 с).
+  Интервалы observatory / front попадают в конфиг xray только при старте цепочки; работающие с другим интервалом -
+  `stale` / `pending_restart`; «Применить сейчас» (`POST /api/settings/chains_speed/apply`) перезапускает их,
+  соединения этих цепочек рвутся на несколько секунд.
+- `chain_speed` не читается -> запасные значения `chain_runtime.PAR_PROBE_INTERVAL` "5s" и
+  `chain_front.PAR_PROBE_INTERVAL` "10s" (= max).
+- Решение по front: интервалы burstObservatory не менять (замер: ~0.13 % на front при 10s, ~0.06 % при 20/30s).
+- Выход процесса, refused, смена сети / пробуждение замечаются сразу в любом пресете - пресет меняет только скорость
+  обнаружения МОЛЧАЩЕГО отказа.

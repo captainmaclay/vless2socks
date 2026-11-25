@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import { errText, mget, mpost } from "../api";
-import { APPLIED_TEXT, QK, useApplyOptions, useOptions, type Applied, type OptionValues, type Options } from "./api";
+import { APPLIED_TEXT, QK, useApplyOptions, useOptions, type Applied, type AwgEngine, type OptionValues, type Options } from "./api";
 import { ConfirmDialog, type Ask } from "./confirm";
 import { TrayPanel } from "./tray";
 import { useQueryClient } from "@tanstack/react-query";
@@ -235,6 +235,17 @@ function OptionsBody({ o }: { o: Options }) {
     } catch (e) { toast.error(errText(e)); }
   };
 
+  const [awgBind, setAwgBind] = useState(v.awg_bind_interface ?? "");
+  const [awgBindSt, setAwgBindSt] = useState<Status>(null);
+  useEffect(() => { setAwgBind(v.awg_bind_interface ?? ""); }, [v.awg_bind_interface]);
+  const saveAwgBind = async () => {
+    try {
+      const r = await apply({ awg_bind_interface: awgBind.trim() });
+      setAwgBind(r.values.awg_bind_interface ?? "");
+      setAwgBindSt({ tone: "ok", text: "✅ Сохранено" });
+    } catch (e) { setAwgBindSt({ tone: "err", text: errText(e) }); }
+  };
+
   const geo = (on: boolean) => {
     if (on) { set({ sp_chain_geo_block: true }); return; }
     setAsk({
@@ -266,6 +277,59 @@ function OptionsBody({ o }: { o: Options }) {
           <Toggle id="opt-geo-block" title="Цепочки SystemProfile: никогда не через российские и белорусские IP" when={when("sp_chain_geo_block")}
             desc="Цепочка с узлом System_Proxy (и его служебная цепочка On-Bridge) не берёт мост или звено, чей выходной IP в России или Беларуси (или ещё не проверен): такое звено заменяется разрешённым из пула, без него цепочка ждёт. Включено по умолчанию."
             checked={v.sp_chain_geo_block} onChange={geo} />
+        </div>
+      </Card>
+
+      <Card title="🛡 AmneziaWG" testid="opt-awg-card" when={when("awg_engine")}
+        desc="Движок для туннелей AmneziaWG и привязка к физическому сетевому интерфейсу.">
+        <div className="flex flex-col gap-3">
+          <label className="flex flex-wrap items-center gap-2 text-[13px] font-medium">
+            <span>Движок AmneziaWG:</span>
+            <select data-testid="opt-awg-engine"
+              className="h-9 max-w-full rounded-md border bg-background px-2.5 text-[13px] font-normal outline-none focus-visible:ring-[3px] focus-visible:ring-ring/40"
+              value={v.awg_engine ?? "auto"}
+              onChange={(e) => void set({ awg_engine: e.target.value as AwgEngine })}>
+              <option value="auto">Авто (подбор и резервный движок)</option>
+              <option value="mihomo">Mihomo (Clash Meta — полный AWG)</option>
+              <option value="xray-native">Xray Native (без mihomo, для стандартного AWG/WG)</option>
+              <option value="awg-wireproxy">amneziawg-go (awg-wireproxy, прямой режим)</option>
+            </select>
+          </label>
+          {m.awg_engines && m.awg_engines.length > 0 && (
+            <div className="flex flex-wrap gap-2" data-testid="opt-awg-engines-list">
+              {m.awg_engines.map((eng) => (
+                <div key={eng.id} data-testid={`opt-awg-engine-badge-${eng.id}`} data-installed={eng.installed ? "1" : "0"}
+                  title={eng.note}
+                  className={cn("flex min-w-0 max-w-full flex-col gap-0.5 rounded-md border px-2.5 py-1.5 text-xs",
+                    eng.installed ? "border-ok/30 bg-ok/5" : "border-border bg-muted/40 opacity-80")}>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium">{eng.label}</span>
+                    <Badge variant={eng.installed ? "ok" : "outline"} className="text-[10px]">
+                      {eng.installed ? "установлен" : "не установлен"}
+                    </Badge>
+                  </div>
+                  <span className="break-words text-[11px] text-muted-foreground">{eng.library}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="border-t pt-3">
+            <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium">
+              <span>Физический интерфейс AmneziaWG</span>
+              <When a={when("awg_bind_interface")} />
+            </div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-2">
+              <Input data-testid="opt-awg-bind" className="w-full max-w-xs font-mono"
+                placeholder="авто при Главном узле TUN" value={awgBind}
+                onChange={(e) => { setAwgBind(e.target.value); setAwgBindSt(null); }}
+                onKeyDown={(e) => { if (e.key === "Enter") void saveAwgBind(); }} />
+              <Button size="sm" variant="outline" data-testid="opt-awg-bind-save" onClick={() => void saveAwgBind()}><Save />Сохранить</Button>
+              <StatusText s={awgBindSt} testid="opt-awg-bind-status" />
+            </div>
+            <p className="mt-1 text-[12px] leading-snug text-muted-foreground">
+              Пустое поле — автовыбор физического адаптера при включённом Главном узле TUN, либо укажите точное имя адаптера (например, Ethernet или Wi-Fi).
+            </p>
+          </div>
         </div>
       </Card>
 

@@ -90,11 +90,49 @@ def _app_sids(apps: Any) -> list:
     return out
 
 
+def _auto_rotation_sids() -> set:
+    """Read-only snapshot of sids currently in auto_rotation.json members/pending (never stops adopted nodes)."""
+    out: set = set()
+    try:
+        import auto_rotation
+        if not auto_rotation.is_enabled():
+            return out
+        loader = getattr(auto_rotation, "load_state", None)
+        st = loader() if callable(loader) else auto_rotation.RotationState.load()
+        scopes = getattr(st, "scopes", None)
+        if scopes is None and isinstance(st, dict):
+            scopes = st.get("scopes") or {}
+        if isinstance(scopes, dict):
+            for sc in scopes.values():
+                if not isinstance(sc, dict):
+                    continue
+                members = sc.get("members") or {}
+                if isinstance(members, dict):
+                    for sids in members.values():
+                        for s in sids or ():
+                            if isinstance(s, str) and s.strip():
+                                out.add(s.strip())
+                elif isinstance(members, (list, set, tuple)):
+                    for s in members:
+                        if isinstance(s, str) and s.strip():
+                            out.add(s.strip())
+                pending = sc.get("pending") or {}
+                if isinstance(pending, dict):
+                    for s in pending:
+                        if isinstance(s, str) and s.strip():
+                            out.add(s.strip())
+    except Exception:
+        return set()
+    return out
+
+
 def busy_reasons(nodes: Optional[list], data: Optional[dict] = None, apps: Any = None, state: Optional[dict] = None,
-                 watcher: Any = None, profiles: Optional[Callable[[int], list]] = None) -> dict:
+                 watcher: Any = None, profiles: Optional[Callable[[int], list]] = None,
+                 rotation: Optional[Iterable[str]] = None) -> dict:
     """{sid: why it must not be stopped} - who uses it now. `state`: {chain id: its state} (state.json / the
     Watcher's chain_state: "via" port, units[].ref / via); `watcher`: the live Watcher (BridgeClaims, via, reserves,
-    the fallback of the main node, the units' refs / via / node). Every source is optional; a broken one is skipped."""
+    the fallback of the main node, the units' refs / via / node); `rotation`: sids in Auto-Rotation (None -> read-only
+    from auto_rotation.json when Auto-Rotation is enabled). Every source is optional; a broken one is skipped."""
     out: dict = {}
     by_port: dict = {}
     for n in nodes or []:
@@ -131,6 +169,9 @@ def busy_reasons(nodes: Optional[list], data: Optional[dict] = None, apps: Any =
             _walk_refs(c, lambda s, cid=str(c.get("id") or "?"): add(s, f"chain {cid}"))
     for s in _app_sids(apps):
         add(s, "mod Приложения")
+    rot_sids = _auto_rotation_sids() if rotation is None else rotation
+    for s in rot_sids or ():
+        add(s, "Auto-Rotation")
     for cid, st in (state or {}).items() if isinstance(state, dict) else []:
         if not isinstance(st, dict):
             continue

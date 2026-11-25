@@ -100,7 +100,7 @@ def proxies_get(sid: str):
 
 
 _PATCH_KEYS = ("name", "order", "host", "port", "killswitch", "system_proxy", "work_proxy", "telegram_proxy",
-               "bridge", "groups", "tun_bypass")
+               "bridge", "groups", "tun_bypass", "awg_engine")
 
 
 @router.patch("/proxies/{sid}")

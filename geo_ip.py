@@ -23,6 +23,63 @@ from vless2socks.socks_client import http_get_via_socks5
 _GEO_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _CACHE_TTL = 300.0  # 5 minutes cache
 
+# 19.11.2026 (CPU / TIME_WAIT): every fetch_geo_via_socks made up to two event loops of its own (asyncio.new_event_loop
+# -> an IOCP port + a loopback socketpair, a TCP pair left in TIME_WAIT, plus a default executor whose threads were
+# made and ended per call), and fetch_geo_async a thread per call. Now one long-lived loop in a daemon thread runs the
+# same coroutines (run_coroutine_threadsafe, the pattern of chain_runtime._shared_probe_loop), with one small executor
+# for its name lookups; fetch_geo_async runs on a bounded pool whose threads are reused. Same APIs, URLs and timeouts.
+GEO_IO_THREADS = 8          # name lookups of the shared loop (getaddrinfo of the SOCKS host) at once
+GEO_ASYNC_WORKERS = 8       # fetch_geo_async lookups at once; more wait in the pool's queue
+_geo_loop_lock = threading.Lock()
+_geo_loop_box: dict[str, Any] = {"loop": None, "thread": None}
+_geo_pool_lock = threading.Lock()
+_geo_pool_box: dict[str, Any] = {"pool": None}
+
+
+def _shared_geo_loop() -> asyncio.AbstractEventLoop:
+    """The one long-lived event loop of the geo lookups (started on first use, restarted if its thread died)."""
+    with _geo_loop_lock:
+        loop, thread = _geo_loop_box["loop"], _geo_loop_box["thread"]
+        if loop is not None and thread is not None and thread.is_alive() and not loop.is_closed():
+            return loop
+        from concurrent.futures import ThreadPoolExecutor
+        loop = asyncio.new_event_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=GEO_IO_THREADS, thread_name_prefix="geo-io"))
+        thread = threading.Thread(target=loop.run_forever, daemon=True, name="geo-ip-loop")
+        thread.start()
+        _geo_loop_box.update(loop=loop, thread=thread)
+        return loop
+
+
+def _run_on_geo_loop(make: Callable[[], Any], guard: float) -> Any:
+    """make() -> a coroutine, run to its end on the shared loop; its result returned, its exception raised here.
+    `guard` - seconds after which a coroutine that never ended (its own timeouts bound it far below) is cancelled and
+    TimeoutError raised: a stuck loop costs a failed lookup, never a hung caller."""
+    if threading.current_thread() is _geo_loop_box["thread"]:
+        loop = asyncio.new_event_loop()                 # re-entered from the loop itself: a private loop as before
+        try:
+            return loop.run_until_complete(make())
+        finally:
+            loop.close()
+    fut = asyncio.run_coroutine_threadsafe(make(), _shared_geo_loop())
+    try:
+        return fut.result(guard)
+    except BaseException:
+        fut.cancel()
+        raise
+
+
+def _geo_pool():
+    """The bounded pool of fetch_geo_async (daemon threads, reused - see tunnel_probe.DaemonPool)."""
+    with _geo_pool_lock:
+        pool = _geo_pool_box["pool"]
+        if pool is None:
+            from vless2socks.tunnel_probe import DaemonPool
+            pool = DaemonPool(GEO_ASYNC_WORKERS, "geo-async")
+            _geo_pool_box["pool"] = pool
+        return pool
+
+
 def invalidate_cache(socks_host: str = "127.0.0.1", socks_port: int = 1081) -> None:
     """Очищает кэшированные данные геолокации для указанного хоста и порта."""
     _GEO_CACHE.pop(f"{socks_host}:{socks_port}", None)
@@ -149,57 +206,53 @@ def fetch_geo_via_socks(
         "error": "",
     }
 
+    err_msg = ""
+    # the GET bounds itself by `timeout` per step (connect, SOCKS5, each read); the guard only catches a stuck loop
+    guard = timeout * 4 + 5.0
+
     # Primary API: http://ip-api.com/json (Port 80)
     try:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            status, body = loop.run_until_complete(
-                http_get_via_socks5(
-                    socks_host, socks_port,
-                    host="ip-api.com", port=80, path="/json?fields=status,country,countryCode,city,query",
-                    timeout=timeout,
-                )
-            )
-            data = json.loads(body)
-            if data.get("status") == "success":
-                result["ip"] = data.get("query", "")
-                result["country"] = data.get("country", "")
-                result["country_code"] = data.get("countryCode", "")
-                result["city"] = data.get("city", "")
-                result["flag"] = code_to_flag(result["country_code"])
-                result["verified"] = True
-                _GEO_CACHE[cache_key] = (now, result)
-                return result
-        finally:
-            loop.close()
+        status, body = _run_on_geo_loop(
+            lambda: http_get_via_socks5(
+                socks_host, socks_port,
+                host="ip-api.com", port=80, path="/json?fields=status,country,countryCode,city,query",
+                timeout=timeout,
+            ),
+            guard,
+        )
+        data = json.loads(body)
+        if data.get("status") == "success":
+            result["ip"] = data.get("query", "")
+            result["country"] = data.get("country", "")
+            result["country_code"] = data.get("countryCode", "")
+            result["city"] = data.get("city", "")
+            result["flag"] = code_to_flag(result["country_code"])
+            result["verified"] = True
+            _GEO_CACHE[cache_key] = (now, result)
+            return result
     except Exception as e:
         err_msg = str(e)
 
     # Fallback API: http://ipwho.is/ (Port 80)
     try:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            status, body = loop.run_until_complete(
-                http_get_via_socks5(
-                    socks_host, socks_port,
-                    host="ipwho.is", port=80, path="/",
-                    timeout=timeout,
-                )
-            )
-            data = json.loads(body)
-            if data.get("success") is True or "country" in data:
-                result["ip"] = data.get("ip", "")
-                result["country"] = data.get("country", "")
-                result["country_code"] = data.get("country_code", "")
-                result["city"] = data.get("city", "")
-                result["flag"] = code_to_flag(result["country_code"])
-                result["verified"] = True
-                _GEO_CACHE[cache_key] = (now, result)
-                return result
-        finally:
-            loop.close()
+        status, body = _run_on_geo_loop(
+            lambda: http_get_via_socks5(
+                socks_host, socks_port,
+                host="ipwho.is", port=80, path="/",
+                timeout=timeout,
+            ),
+            guard,
+        )
+        data = json.loads(body)
+        if data.get("success") is True or "country" in data:
+            result["ip"] = data.get("ip", "")
+            result["country"] = data.get("country", "")
+            result["country_code"] = data.get("country_code", "")
+            result["city"] = data.get("city", "")
+            result["flag"] = code_to_flag(result["country_code"])
+            result["verified"] = True
+            _GEO_CACHE[cache_key] = (now, result)
+            return result
     except Exception as e:
         err_msg = str(e)
 
@@ -213,7 +266,7 @@ def fetch_geo_async(
     callback: Callable[[dict[str, Any]], None],
     fallback_url: str = "",
 ) -> None:
-    """Run geo lookup in background thread and call callback(result)."""
+    """Run geo lookup on the shared background pool and call callback(result) from its thread."""
     def _worker():
         data = fetch_geo_via_socks(socks_host, socks_port)
         if not data.get("verified") and fallback_url:
@@ -226,5 +279,4 @@ def fetch_geo_async(
         except Exception:
             pass
 
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
+    _geo_pool().submit(_worker)

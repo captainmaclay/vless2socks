@@ -125,11 +125,12 @@ export default function ProxiesTab() {
 }
 
 function Item({ n, active, onClick }: { n: Row; active: boolean; onClick: () => void }) {
+  const dotState = n.state === "error" || (n.unhealthy && n.state !== "stopped" && n.state !== "stopping") ? "error" : n.state;
   return (
     <button type="button" role="tab" aria-selected={active} data-testid={`proxies-tab-${n.sid}`} data-active={active || undefined} onClick={onClick}
       className={cn("flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors hover:bg-accent",
         active && "bg-primary/10 font-medium text-primary")}>
-      <StatusDot state={n.state} />
+      <StatusDot state={dotState} />
       <span className="w-5 shrink-0 text-center" aria-hidden>{n.flag || "🌐"}</span>
       <span className="shrink-0 text-xs text-muted-foreground tabular">#{n.order}</span>
       <span className="min-w-0 flex-1 truncate" title={n.name}>{n.name}</span>

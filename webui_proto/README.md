@@ -51,12 +51,12 @@ If `/api/state` fails, the frontend falls back to mock automatically and shows a
 
 `app_window.py [--mode live|sandbox] [--server-only] [--port N] [--keep-sandbox]`. The default is `--mode live --port 8765`. If our server already holds the port, the window attaches to it; if something else holds it, a free port is picked.
 
-- **sandbox** (demo / tests): on start, the live `settings.json` is copied (read only) to `backend/data/sandbox_settings.json`. Nodes come from `instances.json` with no links or keys. Every write goes to the sandbox, and a stub `settings_manager` points any default settings access at the sandbox. Runtime actions (start, stop, check, pings, exit IP, Chrome) are mocked, and their fields carry `"mock": true`. `PROTO_DATA_DIR=<dir>` moves the sandbox to another folder; tests and codegen use temp dirs. `POST /api/sandbox/reset` copies the live settings in again.
+- **sandbox** (demo / tests): on start, the live `settings.json` is copied (read only) to `backend/data/sandbox_settings.json`. Nodes come from `instances.json` with no links or keys. Every write goes to the sandbox, and a stub `settings_manager` points any default settings access at the sandbox. Runtime actions (start, stop, check, pings, exit IP, Chrome) are mocked, and their fields carry `"mock": true`. `PROTO_DATA_DIR=<dir>` moves the sandbox to another folder; tests and codegen use temp dirs. `POST /api/sandbox/reset` copies the live settings in again, resets `main_reserve_shared_vless` to `true` and `chains_speed_preset` to `"max"`, and clears mock runtime state.
 - **live** (the default): works on the real `settings.json` chains and apps and the chains mod runtime, and sends REFRESH to the mod and host after each write. Never point tests at live mode: the e2e API suite refuses to run unless `meta.sandbox` is true.
 
 ## Tests
 
-> Agents (user decision 15.11.2026): the only test command is the sharded runner `node e2e/run_shards.mjs` (`--affected` after a change, `--full` twice to ALL GREEN before a report / commit; `npx tsc --noEmit` in `frontend` for frontend changes), see `../TESTING.md` and `docs/main/WORKFLOW.md`. The commands below are its building blocks for manual debugging. The old Tk unittest suite (`tools/test_shards.py`, `run_tests.py`) is obsolete and is not run.
+> Agents (user decision 15.11.2026 / 17.11.2026): the only test command is the sharded runner `node e2e/run_shards.mjs` (`--affected` after a change, `--full` once to ALL GREEN before a report / commit; `npx tsc --noEmit` in `frontend` for frontend changes), see `../TESTING.md` and `docs/main/WORKFLOW.md`. The commands below are its building blocks for manual debugging. The old Tk unittest suite (`tools/test_shards.py`, `run_tests.py`) is obsolete and is not run.
 
 | Suite | Command | Notes |
 |---|---|---|

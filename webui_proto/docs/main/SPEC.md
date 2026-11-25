@@ -104,14 +104,33 @@
     WM_CLOSE извне (TaskManagerClosing) закрывают окно как раньше. Для проверок: `V2S_WEBUI_INSTANCE=<tag>` (свои
     мьютекс/события/заголовок), `V2S_WEBUI_OFFSCREEN=1` (окно за экраном, без фокуса). Тесты
     `tests/test_host_web_window.py` (TrayTest), `tests/test_host_web_launch.py` (QuitWebuiTests).
-16. Цепочки и Приложения, 18-19.11.2026 (суть - req_mods.md раздел 10, ключи settings - api_settings.md раздел "Цепочки и
+    **В трее WebView2 скрыт** (19.11.2026, CPU): `Form.Hide()` не доходит до WebView2 (WinForms зовёт OnVisibleChanged
+    дочернего элемента, только пока тот Visible), `CoreWebView2Controller.IsVisible` оставался True - страница не
+    получала `visibilityState 'hidden'`, окно в трее ело ~2.3% CPU и 6 МБ/с I/O (замер 19.11.2026). Теперь
+    `app_window.web_visible(wv, visible)`: ставит `wv.Visible`, запасной путь - прямая запись `IsVisible` контроллера
+    через `_controller(wv)` (закрытое поле `_coreWebView2Controller`, SDK 1.0.3856.49; нет поля -> None, без падения).
+    `_on_form_closing` ставит `state["tray"]` и скрывает WebView2 ДО `Hide()`; `_on_visible_changed` (VisibleChanged
+    формы) возвращает видимость при любом показе (`_bring_up`, show() pywebview, ShowWindow извне) и будит surface
+    watch; `_bring_up` ставит видимость до `Show()` (без белого кадра); `_hook` скрывает пересозданный контроллер,
+    если окно в трее. Старт `hidden=True` (Show+Hide до загрузки) и свёрнутое окно не затрагиваются. Окно Цепочки -
+    тот же код. Фронт по `hidden` останавливает анимации и опросы (`frontend/src/lib/visibility.ts`, `lib/motion.ts`).
+    Расхождение (не менялось): внешний WM_CLOSE (TaskManagerClosing) закрывает окно, а docstring `close_action`
+    обещает прятать. Эффект в бою не подтверждён - окно после правки не перезапускалось; проверить CPU окна в трее
+    после перезапуска. Тест `tests/test_host_web_tray_visibility.py` (WebVisibleTest, TrayHideShowTest).
+16. Цепочки и Приложения, 18-23.11.2026 (суть - req_mods.md раздел 10, ключи settings - api_settings.md раздел "Цепочки и
     Приложения: ключи settings.json вне /options"). **Резервный узел 2** - вторая служебная резервная цепочка (`"@reserve2"`,
     `reserve_node: 2`, settings `reserve2 {enabled, default_all}`, в ⚙ сразу после «Резервного узла», только при
     `parallel_nodes`); на одно звено через «＋ резерв» - до двух резервов `"@reserve"` + `"@reserve2"`. **Донор прокси
     вне очереди** (settings `donor_nodes`, по умолчанию вкл): Главному узлу и Р1/Р2 при мёртвом >= 6 с уровне -
     чужой живой прокси последним членом лестницы, только в памяти мода; снятие через 60 с работы своего, плохой донор -
-    в сторону на 120 с. Контракт - docs/RESERVE2_DONOR_CONTRACT.md, API - webui_proto/API.md, testid -
-    frontend/TESTIDS.md; ⚙ ряда модов - api_mods.md. **Блок Watcher** (пауза / стоп-лист): держанный узел на время блока
-    вне пула авто-подбора цепочек, 🔒 / ручное звено держит свой узел (req_mods.md 10.3). **Приложения**: settings
-    `apps_chain_clone` (по умолчанию выкл - приложение подключается к цепочке без дубля), ⚙ раздела - модальное окно
-    (api_mod_apps.md).
+    в сторону на 120 с. **Общие VLESS-прокси Главного и Резервных узлов** (23.11.2026, settings `main_reserve_shared_vless`,
+    по умолчанию вкл): Главный и Р1/Р2 могут занимать одни и те же VLESS-прокси (`bridge_holders`/`BridgeClaims`/fallback-донор),
+    стремятся к рабочим VLESS и при получении донорского VLESS или смене на сабцепочку постепенно (по одному, с паузой
+    15 с и только после подтверждённого e2e до конечной точки + 10 с) сходятся на один рабочий прокси; после 15 с
+    устойчивой работы цепочки Р1/Р2 отправляют сигнал донорам и сабцепочкам (`reserve_stable_signal`, снимают bad-метки,
+    сбрасывают backoff и будят переподбор), чтобы получить реальный рабочий VLESS. Обычные цепочки и не-VLESS остаются
+    строго эксклюзивными. Контракты - docs/RESERVE2_DONOR_CONTRACT.md и docs/SHARED_VLESS_MAIN_RESERVE_CONTRACT.md, API -
+    webui_proto/API.md, testid - frontend/TESTIDS.md; ⚙ ряда модов - api_mods.md. **Блок Watcher** (пауза / стоп-лист):
+    держанный узел на время блока вне пула авто-подбора цепочек, 🔒 / ручное звено держит свой узел (req_mods.md 10.3).
+    **Приложения**: settings `apps_chain_clone` (по умолчанию выкл - приложение подключается к цепочке без дубля), ⚙ раздела -
+    модальное окно (api_mod_apps.md).

@@ -67,9 +67,11 @@ export default function App({ embedded = false }: { embedded?: boolean } = {}) {
     if (alias) {
       const rc = reserveOf(q.data, alias);
       if (rc.on && rc.chain) { select(rc.chain.id); return; }
+      // the state with the reserve node on may still be on its way (the switch was just turned on): keep the alias
+      if (q.isFetching) return;
     }
     if (!selectedId || !chains.some((c) => c.id === selectedId)) select((chains.find((c) => !c.system_tun && !c.reserve_node) ?? chains[0])?.id ?? null);
-  }, [q.data, selectedId, chains, select]);
+  }, [q.data, q.isFetching, selectedId, chains, select]);
 
   useEffect(() => {
     if (appsPage && q.data && !chains.some((c) => c.id === appsPage)) openApps(null);

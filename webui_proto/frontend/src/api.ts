@@ -74,6 +74,8 @@ export const api = {
   cloneChain: (cid: string) => request<Chain>("POST", `${ch(cid)}/clone`),
   setEnabled: (cid: string, enabled: boolean) => request<Chain>("PATCH", ch(cid), { enabled }),
   setTunBypass: (cid: string, tun_bypass: boolean) => request<Chain>("PATCH", ch(cid), { tun_bypass }),
+  setThroughMain: (cid: string, through_main: boolean) => request<Chain>("PATCH", ch(cid), { through_main }),
+  setAllowRuBy: (cid: string, allow_ru_by: boolean) => request<Chain>("PATCH", ch(cid), { allow_ru_by }),
   /** null - back to settings "parallel_main_default" */
   setParallelMain: (cid: string, parallel_main: boolean | null) => request<Chain>("PATCH", ch(cid), { parallel_main }),
   setDupVps: (cid: string, dup_vps: boolean) => request<Chain>("PATCH", ch(cid), { dup_vps }),
@@ -142,6 +144,12 @@ export const api = {
   getDonorNodes: () => request<{ enabled: boolean }>("GET", "/api/settings/donor_nodes"),
   putDonorNodes: (enabled: boolean) => request<{ enabled: boolean }>("PUT", "/api/settings/donor_nodes", { enabled }),
   getDonors: () => request<DonorsInfo>("GET", "/api/donors"),
+  /** ⚙ "Общие VLESS-прокси Главного и Резервного": settings "main_reserve_shared_vless" */
+  getSharedVless: () => request<{ enabled: boolean }>("GET", "/api/settings/main_reserve_shared_vless"),
+  putSharedVless: (enabled: boolean) => request<{ enabled: boolean }>("PUT", "/api/settings/main_reserve_shared_vless", { enabled }),
+  /** ⚙ "Расширенные настройки": settings "tun_allow_tethering_adapters" */
+  getTunTethering: () => request<{ enabled: boolean }>("GET", "/api/settings/tun_allow_tethering_adapters"),
+  putTunTethering: (enabled: boolean) => request<{ enabled: boolean }>("PUT", "/api/settings/tun_allow_tethering_adapters", { enabled }),
   getFailover: () => request<{ sets: string[] }>("GET", "/api/settings/failover"),
   putFailover: (sets: string[]) => request<{ sets: string[] }>("PUT", "/api/settings/failover", { sets }),
   // ⚙ the main node (System TUN)

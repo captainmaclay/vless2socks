@@ -492,16 +492,36 @@ def _add_levels(parallel: Optional[dict], n: int, ni: int, sockets: dict, inboun
             rules.append({"type": "field", "inboundTag": [f"par-{k}-0"], "outboundTag": par_tag(k, 0)})
         outbounds.append({"tag": f"hop{k}", "protocol": "loopback", "settings": {"inboundTag": level_tag(k)}})
         m = len(members)
-        for r in range(m + 1):                           # r 0 - the hop's own proxy, 1..m - the reserves in order
-            if r < m:
-                fb = level_tag(k, r + 1)
-                outbounds.append({"tag": fb, "protocol": "loopback", "settings": {"inboundTag": fb}})
-            else:
-                fb = par_tag(k, 0)                       # every member dead / not observed yet: the hop's own proxy
-            rules.append({"type": "field", "inboundTag": [level_tag(k, r)], "balancerTag": level_tag(k, r)})
-            # the selector is a PREFIX: hop<k>p<r> never matches another member (at most MAX_PARALLEL = 3 reserves)
-            balancers.append({"tag": level_tag(k, r), "selector": [par_tag(k, r)],
-                              "strategy": {"type": PAR_STRATEGY}, "fallbackTag": fb})
+        if i == 0 and spec.get("parallel_main") is True:
+            # Level 1 parallel Main Node: hop1p0 (own proxy) and hop1p1 (Main Node socket) share traffic via
+            # roundRobin while both are alive; if either dies the observatory keeps the live one with zero restart;
+            # only if BOTH fail does lvl-1 fall back to reserves 2..m in priority failover order.
+            fb0 = level_tag(k, 2) if m >= 2 else par_tag(k, 0)
+            if m >= 2:
+                outbounds.append({"tag": fb0, "protocol": "loopback", "settings": {"inboundTag": fb0}})
+            rules.append({"type": "field", "inboundTag": [level_tag(k, 0)], "balancerTag": level_tag(k, 0)})
+            balancers.append({"tag": level_tag(k, 0), "selector": [par_tag(k, 0), par_tag(k, 1)],
+                              "strategy": {"type": "roundRobin"}, "fallbackTag": fb0})
+            for r in range(2, m + 1):
+                if r < m:
+                    fb = level_tag(k, r + 1)
+                    outbounds.append({"tag": fb, "protocol": "loopback", "settings": {"inboundTag": fb}})
+                else:
+                    fb = par_tag(k, 0)                   # every member dead / not observed yet: the hop's own proxy
+                rules.append({"type": "field", "inboundTag": [level_tag(k, r)], "balancerTag": level_tag(k, r)})
+                balancers.append({"tag": level_tag(k, r), "selector": [par_tag(k, r)],
+                                  "strategy": {"type": PAR_STRATEGY}, "fallbackTag": fb})
+        else:
+            for r in range(m + 1):                       # r 0 - the hop's own proxy, 1..m - the reserves in order
+                if r < m:
+                    fb = level_tag(k, r + 1)
+                    outbounds.append({"tag": fb, "protocol": "loopback", "settings": {"inboundTag": fb}})
+                else:
+                    fb = par_tag(k, 0)                   # every member dead / not observed yet: the hop's own proxy
+                rules.append({"type": "field", "inboundTag": [level_tag(k, r)], "balancerTag": level_tag(k, r)})
+                # the selector is a PREFIX: hop<k>p<r> never matches another member (at most MAX_PARALLEL = 3 reserves)
+                balancers.append({"tag": level_tag(k, r), "selector": [par_tag(k, r)],
+                                  "strategy": {"type": PAR_STRATEGY}, "fallbackTag": fb})
         selectors.append(f"hop{k}{PAR_MEMBER}")
     if not balancers:
         return None
@@ -849,7 +869,9 @@ def _kill_private(chain_dir: Path) -> int:
 # shared executor that reuses its threads. Same targets, quorum, timeouts and result; PROBE_THREADS is far above the
 # handshakes ever open at once (a per-probe executor was capped at min(32, cpus + 4) per probe too), so nothing
 # queues. Called from that loop's own thread (never by the callers here) - a private loop as before.
-PROBE_THREADS = 512
+# 19.11.2026: the TLS handshakes run on the loop itself (_tls_probe), nothing of the probes goes to the executor any
+# more (the SOCKS5 is dialled by IP - no getaddrinfo); a small pool stays for anything that still might.
+PROBE_THREADS = 8
 _probe_loop_lock = threading.Lock()
 _probe_loop_box: dict = {"loop": None, "thread": None}
 
@@ -886,14 +908,117 @@ def _run_probe(make: Any, guard: float) -> Any:
         raise
 
 
-def _tls_ok(port: int, host: str, timeout: float) -> bool:
-    """A TLS handshake with host:443 (by name) through the SOCKS5 on 127.0.0.1:port."""
-    from .bridge import measure_server
+# 19.11.2026 (py-spy: the chains mod 1.5-3.6% CPU, 63% of it in the kernel, the ephemeral ports near the edge): a
+# probe asked 3 HTTP targets + 3 TLS handshakes at once, and a cancelled loser of the TLS race (_tls_ok in a thread
+# of the executor, now gone) ran its handshake to the end anyway. Now (a) the handshake runs on the probe loop itself
+# (_tls_probe: loop.start_tls over the SOCKS5 stream, the shared bridge._probe_ssl_context); a cancelled one aborts
+# its transport - the socket is reset at once (socks_client.hard_close); (b) the targets are started one by one
+# (_staggered, happy-eyeballs-like): the next one when the one before failed, when a success still leaves the
+# quorum short, or when nothing answered for PROBE_STAGGER_S. All of them share the deadline of the probe (started +
+# timeout), so a later target never stretches it: same quorum, timeouts and result; a dead path is not seen later.
+PROBE_STAGGER_S = 1.25
+
+
+def _abort(transport) -> None:
+    """Close a probe transport now: abort() (no graceful TLS / TCP close the probe would never wait for); a plain
+    one - socks_client.hard_close (SO_LINGER {1, 0}: a reset, no TIME_WAIT - on the proactor loop too)."""
+    if transport is None:
+        return
+    if getattr(transport, "_sock", None) is None:      # the TLS layer: aborts its plain transport under it
+        try:
+            transport.abort()
+        except Exception:
+            pass
+        return
+    from .socks_client import hard_close
+    hard_close(transport)
+
+
+async def _tls_probe(port: int, host: str, timeout: float) -> bool:
+    """A TLS handshake with host:443 (by name) through the SOCKS5 on 127.0.0.1:port, on the running loop (it took
+    the place of _tls_ok - measure_server in a thread of the executor, 19.11.2026). Cancelled / timed out - the
+    socket is reset at once. The handshake runs shielded: a cancelled start_tls would close the plain transport
+    itself, gracefully (a FIN, our end in TIME_WAIT); here the socket is reset first (socks_client.hard_close), then
+    the handshake is cancelled and awaited."""
+    from .bridge import _probe_ssl_context
+    from .socks_client import _no_time_wait, hard_close, open_via_socks5
+
+    loop = asyncio.get_running_loop()
+    started = time.monotonic()
+    plain = tls = None
     try:
-        took = measure_server(int(port), host, 443, host, True, timeout)
+        _reader, writer = await asyncio.wait_for(
+            open_via_socks5("127.0.0.1", int(port), host, 443, timeout=timeout), timeout)
+        plain = writer.transport
+        _no_time_wait(plain)                            # SO_LINGER {1, 0} at once (hard_close sets it again)
+        left = max(0.05, timeout - (time.monotonic() - started))
+        shake = asyncio.ensure_future(
+            loop.start_tls(plain, plain.get_protocol(), _probe_ssl_context(), server_hostname=host,
+                           ssl_handshake_timeout=left + 5.0))   # never first: its own abort is a FIN
+        try:
+            tls = await asyncio.wait_for(asyncio.shield(shake), left)
+        except BaseException:
+            hard_close(plain)                           # the reset first, then the handshake ends on its own
+            shake.cancel()
+            await asyncio.gather(shake, return_exceptions=True)
+            raise
+        return tls is not None
     except Exception:
         return False
-    return not isinstance(took, bool) and took is not None
+    finally:
+        _abort(tls)
+        _abort(plain)
+
+
+def _failed(result: Any) -> bool:
+    return result is None or result is False
+
+
+async def _staggered(makers: list, need: int, step: Optional[float] = None) -> list:
+    """Run makers[i]() (coroutines; None / False - failed, anything else - succeeded) one after another until `need`
+    succeeded: the next is started when one failed, when a success leaves `need` short of the running ones, or when
+    nothing ended for `step` seconds (a slow one does not hold the rest). The successes in the order they came,
+    [] - fewer than `need` (known as soon as the rest can no longer make it). The rest are cancelled and awaited."""
+    step = PROBE_STAGGER_S if step is None else float(step)
+    total = len(makers)
+    need = min(int(need), total)
+    if need <= 0:
+        return []
+    pending: set = set()
+    good: list = []
+    failed = 0
+    nxt = 0
+
+    def launch() -> None:
+        nonlocal nxt
+        pending.add(asyncio.ensure_future(makers[nxt]()))
+        nxt += 1
+
+    try:
+        launch()
+        while pending:
+            done, _ = await asyncio.wait(pending, timeout=step if nxt < total else None,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                launch()                                # nothing ended within `step`: the next one too
+                continue
+            for t in done:
+                pending.discard(t)
+                r = None if t.cancelled() or t.exception() is not None else t.result()
+                if _failed(r):
+                    failed += 1
+                else:
+                    good.append(r)
+            if len(good) >= need or total - failed < need:
+                break
+            while nxt < total and len(good) + len(pending) < need:
+                launch()                                # a failure / a success short of `need`: the next at once
+        return good if len(good) >= need else []
+    finally:
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 # ── a split-tunnel exit node (17.11.2026) ──
@@ -1057,7 +1182,7 @@ def probe_split(port: int, targets: list, timeout: float = 8.0, node_port: int =
                 return None
             finally:
                 if writer is not None:
-                    writer.close()
+                    _abort(writer.transport)            # 19.11.2026: a reset, no TIME_WAIT
             return (time.monotonic() - started, (ip, p)) if data else None
 
     async def run() -> Optional[tuple]:
@@ -1109,9 +1234,12 @@ def probe(port: int, timeout: float = 8.0, hosts: Any = ()) -> tuple[bool, Optio
 
     PROBE_QUORUM hosts of PROBE_TARGETS (independent providers) must answer as expected, AND a real site must
     answer: a TLS handshake with one of REAL_TARGETS, AND with every host of `hosts` (the sites of the
-    applications that go through this chain - discord.com for Discord; apps_model.probe_hosts). All are asked in
-    parallel and the probe ends as soon as everything is reached (the rest cancelled) or can no longer be - so it
-    never takes longer than one `timeout`. ms - how long the first right answer of the quorum took.
+    applications that go through this chain - discord.com for Discord; apps_model.probe_hosts). The quorum and the
+    real site run side by side, the targets of each one by one (_staggered, 19.11.2026: the third HTTP target only
+    when one of the first two failed or keeps silent for PROBE_STAGGER_S); the app hosts are all asked at once (each
+    must answer). The probe ends as soon as everything is reached (the rest cancelled) or can no longer be, and all
+    share one deadline - it never takes longer than one `timeout`. ms - how long the first right answer of the
+    quorum took.
     The way behind `port` ends at a split-tunnel WireGuard node (build_chain_config noted it; the node's AllowedIPs
     are not the whole internet): probe_split through the node's own subnets instead - the internet hosts above and
     `hosts` leave such a node by its fallback, not by the chain (17.11.2026, chain-24 / chain-25 WorkProxy)."""
@@ -1121,28 +1249,22 @@ def probe(port: int, timeout: float = 8.0, hosts: Any = ()) -> tuple[bool, Optio
     if split:
         return probe_split(port, split[1], timeout, node_port=split[0])
     started = time.monotonic()
+    deadline = started + float(timeout)                 # one deadline for every target, however late it starts
     must = [str(h).strip() for h in (hosts or ()) if str(h or "").strip()]
     must = list(dict.fromkeys(must))
 
+    def left() -> float:
+        return max(0.05, deadline - time.monotonic())
+
     async def tls(host: str) -> bool:
-        loop = asyncio.get_running_loop()
         try:
-            return bool(await asyncio.wait_for(loop.run_in_executor(None, _tls_ok, port, host, timeout),
-                                               timeout + 1.0))
+            return bool(await asyncio.wait_for(_tls_probe(port, host, left()), left() + 1.0))
         except Exception:
             return False
 
     async def real() -> bool:
-        """One of REAL_TARGETS answers (asked in parallel, the first success wins)."""
-        tasks = [asyncio.ensure_future(tls(h)) for h in REAL_TARGETS]
-        try:
-            for fut in asyncio.as_completed(tasks):
-                if await fut:
-                    return True
-            return False
-        finally:
-            for t in tasks:
-                t.cancel()
+        """One of REAL_TARGETS answers (one by one, _staggered; the first success wins)."""
+        return bool(await _staggered([lambda h=h: tls(h) for h in REAL_TARGETS], 1))
 
     async def sites() -> bool:
         """The real site and every application host answer."""
@@ -1155,13 +1277,15 @@ def probe(port: int, timeout: float = 8.0, hosts: Any = ()) -> tuple[bool, Optio
         finally:
             for t in checks:
                 t.cancel()
+            await asyncio.gather(*checks, return_exceptions=True)
 
     async def one(target) -> Optional[float]:
         host, path, code, text = target
         try:
+            wait = left()
             status, body = await asyncio.wait_for(
-                http_get_via_socks5("127.0.0.1", int(port), host=host, port=80, path=path, timeout=timeout),
-                timeout + 1.0)
+                http_get_via_socks5("127.0.0.1", int(port), host=host, port=80, path=path, timeout=wait),
+                wait + 1.0)
         except Exception:
             return None
         parts = str(status).split()
@@ -1171,26 +1295,8 @@ def probe(port: int, timeout: float = 8.0, hosts: Any = ()) -> tuple[bool, Optio
         return time.monotonic() - started
 
     async def run() -> list:
-        tasks = [asyncio.ensure_future(one(t)) for t in PROBE_TARGETS]
-        need = min(PROBE_QUORUM, len(tasks))
-        done: list = []
-        failed = 0
-        try:
-            for fut in asyncio.as_completed(tasks):
-                took = await fut
-                if took is None:
-                    failed += 1
-                    if len(tasks) - failed < need:
-                        break                           # the quorum can no longer be reached
-                else:
-                    done.append(took)
-                    if len(done) >= need:
-                        break
-        finally:
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-        return done if len(done) >= need else []
+        """PROBE_QUORUM of PROBE_TARGETS answer (one by one, _staggered): [the times of the answers], [] - no."""
+        return await _staggered([lambda t=t: one(t) for t in PROBE_TARGETS], PROBE_QUORUM)
 
     async def both() -> list:
         quorum, real_ok = asyncio.ensure_future(run()), asyncio.ensure_future(sites())
@@ -1206,7 +1312,7 @@ def probe(port: int, timeout: float = 8.0, hosts: Any = ()) -> tuple[bool, Optio
             await asyncio.gather(quorum, real_ok, return_exceptions=True)
 
     try:                                                # 18.11.2026: the shared probe loop (_run_probe)
-        done = _run_probe(both, timeout + 10.0)         # a TLS thread still running ends by its own timeout
+        done = _run_probe(both, timeout + 10.0)
     except Exception:
         return False, None
     if not done:

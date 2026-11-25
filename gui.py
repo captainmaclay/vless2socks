@@ -21,6 +21,7 @@ import io
 import json
 import os
 import queue
+import re
 import shutil
 import socket
 import subprocess
@@ -75,7 +76,7 @@ from vless2socks.paths import APP_DIR, FROZEN, bundled, instance_config_path, mi
 from vless2socks.power_watcher import PowerBroadcastWatcher
 from vless2socks.wsl_watchdog import WSL_OPERATION_LOCK, WslWatchdog
 from vless2socks.ipc_server import SingleInstanceIpcServer, request_show_running_instance
-from vless2socks.tunnel_probe import probe_socks5_tunnel
+from vless2socks.tunnel_probe import probe_awg_tunnel, probe_socks5_tunnel
 try:
     import pystray
     from PIL import Image, ImageDraw
@@ -297,9 +298,21 @@ def is_port_alive(host: str, port: int, timeout: float = 0.8) -> bool:
                 _ = s.recv(2)
             except Exception:
                 pass
+            _no_time_wait(s)
             return True
     except (OSError, socket.timeout):
         return False
+
+
+def _no_time_wait(sock) -> None:
+    """SO_LINGER {on, 0} before the close of a check socket (19.11.2026, as vless2socks/bridge.py _no_time_wait): the
+    close resets the connection instead of leaving it in TIME_WAIT - the status sweep checks every node's port every
+    5 s and kept thousands of TIME_WAIT sockets on the loopback. The answer is already read (or given up) by then."""
+    import struct
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH" if os.name == "nt" else "ii", 1, 0))
+    except (OSError, AttributeError, ValueError):
+        pass
 
 
 def find_free_port(start: int = BASE_PORT, host: str = "127.0.0.1", exclude: set[int] | None = None) -> int:
@@ -497,6 +510,36 @@ def submit_lifecycle(fn, *args):
     return _LIFECYCLE_POOL.submit(fn, *args)
 
 
+_HEALTH_POOL = None
+_HEALTH_POOL_CLOSED = False
+
+
+def health_pool():
+    """The status sweep's health-check pool (19.11.2026): one pool of HEALTH_CHECK_WORKERS threads for the whole
+    process, made at the first sweep, instead of a new ThreadPoolExecutor (16 new threads) at every sweep.
+    Closed on exit (shutdown_health_pool); RuntimeError after that."""
+    global _HEALTH_POOL
+    with _BACKGROUND_POOL_LOCK:
+        if _HEALTH_POOL_CLOSED:
+            raise RuntimeError("health pool is shut down")
+        if _HEALTH_POOL is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _HEALTH_POOL = ThreadPoolExecutor(max_workers=HEALTH_CHECK_WORKERS, thread_name_prefix="health")
+        return _HEALTH_POOL
+
+
+def shutdown_health_pool() -> None:
+    """On exit: the pending checks are dropped, the running ones are not waited for (they end within their timeouts)."""
+    global _HEALTH_POOL, _HEALTH_POOL_CLOSED
+    with _BACKGROUND_POOL_LOCK:
+        pool, _HEALTH_POOL, _HEALTH_POOL_CLOSED = _HEALTH_POOL, None, True
+    if pool is not None:
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
 #: After the last proxy of a start wave was launched, background tab building waits
 #: this long: geo lookups and killswitch checks of the new proxies are still arriving
 TAB_BUILD_QUIET_MS = 8000
@@ -521,6 +564,22 @@ SELF_RECOVERY_COOLDOWN_S = 45.0
 SELF_RECOVERY_FAIL_THRESHOLD = 3
 #: Maximum consecutive self-recovery attempts before pausing to prevent infinite loops.
 MAX_CONSECUTIVE_RECOVERIES = 3
+#: The self-recovery counter is cleared only by a run this long since its start with a good tunnel probe (19.11.2026)
+RECOVERY_STABLE_S = 120.0
+
+
+def recovery_count_on_stop(count: int, in_recovery: bool) -> int:
+    """_recovery_restart_count after a stop (19.11.2026): kept when the stop is the first half of a self-recovery
+    restart (apply_health_status -> restart -> stop_async(callback=start_async)) - zeroing it there made
+    MAX_CONSECUTIVE_RECOVERIES never trigger; zeroed on any other stop (the user's / the Watcher's)."""
+    return int(count or 0) if in_recovery else 0
+
+
+def recovery_stable(uptime_s: float, upstream_failures: int) -> bool:
+    """May a healthy poll clear _recovery_restart_count? Only a stable run (19.11.2026): up RECOVERY_STABLE_S since its
+    start and no failed tunnel probe pending. Every poll said "alive" during the start grace and between probes, so a
+    dead upstream restarted by self-recovery cleared the counter at once after each restart."""
+    return float(uptime_s) >= RECOVERY_STABLE_S and int(upstream_failures or 0) == 0
 
 
 def _terminate_pid(pid: int) -> bool:
@@ -983,7 +1042,21 @@ class ProxyInstance:
         self._was_healthy = False
         self._last_recovery_restart = 0.0
         self._recovery_restart_count = 0
+        #: 19.11.2026: set by apply_health_status right before a self-recovery restart; the stop of that restart
+        #: (_on_stop_success) keeps _recovery_restart_count, any other stop zeroes it (recovery_count_on_stop)
+        self._in_recovery_restart = False
         self._consecutive_unhealthy = 0
+        self._upstream_reason: str = ""
+        # AmneziaWG honest startup verification & cross-backend fallback state
+        self.awg_active_engine: str = ""
+        self.awg_probe: Optional[dict] = None
+        self._awg_probe_done: bool = False
+        self._awg_fallback_tried: set[str] = set()
+        self._awg_next_engine: str = ""
+        self._in_awg_fallback: bool = False
+        self._awg_probe_inflight: bool = False
+        self._awg_verify_gen: int = 0
+        self._awg_tun_bypass_applied: Optional[bool] = None
 
         # Flags: System_Proxy & Work_Proxy & TelegramProxy
         self.system_proxy_var: Optional[tk.BooleanVar] = None
@@ -3171,6 +3244,7 @@ class ProxyInstance:
         # Only now, with a valid URL: from here on the proxy is expected to stay up until stopped
         self._should_run = True
         self._init_geo_from_url()
+        self._reset_awg_run_state(clear_fallback=False)
 
         # Write instance config
         with open(self.config_path, "w", encoding="utf-8") as f:
@@ -3263,6 +3337,7 @@ class ProxyInstance:
         self._init_geo_from_url()
 
         self.is_transitioning = True
+        self._reset_awg_run_state(clear_fallback=False)
         self._set_state("starting")
         self.app.update_overview_card(self)
         self._log(f"Starting proxy on {host}:{port}...")
@@ -3370,7 +3445,15 @@ class ProxyInstance:
             return False
 
     def _user_start(self) -> None:
-        """A start by the user (the tab's Start / the web UI): the back-off pause and its counter are cleared."""
+        """A start by the user (the tab's Start / the web UI): the back-off pause and its counter are cleared, and the
+        self-recovery counter too (19.11.2026)."""
+        self._recovery_restart_count = 0
+        self._in_recovery_restart = False
+        tried = getattr(self, "_awg_fallback_tried", None)
+        if tried is not None:
+            tried.clear()
+        self._awg_next_engine = ""
+        self._in_awg_fallback = False
         try:
             node_backoff.manual_start(self)
         except Exception:
@@ -3464,7 +3547,11 @@ class ProxyInstance:
         self._start_time = 0.0
         self._consecutive_unhealthy = 0
         self._upstream_failures = 0
+        in_recovery = bool(getattr(self, "_in_recovery_restart", False))
+        in_awg_fallback = bool(getattr(self, "_in_awg_fallback", False))
         self._recovery_restart_count = 0
+        self._in_recovery_restart = False
+        self._reset_awg_run_state(clear_fallback=not (in_recovery or in_awg_fallback))
         self._set_state("stopped")
         self._log("Stopped")
         self.app.update_tray_icon()
@@ -3541,7 +3628,13 @@ class ProxyInstance:
         self._start_time = 0.0
         self._consecutive_unhealthy = 0
         self._upstream_failures = 0
-        self._recovery_restart_count = 0
+        in_recovery = bool(getattr(self, "_in_recovery_restart", False))
+        in_awg_fallback = bool(getattr(self, "_in_awg_fallback", False))
+        self._in_recovery_restart = False
+        self._recovery_restart_count = recovery_count_on_stop(
+            getattr(self, "_recovery_restart_count", 0), in_recovery or in_awg_fallback
+        )
+        self._reset_awg_run_state(clear_fallback=not (in_recovery or in_awg_fallback))
         self.geo_info["verified"] = False
         self._ip_confirmed_at = 0.0          # this run has no confirmed IP yet (gray globe)
         self._bridge_ip_confirmed = None     # nor a confirmed bridge IP (gray bridge icon)
@@ -3647,6 +3740,9 @@ class ProxyInstance:
         self.app.refresh_current_page_tabs()
         self.app.refresh_overview()
 
+        self._awg_fallback_tried.clear()
+        self._awg_next_engine = ""
+        self._in_awg_fallback = False
         if self.running:
             self._log("Restarting proxy...")
             self.restart_async()
@@ -3673,27 +3769,212 @@ class ProxyInstance:
             except Exception:
                 pass
 
+    @property
+    def upstream_reason(self) -> str:
+        return str(getattr(self, "_upstream_reason", "") or "")
+
+    @upstream_reason.setter
+    def upstream_reason(self, value: str) -> None:
+        self._upstream_reason = str(value or "")
+
+    @property
+    def proto(self) -> str:
+        return apps_model.proto_of_url(self.cfg.get("url"))
+
+    def _is_amneziawg(self) -> bool:
+        url = str(self.cfg.get("url") or "").lstrip().lower()
+        return url.startswith(("amneziawg://", "awg://"))
+
+    def _reset_awg_run_state(self, *, clear_fallback: bool = True) -> None:
+        self.awg_active_engine = ""
+        self.awg_probe = None
+        self._awg_probe_done = False
+        self._awg_probe_inflight = False
+        self._awg_verify_gen = getattr(self, "_awg_verify_gen", 0) + 1
+        self._upstream_reason = ""
+        self._awg_tun_bypass_applied = None
+        if clear_fallback:
+            tried = getattr(self, "_awg_fallback_tried", None)
+            if isinstance(tried, set):
+                tried.clear()
+            else:
+                self._awg_fallback_tried = set()
+            self._awg_next_engine = ""
+            self._in_awg_fallback = False
+
+    def _effective_awg_engine_setting(self) -> str:
+        node_eng = str(self.cfg.get("awg_engine") or "").strip().lower()
+        if node_eng in settings_manager.AWG_ENGINES:
+            return node_eng
+        return settings_manager.normalize_awg_engine(
+            settings_manager.get_setting(settings_manager.AWG_ENGINE_KEY, "auto")
+        )
+
+    def _consume_output_line(self, line: str, proc=None) -> None:
+        m_eng = re.search(r"AWG_ENGINE=([a-z0-9_-]+)", line)
+        if m_eng:
+            eng = m_eng.group(1).strip().lower()
+            if eng in ("mihomo", "xray-native", "awg-wireproxy"):
+                self.awg_active_engine = eng
+        if "готов:" in line or "ready:" in line.lower():
+            if self._is_amneziawg():
+                # Never mark AmneziaWG green just because the local SOCKS5 opened: verify HTTP+TLS+UDP right away.
+                self.healthy = False
+                self._awg_probe_done = False
+                self._schedule_awg_startup_verify(proc)
+            else:
+                self.healthy = True
+                self._reconnect_attempt = 0
+                self.app.after(0, self._notify_bridge_up)
+                if self.frame:
+                    self.app.after(0, lambda: self._set_state("running"))
+
+    def _schedule_awg_startup_verify(self, proc=None) -> None:
+        if getattr(self, "_awg_probe_inflight", False):
+            return
+        gen = getattr(self, "_awg_verify_gen", 0)
+        threading.Thread(
+            target=self._verify_awg_startup,
+            args=(proc, gen),
+            daemon=True,
+            name=f"awg-verify-{self.global_id}",
+        ).start()
+
+    def _verify_awg_startup(self, proc=None, gen: Optional[int] = None) -> Optional[dict]:
+        """Immediate Tier-2 HTTP+TLS+UDP verification after an AmneziaWG local SOCKS5 opens."""
+        if gen is None:
+            gen = getattr(self, "_awg_verify_gen", 0)
+        if getattr(self, "_awg_probe_inflight", False):
+            return None
+        self._awg_probe_inflight = True
+        cur_proc = proc or self.process
+        try:
+            h, p_str = self.get_listen()
+            p = int(p_str)
+            res = probe_awg_tunnel(p, host=h or "127.0.0.1", timeout=6.0, check_udp=True)
+            res = dict(res) if isinstance(res, dict) else {"ok": False, "error": "invalid probe result"}
+            res["checked_at"] = time.time()
+        except Exception as exc:
+            res = {
+                "ok": False, "tcp_http_ok": False, "tls_ok": False, "udp_ok": None,
+                "ms": None, "stage": "error", "error": str(exc), "checked_at": time.time(),
+            }
+        finally:
+            self._awg_probe_inflight = False
+
+        if gen != getattr(self, "_awg_verify_gen", 0):
+            return res
+        if not self.running or (cur_proc is not None and self.process is not None and self.process is not cur_proc):
+            return res
+
+        self._dispatch_ui(lambda r=res, g=gen: self._apply_awg_startup_result(r, g))
+        return res
+
+    def _apply_awg_startup_result(self, res: dict, gen: int) -> None:
+        if gen != getattr(self, "_awg_verify_gen", 0) or not self.running:
+            return
+        self._awg_probe_done = True
+        self.awg_probe = dict(res)
+        self._last_tunnel_probe = time.time()
+        if res.get("ok") is True:
+            self.healthy = True
+            self._upstream_failures = 0
+            self._upstream_reason = ""
+            self._reconnect_attempt = 0
+            self._was_healthy = True
+            self._awg_fallback_tried.clear()
+            self._in_awg_fallback = False
+            self._set_state("running")
+            udp_mark = "✓" if res.get("udp_ok") is True else ("✕" if res.get("udp_ok") is False else "—")
+            eng_txt = self.awg_active_engine or "auto"
+            ms_txt = f"{res['ms']} мс" if res.get("ms") is not None else "—"
+            self._log(f"✓ [AmneziaWG] туннель подтверждён ({eng_txt}, TLS ✓, UDP {udp_mark}, {ms_txt})")
+            self.app.after(0, self._notify_bridge_up)
+            self.app.update_overview_card(self)
+            self.app._update_header_stats()
+            return
+
+        self.healthy = False
+        err_msg = str(res.get("error") or "нет подключения по AmneziaWG")
+        self._upstream_reason = err_msg
+        self._upstream_failures = max(1, getattr(self, "_upstream_failures", 0))
+        self._set_state("error")
+        self._log(f"✕ [AmneziaWG] проверка туннеля не пройдена ({res.get('stage') or 'probe'}): {err_msg}")
+        self.app.update_overview_card(self)
+        self.app._update_header_stats()
+        self._try_awg_fallback()
+
+    def _try_awg_fallback(self) -> bool:
+        """If engine is 'auto', try the next compatible AWG backend not yet attempted in this run."""
+        if self._manual_stop or self._effective_awg_engine_setting() != "auto":
+            return False
+        try:
+            from vless2socks import awg_backends
+            from vless2socks.url import AmneziaWGServer, parse_proxy_url
+            srv = parse_proxy_url(str(self.cfg.get("url") or ""), strict=False)
+            if not isinstance(srv, AmneziaWGServer):
+                return False
+            via = f"127.0.0.1:{self._bridge_port}" if getattr(self, "_bridge_port", None) else ""
+            bind_if = str(settings_manager.get_setting(settings_manager.AWG_BIND_KEY, "") or "").strip()
+            order = awg_backends.fallback_order("auto", srv, via=via, bind_interface=bind_if)
+            cur_eng = str(self.awg_active_engine or "").strip().lower()
+            if cur_eng:
+                self._awg_fallback_tried.add(cur_eng)
+            elif order:
+                self._awg_fallback_tried.add(order[0])
+            nxt = next((e for e in order if e not in self._awg_fallback_tried), None)
+            if not nxt:
+                return False
+            self._awg_fallback_tried.add(nxt)
+            self._awg_next_engine = nxt
+            self._in_awg_fallback = True
+            self._log(f"AmneziaWG fallback: {cur_eng or (order[0] if order else 'auto')} -> {nxt}")
+            self.restart_async()
+            return True
+        except Exception:
+            return False
+
     def _reader(self, proc=None):
         proc = proc or self.process
-        if not proc or not proc.stderr:
+        if not proc or (not proc.stderr and not proc.stdout):
             return
+
+        def _drain_stdout():
+            out_pipe = getattr(proc, "stdout", None)
+            if out_pipe is None or out_pipe is getattr(proc, "stderr", None):
+                return
+            try:
+                while True:
+                    raw = out_pipe.readline()
+                    if not isinstance(raw, bytes) or not raw:
+                        break
+                    line = raw.decode("utf-8", errors="replace").rstrip()
+                    if line:
+                        self._consume_output_line(line, proc)
+            except Exception:
+                pass
+
+        stdout_t = None
+        if getattr(proc, "stdout", None) is not None and proc.stdout is not getattr(proc, "stderr", None):
+            stdout_t = threading.Thread(target=_drain_stdout, daemon=True)
+            stdout_t.start()
         try:
-            while True:
-                raw = proc.stderr.readline()
-                # Anything but a non-empty bytes line means the pipe is closed
-                if not isinstance(raw, bytes) or not raw:
-                    break
-                line = raw.decode("utf-8", errors="replace").rstrip()
-                if line:
-                    self._log(line)
-                    if "готов:" in line or "ready:" in line.lower():
-                        self.healthy = True
-                        self._reconnect_attempt = 0
-                        self.app.after(0, self._notify_bridge_up)
-                        if self.frame:
-                            self.app.after(0,lambda: self._set_state("running"))
+            err_pipe = getattr(proc, "stderr", None)
+            if err_pipe is not None:
+                while True:
+                    raw = err_pipe.readline()
+                    # Anything but a non-empty bytes line means the pipe is closed
+                    if not isinstance(raw, bytes) or not raw:
+                        break
+                    line = raw.decode("utf-8", errors="replace").rstrip()
+                    if line:
+                        self._log(line)
+                        self._consume_output_line(line, proc)
         except Exception:
             pass
+        finally:
+            if stdout_t is not None:
+                stdout_t.join(timeout=0.2)
 
     def _watcher(self, proc=None):
         proc = proc or self.process
@@ -3711,6 +3992,7 @@ class ProxyInstance:
         self.running = False
         self.process = None
         self.healthy = False
+        self._reset_awg_run_state(clear_fallback=False)
         h, port_str = self.get_listen()
         try:
             p = int(port_str)
@@ -3757,6 +4039,8 @@ class ProxyInstance:
             start_time = getattr(self, "_start_time", 0.0)
             # Never run active tunnel probe during startup grace period
             if (now - start_time) < STARTUP_GRACE_PERIOD_S:
+                if self._is_amneziawg():
+                    return bool(getattr(self, "_awg_probe_done", False) and self.healthy)
                 return True
 
             # On-Bridge proxies are probed twice as often: a dead route is noticed in ~20 s
@@ -3779,21 +4063,42 @@ class ProxyInstance:
                         # its server can be up for the web and still not reach Telegram (02.11.2026)
                         from vless2socks.telegram_proxy import probe_mtproto
                         ok, reason = probe_mtproto(h, p, timeout=TELEGRAM_PROBE_TIMEOUT_S)
+                    elif self._is_amneziawg():
+                        res = probe_awg_tunnel(p, host=h or "127.0.0.1", timeout=6.0, check_udp=False)
+                        res = dict(res) if isinstance(res, dict) else {"ok": False, "error": "probe error"}
+                        res["checked_at"] = time.time()
+                        prev_probe = getattr(self, "awg_probe", None)
+                        if (
+                            res.get("ok")
+                            and res.get("udp_ok") is None
+                            and isinstance(prev_probe, dict)
+                            and prev_probe.get("udp_ok") is not None
+                        ):
+                            res["udp_ok"] = prev_probe["udp_ok"]
+                        self.awg_probe = res
+                        self._awg_probe_done = True
+                        ok = bool(res.get("ok"))
+                        reason = str(res.get("error") or ("" if ok else "нет подключения по AmneziaWG"))
                     else:
                         deep = self._deep_probe()
                         ok, reason = probe_socks5_tunnel(h, p, timeout=4.0 if deep else 2.5, deep=deep)
                     if not ok:
                         self._upstream_failures = getattr(self, "_upstream_failures", 0) + 1
                         self._upstream_reason = reason
-                        if self._upstream_failures >= self._upstream_fail_limit():
+                        if self._upstream_failures >= self._upstream_fail_limit() or (self._is_amneziawg() and not self.healthy):
                             return False
                     else:
                         self._upstream_failures = 0
                         self._upstream_reason = ""
                 except Exception:
-                    pass
+                    if self._is_amneziawg() and not self.healthy:
+                        return False
+            elif self._is_amneziawg() and not getattr(self, "_awg_probe_done", False):
+                return False
             elif getattr(self, "_upstream_failures", 0) >= self._upstream_fail_limit():
                 # Between probes keep the verdict of the last one (no green flicker)
+                return False
+            elif self._is_amneziawg() and not self.healthy:
                 return False
 
         return True
@@ -3821,10 +4126,15 @@ class ProxyInstance:
 
         if self.running:
             if alive:
+                if self._is_amneziawg() and not getattr(self, "_awg_probe_done", False):
+                    return False
                 # _upstream_failures belongs to the tunnel probe (check_health_sync): polls between
                 # probes say "alive" and used to zero it, so three failed probes in a row never added up
                 self._consecutive_unhealthy = 0
-                self._recovery_restart_count = 0
+                # 19.11.2026: the self-recovery counter is cleared by a stable run only (recovery_stable) - the start
+                # grace and the polls between tunnel probes say "alive" too, which zeroed it after every restart
+                if recovery_stable(now - getattr(self, "_start_time", 0.0), getattr(self, "_upstream_failures", 0)):
+                    self._recovery_restart_count = 0
                 self._was_healthy = True
                 if not self.healthy:
                     self.healthy = True
@@ -3839,10 +4149,11 @@ class ProxyInstance:
                     start_time = getattr(self, "_start_time", 0.0)
                     is_warming_up = (now - start_time) < STARTUP_GRACE_PERIOD_S
                     if is_warming_up:
-                        # Process is still warming up. Keep 'starting' state, never restart during warmup.
+                        # Process is still warming up. Keep 'starting' state (or 'error' if AWG startup probe already failed),
+                        # never restart during warmup.
                         if self.healthy:
                             self.healthy = False
-                            self._set_state("starting")
+                            self._set_state("error" if (self._is_amneziawg() and getattr(self, "_awg_probe_done", False)) else "starting")
                             self.app.update_overview_card(self)
                             changed = True
                         return changed
@@ -3895,7 +4206,11 @@ class ProxyInstance:
                         self._log(
                             f"🔄 [SelfRecovery] Dead upstream tunnel detected with live process (recovery attempt #{self._recovery_restart_count}). Restarting instance..."
                         )
+                        self._in_recovery_restart = True     # its stop keeps the counter (recovery_count_on_stop)
                         self.restart(blocking=False)
+                        if not self._manual_stop:
+                            # no stop was started (restart went straight to a start, or did nothing): no stale flag
+                            self._in_recovery_restart = False
                 elif self._reconnect_timer_id is None:
                     # Nothing of ours is behind this instance any more - e.g. a process adopted from a
                     # previous GUI session has died. Drop the stale "running" flag, otherwise
@@ -4632,15 +4947,39 @@ class ProxyInstance:
         (config_builder.apply_system_tun). The mode is remembered: VlessApp._system_tun_tick restarts a node whose
         binding changed."""
         cfg = self._runtime_cfg_base()
+        on, direct = False, frozenset()
+        has_via = bool(str(cfg.get("bridgeVia") or "").strip())
+        sid = str(self.cfg.get("sid") or "")
+        direct_awg = self._is_amneziawg() and not has_via
         try:
             from vless2socks.xray import config_builder
             on, direct = self.app._system_tun_direct()
             exe = config_builder.ensure_direct_xray() if on else None
             self._system_tun_mode = config_builder.apply_system_tun(
-                cfg, enabled=on, direct=str(self.cfg.get("sid") or "") in direct, direct_xray=str(exe or ""))
+                cfg, enabled=on, direct=(sid in direct or direct_awg), direct_xray=str(exe or ""))
         except Exception as err:
             self._system_tun_mode = None
             self._safe_log(f"⚠️ [System TUN] {err}")
+        if self._is_amneziawg():
+            next_eng = str(getattr(self, "_awg_next_engine", "") or "").strip().lower()
+            if next_eng:
+                cfg["awg_engine"] = next_eng
+                self._awg_next_engine = ""
+                self._in_awg_fallback = False
+            else:
+                cfg["awg_engine"] = self._effective_awg_engine_setting()
+            # System TUN routing-loop fix: direct AmneziaWG (no bridgeVia) must bypass v2s-system via physical interface
+            if direct_awg and (on or cfg.get("tun_bypass") is True or sid in direct or self._system_tun_mode == "direct"):
+                cfg["tun_bypass"] = True
+                cfg["system_tun_mode"] = "direct"
+            self._awg_tun_bypass_applied = bool(cfg.get("tun_bypass") is True)
+            bind_val = str(
+                cfg.get("bind_interface")
+                or settings_manager.get_setting(settings_manager.AWG_BIND_KEY, "")
+                or ""
+            ).strip()
+            if bind_val:
+                cfg["bind_interface"] = bind_val
         return cfg
 
     def _runtime_cfg_base(self) -> dict:
@@ -7472,6 +7811,13 @@ class VlessApp(tk.Tk):
         def check() -> bool:
             if not inst.running or inst.is_transitioning:
                 return False
+            if callable(getattr(inst, "_is_amneziawg", None)) and inst._is_amneziawg():
+                h = inst.get_listen()[0] or "127.0.0.1"
+                res = probe_awg_tunnel(port, host=h, timeout=6.0, check_udp=True)
+                res = dict(res) if isinstance(res, dict) else {"ok": False, "error": "probe error"}
+                res["checked_at"] = time.time()
+                inst._globe_awg_res = res
+                return bool(res.get("ok"))
             return globe_probe(port)
 
         return globe_check.run_check(self, check, lambda state: self._globe_show(inst, port, state),
@@ -7483,12 +7829,31 @@ class VlessApp(tk.Tk):
             checks[port] = state
         else:
             checks.pop(port, None)
+        is_awg = callable(getattr(inst, "_is_amneziawg", None)) and inst._is_amneziawg()
         if state == "ok":
             if inst.running:
                 inst._ip_confirmed_at = time.time()      # stays green until the node stops (a new run)
+                if is_awg:
+                    res = getattr(inst, "_globe_awg_res", None)
+                    if isinstance(res, dict):
+                        inst.awg_probe = dict(res)
+                    inst._awg_probe_done = True
+                    inst.healthy = True
+                    inst._upstream_failures = 0
+                    inst._upstream_reason = ""
+                    inst._set_state("running")
             self._log(f"🌐 [{t('globe_check_log')}] {inst.get_display_name()} :{port}: {t('globe_check_ok')}")
         elif state == "fail":
             inst._ip_confirmed_at = 0.0                  # not reachable now: gray after the red, never the old green
+            if is_awg:
+                res = getattr(inst, "_globe_awg_res", None)
+                if isinstance(res, dict):
+                    inst.awg_probe = dict(res)
+                inst._awg_probe_done = True
+                if inst.running:
+                    inst.healthy = False
+                    inst._upstream_reason = str((res or {}).get("error") or "нет подключения по AmneziaWG")
+                    inst._set_state("error")
             why = t("globe_check_fail") if inst.running else t("globe_check_stopped")
             self._log(f"🌐 [{t('globe_check_log')}] {inst.get_display_name()} :{port}: {why}")
         self.update_overview_card(inst)
@@ -9044,6 +9409,8 @@ class VlessApp(tk.Tk):
             "key_hash": _node_key_hash(inst.cfg.get("url")),
             "groups": inst.get_group_ids(known_groups),
             "workspaces": [w["id"] for w in wss if workspaces.contains(w, inst.cfg)],
+            "awg_engine": str(inst.cfg.get("awg_engine") or ""),
+            "awg_active_engine": str(getattr(inst, "awg_active_engine", "") or ""),
         }
         # the IP part (ip_shown, ip_at, ip_confirmed; for On-Bridge nodes "on_bridge" and the "bridge" part)
         out.update(self._ipc_ip_fields(inst))
@@ -14596,6 +14963,7 @@ class VlessApp(tk.Tk):
                     self._tray_icon.stop()
                 except Exception:
                     pass
+            shutdown_health_pool()                   # the status sweep's pool goes down with the process
             self.destroy()
 
         finish()
@@ -14714,7 +15082,6 @@ class VlessApp(tk.Tk):
         def _bg_poll():
             statuses = []
             try:
-                from concurrent.futures import ThreadPoolExecutor
                 store = server_health.get_store()
 
                 def check(inst):
@@ -14724,16 +15091,29 @@ class VlessApp(tk.Tk):
                     except Exception:
                         return inst, None
                     if live and alive is not None:
-                        try:
-                            # availability only: the time of this check (port check + maybe a tunnel probe) has
-                            # no latency source the score trusts - the ping is check_pool's (socks / tls / greet)
-                            store.record(server_health.server_key(inst), bool(alive), None)
-                        except Exception:
-                            pass
+                        skip_record = False
+                        if callable(getattr(inst, "_is_amneziawg", None)) and inst._is_amneziawg():
+                            if (
+                                not getattr(inst, "_awg_probe_done", False)
+                                or (alive and (not getattr(inst, "healthy", False) or getattr(inst, "_upstream_failures", 0) > 0))
+                            ):
+                                skip_record = True
+                        if not skip_record:
+                            try:
+                                # availability only: the time of this check (port check + maybe a tunnel probe) has
+                                # no latency source the score trusts - the ping is check_pool's (socks / tls / greet)
+                                store.record(server_health.server_key(inst), bool(alive), None)
+                            except Exception:
+                                pass
                     return inst, alive
 
-                # Checks wait on sockets, not on the CPU: run them side by side
-                with ThreadPoolExecutor(max_workers=HEALTH_CHECK_WORKERS, thread_name_prefix="health") as pool:
+                # Checks wait on sockets, not on the CPU: run them side by side - in the one process-wide pool
+                # (19.11.2026: was a new ThreadPoolExecutor of HEALTH_CHECK_WORKERS threads at every sweep)
+                try:
+                    pool = health_pool()
+                except RuntimeError:                      # exiting: the pool is shut down
+                    pool = None
+                if pool is not None:
                     statuses = [(inst, alive) for inst, alive in pool.map(check, instances) if alive is not None]
                 try:
                     server_health.check_pool(instances)       # ping: via SOCKS / TLS handshake, rate-limited
@@ -14858,6 +15238,19 @@ class VlessApp(tk.Tk):
         from vless2socks.xray import config_builder
         setting = settings_manager.get_system_tun()
         on = bool(setting["enabled"])
+        teth = settings_manager.get_setting("tun_allow_tethering_adapters", False) is True
+        prev_teth = getattr(self, "_system_tun_allow_teth", None)
+        if teth != prev_teth:
+            self._system_tun_allow_teth = teth
+            if prev_teth is not None or teth:
+                try:
+                    from vless2socks import amneziawg
+                    amneziawg.invalidate_interface_cache()
+                except Exception:
+                    pass
+                if teth and on:
+                    self._system_tun_unblock()
+                    self._system_tun_check_at = -1e9
         if on:
             self._system_tun_ever_on = True
         elif (not getattr(self, "_system_tun_ever_on", False)
@@ -15009,10 +15402,29 @@ class VlessApp(tk.Tk):
             if not inst.running or inst.is_transitioning:
                 continue
             proto = apps_model.proto_of_url(str(inst.cfg.get("url") or ""))
-            if proto in ("amneziawg", "openvpn") or getattr(inst, "_bridge_port", None):
-                continue                      # no own xray socket to bind (own process / through a bridge)
+            if proto == "openvpn" or getattr(inst, "_bridge_port", None):
+                continue                      # no own socket to bind (OpenVPN / through a bridge)
+            sid = str(inst.cfg.get("sid") or "")
+            if proto == "amneziawg":
+                want_bypass = bool(on or inst.cfg.get("tun_bypass") is True or sid in direct)
+                have_bypass = getattr(inst, "_awg_tun_bypass_applied", None)
+                if have_bypass is None:
+                    have_bypass = bool(inst.cfg.get("tun_bypass") is True)
+                if want_bypass == have_bypass:
+                    continue
+                hurry = sid in urgent and want_bypass
+                gap = self.SYSTEM_TUN_URGENT_GAP_S if hurry else self.SYSTEM_TUN_RESTART_GAP_S
+                if now - getattr(inst, "_system_tun_restart_at", -1e9) < gap:
+                    continue
+                inst._system_tun_restart_at = now
+                inst._safe_log(
+                    f"🛡 [System TUN] AmneziaWG привязка выхода: {'direct' if have_bypass else 'off'} -> "
+                    f"{'direct' if want_bypass else 'off'}, перезапуск"
+                )
+                inst.restart_async()
+                continue
             want = config_builder.system_tun_mode(inst.cfg, enabled=on,
-                                                  direct=str(inst.cfg.get("sid") or "") in direct)
+                                                  direct=sid in direct)
             have = getattr(inst, "_system_tun_mode", None)
             if config_builder.effective_send_through(want) == config_builder.effective_send_through(have):
                 continue
@@ -15036,10 +15448,19 @@ class VlessApp(tk.Tk):
         hosts = []
         from vless2socks import chain_runtime
         for inst in list(self.instances):
-            if str(inst.cfg.get("sid") or "") in direct or inst.cfg.get("tun_bypass") is True:
+            sid = str(inst.cfg.get("sid") or "")
+            is_direct_awg = (
+                callable(getattr(inst, "_is_amneziawg", None))
+                and inst._is_amneziawg()
+                and not getattr(inst, "_bridge_port", None)
+            )
+            in_direct = sid in direct or inst.cfg.get("tun_bypass") is True
+            if in_direct or is_direct_awg:
                 try:
                     host = _server_dest_cached(str(inst.cfg.get("url") or ""))[0]
                 except Exception:
+                    continue
+                if is_direct_awg and not in_direct and self._system_tun_is_ip(host):
                     continue
                 if host and host not in hosts:
                     hosts.append(host)
@@ -15054,8 +15475,29 @@ class VlessApp(tk.Tk):
             name = host.strip().strip(".").lower()
             if known.get(name) and not self._system_tun_is_ip(name):
                 direct_hosts[name] = list(known[name])
+        direct_programs = []
+        try:
+            from vless2socks import awg_backends
+            global_eng = settings_manager.normalize_awg_engine(
+                settings_manager.get_setting(settings_manager.AWG_ENGINE_KEY, "auto")
+            )
+            for inst in list(self.instances):
+                url_l = str(inst.cfg.get("url") or "").lstrip().lower()
+                if not url_l.startswith(("amneziawg://", "awg://")):
+                    continue
+                if getattr(inst, "_bridge_port", None):
+                    continue
+                eff_eng = str(getattr(inst, "awg_active_engine", "") or inst.cfg.get("awg_engine") or global_eng).strip().lower()
+                if eff_eng == "awg-wireproxy":
+                    wp = awg_backends.find_awg_wireproxy() or (ROOT_DIR / "bin" / awg_backends.WIREPROXY_EXE)
+                    wp_str = str(wp)
+                    if wp_str not in direct_programs:
+                        direct_programs.append(wp_str)
+                    break
+        except Exception:
+            pass
         kw = dict(socks_port=int(setting["port"]), tun_name=str(setting["tun_name"]),
-                  direct_programs=[], egress="", direct_domains=hosts)
+                  direct_programs=direct_programs, egress="", direct_domains=hosts)
         try:
             import dataclasses
             has = any(f.name == "direct_hosts" for f in dataclasses.fields(mod.SystemTunSpec))
@@ -15158,9 +15600,56 @@ class VlessApp(tk.Tk):
         """"Запустить TUN ещё раз" (the web UI, a menu): after SYSTEM_TUN_START_TRIES failed starts the host stops
         asking for UAC (self._system_tun_start_blocked - the error text); this drops the block, the next tick
         starts the TUN again. True - the option is on (a start will be tried)."""
+        try:
+            from vless2socks import amneziawg
+            amneziawg.invalidate_interface_cache()
+        except Exception:
+            pass
         self._system_tun_unblock()
         self._system_tun_check_at = -1e9
         return bool(settings_manager.get_system_tun()["enabled"])
+
+    def clear_node_tun_bypass(self, sids) -> list[str]:
+        """Clear instances.json 'tun_bypass' on the given proxy sids, save instances.json once, return cleared sids."""
+        want = {str(s or "").strip() for s in (sids or ()) if str(s or "").strip()}
+        if not want:
+            return []
+        cleared: list[str] = []
+        for inst in list(getattr(self, "instances", None) or []):
+            cfg = getattr(inst, "cfg", None)
+            if not isinstance(cfg, dict):
+                continue
+            sid = str(cfg.get("sid") or "")
+            if sid in want and cfg.get("tun_bypass") is True:
+                cfg.pop("tun_bypass", None)
+                cleared.append(sid)
+                if hasattr(self, "update_overview_card"):
+                    try:
+                        self.update_overview_card(inst)
+                    except Exception:
+                        pass
+                log_fn = getattr(inst, "_log", None)
+                if callable(log_fn):
+                    try:
+                        log_fn("↗ Напрямую, мимо TUN: выкл (Through Главный TUN)")
+                    except Exception:
+                        pass
+        if cleared and hasattr(self, "save_all"):
+            self.save_all()
+        return cleared
+
+    def system_tun_force_rebind(self, sids=None) -> int:
+        """Reset per-instance System TUN rebind cooldown so _system_tun_rebind restarts affected nodes immediately."""
+        want = None if sids is None else {str(s or "").strip() for s in sids if str(s or "").strip()}
+        count = 0
+        for inst in list(getattr(self, "instances", None) or []):
+            cfg = getattr(inst, "cfg", None)
+            sid = str(cfg.get("sid") or "") if isinstance(cfg, dict) else ""
+            if want is not None and sid not in want:
+                continue
+            inst._system_tun_restart_at = -1e9
+            count += 1
+        return count
 
     def _system_tun_reload_tick(self, mod, setting: dict, data: dict, direct: frozenset, now: float) -> None:
         """The TUN runs and the server names / addresses changed: the new config goes to mihomo over its controller

@@ -127,6 +127,15 @@ export interface DonorsInfo {
   rows: (DonorRow & { cid: string; name: string })[];
 }
 
+/** Chain.shared_vless (SHARED_VLESS_MAIN_RESERVE_CONTRACT.md): gradual convergence & stability signal state. */
+export interface SharedVlessState {
+  stable_since?: string | null;
+  signaled_at?: string | null;
+  signaled_sid?: string | null;
+  converging_to?: string | null;
+  state?: string | null;
+}
+
 /** A failover unit (main chain or a sub-chain) - chains_failover.units + the runner state. */
 export interface Unit {
   id: string;
@@ -350,13 +359,23 @@ export interface Chain {
   donors?: DonorRow[];
   /** proxies of this chain lent as donors */
   lent?: LentRow[];
+  /** shared VLESS convergence / stability state for Main / Reserve chains */
+  shared_vless?: SharedVlessState | null;
   /** the main node: the service chain "system_tun" (build/system_tun_brief.md) - always first, cannot be deleted */
   system_tun?: boolean;
   /** "Напрямую, мимо TUN": the hops and hop 1 bridges go out directly while the System TUN is on (main node - always) */
   tun_bypass?: boolean;
+  /** Per-chain ⚙ setting: true when nodes with IP in Russia / Belarus are allowed on all hops of this chain */
+  allow_ru_by?: boolean;
   /** the main node as the first link before hop 1: the hop 1 node dials its server through the system TUN; null - the
    * chain goes past it (direct node / "↗ мимо TUN" / main node off or not up / the main node itself) */
   via_main?: ViaMain | null;
+  /** "Through Главный TUN": true when System TUN is on and this chain goes sequentially through Main Node TUN */
+  through_main?: boolean;
+  /** blockers preventing this chain from going sequentially through Main Node TUN */
+  through_main_blockers?: { code: string; text: string; fixable?: boolean; sid?: string }[];
+  /** automation summary returned by PATCH {through_main: true} or {parallel_main: true} */
+  automation?: { actions: string[]; warnings: string[] } | null;
   /** "Главный ∥ мост" (On-Bridge chains with a locked exit node): the main node and the current bridge both reach the
    * exit node at once (active-active, PATCH {parallel_main}) - no switching between them */
   parallel_main?: boolean;
@@ -539,6 +558,10 @@ export interface AppState {
   reserve2?: { enabled: boolean; default_all: boolean };
   /** settings "donor_nodes" ("Донор прокси вне очереди", no key - on) */
   donor_nodes?: boolean;
+  /** settings "main_reserve_shared_vless" ("Общие VLESS-прокси Главного и Резервного", no key - on) */
+  main_reserve_shared_vless?: boolean;
+  /** settings "tun_allow_tethering_adapters" ("Разрешить USB-тетеринг / PdaNet для TUN", no key - off) */
+  tun_allow_tethering_adapters?: boolean;
   meta: Meta;
   system_tun?: SystemTun;
 }

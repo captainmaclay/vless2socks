@@ -112,12 +112,36 @@ def proto_of(url: Any) -> str:
     return ""
 
 
+AWG_ENGINE_CHOICES = ("", "auto", "mihomo", "xray-native", "awg-wireproxy")
+
+
+def _upstream_reason_of(inst) -> str:
+    raw = getattr(inst, "upstream_reason", "") or getattr(inst, "_upstream_reason", "") or ""
+    return scrub(raw) if raw else ""
+
+
+def _awg_probe_of(inst, proto: str) -> Optional[dict]:
+    if proto != "amneziawg":
+        return None
+    p = getattr(inst, "awg_probe", None)
+    if not isinstance(p, dict):
+        return None
+    out = dict(p)
+    if out.get("error"):
+        out["error"] = scrub(out["error"])
+    return out
+
+
 def state_of(inst) -> str:
     st = inst.__dict__.get("_web_state", "")
     if inst.is_transitioning:
         return st if st in ("starting", "stopping") else ("stopping" if inst.running and st == "stopping" else "starting")
     if inst.running:
-        return "running" if inst.healthy else "starting"
+        if inst.healthy:
+            return "running"
+        if getattr(inst, "_awg_probe_done", False) or _upstream_reason_of(inst) or st == "error":
+            return "error"
+        return "starting"
     if callable(getattr(inst, "is_reserved", None)) and inst.is_reserved():
         return "reserved"
     return "error" if st == "error" else "stopped"
@@ -183,12 +207,20 @@ def row(app, inst) -> dict:
     """Light row of the side list."""
     geo = inst.geo_info or {}
     url = str(inst.cfg.get("url", ""))
+    proto = proto_of(url)
     ob = inst.onbridge_chain() if hasattr(inst, "onbridge_chain") else None
+    is_awg = proto == "amneziawg"
     return {
         "sid": inst.cfg.get("sid", ""), "name": inst.get_display_name(), "order": inst.get_order(),
         "port": _port_of(inst), "flag": geo.get("flag", ""), "country": geo.get("country", ""),
-        "proto": proto_of(url), "has_url": bool(url.strip()), "state": state_of(inst),
-        "running": bool(inst.running), "healthy": bool(inst.healthy), "transitioning": bool(inst.is_transitioning),
+        "proto": proto, "has_url": bool(url.strip()), "state": state_of(inst),
+        "running": bool(inst.running), "healthy": bool(inst.healthy),
+        "unhealthy": bool(inst.running and not inst.healthy),
+        "upstream_reason": _upstream_reason_of(inst),
+        "awg_engine": str(inst.cfg.get("awg_engine") or "") if is_awg else "",
+        "awg_active_engine": str(getattr(inst, "awg_active_engine", "") or "") if is_awg else "",
+        "awg_probe": _awg_probe_of(inst, proto),
+        "transitioning": bool(inst.is_transitioning),
         "system_proxy": inst.is_system_proxy(), "work_proxy": inst.is_work_proxy(),
         "telegram_proxy": inst.is_telegram_proxy(), "bridge": inst.is_bridge_node(),
         "onbridge": bool(ob), "reserved": bool(_call(inst, "is_reserved", default=False)),
@@ -370,7 +402,13 @@ def proxies_checks(app, args: dict) -> dict:
             ip_sum = inst.ip_summary()
         except Exception:
             ip_sum = ""
-        out[sid] = {"state": state_of(inst), "globe": _call(app, "_globe_state", inst, default="idle") or "idle",
+        proto = proto_of(inst.cfg.get("url"))
+        out[sid] = {"state": state_of(inst), "healthy": bool(inst.healthy),
+                    "unhealthy": bool(inst.running and not inst.healthy),
+                    "upstream_reason": _upstream_reason_of(inst),
+                    "awg_active_engine": str(getattr(inst, "awg_active_engine", "") or "") if proto == "amneziawg" else "",
+                    "awg_probe": _awg_probe_of(inst, proto),
+                    "globe": _call(app, "_globe_state", inst, default="idle") or "idle",
                     "ks": (ks or {}).get("state", ""), "geo": geo_text, "ip": ip_sum, "seq": seq_of(inst),
                     "flag": (inst.geo_info or {}).get("flag", "")}
     return {"checks": out}
@@ -521,6 +559,18 @@ def proxies_update(app, args: dict) -> dict:
             inst.cfg["tun_bypass"] = True
         else:
             inst.cfg.pop("tun_bypass", None)
+        changed = True
+    if "awg_engine" in args:
+        raw_eng = args["awg_engine"]
+        if raw_eng is not None and not isinstance(raw_eng, str):
+            raise WebError("движок AmneziaWG: auto, mihomo, xray-native или awg-wireproxy", "bad_args")
+        val = str(raw_eng or "").strip().lower()
+        if val not in AWG_ENGINE_CHOICES:
+            raise WebError("движок AmneziaWG: auto, mihomo, xray-native или awg-wireproxy", "bad_args")
+        if val:
+            inst.cfg["awg_engine"] = val
+        else:
+            inst.cfg.pop("awg_engine", None)
         changed = True
     if "groups" in args:
         import proxy_groups

@@ -41,11 +41,13 @@ Runtime state (the last check) is NOT in settings: runtime/mods/chains/state.jso
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import os
 import re
 import socket
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
@@ -162,7 +164,7 @@ def _clean_hops(raw: Any) -> list[dict]:
         if item.get("type") in HOP_TYPES:
             h["type"] = item["type"]
         if item["kind"] == "group":                             # "Резервный узел" next to an app group hop 1 too
-            par = _clean_pool(item.get(PARALLEL_KEY))[:MAX_PARALLEL]
+            par = [x for x in _clean_pool(item.get(PARALLEL_KEY)) if x != MAIN_PARALLEL_ID][:MAX_PARALLEL]
             if par:
                 h[PARALLEL_KEY] = par
         if item["kind"] == "proxy":
@@ -175,7 +177,8 @@ def _clean_hops(raw: Any) -> list[dict]:
             elif item.get("socket") is True and out:            # hops 2..N (hop 1 always uses the node socket)
                 h["socket"] = True
             _store_sets(h, hop_sets(item))
-            par = [x for x in _clean_pool(item.get(PARALLEL_KEY)) if x != h["ref"]][:MAX_PARALLEL]
+            par = [x for x in _clean_pool(item.get(PARALLEL_KEY))
+                   if x != h["ref"] and x != MAIN_PARALLEL_ID][:MAX_PARALLEL]
             if par:                                             # "Резервный узел" in parallel (18.11.2026)
                 h[PARALLEL_KEY] = par
             pool = _clean_pool(item.get("pool"))
@@ -295,6 +298,8 @@ def normalize(raw: Any) -> dict:
                 _drop_own_reserve(hops, chain)    # never a reserve of itself (the other slot stays)
             if c.get("tun_bypass") is True and not system_tun:     # "Напрямую, мимо TUN" (16.11.2026)
                 chain["tun_bypass"] = True
+            if c.get("allow_ru_by") is True:                     # per-chain ⚙: allow RU/BY nodes on all hops
+                chain["allow_ru_by"] = True
             # "Главный ∥ мост" (17.11.2026): any chain but the main node (18.11.2026, decision of the user: any chain
             # may have "Прямой режим" + "Главный ∥ мост"); an explicit false is kept too - it beats settings
             # "parallel_main_default" of the On-Bridge chains (no key - the chain follows the default)
@@ -991,6 +996,9 @@ def reserve_pool(hop_: Optional[dict]) -> list[str]:
 PARALLEL_KEY = "parallel"
 MAX_PARALLEL = 3
 PARALLEL_NODES_KEY = "parallel_nodes"
+#: runtime-only member id for Main Node on parallel hop-1 of ordinary chains (NEVER stored in hop.parallel,
+#: NOT counted toward MAX_PARALLEL)
+MAIN_PARALLEL_ID = "@main"
 PAR_OFF = "«Резервный узел» выключен в настройках - включите его (⚙ или переключатель «Резервный узел» в карточке)"
 PAR_FULL = f"у звена уже {MAX_PARALLEL} резервных узла - больше нельзя"
 # kept for older importers (18.11.2026, first round: these hops had no "＋"); no longer returned by parallel_problem
@@ -1020,13 +1028,13 @@ def parallel_nodes_enabled(get: Optional[Callable[..., Any]] = None) -> bool:
 
 
 def hop_parallel(hop_: Optional[dict]) -> list[str]:
-    """The parallel reserve nodes of a hop (sids, at most MAX_PARALLEL, never the hop's own ref): a proxy hop or an
-    app group hop 1."""
+    """The parallel reserve nodes of a hop (sids, at most MAX_PARALLEL, never the hop's own ref or MAIN_PARALLEL_ID):
+    a proxy hop or an app group hop 1."""
     h = hop_ or {}
     if h.get("kind") not in HOP_KINDS:
         return []
     ref = str(h.get("ref") or "") if h.get("kind") == "proxy" else ""
-    return [s for s in _clean_pool(h.get(PARALLEL_KEY)) if s != ref][:MAX_PARALLEL]
+    return [s for s in _clean_pool(h.get(PARALLEL_KEY)) if s != ref and s != MAIN_PARALLEL_ID][:MAX_PARALLEL]
 
 
 def hop_parallel_nodes(hop_: Optional[dict]) -> list[str]:
@@ -1100,6 +1108,8 @@ def parallel_candidate_problem(chain: dict, index: int, sid: str, nodes=(), apps
     sid = str(sid or "").strip()
     if not sid:
         return "не выбран прокси"
+    if sid == MAIN_PARALLEL_ID:
+        return "Главный узел добавляется переключателем «Параллельный Главный узел»"
     if sid in RESERVE_IDS:
         slot = slot_of_id(sid)
         if sid in hop_parallel(h):
@@ -2553,6 +2563,34 @@ def set_hop_auto(chain: dict, index: int, on: bool, pool: Iterable[str] = ()) ->
 GEO_BLOCK_KEY = "sp_chain_geo_block"            # settings.json, default True; switched off only after a warning
 _BLOCKED_FLAGS = ("🇷🇺", "🇧🇾")
 _BLOCKED_NAMES = ("russia", "russian federation", "belarus", "россия", "беларусь", "белоруссия")
+#: Cloudflare WARP Anycast publishes localized client GeoIP (e.g. RU/BY via DME PoP) even though egress goes
+#: through Cloudflare's global network (AS13335), not a Russian/Belarusian VPS.
+_CF_WARP_NETS = (
+    ipaddress.ip_network("104.28.0.0/16"),
+    ipaddress.ip_network("2a09:bac0::/29"),
+)
+_CF_WARP_PUBKEY = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+
+
+def is_cloudflare_warp(node: Optional[dict]) -> bool:
+    """True when the node is a Cloudflare WARP tunnel (egress IP in WARP Anycast CIDRs or canonical WARP pubkey)."""
+    if not isinstance(node, dict):
+        return False
+    for key in ("ip", "ip_shown"):
+        raw_ip = str(node.get(key) or "").strip()
+        if not raw_ip:
+            continue
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if any(addr in net for net in _CF_WARP_NETS):
+            return True
+    raw_url = str(node.get("url") or "")
+    if raw_url:
+        if _CF_WARP_PUBKEY in raw_url or _CF_WARP_PUBKEY in urllib.parse.unquote(raw_url):
+            return True
+    return False
 
 
 def geo_block_on(get: Optional[Callable[..., Any]] = None) -> bool:
@@ -2585,6 +2623,8 @@ def blocked_country(node: Optional[dict]) -> str:
     SystemProfile chain never goes through an IP it does not know)."""
     if not node:
         return "нет в vless2socks"
+    if is_cloudflare_warp(node):
+        return ""
     flag = str(node.get("flag") or "")
     country = " ".join(str(node.get("country") or "").split())
     if flag in _BLOCKED_FLAGS or country.lower() in _BLOCKED_NAMES:
@@ -2595,17 +2635,20 @@ def blocked_country(node: Optional[dict]) -> str:
 
 
 def geo_problem(chain: dict, sid: str, nodes=(), apps_data=None, on: Optional[bool] = None) -> str:
-    """Why proxy `sid` may not be a hop of `chain` by the SystemProfile geo rule ("" - may). Only for SystemProfile
-    chains while the setting is on; the System_Proxy nodes themselves (the SP node, its own server) are not
-    checked - the rule is about the way to them."""
-    if not (geo_block_on() if on is None else on):
+    """Why proxy `sid` may not be a hop of `chain` by the geo rule ("" - may).
+    - If per-chain ``allow_ru_by`` is True (⚙ of the chain): allowed for all hops/nodes of this chain.
+    - For SystemProfile chains while ``sp_chain_geo_block`` is on: strict ``blocked_country`` (blocks RU/BY and
+      unchecked countries; System_Proxy nodes themselves and Cloudflare WARP are exempt).
+    - For all chains while per-chain ``allow_ru_by`` is False: blocks nodes with IP in Russia / Belarus on every hop
+      (``chain_geo_problem``; Cloudflare WARP and System_Proxy nodes are exempt)."""
+    if allow_ru_by(chain):
         return ""
     node = _node(nodes, str(sid))
     if node is not None and node.get("system_proxy"):
         return ""
-    if not sp_chain(chain, nodes, apps_data):
-        return ""
-    return blocked_country(node)
+    if (geo_block_on() if on is None else on) and sp_chain(chain, nodes, apps_data):
+        return blocked_country(node)
+    return chain_geo_problem(chain, str(sid), nodes)
 
 
 def is_system_profile_chain(chain: Optional[dict], nodes=(), apps_data=None) -> bool:
@@ -2649,15 +2692,50 @@ def set_failover_sets(data: dict, ids: Iterable[str]) -> list[str]:
     return list(clean)
 
 
-def unit_bridge_unfit(node: Optional[dict]) -> str:
-    """Why the proxy cannot be the bridge of a failover unit ("" - it can): its IP is in Russia / Belarus (by the
-    country of the node, always - not only for SystemProfile chains)."""
+ALLOW_RU_BY_KEY = "allow_ru_by"
+
+
+def allow_ru_by(chain: Optional[dict]) -> bool:
+    """Per-chain setting (⚙ of the chain): True when nodes with IP in Russia / Belarus are allowed on all hops."""
+    return bool((chain or {}).get(ALLOW_RU_BY_KEY) is True)
+
+
+def set_allow_ru_by(data: dict, cid: str, on: bool) -> dict:
+    """Switch per-chain ``allow_ru_by``: True - store explicit flag, False - remove (default: RU/BY forbidden)."""
+    chain = find(data, cid)
+    if chain is None:
+        raise KeyError(cid)
+    if on:
+        chain[ALLOW_RU_BY_KEY] = True
+    else:
+        chain.pop(ALLOW_RU_BY_KEY, None)
+    return chain
+
+
+def unit_bridge_unfit(node: Optional[dict], chain: Optional[dict] = None) -> str:
+    """Why the proxy cannot be used by a chain whose RU/BY filter is active ("" - it can): its IP is in Russia /
+    Belarus. Cloudflare WARP Anycast is exempt because its GeoIP reflects the client's country rather than a
+    Russian/Belarusian server. If `chain` has ``allow_ru_by=True`` (⚙ setting of the chain), always returns ""."""
+    if chain is not None and allow_ru_by(chain):
+        return ""
     n = node or {}
+    if is_cloudflare_warp(n):
+        return ""
     flag = str(n.get("flag") or "")
     country = " ".join(str(n.get("country") or "").split())
     if flag in _BLOCKED_FLAGS or country.lower() in _BLOCKED_NAMES:
-        return f"IP {country or flag} - мост отказоустойчивости не из России и Беларуси"
+        return f"IP {country or flag} - узлы из России и Беларуси запрещены (настройка ⚙ цепочки)"
     return ""
+
+
+def chain_geo_problem(chain: Optional[dict], sid: str, nodes=()) -> str:
+    """Per-chain RU/BY check for ANY hop/node of `chain` ("" - allowed)."""
+    if allow_ru_by(chain):
+        return ""
+    node = _node(nodes, str(sid))
+    if node is None or node.get("system_proxy"):
+        return ""
+    return unit_bridge_unfit(node, chain)
 
 
 def geo_blocked_hops(chain: dict, nodes=(), apps_data=None, on: Optional[bool] = None) -> list[tuple[int, str]]:
@@ -2754,7 +2832,7 @@ def pool_candidates(chain: dict, index: int, sids: Optional[Iterable[str]] = Non
                 why = "у узла нет порта"
             if not why and index == 0:      # a favorites bridge is never shared (decision of the user 10.11.2026)
                 if holders is None and data is not None:   # once per call, not per candidate (19.11.2026, CPU)
-                    holders = bridge_holders(data, chain)
+                    holders = bridge_holders(data, chain, nodes=nodes)
                 why = bridge_taken(data, chain, str(sid), nodes, holders)
             if not why and item["proto"] in RESERVE_PROTOS:
                 owner = _reserved_by_other(str(sid), node, data, str((chain or {}).get("id") or ""))
@@ -3389,7 +3467,7 @@ def _apply_bridges(data: dict, chain: dict, nodes=(), empty: str = LAST_SOURCE) 
         raise ValueError(empty)
     first["pool"] = pool
     if pool:
-        held = bridge_holders(data, chain) if data is not None else None
+        held = bridge_holders(data, chain, nodes=nodes) if data is not None else None
         free = [s for s in pool if not bridge_taken(data, chain, s, nodes, held)]     # favorites bridges are never shared
         first["ref"] = _bridge_ref(first, free or pool, nodes)
     return pool
@@ -3528,21 +3606,29 @@ def _outranks(data: dict, holder: dict, chain: dict) -> bool:
     return (ids.index(a) if a in ids else 10 ** 6) < (ids.index(b) if b in ids else 10 ** 6)
 
 
-def bridge_holders(data: Optional[dict], chain: Optional[dict]) -> dict[str, tuple[str, bool]]:
+def bridge_holders(data: Optional[dict], chain: Optional[dict], nodes=(),
+                   shared_vless: Optional[bool] = None) -> dict[str, tuple[str, bool]]:
     """{bridge sid: (who holds it, outranks this chain)} - the hop 1 bridges of every OTHER chain and of its
     failover units. A favorites hop 1 (favorites_bridge) does not pick such a bridge; its current bridge yields
-    only to a holder that outranks it (_outranks: no ping-pong of two chains on one bridge)."""
+    only to a holder that outranks it (_outranks: no ping-pong of two chains on one bridge).
+    When Main/Reserve shared VLESS is enabled and `nodes` is given, VLESS bridges held by another Main/Reserve
+    chain are not treated as exclusive holders for a Main/Reserve `chain`."""
     out: dict[str, tuple[str, bool]] = {}
     me = str((chain or {}).get("id") or "")
+    allow_shared = (bool(nodes) and is_main_or_reserve(chain)
+                    and (main_reserve_shared_vless_enabled() if shared_vless is None else bool(shared_vless)))
     for c in (data or {}).get("chains", []) if isinstance(data, dict) else []:
         if not isinstance(c, dict) or str(c.get("id") or "") == me or rides_node_socket(c):
             continue
+        peer_shared = allow_shared and is_main_or_reserve(c)
         name = str(c.get("name") or c.get("id") or "")
         rank_main = _outranks(data, c, chain or {})
         sub_hops = {str(s.get("id") or ""): s.get("hop") for s in c.get("subs") or []
                     if isinstance(s, dict) and isinstance(s.get("hop"), dict)} \
             if isinstance(c.get("subs"), list) else {}
         for uid, sid in _unit_refs(c):
+            if peer_shared and is_vless_node(nodes, sid):
+                continue
             # a sub-chain with its own hop 1 (10.11.2026): bound by the rule by ITS hop
             rank = _outranks(data, {"id": c.get("id"), "hops": [sub_hops[uid]]}, chain or {}) \
                 if uid in sub_hops else rank_main
@@ -3552,10 +3638,14 @@ def bridge_holders(data: Optional[dict], chain: Optional[dict]) -> dict[str, tup
         # parallel bridges of hop 1 ("Резервный узел", 18.11.2026): never picked by another chain; a chain that has
         # one of them now keeps it (rank False: no ping-pong)
         for sid in hop_parallel_nodes((c.get("hops") or [{}])[0]):
+            if peer_shared and is_vless_node(nodes, sid):
+                continue
             if sid not in out:
                 out[sid] = (f"{name} (∥ bridge1)", False)
         for uid, sh in sub_hops.items():                # every sub-chain's own reserve list (18.11.2026)
             for sid in hop_parallel_nodes(sh):
+                if peer_shared and is_vless_node(nodes, sid):
+                    continue
                 if sid not in out:
                     out[sid] = (f"{name} ({uid} ∥ bridge1)", False)
     return out
@@ -3620,10 +3710,10 @@ def bridge_taken(data: Optional[dict], chain: Optional[dict], sid: str, nodes=()
     """Why the favorites hop 1 of `chain` cannot take bridge `sid` ("" - it can): another chain or unit holds it.
     A bridge the chain (hop 1 or one of its failover units) has now is refused only by a holder that outranks
     the chain. A chain that shares bridges (shares_bridges: On-Bridge of a WireGuard node, `nodes` given) - never.
-    `holders` - bridge_holders(data, chain) computed once by a caller asking about many bridges (19.11.2026, CPU)."""
+    `holders` - bridge_holders(data, chain, nodes=nodes) computed once by a caller asking about many bridges (19.11.2026, CPU)."""
     if data is None or not favorites_bridge(chain) or shares_bridges(chain, nodes):
         return ""
-    got = (holders if holders is not None else bridge_holders(data, chain)).get(str(sid or ""))
+    got = (holders if holders is not None else bridge_holders(data, chain, nodes=nodes)).get(str(sid or ""))
     if got is None:
         return ""
     if not got[1] and str(sid) in {s for _u, s in _unit_refs(chain or {})}:
@@ -4195,6 +4285,144 @@ def set_tun_bypass(data: dict, cid: str, on: bool, default: Optional[bool] = Non
         chain["tun_bypass"] = True
     else:
         chain.pop("tun_bypass", None)
+    return chain
+
+
+def through_main_blockers(
+    data: Optional[dict],
+    chain: Optional[dict],
+    nodes=(),
+    node_flags: Iterable[str] = (),
+    explicit_send: Iterable[str] = (),
+    awg_bound: bool = False,
+    systun_enabled: Optional[bool] = None,
+    tun_state: str = "running",
+    default: Optional[bool] = None,
+    apps_data=None,
+) -> list[dict]:
+    """Explain everything preventing `chain` from going sequentially through the Main Node TUN.
+    Returns list of dicts `{"code": str, "text": str, "fixable": bool, ...}` (empty for Main Node itself)."""
+    if not isinstance(chain, dict) or is_system_tun(chain):
+        return []
+    out: list[dict] = []
+    enabled = system_tun_on() if systun_enabled is None else bool(systun_enabled)
+    if not enabled:
+        out.append({
+            "code": "systun_off",
+            "text": "Главный узел (System TUN) выключен",
+            "fixable": True,
+        })
+    if str(tun_state or "").strip().lower() == "stopped":
+        out.append({
+            "code": "tun_stopped",
+            "text": "системный адаптер TUN (v2s-system) остановлен",
+            "fixable": True,
+        })
+    if parallel_main(chain, default):
+        out.append({
+            "code": "parallel_main_on",
+            "text": "включён режим «Параллельный Главный узел»",
+            "fixable": True,
+        })
+    if chain.get("tun_bypass") is True:
+        out.append({
+            "code": "tun_bypass_on",
+            "text": "у цепочки включён прямой режим (мимо TUN)",
+            "fixable": True,
+        })
+
+    bypass_flags = {str(s or "").strip() for s in (node_flags or ()) if str(s or "").strip()}
+    for n in nodes or ():
+        if isinstance(n, dict) and n.get("tun_bypass") is True and n.get("sid"):
+            bypass_flags.add(str(n["sid"]).strip())
+    explicit_set = {str(s or "").strip() for s in (explicit_send or ()) if str(s or "").strip()}
+    main_sids = set(system_tun_current_sids(data))
+
+    entry_sids: list[str] = []
+    hops = chain.get("hops") or []
+    h0 = hops[0] if hops and isinstance(hops[0], dict) else None
+    if h0 is not None:
+        if h0.get("kind") == "proxy":
+            ref = str(h0.get("ref") or "").strip()
+            if ref:
+                entry_sids.append(ref)
+        elif h0.get("kind") == "group" and apps_data is not None:
+            sub = _group_sub(apps_data, str(h0.get("ref") or ""))[2]
+            for x in (sub or {}).get("proxies") or []:
+                sx = str(x or "").strip()
+                if sx and sx not in entry_sids:
+                    entry_sids.append(sx)
+
+    for sid in entry_sids:
+        if sid in bypass_flags:
+            out.append({
+                "code": "node_tun_bypass",
+                "text": "у прокси звена 1 включён собственный флаг «мимо TUN»",
+                "fixable": True,
+                "sid": sid,
+            })
+        if sid in main_sids:
+            out.append({
+                "code": "main_conflict",
+                "text": "прокси звена 1 совпадает с текущим прокси Главного узла",
+                "fixable": True,
+                "sid": sid,
+            })
+        node = _node(nodes, sid)
+        proto = str((node or {}).get("proto") or (h0.get("type") if h0 else "") or "").strip().lower()
+        if awg_bound and proto == "amneziawg":
+            out.append({
+                "code": "awg_bound",
+                "text": "AmneziaWG привязан к физическому интерфейсу (awg_bind_interface)",
+                "fixable": False,
+                "sid": sid,
+            })
+        if sid in explicit_set:
+            out.append({
+                "code": "explicit_send_through",
+                "text": "у прокси звена 1 вручную задан sendThrough",
+                "fixable": False,
+                "sid": sid,
+            })
+
+    why = _main_reach_problem(data, chain)
+    if why:
+        out.append({
+            "code": "reserve_cycle",
+            "text": why,
+            "fixable": False,
+        })
+    return out
+
+
+def set_through_main(
+    data: dict,
+    cid: str,
+    on: bool,
+    default: Optional[bool] = None,
+    ensure_auto: bool = True,
+) -> dict:
+    """Switch sequential routing through the Main Node TUN ("Through Главный TUN").
+    - on=True: refuses Main Node and reserve cycles (_main_reach_problem); turns off parallel_main
+      explicitly (beats parallel_main_default on service chains); clears tun_bypass; sets auto=True
+      when ensure_auto is True.
+    - on=False: enables direct mode (tun_bypass=True) without disturbing parallel_main."""
+    chain = find(data, cid)
+    if chain is None:
+        raise KeyError(cid)
+    if is_system_tun(chain):
+        raise ValueError("главный узел и так идёт напрямую")
+    if on:
+        why = _main_reach_problem(data, chain)
+        if why:
+            raise ValueError(why)
+        if parallel_main(chain, default):
+            chain["parallel_main"] = False
+        chain.pop("tun_bypass", None)
+        if ensure_auto:
+            chain["auto"] = True
+    else:
+        chain["tun_bypass"] = True
     return chain
 
 
@@ -4989,3 +5217,264 @@ def donor_pick(data: Optional[dict], chain: dict, index: int, nodes=(), apps_dat
             mode = "via"
     return {"sid": s["sid"], "from_cid": s["cid"], "from_name": s["name"], "from_hop": s["hop"],
             "from_unit": s["unit"], "mode": mode, "ms": s["ms"], "country": s["country"]}
+
+
+# ── Main + Reserve shared VLESS policy & working-VLESS convergence ──
+SHARED_VLESS_KEY = "main_reserve_shared_vless"
+SHARED_VLESS_CONVERGE_HOLD_S = 10.0
+SHARED_VLESS_STAGGER_S = 15.0
+SHARED_VLESS_SWITCH_TIMEOUT_S = 30.0
+RESERVE_STABLE_SIGNAL_S = 15.0
+
+
+def main_reserve_shared_vless_enabled(get: Optional[Callable[..., Any]] = None) -> bool:
+    """settings.json "main_reserve_shared_vless": True by default and when the settings cannot be read;
+    only an explicit False turns it off."""
+    if get is None:
+        try:
+            import settings_manager
+            get = settings_manager.get_setting
+        except Exception:
+            return True
+    try:
+        return get(SHARED_VLESS_KEY, True) is not False
+    except Exception:
+        return True
+
+
+def is_main_or_reserve(chain: Optional[dict]) -> bool:
+    """True for the Main node (System TUN) or a Reserve node (Р1 / Р2)."""
+    return isinstance(chain, dict) and bool(chain) and (is_system_tun(chain) or is_reserve_chain(chain))
+
+
+def is_vless_node(nodes, sid: str) -> bool:
+    """True when `sid` exists in `nodes` and its protocol is VLESS (empty `nodes` -> False)."""
+    sid = str(sid or "").strip()
+    if not sid or not nodes:
+        return False
+    node = _node(nodes, sid)
+    return node is not None and str(node.get("proto") or "").lower() == "vless"
+
+
+def can_share_vless(chain_a: Optional[dict], chain_b: Optional[dict], sid: str, nodes=(),
+                    enabled: Optional[bool] = None) -> bool:
+    """True iff Main/Reserve VLESS sharing is enabled, both chains are Main/Reserve, and `sid` is a VLESS node."""
+    on = main_reserve_shared_vless_enabled() if enabled is None else bool(enabled)
+    return on and is_main_or_reserve(chain_a) and is_main_or_reserve(chain_b) and is_vless_node(nodes, sid)
+
+
+def working_vless_proxies(data: Optional[dict], states: Optional[dict], nodes=(), skip_cid: str = "",
+                          signaled: Iterable[str] = ()) -> list[dict]:
+    """Proven-working VLESS proxies from running chains with confirmed end-to-end connectivity
+    (`st.get("running") and st.get("ok") is True`, and end-to-end `hops[-1] is True` or an `ok=True` active unit).
+    Returns deduplicated rows sorted by `(not signaled, not peer, ms is None, ms or 0, data_order)`."""
+    import chains_failover
+    if not nodes or not isinstance(data, dict) or not isinstance(states, dict):
+        return []
+    signaled_set = {str(s).strip() for s in signaled or () if str(s or "").strip()}
+    best_by_sid: dict[str, tuple[tuple, dict]] = {}
+    order = 0
+
+    def record(sid: str, cid: str, name: str, hop_idx: int, unit_id: Optional[str], ms: Optional[int],
+               peer: bool, from_donor: bool) -> None:
+        nonlocal order
+        sid = str(sid or "").strip()
+        if not sid or sid in RESERVE_IDS or not is_vless_node(nodes, sid):
+            return
+        if watcher_hold(sid):
+            return
+        node = _node(nodes, sid)
+        if node is None or reserved_of(node) or chain_bridge_of(node):
+            return
+        is_sig = sid in signaled_set
+        ms_val = _int(ms) or None
+        row = {
+            "sid": sid,
+            "cid": cid,
+            "name": name,
+            "hop": hop_idx,
+            "unit": unit_id,
+            "ms": ms_val,
+            "peer": peer,
+            "signaled": is_sig,
+            "from_donor": bool(from_donor),
+            "port": _node_port(node),
+            "running": bool(node.get("running")),
+        }
+        key = (not is_sig, not peer, ms_val is None, ms_val or 0, order)
+        order += 1
+        prev = best_by_sid.get(sid)
+        if prev is None or key < prev[0]:
+            best_by_sid[sid] = (key, row)
+
+    for c in data.get("chains", []):
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id") or "")
+        if not cid or cid == skip_cid:
+            continue
+        st = states.get(cid)
+        if not isinstance(st, dict) or not st.get("running") or st.get("ok") is not True:
+            continue
+        hops = c.get("hops") or []
+        if not hops:
+            continue
+        hs = list(st.get("hops") or [])
+        st_units = [u for u in st.get("units") or [] if isinstance(u, dict)]
+        has_active_ok_unit = any(
+            u.get("ok") is True and not u.get("kill") and u.get("active") is True
+            for u in st_units
+        )
+        e2e_ok = (bool(hs) and hs[-1] is True) or has_active_ok_unit
+        if not e2e_ok:
+            continue
+        par = st.get("par") if isinstance(st.get("par"), dict) else {}
+        donors = st.get("donor") if isinstance(st.get("donor"), dict) else {}
+        name = str(c.get("name") or cid)
+        peer = is_main_or_reserve(c)
+        front = chains_failover.has_subs(c) or bool(st_units)
+        active_uid = str(st.get("active") or "") or next(
+            (str(u.get("id") or "") for u in st_units if u.get("active") is True),
+            "",
+        )
+
+        for j, h in enumerate(hops):
+            if not isinstance(h, dict) or hop_reserve(h):
+                continue
+            rows = [r for r in par.get(str(j)) or [] if isinstance(r, dict)]
+            act = next((r for r in rows if r.get("active")), None)
+            if j == 0 and front:
+                dead_main_sids: set[str] = set()
+                if act is not None and act.get("ok") is not False:
+                    act_sid = str(act.get("sid") or "")
+                    act_ms = _int(act.get("ms")) or _cand_ms(st, 0, act_sid)
+                    record(act_sid, cid, name, 0, active_uid or None, act_ms, peer, bool(act.get("donor")))
+                    for r in rows:
+                        if r.get("main") and r.get("ok") is False and str(r.get("sid") or "") != act_sid:
+                            dead_main_sids.add(str(r.get("sid") or ""))
+                refs = {u["id"]: u["ref"] for u in chains_failover.units(c)}
+                refs.setdefault(chains_failover.main_id(c), str(h.get("ref") or ""))
+                for u in st_units:
+                    if u.get("ok") is not True or u.get("kill"):
+                        continue
+                    uid = str(u.get("id") or "")
+                    u_donor = donors.get(f"u:{uid}") if uid else None
+                    if isinstance(u_donor, dict) and u_donor.get("sid"):
+                        if u_donor.get("ok") is True:
+                            dsid = str(u_donor.get("sid") or "")
+                            dms = _int(u_donor.get("ms")) or _int(u.get("ms")) or _cand_ms(st, 0, dsid)
+                            record(dsid, cid, name, 0, uid or None, dms, peer, True)
+                        continue
+                    sid = str(u.get("ref") or refs.get(uid) or "")
+                    if uid == active_uid and sid in dead_main_sids:
+                        continue
+                    ms = _int(u.get("ms")) or _cand_ms(st, 0, sid)
+                    record(sid, cid, name, 0, uid or None, ms, peer, False)
+                continue
+            if j >= len(hs) or hs[j] is not True:
+                continue
+            if act is not None:
+                if act.get("ok") is not False:
+                    act_sid = str(act.get("sid") or "")
+                    act_ms = _int(act.get("ms")) or _cand_ms(st, j, act_sid)
+                    record(act_sid, cid, name, j, None, act_ms, peer, bool(act.get("donor")))
+                continue
+            j_donor = donors.get(str(j))
+            if isinstance(j_donor, dict) and j_donor.get("sid"):
+                if j_donor.get("ok") is True:
+                    dsid = str(j_donor.get("sid") or "")
+                    dms = _int(j_donor.get("ms")) or _cand_ms(st, j, dsid)
+                    record(dsid, cid, name, j, None, dms, peer, True)
+                continue
+            if h.get("kind") != "proxy":
+                continue
+            sid = str(h.get("ref") or "")
+            ms = _cand_ms(st, j, sid)
+            if ms is None and len(hops) == 1:
+                ms = _int(st.get("ping_ms")) or None
+            record(sid, cid, name, j, None, ms, peer, False)
+
+    return [row for _key, row in sorted(best_by_sid.values(), key=lambda x: x[0])]
+
+
+def shared_vless_target(data: Optional[dict], chain: dict, index: int, states: Optional[dict], nodes=(),
+                        apps_data=None, unit: Optional[str] = None, signaled: Iterable[str] = (),
+                        skip: Iterable[str] = (), only_sids: Optional[Iterable[str]] = None) -> Optional[dict]:
+    """Best working VLESS proxy for Main/Reserve chain `chain` at hop `index` (or failover `unit` on hop 0)
+    to converge onto. When `only_sids` is given, restricts candidates to those sids before ranking.
+    Prefers `in_pool=True` candidates first, then `(not signaled, not peer, ms is None, ms or 0)`."""
+    import chains_failover
+    if not main_reserve_shared_vless_enabled() or not is_main_or_reserve(chain):
+        return None
+    hops = (chain or {}).get("hops") or []
+    if not 0 <= index < len(hops) or (unit and index != 0):
+        return None
+    only_set: Optional[set[str]] = None
+    if only_sids is not None:
+        only_set = {str(s).strip() for s in only_sids if str(s or "").strip()}
+        if not only_set:
+            return None
+    if unit:
+        try:
+            uh = chains_failover.unit_hop(chain, unit)
+            probe_chain = chains_failover.unit_chain(chain, unit)
+        except KeyError:
+            return None
+    else:
+        uh = hops[index]
+        probe_chain = chain
+    cid = str(chain.get("id") or "")
+    cands = working_vless_proxies(data, states, nodes, skip_cid=cid, signaled=signaled)
+    if not cands:
+        return None
+    skip_set = {str(s).strip() for s in skip or () if str(s or "").strip()}
+    cur_ref = str(uh.get("ref") or "").strip() if isinstance(uh, dict) and uh.get("kind") == "proxy" else ""
+    is_front_hop0 = index == 0 and bool(unit or chains_failover.has_subs(chain))
+    if is_front_hop0:
+        pool_sids = {c["sid"] for c in chains_failover.bridge_pool(chain, nodes, apps_data, data, uid=unit)}
+    else:
+        pool_sids = {
+            c["sid"]
+            for c in pool_candidates(probe_chain, index, nodes=nodes, apps_data=apps_data, data=data)
+            if not c["why"]
+        }
+    geo_on = geo_block_on()
+    probe_hops = list(probe_chain.get("hops") or [])
+    best: Optional[tuple[tuple, dict]] = None
+    for idx, row in enumerate(cands):
+        sid = row["sid"]
+        if only_set is not None and sid not in only_set:
+            continue
+        if sid in skip_set or (cur_ref and sid == cur_ref):
+            continue
+        node = _node(nodes, sid)
+        if node is None:
+            continue
+        if index == 0:
+            if not row["running"] or not row["port"]:
+                continue
+        if chain_geo_problem(probe_chain, sid, nodes):
+            continue
+        if hop_problem(probe_hops, index, hop("proxy", sid), nodes, apps_data, chain_id=cid):
+            continue
+        if geo_problem(probe_chain, sid, nodes, apps_data, geo_on):
+            continue
+        if watcher_hold(sid):
+            continue
+        in_pool = sid in pool_sids
+        key = (not in_pool, not row["signaled"], not row["peer"], row["ms"] is None, row["ms"] or 0, idx)
+        if best is None or key < best[0]:
+            best = (key, {
+                "sid": sid,
+                "from_cid": row["cid"],
+                "from_name": row["name"],
+                "from_hop": row["hop"],
+                "from_unit": row["unit"],
+                "ms": row["ms"],
+                "peer": row["peer"],
+                "signaled": row["signaled"],
+                "from_donor": row["from_donor"],
+                "in_pool": in_pool,
+                "port": row["port"],
+            })
+    return best[1] if best is not None else None

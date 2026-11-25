@@ -210,6 +210,9 @@ def _card_row(app, inst, idx: int, group_badge, section: str) -> dict:
     gstate = app._globe_state(inst) if hasattr(app, "_globe_state") else "idle"
     view = inst.ip_view()
     toggle = m.buttons[0] if m.buttons else None
+    from host_web import proxies as hp
+    proto = hp.proto_of(inst.cfg.get("url"))
+    is_awg = proto == "amneziawg"
     return {
         "kind": "card", "sid": _sid(inst), "section": section, "port": _port(inst),
         "dot": _dot(inst), "order": inst.get_order(), "order_text": m.order_text, "name": m.name,
@@ -222,7 +225,14 @@ def _card_row(app, inst, idx: int, group_badge, section: str) -> dict:
         "badges": badges,
         "toggle": {"label": toggle.label if toggle else "",
                    "state": "busy" if inst.is_transitioning else ("stop" if inst.running else "start")},
-        "running": bool(inst.running), "transitioning": bool(inst.is_transitioning),
+        "running": bool(inst.running), "healthy": bool(inst.healthy),
+        "unhealthy": bool(inst.running and not inst.healthy),
+        "upstream_reason": hp._upstream_reason_of(inst),
+        "proto": proto,
+        "awg_engine": str(inst.cfg.get("awg_engine") or "") if is_awg else "",
+        "awg_active_engine": str(getattr(inst, "awg_active_engine", "") or "") if is_awg else "",
+        "awg_probe": hp._awg_probe_of(inst, proto),
+        "transitioning": bool(inst.is_transitioning),
         "tun_bypass": inst.cfg.get("tun_bypass") is True,
         "reserved": inst.reserve_reason() if inst.is_reserved() else "",
         "system_proxy": bool(inst.is_system_proxy()),
@@ -588,7 +598,10 @@ def rev(app) -> str:
                       bool(i.is_work_proxy()),
                       bool(i.is_telegram_proxy()), bool(i.is_bridge_node()), bool(i.is_on_bridge()),
                       json.dumps(i.cfg.get("workspaces"), default=str), json.dumps(i.cfg.get("chain_bridge"), default=str),
-                      json.dumps(i.cfg.get("chain_reserve"), default=str), getattr(i, "_bridge_port", None)))
+                      json.dumps(i.cfg.get("chain_reserve"), default=str), getattr(i, "_bridge_port", None),
+                      i.cfg.get("awg_engine", ""), getattr(i, "awg_active_engine", ""),
+                      bool(getattr(i, "_awg_probe_done", False)), getattr(i, "_upstream_reason", ""),
+                      json.dumps(getattr(i, "awg_probe", None), default=str)))
     parts.append(sorted((getattr(app, "_globe_checks", None) or {}).items()))
     parts.append((getattr(app, "_host_ip", ""), getattr(app, "_host_ip_at", 0)))
     try:

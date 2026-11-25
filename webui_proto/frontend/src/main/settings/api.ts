@@ -3,6 +3,18 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { mget, mpatch, useMainEvent } from "../api";
 
 export type Applied = "now" | "host" | "restart";
+export type AwgEngine = "auto" | "mihomo" | "xray-native" | "awg-wireproxy";
+export interface AwgEngineMeta {
+  id: string;
+  label: string;
+  library: string;
+  installed: boolean;
+  path: string | null;
+  supports_via: boolean;
+  supports_bind: boolean;
+  supports_awg_full: boolean;
+  note: string;
+}
 
 export interface OptionValues {
   window_aspect_lock: boolean;
@@ -28,6 +40,8 @@ export interface OptionValues {
   chains_bridge_reserve?: number;
   /** extra proxies started at program start beyond the rotation model (N VLESS + M AmneziaWG); missing - an older host */
   startup_extra_reserve?: number;
+  awg_engine?: AwgEngine;
+  awg_bind_interface?: string;
 }
 
 export interface Options {
@@ -41,6 +55,8 @@ export interface Options {
     reconnect_default: string;
     autostart_supported: boolean;
     layouts: { key: string; title: string; w: number; h: number }[];
+    awg_engines?: AwgEngineMeta[];
+    awg_engine_choices?: string[];
     applied: Record<string, Applied>;
   };
   parsed: { reconnect_intervals: number[] };

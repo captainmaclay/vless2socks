@@ -13,6 +13,8 @@ the first one alive in order, 18.11.2026); [] - none / not probed yet. A row wit
 donor of that level (RESERVE2_DONOR_CONTRACT.md 2.3: always the last member).
 "donor" (STATE[cid]["donor"] of the mod): {key ("<hop>" | "u:<uid>"): {sid, from, from_name, from_hop, mode, since,
 ok, ms, active}} - the donors the levels hold now ({} - none).
+"shared_vless" (STATE[cid]["shared_vless"] of the mod): {stable_since, signaled_at, signaled_sid, converging_to,
+state} | None - shared VLESS convergence / reserve stability signal state (SHARED_VLESS_MAIN_RESERVE_CONTRACT.md).
 Unknown (mod down, chain not in VIEWS yet): state "unknown", everything else None / empty.
 No secrets here: VIEWS / STATE carry names, refs, ports, check results only.
 """
@@ -55,7 +57,7 @@ def unknown(chain: dict) -> dict:
             "hops": [{"index": i, "ref": h.get("ref"), "status": "unknown", "ping_ms": None, "note": None,
                       "error": None, "nested": None, "cands": [], "fav": None, "fav_n": None, "reserve_n": None,
                       "reserve_ok": None, "par": []} for i, h in enumerate(hops)],
-            "donor": {}, "mock": False}
+            "donor": {}, "shared_vless": None, "mock": False}
 
 
 def chain_state(running: Optional[bool], ok: Optional[bool], error: str, auto: bool = False) -> str:
@@ -115,6 +117,25 @@ def donor_state(raw: Any) -> dict:
     return out
 
 
+def shared_vless_state(raw: Any) -> Optional[dict]:
+    """STATE[cid]["shared_vless"] (chains_watcher, SHARED_VLESS_MAIN_RESERVE_CONTRACT.md) -> rt "shared_vless":
+    {stable_since, signaled_at, signaled_sid, converging_to, state} | None when absent."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    out = dict(raw)
+    for k in ("stable_since", "signaled_at"):
+        v = out.get(k)
+        if isinstance(v, str):
+            out[k] = v.strip() or None
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[k] = v
+        else:
+            out[k] = None
+    for k in ("signaled_sid", "converging_to", "state"):
+        out[k] = str(out.get(k) or "") or None
+    return out
+
+
 def from_view(chain: dict, view: Optional[dict], st: Optional[dict]) -> dict:
     """VIEW dict (chain_strip.view_to_dict + service/owner/users/auto) + STATE[cid] -> rt."""
     if not isinstance(view, dict):
@@ -171,7 +192,7 @@ def from_view(chain: dict, view: Optional[dict], st: Optional[dict]) -> dict:
         "users": [str(x) for x in view.get("users") or []], "active": st.get("active") or None,
         "units": units, "parallel_paths": parallel_paths(st.get("parallel")),
         "dup_vps": dup_vps_state(st.get("dup_vps")), "hops": hops_out, "donor": donor_state(st.get("donor")),
-        "mock": False}
+        "shared_vless": shared_vless_state(st.get("shared_vless")), "mock": False}
 
 
 class LiveRuntime:
@@ -399,6 +420,7 @@ class MockRuntime:
         # active}}}; key "<hop>" | "u:<uid>"
         self.dead_levels: dict[str, set] = {}
         self.donors: dict[str, dict] = {}
+        self.shared_vless: dict[str, dict] = {}
 
     @property
     def reserve_cid(self) -> Optional[str]:
@@ -421,6 +443,7 @@ class MockRuntime:
         self.nodes_up.clear()
         self.dead_levels.clear()
         self.donors.clear()
+        self.shared_vless.clear()
 
     def _slot_of(self, cid: str) -> int:
         return next((k for k, v in self.reserve_cids.items() if v and v == cid), 0)
@@ -460,6 +483,21 @@ class MockRuntime:
 
     def set_down(self, cid: str) -> None:
         self.m[cid] = {"state": "down", "since": 0.0, "pings": {}, "checked": 0.0}
+
+    def set_up(self, cid: str, chain: Optional[dict] = None) -> None:
+        """Sandbox automation: bring a chain immediately to state 'up' with deterministic ok pings."""
+        m = self._mock(cid, chain)
+        m["state"] = "up"
+        m["since"] = 0.0
+        if chain is not None:
+            pings = {}
+            for i, h in enumerate(chain.get("hops") or []):
+                ms = int(_seed("ping", h.get("ref")).randint(35, 260))
+                pings[i] = ("ok", ms)
+                if h.get("kind") == "proxy" and h.get("ref"):
+                    self.nodes_up[h["ref"]] = True
+            m["pings"] = pings
+            m["checked"] = time.time()
 
     def roll(self, cid: str, chain: dict) -> None:
         m = self._mock(cid, chain)
@@ -531,12 +569,22 @@ class MockRuntime:
                     h["par"].append({"sid": d["sid"], "ok": d.get("ok") is not False, "ms": d.get("ms"),
                                      "main": False, "active": d_on, "donor": True})
         out["donor"] = {k: dict(v) for k, v in donors.items()} if m["state"] == "up" else {}
+        sv = self.shared_vless.get(cid)
+        out["shared_vless"] = shared_vless_state(sv) if m["state"] == "up" and isinstance(sv, dict) else None
         up = m["state"] == "up" and hops
         out.update(state=m["state"], running=m["state"] in ("up", "starting"), mock=True, checking=False,
                    exit_ip=fake_ip(hops[-1].get("ref", "")) if up else None,
                    ping_ms=sum(ms or 0 for _s, ms in m["pings"].values()) or None if up else None,
                    checked_at=time.strftime("%H:%M", time.localtime(m["checked"])) if m["checked"] else None,
                    error=None)
+        if chain.get("parallel_main") is True and chain.get("service") != "system_tun":
+            h0 = out["hops"][0] if out["hops"] else {}
+            b_alive = bool(up and h0.get("status") != "dead")
+            u0 = (chain.get("unit") or {}).get("id") if chain.get("subs") else None
+            out["parallel_paths"] = {
+                "main": {"alive": bool(up), "ms": out["ping_ms"] if up else None},
+                "bridge": {"alive": b_alive, "ms": h0.get("ping_ms") if b_alive else None, "unit_id": u0},
+            }
         return out
 
     def start_chain(self, cid: str, chain: dict) -> str:

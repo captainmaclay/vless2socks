@@ -45,9 +45,10 @@ test("proxies api: list ROW and NODE shapes, meta, mock; no secrets in any read"
   expect(l.items).toHaveLength(8);
   expect(l.classic_onbridge).toBe(1);
   expect(l.workspace).toBeNull();
-  const ROW = ["sid", "name", "order", "port", "flag", "country", "proto", "has_url", "state", "running", "healthy", "transitioning",
-    "system_proxy", "work_proxy", "telegram_proxy", "bridge", "onbridge", "reserved", "groups", "killswitch", "tun_bypass",
-    "hold", "hold_until", "hold_text"];   // Watcher stop-list / back-off pause (node_backoff.py)
+  const ROW = ["sid", "name", "order", "port", "flag", "country", "proto", "has_url", "state", "running", "healthy", "unhealthy",
+    "upstream_reason", "transitioning", "system_proxy", "work_proxy", "telegram_proxy", "bridge", "onbridge", "reserved",
+    "groups", "killswitch", "tun_bypass", "hold", "hold_until", "hold_text",
+    "awg_engine", "awg_active_engine", "awg_probe"];   // Watcher stop-list / back-off pause + AmneziaWG engine/probe diagnostics
   for (const r of l.items) expect(Object.keys(r).sort()).toEqual([...ROW].sort());
   expect(l.items.map((r: { proto: string }) => r.proto)).toEqual(["vless", "vless", "vless", "wireguard", "amneziawg", "socks5", "openvpn", "vless"]);
   for (const r of l.items) expect(["stopped", "starting", "running", "stopping", "error", "reserved"]).toContain(r.state);

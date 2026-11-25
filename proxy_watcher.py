@@ -210,7 +210,11 @@ def _is_telegram(inst: Any) -> bool:
 def always_watched(inst: Any) -> bool:
     """SystemProxy, WorkProxy, Bridge and TelegramProxy are kept up whatever the selection: On-Bridge
     proxies (Vendor C sets among them) ride the bridges (SYSTEM_PROFILE_SPEC.md 15), and Telegram
-    must not stay down after a start with a narrow selection (02.11.2026)."""
+    must not stay down after a start with a narrow selection (02.11.2026).
+    19.11.2026: "always watched" no longer means "never paused" for Bridge / TelegramProxy - a dead one goes on the
+    node_backoff pause like any node (9 dead bridges were restarted in a loop, "try 29 without a stable run"), only the
+    last bridge / Telegram node still tried stays exempt (node_backoff._exempt); SystemProxy / WorkProxy are never
+    paused automatically. A paused node is not watched (is_watched checks node_backoff.blocked first)."""
     return bool(inst.is_system_proxy()) or _is_work(inst) or _is_bridge(inst) or _is_telegram(inst)
 
 

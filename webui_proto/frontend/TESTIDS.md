@@ -26,6 +26,7 @@ bridge panel on hop 1). Failover sets: "Быстрые мосты". AWG duplicat
 | `btn-new-chain` | "+ Новая цепочка" -> `dlg-picker` |
 | `btn-list-clone`, `btn-list-rename`, `btn-list-startstop`, `btn-list-delete` | toolbar over the selected chain |
 | `chain-row` | a chain card; attribute `data-chain="<cid>"` |
+| `chain-direct` | `↗` bypass badge on a chain card when `tun_bypass` is on |
 | `chain-check` | checkbox on a card (select mode only) |
 | `select-bar` | select mode bar |
 | `btn-select-sp` | "Выделить цепочки SystemProfile" |
@@ -34,13 +35,16 @@ bridge panel on hop 1). Failover sets: "Быстрые мосты". AWG duplicat
 ## Chain detail
 | testid | what |
 |---|---|
-| `chain-detail`, `chain-title`, `chain-total` | the pane, its name (dblclick = rename), the "Итог:" state text |
+| `chain-detail`, `chain-title`, `chain-total`, `chain-detail-direct` | the pane, its name (dblclick = rename), the "Итог:" state text, `↗ Напрямую, мимо TUN` subtitle badge when `tun_bypass` is on |
 | `btn-start` / `btn-stop`, `switch-auto`, `btn-check`, `btn-chrome`, `btn-clone` | header actions |
+| `through-main`, `switch-through-main`, `through-main-warn` | "Through Главный TUN" toggle (`data-on="1"\|"0"`, on every chain except the main node, always visible); warning icon shown when active with blockers |
+| `parallel-main`, `switch-parallel-main`, `parallel-main-default`, `parallel-main-route`, `btn-parallel-reset` | "Параллельный Главный узел" toggle (`data-on="1"\|"0"`, on level 1 for any chain except the main node, always visible); `parallel-main-default` / `btn-parallel-reset` for service chains; `parallel-main-route` (`data-route`, `data-on`) for exit-node route |
 | `btn-apps` | "App.exe · N" -> `apps-page` |
-| `btn-chain-menu` | ⋯ menu: `menu-sub-add`, `menu-standard`, `menu-delete` |
+| `btn-chain-menu` | ⋯ menu: `menu-sub-add`, `menu-standard`, `menu-tun-bypass` (`menu-tun-bypass-note` when System TUN is off), `menu-delete` |
 | `switch-standard` | "Стандартная отказоустойчивость (3 цепи)" (off -> `dlg-confirm-std-off`) |
 | `btn-sub-add` | "＋ Сабцепочка" |
 | `btn-add-left`, `btn-add-right` | (+) on the graph |
+| `via-main`, `par-badge` | main node card on the graph (`data-state`, `data-chain`, `data-parallel`, `data-alive`; inside `via-main-current`, `via-main-down`) and "∥ параллельно" badge between `via-main` and hop 1 in parallel mode |
 | `hop-card` | hop card on the graph (`data-hop="<index>"`); click = popover `hop-panel`, right click = context menu |
 | `hop-globe` | 🌐 on a hop card |
 | `hop-nested` | nested-chain link on a hop card (click = select that chain) |
@@ -120,8 +124,11 @@ level is dead and the donor carries it), `?donorvia=1` (mode "via"), `?donoroff=
 | `chain-lent` | chip on the donor chain's card in the list (`data-count`) |
 | `rsvchain-donors` | in `rsvchain-block` of Р1 / Р2: the donors it borrowed now, rows `rsvchain-donor` (`data-hop`, `data-unit`, `data-sid`, `data-from`, `data-mode`, `data-status`) |
 | `donor-section` | ⚙ of the chains: `data-on`; `donor-switch`, `donor-hint`, `donor-count` (donors now) |
+| `shared-vless-section` | ⚙ of the chains, right after `donor-section` ("Общие VLESS-прокси Главного и Резервного"): `data-on`; `shared-vless-switch`, `shared-vless-hint` |
 | `speed-section` | ⚙ of the chains, "Скорость обновлений" (API.md "Speed presets"): `data-preset` (stored), `data-preview` (shown on the slider), `data-pending`; `speed-slider` (range 0..3, max -> min; native `change` = release -> PUT), `speed-label` ×4 (`data-id`, `data-on`; click -> PUT), `speed-current`, `speed-preview-note`, `speed-summary` (`data-id`) with `speed-sum-{probe,reserve,observatory,front,watcher,detect,stale,excl,cpu}`, `speed-instant`, `speed-pending` / `speed-pending-text` / `btn-speed-apply` -> confirm `dlg-confirm-speed-apply` |
+| `chains-advanced-section` | ⚙ of the chains, collapsible `<details>` "Расширенные настройки" before footer: `chains-advanced-toggle` (`<summary>`), `tun-tethering-section` (`data-on="1"\|"0"`), `tun-tethering-switch`, `tun-tethering-hint` |
 | `mods-donor-row` | ⚙ of the mods (main window): `data-on`; `mods-donor` (switch), `mods-donor-hint` |
+| `mods-shared-vless-row` | ⚙ of the mods (main window), right after `mods-donor-row`: `data-on`; `mods-shared-vless` (switch), `mods-shared-vless-hint` |
 
 ## Mod «Приложения» (#/mods/apps): ⚙ -> «Подключать к цепочке без дубля» (`docs/main/api_mod_apps.md`, 19.11.2026)
 | testid | what |

@@ -35,10 +35,10 @@ description: >-
      (`~/.claude-<id>/.config/Claude/logs/`): содержат вывод Electron, в т.ч. OAuth-URL входа с одноразовым
      `hop_nonce`, и выходные IP узлов. В документацию и скиллы переносить только обезличенные выдержки
      (без URL входа, nonce, реальных IP/хостов прокси-серверов) — см. `skills/claude_wsl_gui/SKILL.md`.
-4. **Временные симлинки и бинарники:**
-   - `proxys/link` и `proxys/lnk` (NTFS Junctions).
-   - `bin/*.exe` (бинарник Xray-core загружается через `tools/get_xray.py`).
-   - `dist/`, `build/`, `.venv/`.
+4. **Временные симлинки, ран-тайм и бинарники:**
+   - `proxys/link`, `proxys/lnk` (NTFS Junctions) и локальные лаунчеры `proxys/Chrome_Chain_*.bat` (абсолютные пути машины).
+   - `bin/*.exe` (бинарники Xray-core / wireproxy загружаются через `tools/get_xray.py`, `tools/get_awg_wireproxy.py`).
+   - `runtime/` (в т.ч. `runtime/system-tun/`, `runtime/system_tun.json`, `runtime/mods/`), `dist/`, `build/`, `.venv/`.
    - `vless2socks.lnk` в корне (локальный ярлык с абсолютными путями машины).
 
 ---

@@ -1,10 +1,11 @@
 # Контракт: «Резервный узел 2» и «Донор прокси вне очереди» (18.11.2026)
 
 Продолжение `RESERVE_CHAIN_CONTRACT.md`. Р1 = Резервный узел 1, Р2 = Резервный узел 2, Главный = Главный узел (System TUN).
+Продолжение (23.11.2026): [SHARED_VLESS_MAIN_RESERVE_CONTRACT.md](SHARED_VLESS_MAIN_RESERVE_CONTRACT.md) — общие VLESS-прокси Главного и Р1/Р2 (`main_reserve_shared_vless`), постепенное схождение после подтверждённого e2e (в т.ч. при получении донора или смене на сабцепочку), fallback-шаринг единственного VLESS-донора и сигналы устойчивости резервов донорам и сабцепочкам.
 
 ## 0. Опора в коде
 - Р1: `chains_model.RESERVE_ID="@reserve"`, `RESERVE_NODE_KEY="reserve_node"` (chains_model.py:1278-1288); `is_reserve_chain` (`is True`, :1291), `reserve_member_problem` (:1314), `ensure_reserve_chain` (:1336), `apply_reserve` (:1375), `pool_levels` (:1222); normalize оставляет один флаг (:233-320); цикл через Главный - `set_parallel_main`/`set_tun_bypass` (:3835, :3859); `needed()` (:4085).
-- Лестница failover уровня: `chain_runtime._add_levels` (vless2socks/chain_runtime.py:437-502): член 0 = свой прокси, затем резервы 1..3 по порядку; observatory по пресету скорости (`chain_speed`, max = 5 с с 19.11.2026, было 2 с); селектор `hop<k>p<j>` префиксный -> членов <= 9; смена состава -> signature -> перезапуск (:505-529; chains_watcher.py:898-907).
+- Лестница failover уровня: `chain_runtime._add_levels` (vless2socks/chain_runtime.py:440-525): член 0 = свой прокси, затем резервы 1..3 по порядку; на звене 1 при `parallel_main: True` (25.11.2026) используется внутренний `MAIN_PARALLEL_ID = "@main"`: `hop1p0` (свой прокси) + `hop1p1` (сокет Главного узла) делят трафик в `roundRobin`, а при падении обоих `lvl-1` уходит в fallback на резервы `lvl-1-2..m` -> донор (`"@main"` не хранится в `hop.parallel` и не расходует лимит `MAX_PARALLEL = 3`); observatory по пресету скорости (`chain_speed`, max = 5 с с 19.11.2026, было 2 с); селектор `hop<k>p<j>` префиксный -> членов <= 9; смена состава -> signature -> перезапуск (chains_watcher.py:898-907).
 - Состав уровня: `Watcher.parallel_members` (mods/chains/chains_watcher.py:1014-1079), `"@reserve"` -> `socket:<порт Р1>` из `self.reserve_rc` (:497-501); звено 1 - BridgeClaims пропуск (:1062-1065). Сабцепочки: `chains_units.keep` (chains_units.py:919-939).
 - Детект «мёртв»: (а) уровень с членами - STATE `par` из `_probe_parallel` (:1081-1122), `par_active` - первый живой; (б) без членов - `_check` (:1505-1584) -> `_repick_hop`/`_rotate_bridge`; (в) звено 1 без живого `via` - ветка `if not via` (:760-789) -> `_repick_hop1` (:1331), у Главного далее `_fallback_via` (:1361; `_fb_sid` - образец временной подмены только в памяти).
 - API: `runtime.from_view` (webui_proto/backend/runtime.py:92-145) -> `server.parallel_json`/`par_carrier`/`par_reserve_json` (server.py:755-936). Mock: `MockRuntime.reserve_cid/reserve_on/levels_fn` (runtime.py:335-339, :403-429).
@@ -51,7 +52,7 @@ chains_failover.unit_parallel_problem(..., rsv=None, rsvs=None, data=None)
 - normalize: по одной цепочке на слот. Р1 - первая `reserve_node is True`, Р2 - первая `reserve_node == 2` (не Главный, не On-Bridge, не Р1). Из своих звеньев/сабцепочек Rk удаляется только собственный id; чужой слот остаётся.
 - `needed()`: Rk запущен, пока `reserve_settings(k).enabled` и есть звено. `remove()`: ни Р1, ни Р2 удалять нельзя.
 - Граф циклов `reserve_loop`: рёбра `X -> Rk` (X держит `@reserve_k` явно или через default_all), `Rk -> Главный` (если `reserve_rides_main(Rk)`). Ребро `chain -> R_slot` запрещено, если из R_slot достижим `chain` (Р1<->Р2, Главный->Р1->Р2->Главный, Rk через Главный).
-- `set_tun_bypass(off)`/`set_parallel_main(on)` у Rk - 409, если Главный достигает Rk прямо или транзитивно (прямой Главный->Р1 - прежний `RESERVE_CYCLE_OFF`).
+- `set_tun_bypass(off)` / `set_parallel_main(on)` / `through_main: true` у Rk - 409 (проверяется до изменения `system_tun`), если Главный достигает Rk прямо или транзитивно (прямой Главный->Р1 - прежний `RESERVE_CYCLE_OFF`).
 - default_all резервным цепочкам резервы не даёт; перекрёстно Р1<->Р2 - только явно и в одну сторону.
 - <= 3 резерва на уровень, спец-id считаются (`MAX_PARALLEL`).
 - Решение пользователя 18.11.2026: через «＋ резерв» на одно звено (и в список единицы / сабцепочки) можно поставить ДО ДВУХ резервных узлов - "@reserve" и "@reserve2" (Р2 включён в ⚙); запрещены только повтор того же id, сам на себя и цикл.
@@ -77,7 +78,7 @@ chains_failover.unit_parallel_problem(..., rsv=None, rsvs=None, data=None)
 | `GET /api/settings/reserve2` | `{enabled}` (хранимое) |
 | `PUT /api/settings/reserve2` | `{enabled: bool}` -> `{enabled}`; true - создать (если нет), порт, запустить (sandbox - mock); false - остановить и скрыть; 422 не-bool |
 | `PATCH /api/chains/{r2}` `{enabled}` | = `PUT /api/settings/reserve2` |
-| `PATCH /api/chains/{rk}` `{tun_bypass:false}`/`{parallel_main:true}` | 409 `RESERVE_CYCLE_OFF`/`RESERVE2_CYCLE_OFF`/`RESERVE_LOOP` |
+| `PATCH /api/chains/{rk}` `{tun_bypass:false}` / `{parallel_main:true}` / `{through_main:true}` | 409 `RESERVE_CYCLE_OFF`/`RESERVE2_CYCLE_OFF`/`RESERVE_LOOP` (до изменения `system_tun`) |
 | `DELETE /api/chains/{r2}` | 409 `RESERVE2_LOCKED` |
 | `POST …/hops/{i}/parallel` (`?unit=`), `PATCH …/hops/{i}` `{parallel}` | `{sid:"@reserve2"}`; 409: `RESERVE2_SELF`, `RESERVE2_TWICE`, `RESERVE2_NONE`, `RESERVE2_OFF`, `RESERVE2_CYCLE`, `RESERVE_LOOP`, `PAR_OFF`, `PAR_FULL` |
 | ParallelNode `"@reserve2"` | форма как у `"@reserve"` (server.py:792-805), `chain:<r2>`, `reserve:true`; новое поле `slot: 1\|2` у обеих |
@@ -144,7 +145,7 @@ donor_pick(data, chain, index, nodes, apps_data, states, unit=None, skip=(), len
 `DONOR_RIDES="узел едет по цепочке {name} - донором не годится"`,
 `DONOR_NOT_RUNNING="донором звена 1 может быть только запущенный узел"`,
 `DONOR_HELD` = `watcher_hold(sid)`.
-Ранжирование `donor_pick`: не из `skip`; не в `lent`; для последнего звена - та же страна выхода, что у мёртвого; звено того же типа (1 из 1, 2..N из 2..N); меньше `ms`; порядок цепочек в data.
+Ранжирование `donor_pick`: не из `skip`; не в `lent` (в Watcher при включённом `main_reserve_shared_vless` сначала ищется отдельный донор с полным `lent`, а если свободных нет — допускается повторный подбор с разделением единственного рабочего VLESS-донора между Главным и Р1/Р2; не-VLESS не делятся); для последнего звена - та же страна выхода, что у мёртвого; звено того же типа (1 из 1, 2..N из 2..N); меньше `ms`; порядок цепочек в data.
 
 ### 2.3 Мод (часть C)
 - `Watcher`: `self._donors: {cid: {key: Donor}}` (key `"<i>"` или `"u:<uid>"`), `self._dead_since`, `self._alive_since`, `self._donor_bad: {(cid,key): {sid: t}}`, под `self._lock`.

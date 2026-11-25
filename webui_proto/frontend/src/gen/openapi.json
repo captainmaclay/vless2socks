@@ -113,7 +113,7 @@
       },
       "patch": {
         "summary": "Patch Chain",
-        "description": "{enabled?} - the \"авто\" checkbox of the card (chain[\"auto\"]); the main node - settings \"system_tun\" \"enabled\"\n(as PUT /api/settings/system_tun: one switch, no \"on here, off in ⚙\" contradiction, 17.11.2026); {parallel_main?}\n- \"Главный ∥ мост\" (chains_model.set_parallel_main, before tun_bypass: the mode keeps the chain direct - \"Прямой\nрежим\" + \"Главный ∥ мост\" on any chain, 18.11.2026; 409 for the main node; null - back to settings\n\"parallel_main_default\"); {tun_bypass?} - \"Напрямую, мимо TUN\" (chains_model.set_tun_bypass;\n409 for the main node - it always goes directly - and for \"off\" while \"Главный ∥ мост\" is on); {dup_vps?} -\n\"Дублирование через VPS\": the chain id in dup_vps.json \"chains\" (409 on: not a service On-Bridge chain / no\nsub-chains / the VPS settings not ready - the text names the problems; off - always).",
+        "description": "{enabled?} - the \"авто\" checkbox of the card (chain[\"auto\"]); the main node - settings \"system_tun\" \"enabled\"\n(as PUT /api/settings/system_tun: one switch, no \"on here, off in ⚙\" contradiction, 17.11.2026); {through_main?}\n- \"Through Главный TUN\": true automates enabling system_tun, clearing parallel_main / tun_bypass / node tun_bypass,\nretrying TUN and starting main + chain (returns Chain + automation: {actions, warnings}); false sets tun_bypass;\n{parallel_main?} - \"Параллельный Главный узел\" (chains_model.set_parallel_main, before tun_bypass; true also\nauto-enables system_tun, retries TUN if needed and starts main + chain, returning automation: {actions, warnings};\n409 for the main node / reserve cycle; null - back to settings \"parallel_main_default\"); {tun_bypass?} -\n\"Напрямую, мимо TUN\" (chains_model.set_tun_bypass; 409 for the main node and for \"off\" while parallel_main is on);\n{dup_vps?} - \"Дублирование через VPS\": the chain id in dup_vps.json \"chains\".",
         "operationId": "patch_chain_api_chains__cid__patch",
         "parameters": [
           {
@@ -2282,6 +2282,114 @@
         "summary": "Put Donor Nodes",
         "description": "{enabled: bool} - settings \"donor_nodes\" (RESERVE2_DONOR_CONTRACT.md 2.1): off - the chains mod releases every\ndonor (sandbox: the mock drops them). 422 - not a bool.",
         "operationId": "put_donor_nodes_api_settings_donor_nodes_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/settings/main_reserve_shared_vless": {
+      "get": {
+        "summary": "Get Main Reserve Shared Vless",
+        "description": "⚙ \"Общие VLESS-прокси Главного и Резервного узла\": settings \"main_reserve_shared_vless\" -> {enabled} (no key - true).",
+        "operationId": "get_main_reserve_shared_vless_api_settings_main_reserve_shared_vless_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Put Main Reserve Shared Vless",
+        "description": "{enabled: bool} - settings \"main_reserve_shared_vless\" (SHARED_VLESS_MAIN_RESERVE_CONTRACT.md): allow Main and\nReserve nodes (System TUN, Р1, Р2) to share and gradually converge on working VLESS proxies. 422 - not a bool.",
+        "operationId": "put_main_reserve_shared_vless_api_settings_main_reserve_shared_vless_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/settings/tun_allow_tethering_adapters": {
+      "get": {
+        "summary": "Get Tun Allow Tethering Adapters",
+        "description": "⚙ System TUN: settings \"tun_allow_tethering_adapters\" -> {enabled} (no key - false).",
+        "operationId": "get_tun_allow_tethering_adapters_api_settings_tun_allow_tethering_adapters_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Put Tun Allow Tethering Adapters",
+        "description": "{enabled: bool} - settings \"tun_allow_tethering_adapters\": allow System TUN to route via USB/Wi-Fi tethering\nadapters. 422 - not a bool.",
+        "operationId": "put_tun_allow_tethering_adapters_api_settings_tun_allow_tethering_adapters_put",
         "requestBody": {
           "content": {
             "application/json": {

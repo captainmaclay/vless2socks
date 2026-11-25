@@ -263,6 +263,9 @@ def _card(state, n, section, group_badge=None) -> dict:
     order = n.get("order", 0)
     order_text = f"#{int(order) if float(order).is_integer() else order}"
     trans = bool(n.get("transitioning"))
+    proto = str(n.get("proto") or "")
+    is_awg = proto == "amneziawg"
+    probe = n.get("awg_probe") if is_awg else None
     return {
         "kind": "card", "sid": n["sid"], "section": section, "port": port, "dot": _dot(n), "order": order,
         "order_text": order_text, "name": n["name"],
@@ -278,7 +281,14 @@ def _card(state, n, section, group_badge=None) -> dict:
         "badges": badges,
         "toggle": {"label": "⏳ ..." if trans else ("⏹  Стоп" if n["running"] else "▶  Старт"),
                    "state": "busy" if trans else ("stop" if n["running"] else "start")},
-        "running": bool(n["running"]), "transitioning": trans,
+        "running": bool(n["running"]), "healthy": bool(n.get("healthy")),
+        "unhealthy": bool(n["running"] and not n.get("healthy")),
+        "upstream_reason": str(n.get("upstream_reason") or ""),
+        "proto": proto,
+        "awg_engine": str(n.get("awg_engine") or "") if is_awg else "",
+        "awg_active_engine": str(n.get("awg_active_engine") or "") if is_awg else "",
+        "awg_probe": copy.deepcopy(probe) if isinstance(probe, dict) else None,
+        "transitioning": trans,
         "reserved": f"зарезервирован цепочкой {n['reserved'].get('name', '')}" if n.get("reserved") else "",
         "system_proxy": bool(n.get("system_proxy")),
         "tun_bypass": bool(n.get("tun_bypass")),
@@ -775,17 +785,18 @@ def op_start(state, args):
     queued = 0
     for n in nodes:
         if not n["running"] and not n.get("reserved"):
-            _run(n, True)
+            _run(n, True, state=state)
             queued += 1
     _bump(state)
     return {"queued": queued, "reserved": reserved}
 
 
-def _run(n, on) -> None:
-    i = int(n["sid"].split("-")[1])
-    n["running"] = n["healthy"] = on
-    n["ip"] = n["ip_shown"] = f"203.0.113.{10 + i}" if on else ""
-    n["ip_confirmed"] = on
+def _run(n, on, state=None) -> None:
+    from main_ui.sandbox.nodes import _set_running, _settings_awg_engine
+    eng = _settings_awg_engine(state) if isinstance(state, dict) else "auto"
+    _set_running(n, on, settings_engine=eng)
+    if on and n.get("healthy"):
+        n["ip_confirmed"] = True
 
 
 @sb_op("overview.stop")

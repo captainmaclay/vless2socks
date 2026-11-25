@@ -121,8 +121,12 @@ test("«Прямой режим» of a service On-Bridge chain: PATCH tun_bypass
   // the sandbox copies the live settings: their "parallel_main_default" would keep service chains direct (409 on off)
   await request.put("/api/settings/parallel_main_default", { data: { enabled: false } });
   const st = await (await request.get("/api/state")).json();
-  const ch = st.chains.find((c: { service?: boolean; system_tun?: boolean }) => c.service && !c.system_tun);
+  const ch = st.chains.find((c: { service?: boolean; system_tun?: boolean; parallel_main?: boolean }) => c.service && !c.system_tun && !c.parallel_main)
+    ?? st.chains.find((c: { service?: boolean; system_tun?: boolean }) => c.service && !c.system_tun);
   test.skip(!ch, "no service On-Bridge chain in the sandbox");
+  if (ch.parallel_main) {
+    expect((await request.patch(`/api/chains/${encodeURIComponent(ch.id)}`, { data: { parallel_main: false } })).status()).toBe(200);
+  }
   const refs = ch.hops.map((h: { ref: string }) => h.ref);
   const r = await request.patch(`/api/chains/${encodeURIComponent(ch.id)}`, { data: { tun_bypass: true } });
   expect(r.status()).toBe(200);

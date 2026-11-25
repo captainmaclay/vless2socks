@@ -23,7 +23,7 @@ path that is not a program path of the chains' apps.
 
 | Method | Path | Body | Model call |
 |---|---|---|---|
-| GET | /api/state | | `{chains, nodes, sets, failover_sets, meta, system_tun, parallel_nodes, reserve_pool, reserve_chain, reserve_chain2, reserve2, donor_nodes}` (meta: see "Live mode"; the main node chain first, the reserve node chain second - see "Reserve node chain") |
+| GET | /api/state | | `{chains, nodes, sets, failover_sets, meta, system_tun, parallel_nodes, reserve_pool, reserve_chain, reserve_chain2, reserve2, donor_nodes, main_reserve_shared_vless, tun_allow_tethering_adapters}` (meta: see "Live mode"; the main node chain first, the reserve node chain second - see "Reserve node chain") |
 | POST | /api/chains | `{name?, hops?:[{kind,ref}]}` | new_chain (each hop checked with hop_problem) → Chain |
 | DELETE | /api/chains/{cid} | | remove_chain (409 for a service On-Bridge chain, the main node and the reserve node chain) → `{ok}` |
 | POST | /api/chains/{cid}/rename | `{name}` | rename → Chain |
@@ -38,7 +38,7 @@ path that is not a program path of the chains' apps.
 
 `ref` in PATCH is optional: it names the proxy of the new type, for when the current one is a different type.
 
-The Chain contract fields are all present. Extra Chain fields: `service`, `service_node`, `clone_of`, `named`, `apps:[{sys,label}]`, `standard`, `units:[{id,main,ref,bridge}]`, `can_add_left`, `can_add_right` (null, or the reason it is not allowed), `mock`, plus the runtime extras of "Live mode" (`running`, `ping_ms`, `exit_flag`, `exit_country_name`, `checked_at`, `error`, `retry_in`, `via`, `checking`, `users`; units get `active, ok, ms, error, running, kill, via`).
+The Chain contract fields are all present. Extra Chain fields: `service`, `service_node`, `clone_of`, `named`, `apps:[{sys,label}]`, `standard`, `units:[{id,main,ref,bridge}]`, `can_add_left`, `can_add_right` (null, or the reason it is not allowed), `through_main`, `through_main_blockers`, `parallel_main`, `parallel_main_source`, `parallel_paths`, `mock`, plus the runtime extras of "Live mode" (`running`, `ping_ms`, `exit_flag`, `exit_country_name`, `checked_at`, `error`, `retry_in`, `via`, `checking`, `users`; units get `active, ok, ms, error, running, kill, via`).
 Extra Hop fields: `flag`, `role` ("bridge1".."выход"), `pool`, `sets`, `lock_reason`, `node_hop`, and runtime `running, note, error, nested, cands, fav, fav_n, reserve_n, reserve_ok, checking`. `country` is the ISO code derived from the flag.
 Extra node fields: `flag`, `port`, `bridge`, `running`.
 Extra set fields: `types`, `builtin`, `proxies`, `users`.
@@ -47,7 +47,7 @@ Extra set fields: `types`, `builtin`, `proxies`, `users`.
 
 | Method | Path | Body | Purpose / model call |
 |---|---|---|---|
-| PATCH | /api/chains/{cid} | `{enabled}` | the "авто" checkbox (chain.auto) |
+| PATCH | /api/chains/{cid} | `{enabled?, through_main?, parallel_main?, tun_bypass?, dup_vps?, allow_ru_by?}` | chain switches: "авто" (`auto`), "Through Главный TUN" (automated enablement → Chain + `automation:{actions,warnings}`), "Параллельный Главный узел" (automated enablement → Chain + `automation:{actions,warnings}`), "Напрямую, мимо TUN", "Дублирование через VPS" |
 | POST | /api/check_all | | "⟳ Проверить все": live → `{ok, started:[cid]}` (running chains, background CHECK); sandbox → `{ok, chains}` |
 | POST | /api/chains/{cid}/chrome | | "◎ Chrome": live → START if needed + chrome_launch in background → `{ok, started}`, then SSE `chrome {cid, ok, error?}`; sandbox: mock |
 | POST | /api/chains/{cid}/hops/{i}/move | `{delta:-1\|1}` | "← Влево / Вправо →" (move_hop + hop_problem) |
@@ -65,6 +65,7 @@ Extra set fields: `types`, `builtin`, `proxies`, `users`.
 | PUT / DELETE | /api/sets/{id} | `{name?, proxies?, types?}` | update_set (+sync_sets) / remove_set |
 | GET / PUT | /api/settings/failover | `{sets}` | ⚙ "Bridge отказоустойчивости" sets (set_failover_sets) |
 | GET / PUT | /api/settings/system_tun | `{enabled?, port?}` | ⚙ "Главный узел — TUN на всю систему" → SYSTUN (see "Main node") |
+| GET / PUT | /api/settings/tun_allow_tethering_adapters | `{enabled: bool}` | ⚙ System TUN: allow USB/Wi-Fi tethering adapters (settings `tun_allow_tethering_adapters`, default `false`, 422 non-bool; live: triggers host IPC `settings.system_tun_retry` `{force_tick: true}` when enabled while TUN is stopped; reflected in `state.tun_allow_tethering_adapters` and SSE `changed`) |
 | POST | /api/settings/system_tun/direct/refresh | | "Обновить прямые": start the direct probe → `{direct_set (probing: true), direct_candidates}` |
 | POST | /api/settings/system_tun/direct | `{sid}` | add a VLESS proxy to the direct set by hand → `{direct_set, direct_candidates}`; 400 |
 | DELETE | /api/settings/system_tun/direct/{sid} | | take the proxy out of the direct set → `{direct_set, direct_candidates}`; 404 |
@@ -75,7 +76,7 @@ Extra set fields: `types`, `builtin`, `proxies`, `users`.
 | POST | /api/chains/{cid}/bridge/drop | | "🗑 Удалить текущий мост" → Chain + `dropped:{old,new}` |
 | GET / POST | /api/chains/{cid}/apps | `{exe}` | "+ App.exe" page: list (with paths, `?paths=false` skips the lookup) / attach_chain |
 | DELETE | /api/chains/{cid}/apps/{sys} | | detach_chain |
-| POST | /api/sandbox/reset | | sandbox only (409 in live): copy the live settings into the sandbox again |
+| POST | /api/sandbox/reset | | sandbox only (409 in live): copy the live settings into the sandbox again; resets `main_reserve_shared_vless` to `true`, `tun_allow_tethering_adapters` to `false`, `chains_speed_preset` to `"max"`, and clears mock runtime state |
 
 
 ## Live mode
@@ -165,14 +166,14 @@ settings.json `"system_tun": {"enabled": false, "port": 1888, "tun_name": "v2s-s
   down/error - `via-main-down` "главный узел не работает - цепочка может не работать"; the state follows the main node
   chain in the list (SSE); a click opens the main node. Mock - the same rule (chain-2 shows it). e2e: `ui.systun.spec.ts`
   ("topology: …"), pytest `test_api.py::test_via_main_*`.
-- "Прямой режим" (17.11.2026): the same chain `tun_bypass` as a visible header switch of the chain page - `direct-mode`
-  [data-on] / `switch-direct-mode`, next to "авто", only while `system_tun.enabled`; on the main node it is on and
-  disabled. Tooltip: On-Bridge (service) chain - "трафик идёт напрямую к мосту, минуя Главный узел", others - "...к звену
-  1...". PATCH {tun_bypass} is accepted for service On-Bridge chains too (their hops stay locked); after it the chain's
-  `via_main` is null and the graph drops the main node. List mark `chain-direct` reads "↗ прямой". Mock viaMain: a mere
-  member of the direct set is not direct - only the main node's own hops (On-Bridge chain-4 and chain-1 show the main
-  node). e2e: `ui.systun.spec.ts` ("On-Bridge chain: …"), `api.systun.spec.ts`, pytest
-  `test_api.py::test_patch_tun_bypass_of_a_service_onbridge_chain`.
+- "Through Главный TUN" & "Параллельный Главный узел" (25.11.2026):
+  - Chain `through_main: bool` = `!system_tun && system_tun.enabled && !tun_bypass && !parallel_main`.
+  - Chain `through_main_blockers: [{code, text, fixable, sid?}]`: empty when `through_main` is false or no blockers; otherwise lists anything blocking sequential routing through the Main Node TUN (`tun_stopped`, `node_tun_bypass`, `main_conflict`, `awg_bound`, `explicit_send_through`, `reserve_cycle`, `systun_problem`).
+  - `PATCH /api/chains/{cid}` `{through_main: true}` (422 non-bool; 409 main node / reserve cycle / contradiction with `parallel_main: true` or `tun_bypass: true`, dry-validated **before touching `system_tun`**): automates full enablement — enables `system_tun` if off, clears `parallel_main` and `tun_bypass`, sets chain `auto=true`, clears entry node `tun_bypass` (live: host IPC `settings.system_tun_retry`; sandbox: mock node list), retries TUN adapter if stopped, starts/restarts main + target chain (live: mod client; sandbox: `MockRuntime.set_up`), and returns `{...Chain, automation: {actions: [str], warnings: [str]}}`. Host/mod unreachable or errors never return 500 (reported in `automation.warnings`).
+  - `PATCH /api/chains/{cid}` `{through_main: false}` (409 main node): turns off sequential Main TUN (`tun_bypass = true`) and returns `Chain`.
+  - `PATCH /api/chains/{cid}` `{parallel_main: true}` (409 main node / reserve cycle, dry-validated **before touching `system_tun`**): keeps `tun_bypass` derived true, auto-enables `system_tun` if off, sets chain `auto=true`, calls host IPC `settings.system_tun_retry` if TUN is stopped or was just enabled, starts/restarts main + target chain, and returns `{...Chain, automation: {actions, warnings}}` (host/mod errors → `warnings`, never 500).
+  - `parallel_main` («Параллельный Главный узел») works on **ANY** chain (1-hop, ordinary multi-hop, On-Bridge), not just node-mode chains. `Chain.parallel_paths` is returned for ordinary chains too (from mod `STATE["parallel"]`, or synthesized from Main Node state + hop 0 status/`par` `"@main"`, or mock state). On ordinary chains, level 1 runs `hop1p0` + `hop1p1` (`MAIN_PARALLEL_ID = "@main"`) in `roundRobin` with fallback to reserves `lvl-1-2..m` → donor; internal `"@main"` is filtered out of `hops[0].parallel` and `par_carrier` reserve indices (so it is never duplicated as a generic reserve card) and does not count against `MAX_PARALLEL = 3`.
+- "Прямой режим" (17.11.2026): the same chain `tun_bypass` (kept in the `⋯` dropdown `menu-tun-bypass` and list/subheader `↗ прямой` badge). PATCH {tun_bypass} is accepted for service On-Bridge chains too (their hops stay locked); after it the chain's `via_main` is null and the graph drops the main node. List mark `chain-direct` reads "↗ прямой". Mock viaMain: a mere member of the direct set is not direct - only the main node's own hops (On-Bridge chain-4 and chain-1 show the main node). e2e: `ui.systun.spec.ts` ("On-Bridge chain: …"), `api.systun.spec.ts`, pytest `test_api.py::test_patch_tun_bypass_of_a_service_onbridge_chain`.
 - Direct set "Главный узел - прямые" (16.11.2026, build/system_tun_direct_api.md): hop 1 of the main node is auto-picked
   BY DEFAULT (a hop 1 with no sets; favorites sets the user chose for hop 1 are kept and walked by the auto-pick and
   ⏭, 17.11.2026 - `chains_model.main_hop1_user_sets`) from the service favorites set `"service": "system_tun_direct"` (settings "chains" → "sets"; `"auto": [sid]` - added
@@ -236,9 +237,9 @@ The runtime record of a chain the mod has not seen yet (just created) is `state:
 | PUT | /api/chains/{cid}/subs/{uid}/hop | `{kind, ref}` | hop 1 of unit `uid` from its mini strip (Tk unit_hop_click → _in_unit): main unit = PUT hop 0 of the chain; other unit = the same replace on `chains_failover.unit_chain` copy, then `set_unit_hop` → Chain. 404 unknown unit, 422 bad hop, 409 refusal (lock, hop_problem, bridge not from the source, set_unit_hop ValueError) |
 | GET | /api/chains/{cid}/hops/{i}/reserve_preview | | `{problem:str\|null, nodes_to_stop:[{sid,name,port}]}` — ask before PATCH {reserve:true} |
 | GET | /api/chains/{cid}/hops/{i}/menu | | + `wg_conflict_items:[{index,sid,port,running,apps,text}]` |
-| POST | /api/chains/{cid}/hops/{i}/parallel | `{sid}` | "Резервный узел" in parallel with hop i (18.11.2026): `chains_model.add_parallel` → hop `"parallel": [sid]` in settings → Chain; 409 with the reason (settings `parallel_nodes` off / proxy does not fit / more than `meta.max_parallel` = 3). ANY hop of the row (18.11.2026, second round): hop 1 (also an app group, also of a chain with sub-chains / "Главный ∥ мост" - every unit's xray gets the member next to its own bridge; never a sub-chain's bridge), the node hop, a socket hop, a reserved hop (their own socket / private copy stays member 0 of the level; next to them a node of its own process - AmneziaWG / OpenVPN - fits through its socket). The mod restarts the chain once with the new level |
+| POST | /api/chains/{cid}/hops/{i}/parallel | `{sid}` | "Резервный узел" in parallel with hop i (18.11.2026): `chains_model.add_parallel` → hop `"parallel": [sid]` in settings → Chain; 409 with the reason (settings `parallel_nodes` off / proxy does not fit / more than `meta.max_parallel` = 3). ANY hop of the row (18.11.2026, second round): hop 1 (also an app group, also of a chain with sub-chains / "Параллельный Главный узел" - every unit's xray gets the member next to its own bridge; never a sub-chain's bridge), the node hop, a socket hop, a reserved hop (their own socket / private copy stays member 0 of the level; next to them a node of its own process - AmneziaWG / OpenVPN - fits through its socket). The mod restarts the chain once with the new level |
 | DELETE | /api/chains/{cid}/hops/{i}/parallel/{sid} | | removes it → Chain; 404 - no such reserve node |
-| POST / DELETE / PATCH | …/hops/0/parallel[/{sid}]?unit=<uid>, …/hops/0?unit=<uid> `{parallel}`, GET …/candidates?index=0&mode=parallel&unit=<uid> | | hop 1 of a chain with failover units (sub-chains / "Главный ∥ мост", 18.11.2026 third round): EVERY unit has its OWN reserve list (at most 3) next to its own bridge - the main unit = hop 1 of the chain (no `unit`), a sub - `?unit=<uid>` (its hop 1, `chains_failover.unit_parallel`; answers with the unit's view). The bridge of another unit → 409 (`уже мост основной единицы / сабцепочки этой цепочки`); the same proxy may stand in the lists of several units. Storage: sub `"hop": {"parallel": [...]}` + `"par_own": true`; an older sub without `par_own` gets hop 1's list (it was shared by every unit) copied on read, merged with its own, nothing lost. The mod gives each unit's xray hops 2..N shared + its own hop 1 list (`chains_units._unit_par`) |
+| POST / DELETE / PATCH | …/hops/0/parallel[/{sid}]?unit=<uid>, …/hops/0?unit=<uid> `{parallel}`, GET …/candidates?index=0&mode=parallel&unit=<uid> | | hop 1 of a chain with failover units (sub-chains / "Параллельный Главный узел", 18.11.2026 third round): EVERY unit has its OWN reserve list (at most 3) next to its own bridge - the main unit = hop 1 of the chain (no `unit`), a sub - `?unit=<uid>` (its hop 1, `chains_failover.unit_parallel`; answers with the unit's view). The bridge of another unit → 409 (`уже мост основной единицы / сабцепочки этой цепочки`); the same proxy may stand in the lists of several units. Storage: sub `"hop": {"parallel": [...]}` + `"par_own": true`; an older sub without `par_own` gets hop 1's list (it was shared by every unit) copied on read, merged with its own, nothing lost. The mod gives each unit's xray hops 2..N shared + its own hop 1 list (`chains_units._unit_par`) |
 | GET / PUT | /api/settings/parallel_nodes | `{enabled: bool}` | ⚙ / chain header / main node plaque "Резервный узел" (settings `parallel_nodes`, no key - true): off - the members stay stored, every hop's `parallel_problem` says so (`active:false`, no "＋"), POST …/parallel → 409, the mod runs no level (each such chain restarts once); 422 - not a bool. GET /api/state carries `parallel_nodes` too |
 | PATCH | /api/chains/{cid}/hops/{i} | `{parallel:[sid]}` | the whole list (each checked as POST; nothing changes on a 409) |
 | GET | /api/chains/{cid}/candidates?index=i&mode=parallel | | picker for "＋ параллельно": every node with `problem` |
@@ -268,8 +269,8 @@ null), never removed.
 | (field) | Chain.reserve_node | | `true` - the reserve node chain; its `enabled` = settings `parallel_nodes` |
 | (field) | state.reserve_chain | | the reserve chain id while `parallel_nodes` is on, else null |
 | PATCH | /api/chains/{reserve cid} | `{enabled}` | = PUT /api/settings/parallel_nodes |
-| PATCH | /api/chains/{reserve cid} | `{tun_bypass:false}` / `{parallel_main:true}` | 409 `RESERVE_CYCLE_OFF` while the main node holds "@reserve" (no cycle) |
-| POST | …/hops/{i}/parallel, …?unit=, PATCH …/hops/{i} `{parallel}` | `{sid:"@reserve"}` | the member "@reserve" = "through the reserve node": the level's outbound into the reserve chain's local SOCKS port (`socket:<port>`, no dialerProxy, any level, several levels of one chain may have it); the same priority failover (~2 s); the reserve chain not up → the member is dead. 409: the reserve chain itself (`RESERVE_SELF`), already there (`RESERVE_TWICE`), no reserve chain (`RESERVE_NONE`), the main node while the reserve chain rides it (`RESERVE_CYCLE`), `parallel_nodes` off |
+| PATCH | /api/chains/{reserve cid} | `{tun_bypass:false}` / `{parallel_main:true}` / `{through_main:true}` | 409 `RESERVE_CYCLE_OFF` while the main node holds "@reserve" (no cycle; validated before touching `system_tun`) |
+| POST | …/hops/{i}/parallel, …?unit=, PATCH …/hops/{i} `{parallel}` | `{sid:"@reserve"}` | the member "@reserve" = "through the reserve node": the level's outbound into the reserve chain's local SOCKS port (`socket:<port>`, no dialerProxy, any level, several levels of one chain may have it); priority failover controlled by `chains_speed_preset` observatory (max/fast 5s → silent member out within ≤10 s, refused/exit immediately); the reserve chain not up → the member is dead. 409: the reserve chain itself (`RESERVE_SELF`), already there (`RESERVE_TWICE`), no reserve chain (`RESERVE_NONE`), the main node while the reserve chain rides it (`RESERVE_CYCLE`), `parallel_nodes` off |
 | (field) | ParallelNode of "@reserve" | | `{sid:"@reserve", label: the reserve chain's name, type:"chain", port: its SOCKS port, running, status ("dead" while the reserve chain is not up, else the member probe), ping_ms, active, in_use, pool, reserve:true, chain: cid, state: the reserve chain's state, country/flag: its exit}` |
 | GET | /api/chains/{cid}/candidates?index=i&mode=parallel | | the FIRST row is `{id/sid:"@reserve", name, proto:"chain", port, running, state, chain, reserve:true, problem, pool:null}` (whatever the `type` filter) |
 | GET | /api/reserve | | `{chain: cid\|null, enabled, default_all, mode:"failover", name, port, state, max_level, applied:[{cid, name, hop, unit, via:"own"\|"pool"\|"reserve", state:"standby"\|"active"\|"dead", role, label, sids, labels, index, source, carrier}]}` - every level (hop 1 of a chain with units: one row per unit) with reserves: `reserve` - "@reserve" in its own list, `pool` - "@reserve" by `default_all`, `own` - only own reserve proxies. The reserve chain itself is not listed |
@@ -301,7 +302,7 @@ When off it is stopped and hidden, never removed. One hop may hold both "@reserv
 | GET / PUT | /api/settings/reserve2 | `{enabled: bool}` | → `{enabled}` (stored). true - make Р2 (if there is none), allocate its port, start it (sandbox: mock); false - stop and hide it. 422 - not a bool |
 | PATCH | /api/chains/{r2} | `{enabled}` | = PUT /api/settings/reserve2 (never touches `parallel_nodes`) |
 | DELETE | /api/chains/{r2} | | 409 `RESERVE2_LOCKED` |
-| PATCH | /api/chains/{rk} | `{tun_bypass:false}` / `{parallel_main:true}` | 409 `RESERVE_CYCLE_OFF` / `RESERVE2_CYCLE_OFF` / `RESERVE_LOOP` while the main node reaches Rk, directly or through the other reserve (Главный → Р1 → Р2) |
+| PATCH | /api/chains/{rk} | `{tun_bypass:false}` / `{parallel_main:true}` / `{through_main:true}` | 409 `RESERVE_CYCLE_OFF` / `RESERVE2_CYCLE_OFF` / `RESERVE_LOOP` while the main node reaches Rk, directly or through the other reserve (Главный → Р1 → Р2; validated before touching `system_tun`) |
 | POST | …/hops/{i}/parallel (`?unit=`), PATCH …/hops/{i} `{parallel}` | `{sid:"@reserve2"}` | like "@reserve"; 409: `RESERVE2_SELF`, `RESERVE2_TWICE`, `RESERVE2_NONE`, `RESERVE2_OFF`, `RESERVE2_CYCLE`, `RESERVE_LOOP` ("цикл резервов: {path} - …", e.g. Р2 → Р1 while Р1 holds "@reserve2"), `PAR_OFF`, `PAR_FULL` (both ids count toward the 3 per level) |
 | (field) | ParallelNode of "@reserve2" | | the same shape as "@reserve" with `chain: <r2>`, `reserve:true`; new field `slot: 1\|2` on both |
 | GET | …/candidates?mode=parallel | | row 0 `"@reserve"` (as before); row 1 `"@reserve2"` only while `reserve2.enabled` is stored true; both carry `slot` |
@@ -337,7 +338,19 @@ from_hop, mode:"member"|"via", since, status:"ok"|"dead"|"unknown", ping_ms, in_
 | GET | /api/donors | | `{enabled, hold_s, release_s, rows: [DonorRow + {cid, name}]}` - every donor held now |
 | POST | /api/sandbox/donor | `{cid, hop, unit?, dead: bool}` | sandbox only (live → 409 "режим live: песочницы нет"). `dead:true` - the mock marks that level dead and calls `chains_model.donor_pick` over the mock states → `{donor: DonorRow\|null, problem: str\|null}` (problem: not a recipient, `donor_nodes` off, no live donor); `dead:false` - the level is alive again, its donor is released → `{donor:null, problem:null}`. 404 - no chain / hop / unit; 422 - a bad body. `/api/sandbox/reset` clears donors and dead levels |
 
-Mock: `MockRuntime.donors {cid: {key: {...}}}`, `dead_levels {cid: {key}}`. A proxy lent once is not lent again.
+Mock: `MockRuntime.donors {cid: {key: {...}}}`, `dead_levels {cid: {key}}`. A proxy lent once is not lent again in the mock (in live Watcher, when `main_reserve_shared_vless` is on and no distinct donor is left, Main and Р1/Р2 may fall back to sharing a sole working VLESS donor).
+
+### Shared VLESS for Main & Reserve nodes (23.11.2026, docs/SHARED_VLESS_MAIN_RESERVE_CONTRACT.md)
+
+Allows the Main node (System TUN) and Reserve nodes (Р1/Р2) to share and gradually converge on working VLESS proxies (staggered one-at-a-time switches after confirmed end-to-end connectivity on donor ready or subchain switch, plus reserve stability signals after `RESERVE_STABLE_SIGNAL_S` waking donors and subchains to obtain a real working VLESS proxy). Ordinary chains, same-chain units and non-VLESS protocols (WG/AWG/OVPN) stay strictly exclusive. Settings `main_reserve_shared_vless` (bool, no key - `true`).
+
+| Method | Path | Body | Semantics |
+|---|---|---|---|
+| (field) | state.main_reserve_shared_vless | | `bool` (settings `main_reserve_shared_vless`, default `true`) |
+| (field) | Chain.shared_vless | | `{stable_since: ISO\|null, signaled_at: ISO\|null, signaled_sid: str\|null, converging_to: str\|null, state: str\|null}` \| `null` (live: `STATE[cid]["shared_vless"]`; sandbox: mock) |
+| (SSE) | status / changed | | `status` carries `shared_vless`; toggling `main_reserve_shared_vless` emits `changed` |
+| GET / PUT | /api/settings/main_reserve_shared_vless | `{enabled: bool}` | → `{enabled}`; 422 on non-bool (`"yes"`, `1`, `{}`, `null`) |
+| POST | /api/sandbox/reset | | resets `main_reserve_shared_vless` to `true`, `chains_speed_preset` to `"max"`, and clears mock `shared_vless` |
 
 ### Speed presets ("Скорость проверок", ⚙ of "Моды → Цепочки", 19.11.2026)
 
@@ -384,6 +397,7 @@ observatory timeout = 5:
 | GET | /api/settings/chains_speed | | `{preset: id, default: "max", presets: [Preset] (slider order max → min), pending_restart: bool, stale: [cid]}`. `stale` lists the running chains whose xray (plain / front / unit) still carries another preset's observatory interval. Only chains with "Резервный узел" levels or a front have one. Live: read from runtime/mods/chains/*/config.json + a live pid. Sandbox: every running mock chain while the preset differs from the one last applied (in memory) |
 | PUT | /api/settings/chains_speed | `{preset: id}` | Stores `chains_speed_preset` and sends REFRESH to the mod. Returns the GET shape, usually with `pending_restart: true` if chains run. 422 - unknown preset / missing |
 | POST | /api/settings/chains_speed/apply | | "Применить сейчас": the chains mod (`RESTART <cid>...` on its control port) restarts the xray of every `stale` chain on its next step: the plain chain, or the front and all its units. **Connections of those chains drop for a moment** (a few seconds while the xray restarts). Returns the GET shape + `restarted: [cid]`. The restart is asynchronous, so `pending_restart` may stay true for a few seconds (re-GET). Nothing stale → `restarted: []`, no restart. 503 - the chains mod is down; 409 - an older mod without RESTART ("перезапустите мод"). Sandbox: marks the preset applied, `restarted` = the stale mock chains |
+| POST | /api/sandbox/reset | | sandbox only: also resets `chains_speed_preset` to `"max"` and clears applied-preset tracking |
 
 Mod control verb: `RESTART <cid> [<cid> ...]` → `{"ok": true, "queued": [cid], "unknown": [cid]}`
 (`Watcher.restart_chains`: on the step thread, the sig is dropped and the runner of sub-chains is stopped; log

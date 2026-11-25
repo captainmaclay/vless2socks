@@ -115,12 +115,13 @@ test("Резервный узел switch: header (right after Главный ∥
   const d = L(page).detail();
   const sw = d.getByTestId("switch-rsv-mode");
   await expect(sw).toBeChecked();
-  // the header order: ... "Главный ∥ мост" -> "Резервный узел"
-  const order = await d.locator('[data-testid="parallel-main"], [data-testid="rsv-mode"], [data-testid="direct-mode"]')
+  // the header order: ... "Through Главный TUN" -> "Параллельный Главный узел" -> "Резервный узел"
+  const order = await d.locator('[data-testid="through-main"], [data-testid="parallel-main"], [data-testid="rsv-mode"]')
     .evaluateAll((els) => els.map((e) => e.getAttribute("data-testid")));
-  const ip = order.indexOf("parallel-main"), ir = order.indexOf("rsv-mode");
-  expect(ir).toBeGreaterThanOrEqual(0);
-  if (ip >= 0) expect(ir).toBe(ip + 1);
+  const it = order.indexOf("through-main"), ip = order.indexOf("parallel-main"), ir = order.indexOf("rsv-mode");
+  expect(it).toBe(0);
+  expect(ip).toBe(1);
+  expect(ir).toBe(2);
   // the main node plaque in the list: "∥ Резерв · вкл"
   await expect(L(page).row("chain-0").getByTestId("rsv-plaque")).toHaveAttribute("data-on", "1");
 

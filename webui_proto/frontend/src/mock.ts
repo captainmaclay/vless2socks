@@ -72,6 +72,8 @@ const rsvChain = (k: Slot = 1) => chains.find((c) => slotOfM(c) === k);
  * of chain-2) - a donor stands at start and that level is dead; ?donorvia=1 - mode "via"; ?donoroff=1 - settings
  * "donor_nodes" off at start. POST /api/sandbox/donor {cid, hop, dead} marks a level dead / alive. */
 let donorNodes = params.get("donoroff") !== "1";
+/** ?tethering=1 - settings "tun_allow_tethering_adapters" on at start (default off) */
+let tunTethering = params.get("tethering") === "1";
 type MDonor = { cid: string; hop: number; unit: string | null; sid: string; from: string; fromHop: number; mode: "member" | "via"; since: string };
 let donors: MDonor[] = [];
 /** the levels reported dead ("cid:hop") */
@@ -767,15 +769,16 @@ function out(c: MChain): Chain {
   const par = parOf(c);
   o.via_main = par ? null : viaMain(c);
   o.tun_bypass = !!c.tun_bypass || par;                   // chains_model.tun_bypass: the mode keeps the chain direct
+  o.through_main = !c.system_tun && sysTun.enabled && !o.tun_bypass && !par;
+  o.through_main_blockers = [];
   o.parallel_main = par;
   o.parallel_main_source = typeof c.parallel_main === "boolean" ? "chain" : "default";
   const route = routeOf(c);
   const routePar = !!route && parOf(route);
   o.exit_node = c.hops.some((h) => h.node_hop) || !!route;
   o.par_route = route ? { id: route.id, name: route.name, parallel: routePar, bridge: routeBridge(route) } : null;
-  // a socket exit riding its On-Bridge chain: the paths of THAT chain's front (server.route_paths_json)
-  o.parallel_paths = !o.parallel_main ? null : route ? (routePar ? parallelPaths(route) : null)
-    : c.hops.some((h) => h.node_hop) ? parallelPaths(c) : null;
+  // a socket exit riding its On-Bridge chain: the paths of THAT chain's front; any other chain with parallel_main (1-hop, multi-hop, On-Bridge) gets its own parallelPaths
+  o.parallel_paths = !o.parallel_main ? null : route ? (routePar ? parallelPaths(route) : null) : parallelPaths(c);
   o.dup_vps = dupVps(c);
   o.has_subchains = c.units.length > 1;
   delete (o as Partial<MChain>).dup_on;
@@ -1056,7 +1059,7 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
       chains: [...chains.filter((c) => c.system_tun), ...chains.filter((c) => slotOfM(c) === 1 && slotOn(1)), ...chains.filter((c) => slotOfM(c) === 2 && slotOn(2)),
         ...chains.filter((c) => !c.system_tun && !c.reserve_node)].map(out),
       nodes: clone(NODES), sets: setsOut(), failover_sets: [...failoverSets], system_tun: sysTunOut(), parallel_main_default: parDefault, parallel_nodes: parNodes, reserve_chain: rsvChain(1)?.id ?? null,
-      reserve_chain2: slotOn(2) ? rsvChain(2)?.id ?? null : null, reserve2: { enabled: reserve2On, default_all: rsv2Default }, donor_nodes: donorNodes,
+      reserve_chain2: slotOn(2) ? rsvChain(2)?.id ?? null : null, reserve2: { enabled: reserve2On, default_all: rsv2Default }, donor_nodes: donorNodes, tun_allow_tethering_adapters: tunTethering,
       meta: { sandbox: MODE === "sandbox", mock: true, mode: MODE, mod_up: !MOD_DOWN, max_hops: 8, max_subs: STD_SUBS, max_parallel: MAX_PARALLEL, hop_types: HOP_TYPES },
     };
     return s;
@@ -1256,9 +1259,20 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
     }
     return { enabled: donorNodes };
   }
+  if (seg[0] === "settings" && seg[1] === "tun_allow_tethering_adapters") {
+    if (method === "PUT") {
+      if (typeof b.enabled !== "boolean") throw new ApiError(422, "enabled: true или false");
+      tunTethering = b.enabled;
+    }
+    return { enabled: tunTethering };
+  }
   if (seg[0] === "donors" && method === "GET") {
     const rows = chains.flatMap((c) => (out(c).donors ?? []).map((d) => ({ ...d, cid: c.id, name: c.name })));
     return { enabled: donorNodes, hold_s: 6, release_s: 60, rows };
+  }
+  if (seg[0] === "sandbox" && seg[1] === "reset" && method === "POST") {
+    tunTethering = false;
+    return { ok: true };
   }
   if (seg[0] === "sandbox" && seg[1] === "donor" && method === "POST") return sandboxDonor(b);
   if (seg[0] === "settings" && seg[1] === "failover") {
@@ -1320,21 +1334,83 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
       if (c.system_tun) sysTun.enabled = b.enabled;     // the main node: its switch IS the setting (server.patch_chain)
     }
     // a reserve chain about to ride the main node while the main node reaches it: 409 (chains_model._main_reach_problem)
-    if (slotOfM(c) && (b.parallel_main === true || b.tun_bypass === false)) {
+    if (slotOfM(c) && (b.parallel_main === true || b.tun_bypass === false || b.through_main === true)) {
       const why = mainReachM(c);
       if (why) throw new ApiError(409, why);
     }
+    const ensureMainUp = (actions: string[]) => {
+      if (!sysTun.enabled) {
+        sysTun.enabled = true;
+        actions.push("включён Главный узел (System TUN)");
+      }
+      let m = chains.find((x) => x.system_tun);
+      if (!m) {
+        m = {
+          id: "chain-0", name: "Главный узел", owner: "", enabled: true, state: "up", system_tun: true, tun_bypass: true,
+          local_socks: sysTun.port, local_http: null, exit_ip: "185.184.195.70", exit_country: "NL", units: [],
+          hops: [makeHop(0, { kind: "proxy", ref: "n-nl-ams1" }, { status: "ok", ping_ms: 44, auto: true, sets: ["all:vless"] })],
+        };
+        chains.unshift(m);
+      }
+      m.enabled = true;
+      if (m.state !== "up") {
+        m.state = "up";
+        probe(m);
+        actions.push("запущен Главный узел");
+      }
+    };
+    const ensureChainUp = (target: MChain, actions: string[]) => {
+      if (!target.enabled) {
+        target.enabled = true;
+        actions.push("включён автозапуск цепочки");
+      }
+      if (target.state !== "up") {
+        target.state = "up";
+        if (!target.local_socks) {
+          target.local_socks = 1900 + (Number(target.id.split("-")[1]) || 99);
+          target.local_http = target.local_socks + 10000;
+        }
+        probe(target);
+        actions.push("запущена цепочка");
+      }
+    };
+    let automation: { actions: string[]; warnings: string[] } | null = null;
+    if ("through_main" in b) {
+      if (typeof b.through_main !== "boolean") throw new ApiError(422, "through_main: true или false");
+      if (c.system_tun) throw new ApiError(409, "главный узел и так идёт напрямую");
+      if (b.through_main) {
+        const actions: string[] = [];
+        ensureMainUp(actions);
+        if (parOf(c)) { c.parallel_main = false; actions.push("выключен параллельный режим"); }
+        if (c.tun_bypass) { c.tun_bypass = false; actions.push("снят прямой режим (мимо TUN)"); }
+        const h0Node = NODES.find((n) => n.id === c.hops[0]?.ref);
+        if (h0Node?.tun_bypass) { h0Node.tun_bypass = false; actions.push("снят «мимо TUN» с узла звена 1"); }
+        ensureChainUp(c, actions);
+        automation = { actions, warnings: [] };
+      } else {
+        c.tun_bypass = true;
+      }
+    }
     if ("parallel_main" in b) {                          // before tun_bypass (server.patch_chain): any chain but the main node
-      if (c.system_tun) throw new ApiError(409, "«Главный ∥ мост» - не для главного узла");
+      if (c.system_tun) throw new ApiError(409, "«Параллельный Главный узел» - не для главного узла");
       if (b.parallel_main === null) delete c.parallel_main;
       else c.parallel_main = !!b.parallel_main;
-      const route = b.parallel_main === true ? routeOf(c) : undefined;
-      if (route && !parOf(route)) route.parallel_main = true;   // chains_model.set_parallel_main: the node's chain too
+      if (b.parallel_main === true) {
+        const actions: string[] = [];
+        ensureMainUp(actions);
+        const route = routeOf(c);
+        if (route && !parOf(route)) route.parallel_main = true;   // chains_model.set_parallel_main: the node's chain too
+        ensureChainUp(c, actions);
+        automation = { actions, warnings: [] };
+      }
     }
     if ("tun_bypass" in b) {
       if (c.system_tun) throw new ApiError(409, "главный узел и так идёт напрямую");
-      if (!b.tun_bypass && parOf(c)) throw new ApiError(409, "в режиме «Главный ∥ мост» цепочка всегда идёт напрямую - сначала выключите его");
+      if (!b.tun_bypass && parOf(c)) throw new ApiError(409, "в режиме «Параллельный Главный узел» цепочка всегда идёт напрямую - сначала выключите его");
       c.tun_bypass = !!b.tun_bypass;
+    }
+    if ("allow_ru_by" in b) {
+      c.allow_ru_by = !!b.allow_ru_by;
     }
     if ("dup_vps" in b) {                                 // server.set_dup_vps
       if (b.dup_vps) {
@@ -1344,7 +1420,7 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
       }
       c.dup_on = !!b.dup_vps;
     }
-    return out(c);
+    return automation ? { ...out(c), automation } : out(c);
   }
   const act = seg[2];
   const unitQ = new URLSearchParams(path.split("?")[1] ?? "").get("unit");

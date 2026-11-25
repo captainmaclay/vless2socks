@@ -300,8 +300,8 @@ def bridge_pool(chain: dict, nodes=(), apps_data=None, data=None, uid: Optional[
                 keep_taken: str = "") -> list[dict]:
     """The bridges unit `uid` (None / the main id - the main unit) may take: chains_model.pool_candidates of ITS
     hop 1 (the dynamic bridge pool of a service chain, the favorites / own pool of an auto hop) without the refused
-    ones; a hop 1 without a pool (or locked) - the proxy of that hop itself. Bridges of a sub-chain, and of an auto
-    main unit of a chain with subs, are never from Russia / Belarus (chains_model.unit_bridge_unfit).
+    ones; a hop 1 without a pool (or locked) - the proxy of that hop itself. Nodes from Russia / Belarus are excluded
+    for all hops unless per-chain ``allow_ru_by`` is enabled in the chain's ⚙ settings (Cloudflare WARP is exempt).
     [{"sid", "port", "running", ...}]. `keep_taken` - this bridge stays in although the stored refs of another
     chain refuse it (chains_model.BRIDGE_TAKEN): the runner holds it at run time (chains_units.BridgeClaims, the
     holder of a conflict never loses its bridge to a stored ref, 17.11.2026)."""
@@ -319,9 +319,40 @@ def bridge_pool(chain: dict, nodes=(), apps_data=None, data=None, uid: Optional[
     else:
         out = [c for c in cm.pool_candidates(uc, 0, sids=[h.get("ref", "")], nodes=nodes, apps_data=apps_data,
                                              data=data) if fit(c)]
-    if sub is not None or (auto and has_subs(chain)):
-        out = [c for c in out if not cm.unit_bridge_unfit(cm._node(nodes, c["sid"]))]
+    if (sub is not None or (auto and has_subs(chain))) and not cm.allow_ru_by(chain):
+        out = [c for c in out if not cm.unit_bridge_unfit(cm._node(nodes, c["sid"]), chain)]
     return out
+
+
+def bridge_reject_reason(chain: dict, sid: str, nodes=(), apps_data=None, data=None, uid: Optional[str] = None,
+                         keep_taken: str = "") -> str:
+    """Exact Russian reason why bridge `sid` is excluded from `bridge_pool` for unit `uid` ("" if eligible)."""
+    cm = _cm()
+    sid = str(sid or "").strip()
+    if not sid or not chain.get("hops"):
+        return ""
+    node = cm._node(nodes, sid)
+    if node is None:
+        return f"мост {sid}: нет в vless2socks"
+    sub = _sub(chain, uid)
+    uc = unit_chain(chain, uid) if sub is not None else chain
+    h = uc["hops"][0]
+    auto = bool((cm.hop_auto(h) or h.get("pool_source")) and not h.get("lock"))
+    cands = cm.pool_candidates(uc, 0, sids=[sid], nodes=nodes, apps_data=apps_data, data=data)
+    if cands:
+        why = str(cands[0].get("why") or "")
+        if why and not (keep_taken and sid == keep_taken and why.startswith(cm.BRIDGE_TAKEN)):
+            return f"мост {sid}: {why}"
+    if (sub is not None or (auto and has_subs(chain))) and not cm.allow_ru_by(chain):
+        unfit = cm.unit_bridge_unfit(node, chain)
+        if unfit:
+            return f"мост {sid}: {unfit}"
+    if auto:
+        own = str((uc or {}).get("node") or "") if cm.is_service(uc) else ""
+        eff = cm.effective_pool(h, nodes, own) if h.get("kind") == "proxy" else []
+        if sid not in eff:
+            return f"мост {sid}: вне пула звена"
+    return ""
 
 
 def free_bridge(chain: dict, nodes=(), apps_data=None, data=None, skip_unit: str = "", busy=()) -> str:
