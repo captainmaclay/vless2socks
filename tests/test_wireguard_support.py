@@ -167,8 +167,23 @@ class WireGuardXrayConfigTest(unittest.TestCase):
         xray_cfg = build_xray_config(cfg)
         peer = xray_cfg["outbounds"][0]["settings"]["peers"][0]
         self.assertEqual(peer["allowedIPs"], ["10.200.2.0/24", "10.103.0.0/16", "10.104.0.0/16"])
+        self.assertNotIn("keepAlive", peer)
         desc = describe_config(xray_cfg)
         self.assertIn("allowedIPs=3 subnets", desc)
+
+    def test_build_xray_config_wireguard_keepalive(self):
+        srv = WireGuardServer(
+            address="wg.example.com",
+            port=51820,
+            secret_key="clientPrivateSecretKey=",
+            peer_public_key="serverPublicKeyExpected=",
+            local_address=["10.200.1.1/32"],
+            keep_alive=20,
+        )
+        cfg = AppConfig(server=srv, listen_host="127.0.0.1", listen_port=1030)
+        xray_cfg = build_xray_config(cfg)
+        peer = xray_cfg["outbounds"][0]["settings"]["peers"][0]
+        self.assertEqual(peer["keepAlive"], 20)
 
     def test_split_tunnel_routes_non_allowed_traffic_to_fallback_proxy(self):
         """Partial AllowedIPs + fallbackProxy: corporate subnets go to WireGuard, the rest to the fallback SOCKS5."""

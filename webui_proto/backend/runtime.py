@@ -397,6 +397,9 @@ def fake_ip(ref: str) -> str:
            f"{r.randint(2, 254)}"
 
 
+_CARRIER_REFS = ("@main", "@reserve", "@reserve2")
+
+
 class MockRuntime:
     """The old sandbox mock: auto chains up, start -> starting -> up after 2 s, random pings."""
 
@@ -414,6 +417,9 @@ class MockRuntime:
         # ["@reserve", "@reserve2"]}). reserve_cid / reserve_on - slot 1 (the older attributes).
         self.reserve_cids: dict[int, Optional[str]] = {1: None, 2: None}
         self.reserve_ons: dict[int, bool] = {1: True, 2: False}
+        self.main_cid: Optional[str] = None
+        self.main_on: bool = False
+        self.carrier_chains: dict[str, Optional[dict]] = {}
         self.levels_fn: Optional[Callable[[dict], dict]] = None
         # "Донор прокси вне очереди" (RESERVE2_DONOR_CONTRACT.md 2.4, POST /api/sandbox/donor): the levels marked dead
         # {cid: {key}} and the donors they hold {cid: {key: {sid, from, from_name, from_hop, mode, since, ok, ms,
@@ -444,6 +450,15 @@ class MockRuntime:
         self.dead_levels.clear()
         self.donors.clear()
         self.shared_vless.clear()
+        self.main_cid = None
+        self.main_on = False
+        self.carrier_chains.clear()
+
+    def sync_main(self, cid: Optional[str], on: bool, chain: Optional[dict] = None) -> None:
+        """Update the active Main Node for chains ('@main' carrier, follows chains_slot 1 | 2)."""
+        self.main_cid = cid
+        self.main_on = bool(on)
+        self.carrier_chains["@main"] = chain
 
     def _slot_of(self, cid: str) -> int:
         return next((k for k, v in self.reserve_cids.items() if v and v == cid), 0)
@@ -453,6 +468,35 @@ class MockRuntime:
         if rm is not None and rm["state"] == "starting" and time.time() - rm["since"] >= START_DELAY_S:
             rm["state"] = "up"
         return bool(self.reserve_ons.get(slot) and rm is not None and rm["state"] == "up")
+
+    def _carrier_status(self, ref: str) -> tuple[str, Optional[int]]:
+        """Compute (status, ping_ms) of a carrier hop ('@main', '@reserve', '@reserve2') from Main/Reserve state."""
+        if ref == "@main":
+            cid = self.main_cid or ""
+            on = bool(self.main_on)
+        elif ref == "@reserve":
+            cid = self.reserve_cids.get(1) or ""
+            on = bool(self.reserve_ons.get(1))
+        elif ref == "@reserve2":
+            cid = self.reserve_cids.get(2) or ""
+            on = bool(self.reserve_ons.get(2))
+        else:
+            return ("unknown", None)
+        if not on or not cid:
+            return ("dead", None)
+        cm_m = self.m.get(cid)
+        cc = self.carrier_chains.get(ref)
+        if cm_m is None and isinstance(cc, dict):
+            cm_m = self._mock(cid, cc)
+        if cm_m is not None and cm_m["state"] == "starting" and time.time() - cm_m["since"] >= START_DELAY_S:
+            cm_m["state"] = "up"
+        if cm_m is None or cm_m["state"] != "up":
+            return ("dead", None)
+        if not cm_m.get("pings") and isinstance(cc, dict):
+            self.set_up(cid, cc)
+            cm_m = self.m.get(cid) or cm_m
+        ms = sum(v or 0 for _s, v in (cm_m.get("pings") or {}).values()) or _seed("ping", ref).randint(35, 160)
+        return ("ok", int(ms))
 
     def meta(self) -> dict:
         return {"up": True, "version": "mock"}
@@ -494,7 +538,7 @@ class MockRuntime:
             for i, h in enumerate(chain.get("hops") or []):
                 ms = int(_seed("ping", h.get("ref")).randint(35, 260))
                 pings[i] = ("ok", ms)
-                if h.get("kind") == "proxy" and h.get("ref"):
+                if h.get("kind") == "proxy" and h.get("ref") and h.get("ref") not in _CARRIER_REFS:
                     self.nodes_up[h["ref"]] = True
             m["pings"] = pings
             m["checked"] = time.time()
@@ -521,8 +565,18 @@ class MockRuntime:
         cid = chain["id"]
         m = self._mock(cid, chain)
         hops = chain.get("hops") or []
-        if m["state"] == "up" and (not m["pings"] or len(m["pings"]) != len(hops)):
-            self.roll(cid, chain)
+        if m["state"] == "up":
+            if not m["pings"]:
+                self.roll(cid, chain)
+            elif len(m["pings"]) != len(hops):
+                pings = {}
+                for i, h in enumerate(hops):
+                    ref = str(h.get("ref") or "")
+                    ms = int(_seed("ping", ref).randint(35, 260))
+                    pings[i] = ("ok", ms)
+                    if h.get("kind") == "proxy" and ref and ref not in _CARRIER_REFS:
+                        self.nodes_up[ref] = True
+                m["pings"] = pings
         out = unknown(chain)
         try:
             levels = (self.levels_fn(chain) or {}) if self.levels_fn is not None else {}
@@ -532,7 +586,11 @@ class MockRuntime:
         dead = self.dead_levels.get(cid) or set()
         donors = self.donors.get(cid) or {}
         for i, h in enumerate(out["hops"]):
-            st, ms = m["pings"].get(i, ("unknown", None)) if m["state"] == "up" else ("unknown", None)
+            ref = str(hops[i].get("ref") or "") if i < len(hops) else ""
+            if i == 0 and ref in _CARRIER_REFS:
+                st, ms = self._carrier_status(ref) if m["state"] == "up" else ("unknown", None)
+            else:
+                st, ms = m["pings"].get(i, ("unknown", None)) if m["state"] == "up" else ("unknown", None)
             # POST /api/sandbox/donor {dead: true}: the whole level is dead (its own proxy and every reserve)
             keys = [str(i)] + (sorted(k for k in dead | set(donors) if str(k).startswith("u:")) if i == 0 else [])
             lvl_dead = m["state"] == "up" and any(k in dead for k in keys)
@@ -572,12 +630,16 @@ class MockRuntime:
         sv = self.shared_vless.get(cid)
         out["shared_vless"] = shared_vless_state(sv) if m["state"] == "up" and isinstance(sv, dict) else None
         up = m["state"] == "up" and hops
+        hop_pings = dict(m["pings"])
+        if up and hops and str(hops[0].get("ref") or "") in _CARRIER_REFS and out["hops"]:
+            hop_pings[0] = (out["hops"][0]["status"], out["hops"][0]["ping_ms"])
         out.update(state=m["state"], running=m["state"] in ("up", "starting"), mock=True, checking=False,
                    exit_ip=fake_ip(hops[-1].get("ref", "")) if up else None,
-                   ping_ms=sum(ms or 0 for _s, ms in m["pings"].values()) or None if up else None,
+                   ping_ms=sum(ms or 0 for _s, ms in hop_pings.values()) or None if up else None,
                    checked_at=time.strftime("%H:%M", time.localtime(m["checked"])) if m["checked"] else None,
                    error=None)
-        if chain.get("parallel_main") is True and chain.get("service") != "system_tun":
+        if (chain.get("parallel_main") is True and chain.get("service") not in ("system_tun", "system_tun_2")
+                and not (chain.get("service") == "on_bridge" and hops and hops[0].get("ref") == "@main")):
             h0 = out["hops"][0] if out["hops"] else {}
             b_alive = bool(up and h0.get("status") != "dead")
             u0 = (chain.get("unit") or {}).get("id") if chain.get("subs") else None
@@ -592,13 +654,13 @@ class MockRuntime:
             return "в цепочке нет звеньев"
         self._mock(cid, chain).update(state="starting", since=time.time(), pings={})
         for h in chain.get("hops") or []:
-            if h.get("kind") == "proxy":
+            if h.get("kind") == "proxy" and h.get("ref") not in _CARRIER_REFS:
                 self.nodes_up[h["ref"]] = True
         return ""
 
     def stop_chain(self, cid: str, chain: dict) -> str:
         self._mock(cid, chain).update(state="down", pings={})
         for h in chain.get("hops") or []:
-            if h.get("kind") == "proxy":
+            if h.get("kind") == "proxy" and h.get("ref") not in _CARRIER_REFS:
                 self.nodes_up[h["ref"]] = False
         return ""

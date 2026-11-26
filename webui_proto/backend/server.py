@@ -59,13 +59,27 @@ def _stub_norm_systun(raw: Any) -> dict:
         p = 1888 if isinstance(p, bool) else int(p)
     except (TypeError, ValueError):
         p = 1888
+    p = p if 1024 <= p <= 55535 else 1888
+    p2 = raw.get("port2")
+    try:
+        p2 = 1889 if isinstance(p2, bool) else int(p2)
+    except (TypeError, ValueError):
+        p2 = 1889
+    p2 = p2 if 1024 <= p2 <= 55535 else 1889
+    if p2 == p:
+        p2 = p + 1 if p < 55535 else 1889
+    m2 = raw.get("main2_enabled") is True
+    ts = 2 if (m2 and not isinstance(raw.get("tun_slot"), bool) and raw.get("tun_slot") == 2) else 1
+    cs = 2 if (m2 and not isinstance(raw.get("chains_slot"), bool) and raw.get("chains_slot") == 2) else 1
     name = str(raw.get("tun_name") or "").strip()
-    return {"enabled": raw.get("enabled") is True, "port": p if 1024 <= p <= 55535 else 1888,
+    return {"enabled": raw.get("enabled") is True, "port": p,
             "tun_name": name if name and len(name) <= 32 and all(ch.isalnum() or ch in "-_." for ch in name)
-            else "v2s-system"}
+            else "v2s-system",
+            "main2_enabled": m2, "port2": p2, "tun_slot": ts, "chains_slot": cs}
 
 
 _STUB.SYSTEM_TUN_KEY = "system_tun"
+_STUB.DEFAULT_SYSTEM_TUN_PORT2 = 1889
 _STUB.normalize_system_tun = _stub_norm_systun
 _STUB.get_system_tun = lambda: _stub_norm_systun(sb_get("system_tun"))
 _STUB.system_tun_enabled = lambda: _STUB.get_system_tun()["enabled"]
@@ -242,6 +256,13 @@ def init_sandbox(fresh: bool = True, settings_src: Path = LIVE_SETTINGS, instanc
         if fresh or not SANDBOX.exists():
             if settings_src.exists():
                 shutil.copyfile(settings_src, SANDBOX)
+                sb_raw = _read_json(SANDBOX, {})
+                sb_chains = (sb_raw.get("chains") or {}).get("chains")
+                if isinstance(sb_chains, list) and any(isinstance(c, dict) and c.get("telegram_proxy") for c in sb_chains):
+                    for c in sb_chains:
+                        if isinstance(c, dict):
+                            c.pop("telegram_proxy", None)
+                    _write_json(SANDBOX, sb_raw)
             else:
                 _write_json(SANDBOX, {"chains": cm.empty()})
         if fresh or not NODES_FILE.exists():
@@ -374,11 +395,35 @@ def load_apps() -> dict:
 
 def load_data() -> dict:
     data = cm.load(B.get)
-    if not live() and isinstance(B.rt, rtm.MockRuntime):        # the mock: "@reserve*" members follow those chains
+    if not hasattr(cm, "SERVICE_SYSTEM_TUN_2"):
+        raw = B.get(cm.SETTINGS_KEY, None)
+        raw_items = raw.get("chains") if isinstance(raw, dict) else None
+        if isinstance(raw_items, list):
+            raw_m2 = {str(c.get("id")): c for c in raw_items
+                      if isinstance(c, dict) and c.get("service") == SYSTUN2_SERVICE and c.get("id")}
+            if raw_m2:
+                p2_def = _st_port2(systun_settings())
+                for c in data.get("chains") or []:
+                    rc = raw_m2.get(str(c.get("id") or ""))
+                    if rc is not None:
+                        c["service"] = SYSTUN2_SERVICE
+                        rp = int(rc.get("port") or 0)
+                        c["port"] = rp if SYSTUN_PORT_MIN <= rp <= SYSTUN_PORT_MAX else p2_def
+                        c.pop("tun_bypass", None)
+                        c.pop("parallel_main", None)
+    if not live() and isinstance(B.rt, rtm.MockRuntime):        # the mock: "@reserve*" / "@main" follow those chains
+        carriers: dict[str, Optional[dict]] = {}
         for slot in RESERVE_SLOTS:
             rc = reserve_chain_of(data, slot)
             B.rt.reserve_cids[slot] = rc["id"] if rc else None
             B.rt.reserve_ons[slot] = slot_on(slot)
+            carriers[reserve_id(slot)] = rc
+        s = systun_settings()
+        mc = chains_main_chain(data)
+        m_on = bool(s.get("main2_enabled")) if _st_chains_slot(s) == 2 else bool(s.get("enabled"))
+        carriers[MAIN_PARALLEL_ID] = mc
+        B.rt.carrier_chains = carriers
+        B.rt.sync_main(mc["id"] if mc else None, m_on, mc)
         B.rt.levels_fn = lambda ch: pool_levels_of(ch, None, {}, data=data)
     return data
 
@@ -420,28 +465,38 @@ def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[di
     front = chain_front_runs(chain)
     plevels = pool_levels_of(chain, nodes, apps, data=data)
     for i, h in enumerate(hops):
-        node = cm._node(nodes, h.get("ref", "")) if h.get("kind") == "proxy" else None
+        carrier = is_carrier_hop(h)
+        ref = str(h.get("ref") or "")
+        node = cm._node(nodes, ref) if h.get("kind") == "proxy" and not carrier else None
         p = rt["hops"][i] if i < len(rt["hops"]) else rtm.unknown({"hops": [h]})["hops"][0]
         don = donors.get(str(i))
         hops_out.append({
             "index": i, "id": h.get("id"), "kind": h.get("kind"), "ref": h.get("ref"),
-            "label": cm.hop_title(h, nodes, apps), "type": cm.hop_type(h, nodes, apps) or None,
+            "carrier": ref if carrier else None,
+            "label": _carrier_label(ref, nodes, apps, rsv) if carrier else cm.hop_title(h, nodes, apps),
+            "type": _carrier_type(ref, h, nodes, apps) if carrier else (cm.hop_type(h, nodes, apps) or None),
             "country": rtm.flag_code((node or {}).get("flag") or "") or None, "flag": (node or {}).get("flag") or None,
             "socket": cm.hop_socket(h), "fast": cm.hop_fast(h) or h.get("fast") is True,
             "reserve": cm.hop_reserve(h), "lock": bool(h.get("lock")), "auto": cm.hop_auto(h),
-            "port": (node or {}).get("port") or None, "status": p["status"], "ping_ms": p["ping_ms"],
+            "port": _carrier_port(ref, rsv) if carrier else ((node or {}).get("port") or None),
+            "status": p["status"],
+            "ping_ms": (p["ping_ms"] if p["ping_ms"] is not None
+                        else _carrier_ping_ms(ref, data, systun_ids, rsv) if carrier and p["status"] == "ok" else None),
             # extras (not in the minimal contract)
             "role": cm.role(i, len(hops)), "pool": list(h.get("pool") or []), "sets": cm.hop_sets(h),
             "next_sets": cm.next_sets(chain, i),     # the range of the "→ next from the favorites" button
-            "lock_reason": cm.lock_reason(chain, i) or None,
+            "lock_reason": _lock_reason_for(chain, i) or None,
             "node_hop": bool(i >= 1 and i == cm.node_index(chain)),
-            "running": bool((node or {}).get("running")) if node else None,
-            "note": p.get("note"), "error": p.get("error"), "nested": p.get("nested"), "cands": p.get("cands") or [],
+            "running": (_carrier_running(ref, data, systun_ids, rsv) if carrier
+                        else (bool((node or {}).get("running")) if node else None)),
+            "note": p.get("note"),
+            "error": (None if carrier and p.get("error") == "нет такого прокси" else p.get("error")),
+            "nested": p.get("nested"), "cands": p.get("cands") or [],
             "fav": p.get("fav"), "fav_n": p.get("fav_n"), "reserve_n": p.get("reserve_n"),
             "reserve_ok": p.get("reserve_ok"), "checking": bool(p.get("checking")),
             # "Резервный узел" in parallel with the hop (18.11.2026): the stacked nodes of its level + why "＋" is off
             "parallel": parallel_json(h, nodes, apps, p, chain_parallel_problem(chain, i, front), plevels.get(i),
-                                      rsv),
+                                      rsv, data=data),
             "parallel_problem": chain_parallel_problem(chain, i, front),
             # priority failover (18.11.2026): who carries this level now - 0 the hop itself, j reserve j, None unknown
             "par_carrier": par_carrier(p) if cm.hop_parallel(h) or plevels.get(i) or don else None,
@@ -449,7 +504,7 @@ def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[di
             "donor": don,
             # the Watcher's stop-list / pause (node_backoff, 18.11.2026): the node of this hop is held - the auto-pick
             # never takes such a node, a hop the user set keeps it and is marked here (the scheme shows it)
-            "watcher_hold": hold_of(h.get("ref")) if h.get("kind") == "proxy" else None,
+            "watcher_hold": hold_of(ref) if h.get("kind") == "proxy" and not carrier else None,
         })
     last = hops[-1] if hops else None
     exit_node = cm._node(nodes, last.get("ref", "")) if last and last.get("kind") == "proxy" else None
@@ -462,12 +517,15 @@ def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[di
         exit_country = exit_rsv["country"]           # the last hop goes through its reserve: that is the real exit
     units = chains_failover.units(chain) if chains_failover.has_subs(chain) else []
     route = exit_route_of(chain, data, nodes)
+    mslot = main_slot(chain, systun_ids)
+    st_set = systun_settings() if mslot else None
     return {
         "bridge": bridge_json(chain, data, nodes, apps),
         "id": chain["id"], "name": chain.get("name") or chain["id"], "owner": chain.get("owner") or "",
-        # the main node: its on / off switch IS settings "system_tun" "enabled" (it is kept up warm either way); the
+        # the main node: slot 1 switch IS settings "system_tun" "enabled", slot 2 IS "main2_enabled"; the
         # reserve node: settings "parallel_nodes" (18.11.2026)
-        "enabled": (bool(systun_settings()["enabled"]) if is_systun(chain, systun_ids)
+        "enabled": (bool(st_set["enabled"]) if mslot == 1
+                    else bool(_st_main2(st_set)) if mslot == 2
                     else slot_on(reserve_slot(chain)) if is_reserve(chain) else bool(chain.get("auto"))),
         # the service chain "Резервный узел" (RESERVE_CHAIN_CONTRACT.md): other chains' levels take it as "@reserve";
         # "Резервный узел 2" the same ("@reserve2"); reserve_slot - which one (RESERVE2_DONOR_CONTRACT.md 1.2)
@@ -489,9 +547,12 @@ def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[di
         "error": rt.get("error"), "retry_in": rt.get("retry_in"), "via": rt.get("via"),
         "checking": bool(rt.get("checking")),
         "service": cm.is_service(chain), "service_node": chain.get("node") or None,
-        "system_tun": is_systun(chain, systun_ids),
+        "bridgeless": is_bridgeless(chain),
+        "system_tun": mslot in (1, 2),
+        "main_slot": mslot or None,
         "tun_bypass": chain_bypass(chain),
         "allow_ru_by": bool(getattr(cm, "allow_ru_by", lambda c: bool((c or {}).get("allow_ru_by") is True))(chain)),
+        "telegram_proxy": bool(chain.get("telegram_proxy") is True),
         # sequential "Through Главный TUN": true only while system_tun is on and the chain is neither direct nor parallel
         "through_main": chain_through_main(chain, systun_ids),
         "through_main_blockers": through_main_blockers_json(chain, data, nodes, apps,
@@ -529,12 +590,122 @@ PARALLEL_DEFAULT_KEY = str(getattr(cm, "PARALLEL_MAIN_DEFAULT_KEY", "parallel_ma
 MAIN_PARALLEL_ID = str(getattr(cm, "MAIN_PARALLEL_ID", "@main"))
 
 
-def chain_through_main(chain: Optional[dict], raw_ids: Optional[set] = None) -> bool:
+def is_carrier_ref(ref: Any) -> bool:
+    fn = getattr(cm, "is_carrier_ref", None)
+    if callable(fn):
+        return bool(fn(ref))
+    return str(ref or "") in (MAIN_PARALLEL_ID, RESERVE_ID, RESERVE2_ID)
+
+
+def is_carrier_hop(hop_: Optional[dict]) -> bool:
+    fn = getattr(cm, "is_carrier_hop", None)
+    if callable(fn):
+        return bool(fn(hop_))
+    return isinstance(hop_, dict) and is_carrier_ref(hop_.get("ref"))
+
+
+def is_bridgeless(chain: Optional[dict]) -> bool:
+    fn = getattr(cm, "is_bridgeless_onbridge", None)
+    if callable(fn):
+        return bool(fn(chain))
+    return bool(cm.is_service(chain) and (chain or {}).get("hops") and is_carrier_hop(chain["hops"][0]))
+
+
+def _carrier_label(ref: str, nodes: list, apps: dict, rsv: Any = None) -> str:
+    if ref == MAIN_PARALLEL_ID and _st_chains_slot(systun_settings()) == 2:
+        return f"{SYSTUN2_NAME} (TUN)"
+    try:
+        lbl = cm.hop_title(cm.hop("proxy", ref), nodes, apps)
+        if lbl and lbl != ref:
+            return lbl
+    except Exception:                            # noqa: BLE001
+        pass
+    if ref == MAIN_PARALLEL_ID:
+        return "Главный узел (TUN)"
+    slot = slot_of_id(ref)
+    if slot:
+        return (rinfo(rsv, slot) or {}).get("name") or reserve_name(slot)
+    return ref
+
+
+def _carrier_type(ref: str, h: dict, nodes: list, apps: dict) -> Optional[str]:
+    try:
+        t_ = cm.hop_type(h, nodes, apps)
+        if t_:
+            return t_
+    except Exception:                            # noqa: BLE001
+        pass
+    return "tun" if ref == MAIN_PARALLEL_ID else "chain" if slot_of_id(ref) else None
+
+
+def _carrier_port(ref: str, rsv: Any = None) -> Optional[int]:
+    if ref == MAIN_PARALLEL_ID:
+        return int(chains_main_port() or 0) or None
+    slot = slot_of_id(ref)
+    if slot:
+        return (rinfo(rsv, slot) or {}).get("port") or None
+    return None
+
+
+def _carrier_running(ref: str, data: dict, systun_ids: Optional[Any] = None, rsv: Any = None) -> Optional[bool]:
+    if ref == MAIN_PARALLEL_ID:
+        s = systun_settings()
+        mc = chains_main_chain(data, systun_ids)
+        on = bool(_st_main2(s)) if _st_chains_slot(s) == 2 else bool(s.get("enabled"))
+        return bool(on and mc and rt_of(mc).get("running"))
+    slot = slot_of_id(ref)
+    if slot:
+        info = rinfo(rsv, slot)
+        return bool(info and info.get("running"))
+    return None
+
+
+def _carrier_ping_ms(ref: str, data: dict, systun_ids: Optional[Any] = None, rsv: Any = None) -> Optional[int]:
+    if ref == MAIN_PARALLEL_ID:
+        mc = chains_main_chain(data, systun_ids)
+        ms = rt_of(mc).get("ping_ms") if mc else None
+        return int(ms) if isinstance(ms, int) else None
+    slot = slot_of_id(ref)
+    if slot:
+        info = rinfo(rsv, slot)
+        ms = (info or {}).get("ping_ms")
+        return int(ms) if isinstance(ms, int) else None
+    return None
+
+
+def _rsvs_arg(data: Optional[dict]) -> Optional[dict]:
+    g = getattr(cm, "rsvs_of", None)
+    if not callable(g) or data is None:
+        return None
+    try:
+        return g(data, on={k: slot_on(k) for k in RESERVE_SLOTS}) if _accepts(g, "on") else g(data)
+    except Exception:                            # noqa: BLE001
+        return None
+
+
+def _wake_restart_live(cid: str) -> None:
+    if not live():
+        return
+    mod = getattr(B.rt, "client", None) or B.mod
+    if mod is not None:
+        try:
+            mod.refresh()
+            mod.restart([cid])
+        except Exception:                        # noqa: BLE001
+            pass
+    if B.rt is not None and hasattr(B.rt, "wake"):
+        B.rt.wake()
+
+
+def chain_through_main(chain: Optional[dict], raw_ids: Optional[Any] = None) -> bool:
     """Sequential "Through Главный TUN": true only while system_tun is enabled and the chain goes through it
-    (not the main node itself, neither tun_bypass nor parallel_main)."""
+    (not the main node itself, neither tun_bypass nor parallel_main — or bridgeless On-Bridge riding "@main")."""
     if not chain or is_systun(chain, raw_ids):
         return False
-    return bool(systun_settings()["enabled"] and not chain_bypass(chain) and not chain_parallel(chain))
+    s = systun_settings()
+    if is_bridgeless(chain) and str((chain.get("hops") or [{}])[0].get("ref") or "") == MAIN_PARALLEL_ID:
+        return bool(_st_main2(s)) if _st_chains_slot(s) == 2 else bool(s.get("enabled"))
+    return bool(s.get("enabled") and not chain_bypass(chain) and not chain_parallel(chain))
 
 
 def through_main_blockers_ctx(data: dict, nodes: list, apps: dict, raw_ids: Optional[set] = None) -> dict:
@@ -600,9 +771,9 @@ def through_main_blockers_json(chain: dict, data: dict, nodes: list, apps: dict,
                 out.append({"code": "systun_problem", "text": str(why), "fixable": False})
         except Exception:                        # noqa: BLE001
             pass
-    main = systun_chain(data, systun_ids)
+    main = chains_main_chain(data, systun_ids)
     cur_sids_fn = getattr(cm, "system_tun_current_sids", None)
-    if main and callable(cur_sids_fn):
+    if main and main_slot(main, systun_ids) == 1 and callable(cur_sids_fn):
         main_sids = set(cur_sids_fn(main))
     elif main and main.get("hops"):
         main_sids = {str(main["hops"][0].get("ref") or "")}
@@ -644,11 +815,11 @@ def parallel_default() -> bool:
 def chain_parallel(chain: Optional[dict]) -> bool:
     """"Главный ∥ мост" of a chain (chains_model.parallel_main): any chain but the main node (18.11.2026); its own
     true / false wins, no key - settings "parallel_main_default" (service On-Bridge chains; others - off)."""
+    if not chain or is_systun(chain):
+        return False
     fn = getattr(cm, "parallel_main", None)
     if callable(fn):
         return bool(fn(chain, parallel_default()))
-    if not chain or is_systun(chain):
-        return False
     own = chain.get("parallel_main")
     if isinstance(own, bool):
         return own
@@ -716,7 +887,7 @@ def dup_vps_json(chain: dict, rt: Optional[dict], cfg: Optional[dict] = None) ->
 def _mock_dup_stats(chain: dict, cfg: dict, rt: dict) -> dict:
     """Sandbox: udp_dup stats of the shape `udp_dup --stats-file` writes (two paths alive)."""
     ms = rt.get("ping_ms") or 60
-    paths = [{"name": "p1:127.0.0.1:1888", "alive": True, "rtt_ms": float(ms), "first": 120, "dups": 118,
+    paths = [{"name": f"p1:127.0.0.1:{chains_main_port()}", "alive": True, "rtt_ms": float(ms), "first": 120, "dups": 118,
               "failures": 0, "last_error": ""},
              {"name": f"p2:127.0.0.1:{chain.get('bridge_port') or 0}", "alive": True, "rtt_ms": float(ms + 23),
               "first": 98, "dups": 120, "failures": 0, "last_error": ""}]
@@ -754,6 +925,8 @@ def parallel_paths_json(chain: dict, rt: dict, data: Optional[dict] = None) -> O
     paths alive). None - the mode is off or the chain is the main node."""
     if not chain_parallel(chain) or is_systun(chain):
         return None
+    if is_bridgeless(chain) and str((chain.get("hops") or [{}])[0].get("ref") or "") == MAIN_PARALLEL_ID:
+        return None
     pp = (rt or {}).get("parallel_paths")
     if isinstance(pp, dict):
         return pp
@@ -766,7 +939,9 @@ def parallel_paths_json(chain: dict, rt: dict, data: Optional[dict] = None) -> O
         return {"main": {"alive": up, "ms": rt.get("ping_ms") if up else None},
                 "bridge": {"alive": b_alive, "ms": h0.get("ping_ms") if b_alive else None,
                            "unit_id": units[0]["id"] if units else None}}
-    if not systun_settings()["enabled"]:
+    s = systun_settings()
+    main_active = bool(_st_main2(s)) if _st_chains_slot(s) == 2 else bool(s.get("enabled"))
+    if not main_active:
         return None
     hops = (rt or {}).get("hops") or []
     h0 = hops[0] if hops else {}
@@ -777,7 +952,7 @@ def parallel_paths_json(chain: dict, rt: dict, data: Optional[dict] = None) -> O
         m_alive = main_row.get("ok") is True
         m_ms = main_row.get("ms") if m_alive else None
     else:
-        mc = systun_chain(data) if data is not None else None
+        mc = chains_main_chain(data) if data is not None else None
         mrt = rt_of(mc) if mc is not None else {}
         m_alive = mrt.get("state") == "up"
         m_ms = mrt.get("ping_ms") if m_alive else None
@@ -838,8 +1013,9 @@ def route_json(route: dict, nodes: list, apps: dict) -> dict:
             status, ms = h0.get("status") or "unknown", h0.get("ping_ms")
         par = chains_failover.unit_parallel(route, unit["id"]) if unit is not None else cm.hop_parallel(hops[0])
         out["bridge"] = {
-            "sid": sid, "label": cm.hop_title(cm.hop("proxy", sid), nodes, apps),
-            "type": (node or {}).get("proto") or None,
+            "sid": sid,
+            "label": _carrier_label(sid, nodes, apps) if is_carrier_ref(sid) else cm.hop_title(cm.hop("proxy", sid), nodes, apps),
+            "type": _carrier_type(sid, hops[0], nodes, apps) if is_carrier_ref(sid) else ((node or {}).get("proto") or None),
             "country": rtm.flag_code((node or {}).get("flag") or "") or None, "flag": (node or {}).get("flag") or None,
             "status": status, "ping_ms": ms, "unit_id": (unit or {}).get("id"), "units": len(units),
             "parallel": [cm.hop_title(cm.hop("proxy", x), nodes, apps) for x in par],
@@ -874,6 +1050,24 @@ def bridge_json(chain: dict, data: dict, nodes: list, apps: dict) -> Optional[di
     if not cm.is_service(chain) or not chain.get("hops"):
         return None
     first = chain["hops"][0]
+    if is_bridgeless(chain):
+        ref = str(first.get("ref") or "")
+        saved = chain.get("saved_bridge") if isinstance(chain.get("saved_bridge"), dict) else None
+        saved_ref = str((saved or {}).get("ref") or "")
+        return {
+            "bridgeless": True,
+            "carrier": ref,
+            "source": cm.BRIDGE_SRC_GROUP,
+            "sets": [],
+            "sources": [],
+            "excluded": [],
+            "pool": [],
+            "current": {"sid": ref, "name": _carrier_label(ref, nodes, apps)} if ref else None,
+            "saved_bridge": ({"ref": saved_ref, "name": cm.hop_title(cm.hop("proxy", saved_ref), nodes, apps)}
+                             if saved_ref else None),
+            "drop_problem": "мост убран",
+            "remove_set_problem": "мост убран",
+        }
     src = cm.bridge_source(first)
     ids = cm.hop_sets(first) if src == cm.BRIDGE_SRC_SETS else []
     try:
@@ -949,11 +1143,40 @@ def chain_parallel_problem(chain: dict, index: int, front: Optional[bool] = None
     return None
 
 
+def _hop_par_sets(h: dict, sid: str) -> list[str]:
+    """Favorites set ids bound to parallel member `sid` on hop `h` (chains_model.hop_parallel_sets or fallback)."""
+    fn = getattr(cm, "hop_parallel_sets", None)
+    if callable(fn):
+        try:
+            got = fn(h, sid)
+            if isinstance(got, list):
+                return [str(x) for x in got if isinstance(x, str) and x]
+        except Exception:                        # noqa: BLE001
+            pass
+    ps_key = str(getattr(cm, "PARALLEL_SETS_KEY", "parallel_sets"))
+    raw = (h or {}).get(ps_key)
+    if isinstance(raw, dict):
+        vals = raw.get(sid)
+        if isinstance(vals, list):
+            return [str(x) for x in vals if isinstance(x, str) and x]
+    return []
+
+
+def _set_name(data: Optional[dict], set_id: str) -> str:
+    """Display name of favorites set `set_id` (falls back to `set_id`)."""
+    if data is not None:
+        st = cm.find_set(data, set_id)
+        if st and st.get("name"):
+            return str(st["name"])
+    return str(set_id)
+
+
 def parallel_json(h: dict, nodes: list, apps: dict, p: dict, problem: Optional[str],
-                  pool_sids: Optional[list] = None, rsv: Optional[dict] = None) -> list[dict]:
-    """Hop.parallel: [{sid, label, type, country, flag, port, running, status, ping_ms, active}] - the parallel
-    reserve nodes of the hop with their own health (STATE "par" of the mod: the member's own probe; sandbox - mock).
-    `active` False - stored but not used now (the hop cannot run them: `problem` other than the full level)."""
+                  pool_sids: Optional[list] = None, rsv: Optional[dict] = None,
+                  data: Optional[dict] = None) -> list[dict]:
+    """Hop.parallel: [{sid, label, type, country, flag, port, running, status, ping_ms, active, sets, set_names}] -
+    the parallel reserve nodes of the hop with their own health (STATE "par" of the mod: the member's own probe;
+    sandbox - mock). `active` False - stored but not used now (the hop cannot run them: `problem` other than full)."""
     fn = getattr(cm, "hop_parallel", None)
     sids = fn(h) if callable(fn) else []
     from_pool = not sids and bool(pool_sids)      # the card "Резервный узел": the global pool's default reserves
@@ -975,6 +1198,7 @@ def parallel_json(h: dict, nodes: list, apps: dict, p: dict, problem: Optional[s
             out.append(reserve_member_json(r, rinfo(rsv, slot), not inactive, carrier, j, from_pool, slot))
             continue
         node = cm._node(nodes, sid)
+        psets = [] if from_pool else _hop_par_sets(h, sid)
         out.append({"sid": sid, "label": cm.hop_title(cm.hop("proxy", sid), nodes, apps),
                     "type": (node or {}).get("proto") or None,
                     "country": rtm.flag_code((node or {}).get("flag") or "") or None,
@@ -987,25 +1211,32 @@ def parallel_json(h: dict, nodes: list, apps: dict, p: dict, problem: Optional[s
                     "in_use": (carrier == j) if carrier is not None else None,
                     # True - not stored at the hop: the global pool's default (card "Резервный узел", default_all)
                     "pool": from_pool,
-                    "watcher_hold": hold_of(sid)})
+                    "watcher_hold": hold_of(sid),
+                    "sets": list(psets),
+                    "set_names": [_set_name(data, x) for x in psets]})
     return out
 
 
 def reserve_member_json(r: dict, rsv: Optional[dict], active: bool, carrier: Optional[int], j: int,
                         from_pool: bool, slot: int = 1) -> dict:
-    """ParallelNode of the member "@reserve" (the chain "Резервный узел"): label - its name, type "chain", port - its
-    local SOCKS port, chain / state - the reserve chain and its state. Not up (or none) - "dead" (the level skips it);
-    up - the member's own probe (STATE "par")."""
+    """ParallelNode of the member "@reserve" / "@reserve2" (the chain "Резервный узел [2]"): label - its name,
+    type "chain", port - its local SOCKS port, chain / state - the reserve chain and its state. Not up (or none) -
+    "dead" (the level skips it); when the reserve chain itself is `up`, reports "ok" immediately (preferring STATE
+    "par" probe ms when fresh, falling back to the reserve chain's own ping_ms) so other chains never show stale
+    "не отвечает" while the reserve chain's own view is green."""
     ok = r.get("ok")
     up = bool(rsv) and rsv.get("state") == "up"
-    status = "dead" if not up else "ok" if ok is True else "dead" if ok is False else "unknown"
+    status = "ok" if up else "dead"
+    ping_ms = (r.get("ms") if ok is True else None) if status == "ok" else None
+    if status == "ok" and ping_ms is None and rsv:
+        ping_ms = rsv.get("ping_ms")
     return {"sid": reserve_id(slot), "label": (rsv or {}).get("name") or reserve_name(slot), "type": "chain",
             "country": (rsv or {}).get("exit_country"), "flag": (rsv or {}).get("exit_flag"),
             "port": (rsv or {}).get("port"), "running": bool((rsv or {}).get("running")) if rsv else None,
-            "status": status, "ping_ms": r.get("ms") if status == "ok" else None, "active": active,
+            "status": status, "ping_ms": ping_ms, "active": active,
             "in_use": (carrier == j) if carrier is not None else None, "pool": from_pool, "watcher_hold": None,
             "reserve": True, "chain": (rsv or {}).get("cid"), "state": (rsv or {}).get("state") if rsv else None,
-            "slot": slot}
+            "slot": slot, "sets": [], "set_names": []}
 
 
 #: settings.json "reserve_pool": the card "Резервный узел" (the global pool of reserve nodes, 18.11.2026)
@@ -1191,6 +1422,7 @@ def reserve_info(data: Optional[dict], slot: int = 1) -> Optional[dict]:
     on = slot_on(slot)
     return {"cid": rc["id"], "name": rc.get("name") or reserve_name(slot), "port": int(rc.get("port") or 0) or None,
             "state": (rt.get("state") or "unknown") if on else "down", "running": bool(rt.get("running")) and on,
+            "ping_ms": rt.get("ping_ms") if on else None,
             "exit_country": rt.get("exit_country"), "exit_flag": rt.get("exit_flag"), "enabled": on, "slot": slot}
 
 
@@ -1257,15 +1489,17 @@ def tun_tethering_enabled() -> bool:
         return False
 
 
-def donor_recipient(chain: Optional[dict], systun_ids: Optional[set] = None) -> bool:
-    """Only the main node and the reserve nodes take a donor (chains_model.donor_recipient)."""
+def donor_recipient(chain: Optional[dict], systun_ids: Optional[Any] = None) -> bool:
+    """Only the main node (slot 1 / slot 2) and the reserve nodes take a donor (chains_model.donor_recipient)."""
+    if is_systun(chain, systun_ids if systun_ids is not None else _systun_raw_ids()):
+        return True
     fn = getattr(cm, "donor_recipient", None)
     if callable(fn):
         try:
             return bool(fn(chain))
         except Exception:                        # noqa: BLE001
             pass
-    return is_reserve(chain) or is_systun(chain or {}, systun_ids if systun_ids is not None else _systun_raw_ids())
+    return is_reserve(chain)
 
 
 def donor_row(key: str, d: dict, nodes: list) -> dict:
@@ -1440,7 +1674,8 @@ def unit_parallel_json(chain: dict, u: dict, nodes: list, apps: dict, rt: dict, 
         r = ((rt or {}).get("units") or {}).get(u["id"]) or {}
         mock = bool((rt or {}).get("mock"))
         p0 = hops[0] if hops and (mock or r.get("active")) else {}
-        return {"parallel": parallel_json(h, nodes, apps, p0 or {}, problem, pool0, rsv), "parallel_problem": problem}
+        return {"parallel": parallel_json(h, nodes, apps, p0 or {}, problem, pool0, rsv, data=data),
+                "parallel_problem": problem}
     except Exception:                            # noqa: BLE001 - never breaks the chain itself
         return {"parallel": [], "parallel_problem": None}
 
@@ -1461,7 +1696,7 @@ def status_json(chain: dict, nodes: list, rt: Optional[dict] = None, data: Optio
     hops = [{"index": h["index"], "status": h["status"], "ping_ms": h["ping_ms"], "note": h.get("note"),
              "error": h.get("error"), "nested": h.get("nested"), "reserve_ok": h.get("reserve_ok"),
              "checking": bool(h.get("checking")), "donor": donors.get(str(h["index"])),
-             **({"parallel": _par_status(chain, h, nodes, plevels, rsv), "par_carrier": par_carrier(h)}
+             **({"parallel": _par_status(chain, h, nodes, plevels, rsv, data=data), "par_carrier": par_carrier(h)}
                 if _has_par(chain, h, plevels) or donors.get(str(h["index"])) else {})}
             for h in rt["hops"]]
     route = exit_route_of(chain, data, nodes)
@@ -1487,10 +1722,10 @@ def _has_par(chain: dict, h: dict, plevels: Optional[dict] = None) -> bool:
 
 
 def _par_status(chain: dict, h: dict, nodes: list, plevels: Optional[dict] = None,
-                rsv: Optional[dict] = None) -> list[dict]:
+                rsv: Optional[dict] = None, data: Optional[dict] = None) -> list[dict]:
     i = h["index"]
     return parallel_json(chain["hops"][i], nodes, {}, h, chain_parallel_problem(chain, i), (plevels or {}).get(i),
-                         rsv)
+                         rsv, data=data)
 
 
 def mock_status(chain: dict) -> dict:
@@ -1529,14 +1764,54 @@ def meta_json() -> dict:
 
 
 # ── System TUN: the main node (build/system_tun_brief.md, decision of the user 16.11.2026) ──
-#: settings.json "system_tun" {"enabled", "port", "tun_name"}; the main node = the service chain "service": "system_tun"
+#: settings.json "system_tun" {"enabled", "port", "tun_name", "main2_enabled", "port2", "tun_slot", "chains_slot"};
+#: main node slot 1 = "service": "system_tun", slot 2 = "service": "system_tun_2"
 SYSTUN_KEY = "system_tun"
 SYSTUN_SERVICE = str(getattr(cm, "SERVICE_SYSTEM_TUN", "system_tun"))
-SYSTUN_DEFAULTS = {"enabled": False, "port": 1888, "tun_name": "v2s-system"}
+SYSTUN2_SERVICE = str(getattr(cm, "SERVICE_SYSTEM_TUN_2", "system_tun_2"))
+SYSTUN2_NAME = str(getattr(cm, "SYSTEM_TUN_2_NAME", "Главный узел 2"))
+SYSTUN_DEFAULTS = {
+    "enabled": False,
+    "port": 1888,
+    "tun_name": "v2s-system",
+    "main2_enabled": False,
+    "port2": 1889,
+    "tun_slot": 1,
+    "chains_slot": 1,
+}
 SYSTUN_PORT_MIN, SYSTUN_PORT_MAX = 1024, 65535 - 10000      # the front also listens on port + 10000 (HTTP)
 SYSTUN_LOCKED = "Главный узел удалить нельзя - выключите его в настройках (⚙ «Главный узел — TUN на всю систему»)"
+SYSTUN2_LOCKED = "Главный узел 2 удалить нельзя - выключите его в настройках (⚙ «Главный узел — TUN на всю систему»)"
 SYSTUN_PORT_BAD = f"Служебный сокет главного узла: целое число {SYSTUN_PORT_MIN}–{SYSTUN_PORT_MAX}"
+SYSTUN2_ENABLE_FIRST = "Сначала включите Главный узел 2"
 DEFAULT_TG_PORT = 9910
+
+
+def _st_main2(s: Optional[dict]) -> bool:
+    return bool((s or {}).get("main2_enabled"))
+
+
+def _st_port2(s: Optional[dict]) -> int:
+    try:
+        v = (s or {}).get("port2", SYSTUN_DEFAULTS["port2"])
+        p = SYSTUN_DEFAULTS["port2"] if isinstance(v, bool) else int(v)
+        return p if SYSTUN_PORT_MIN <= p <= SYSTUN_PORT_MAX else SYSTUN_DEFAULTS["port2"]
+    except (TypeError, ValueError):
+        return SYSTUN_DEFAULTS["port2"]
+
+
+def _st_tun_slot(s: Optional[dict]) -> int:
+    if not _st_main2(s):
+        return 1
+    ts = (s or {}).get("tun_slot")
+    return 2 if (not isinstance(ts, bool) and ts == 2) else 1
+
+
+def _st_chains_slot(s: Optional[dict]) -> int:
+    if not _st_main2(s):
+        return 1
+    cs = (s or {}).get("chains_slot")
+    return 2 if (not isinstance(cs, bool) and cs == 2) else 1
 
 
 def systun_settings() -> dict:
@@ -1546,52 +1821,157 @@ def systun_settings() -> dict:
     out = dict(SYSTUN_DEFAULTS)
     out["enabled"] = raw.get("enabled") is True
     try:
-        p = int(raw.get("port", SYSTUN_DEFAULTS["port"]))
+        v = raw.get("port", SYSTUN_DEFAULTS["port"])
+        p = SYSTUN_DEFAULTS["port"] if isinstance(v, bool) else int(v)
         out["port"] = p if SYSTUN_PORT_MIN <= p <= SYSTUN_PORT_MAX else SYSTUN_DEFAULTS["port"]
     except (TypeError, ValueError):
         pass
     if isinstance(raw.get("tun_name"), str) and raw["tun_name"].strip():
         out["tun_name"] = raw["tun_name"].strip()
+    out["main2_enabled"] = raw.get("main2_enabled") is True
+    try:
+        v2 = raw.get("port2", SYSTUN_DEFAULTS["port2"])
+        p2 = SYSTUN_DEFAULTS["port2"] if isinstance(v2, bool) else int(v2)
+        out["port2"] = p2 if SYSTUN_PORT_MIN <= p2 <= SYSTUN_PORT_MAX else SYSTUN_DEFAULTS["port2"]
+    except (TypeError, ValueError):
+        pass
+    if out["port2"] == out["port"]:
+        out["port2"] = out["port"] + 1 if out["port"] < SYSTUN_PORT_MAX else SYSTUN_DEFAULTS["port2"]
+    if out["main2_enabled"]:
+        ts = raw.get("tun_slot")
+        cs = raw.get("chains_slot")
+        out["tun_slot"] = 2 if (not isinstance(ts, bool) and ts == 2) else 1
+        out["chains_slot"] = 2 if (not isinstance(cs, bool) and cs == 2) else 1
+    else:
+        out["tun_slot"] = 1
+        out["chains_slot"] = 1
     return out
 
 
-def _systun_raw_ids() -> set[str]:
-    """Ids of the chains stored with "service": "system_tun" (raw settings: a model that does not know the key yet
-    would drop it in normalize)."""
+def _systun_raw_ids() -> dict[str, int]:
+    """Ids of the chains stored with "service": "system_tun" (1) or "system_tun_2" (2) (raw settings: a model that
+    does not know the key yet would drop it in normalize)."""
     raw = B.get(cm.SETTINGS_KEY, None)
     items = raw.get("chains") if isinstance(raw, dict) else None
-    return {str(c.get("id")) for c in items or [] if isinstance(c, dict) and c.get("service") == SYSTUN_SERVICE}
+    out: dict[str, int] = {}
+    for c in items or []:
+        if not isinstance(c, dict) or not c.get("id"):
+            continue
+        svc = c.get("service")
+        if svc == SYSTUN_SERVICE:
+            out[str(c["id"])] = 1
+        elif svc == SYSTUN2_SERVICE:
+            out[str(c["id"])] = 2
+    return out
 
 
-def is_systun(chain: Optional[dict], raw_ids: Optional[set] = None) -> bool:
-    fn = getattr(cm, "is_system_tun", None)
-    if callable(fn) and fn(chain):
-        return True
-    if (chain or {}).get("service") == SYSTUN_SERVICE:
-        return True
-    return bool(raw_ids and (chain or {}).get("id") in raw_ids)
+def main_slot(chain: Optional[dict], raw_ids: Optional[Any] = None) -> int:
+    """1 - Main Node (slot 1, service "system_tun"), 2 - Main Node 2 (slot 2, service "system_tun_2"), 0 - other."""
+    if not isinstance(chain, dict):
+        return 0
+    fn = getattr(cm, "main_slot", None)
+    if callable(fn):
+        try:
+            s = int(fn(chain) or 0)
+            if s in (1, 2):
+                return s
+        except Exception:                            # noqa: BLE001
+            pass
+    svc = chain.get("service")
+    if svc == SYSTUN2_SERVICE:
+        return 2
+    if svc == SYSTUN_SERVICE:
+        return 1
+    cid = chain.get("id")
+    if cid and raw_ids:
+        if isinstance(raw_ids, dict):
+            v = raw_ids.get(cid)
+            if v in (1, 2):
+                return int(v)
+        elif cid in raw_ids:
+            return 1
+    fn_is = getattr(cm, "is_system_tun", None)
+    if callable(fn_is) and fn_is(chain):
+        return 1
+    return 0
 
 
-def systun_chain(data: dict, raw_ids: Optional[set] = None) -> Optional[dict]:
+def is_systun(chain: Optional[dict], raw_ids: Optional[Any] = None) -> bool:
+    return main_slot(chain, raw_ids) in (1, 2)
+
+
+def systun_chain(data: dict, raw_ids: Optional[Any] = None, slot: int = 1) -> Optional[dict]:
     if raw_ids is None:
         raw_ids = _systun_raw_ids()
-    return next((c for c in data.get("chains") or [] if is_systun(c, raw_ids)), None)
+    want = 2 if slot == 2 else 1
+    return next((c for c in data.get("chains") or [] if main_slot(c, raw_ids) == want), None)
 
 
-def systun_json(data: dict, nodes: list, apps: dict, raw_ids: Optional[set] = None) -> dict:
-    """GET /api/state "system_tun": the settings + the main node chain (None until the core creates it at the first
-    enabling) + its current hop 1 node."""
+def tun_main_chain(data: dict, raw_ids: Optional[Any] = None) -> Optional[dict]:
+    """Chain driving the system TUN adapter (tun_slot, fallback slot 1)."""
+    if raw_ids is None:
+        raw_ids = _systun_raw_ids()
+    if _st_tun_slot(systun_settings()) == 2:
+        c2 = systun_chain(data, raw_ids, slot=2)
+        if c2 is not None:
+            return c2
+    return systun_chain(data, raw_ids, slot=1)
+
+
+def chains_main_chain(data: dict, raw_ids: Optional[Any] = None) -> Optional[dict]:
+    """Chain acting as Main Node for chains (@main, via_main, parallel_paths; chains_slot, fallback slot 1)."""
+    if raw_ids is None:
+        raw_ids = _systun_raw_ids()
+    if _st_chains_slot(systun_settings()) == 2:
+        c2 = systun_chain(data, raw_ids, slot=2)
+        if c2 is not None:
+            return c2
+    return systun_chain(data, raw_ids, slot=1)
+
+
+def chains_main_port() -> int:
+    """Active SOCKS port of Main Node for chains (port2 when main2_enabled and chains_slot == 2 else port)."""
     s = systun_settings()
-    c = systun_chain(data, raw_ids)
+    return _st_port2(s) if _st_chains_slot(s) == 2 else int(s["port"])
+
+
+def tun_main_port() -> int:
+    """Active SOCKS port of Main Node for system TUN (port2 when main2_enabled and tun_slot == 2 else port)."""
+    s = systun_settings()
+    return _st_port2(s) if _st_tun_slot(s) == 2 else int(s["port"])
+
+
+def systun_json(data: dict, nodes: list, apps: dict, raw_ids: Optional[Any] = None) -> dict:
+    """GET /api/state "system_tun": the settings + main node chains (slot 1 & slot 2) + active role chain ids."""
+    if raw_ids is None:
+        raw_ids = _systun_raw_ids()
+    s = systun_settings()
+    c = systun_chain(data, raw_ids, slot=1)
+    c2 = systun_chain(data, raw_ids, slot=2)
     cur = None
     if c and c.get("hops"):
         h = c["hops"][0]
         cur = {"sid": str(h.get("ref") or ""), "name": cm.hop_title(h, nodes, apps)}
-    return {**s, "chain": c["id"] if c else None, "current": cur, "admin": True,
+    cur2 = None
+    if c2 and c2.get("hops"):
+        h2 = c2["hops"][0]
+        cur2 = {"sid": str(h2.get("ref") or ""), "name": cm.hop_title(h2, nodes, apps)}
+    tun_c = tun_main_chain(data, raw_ids)
+    chains_c = chains_main_chain(data, raw_ids)
+    return {**s,
+            "chain": c["id"] if c else None,
+            "current": cur,
+            "state": rt_of(c)["state"] if c else None,
+            "chain2": c2["id"] if c2 else None,
+            "current2": cur2,
+            "state2": rt_of(c2)["state"] if c2 else None,
+            "tun_chain": tun_c["id"] if tun_c else None,
+            "chains_chain": chains_c["id"] if chains_c else None,
+            "admin": True,
             "direct": systun_direct(data, raw_ids),
-            "direct_set": direct_set_json(data, nodes), "direct_candidates": direct_candidates_json(data, nodes),
-            "port_min": SYSTUN_PORT_MIN, "port_max": SYSTUN_PORT_MAX,
-            "state": rt_of(c)["state"] if c else None}
+            "direct_set": direct_set_json(data, nodes),
+            "direct_candidates": direct_candidates_json(data, nodes),
+            "port_min": SYSTUN_PORT_MIN, "port_max": SYSTUN_PORT_MAX}
 
 
 def _hostport(value: Any) -> int:
@@ -1654,11 +2034,13 @@ def systun_port_problem(port: int, data: dict, nodes: list, own: str = "", curre
 
 
 def chain_bypass(chain: Optional[dict]) -> bool:
-    """"Напрямую, мимо TUN" of a chain (addendum 16.11.2026): chains_model.tun_bypass; the main node - always."""
+    """"Напрямую, мимо TUN" of a chain (addendum 16.11.2026): chains_model.tun_bypass; main nodes - always."""
+    if is_systun(chain):
+        return True
     fn = getattr(cm, "tun_bypass", None)
     if callable(fn):
         return bool(fn(chain, parallel_default()))
-    return bool(is_systun(chain) or (chain or {}).get("tun_bypass") is True or chain_parallel(chain))
+    return bool((chain or {}).get("tun_bypass") is True or chain_parallel(chain))
 
 
 def _bypass_nodes() -> list[dict]:
@@ -1691,21 +2073,27 @@ def _runtime_direct() -> dict:
     return out
 
 
-def systun_direct(data: dict, raw_ids: Optional[set] = None) -> list[dict]:
-    """"Идут напрямую (белый список)": the main node, chains and nodes with "tun_bypass", their local sockets (+ IPs
+def systun_direct(data: dict, raw_ids: Optional[Any] = None) -> list[dict]:
+    """"Идут напрямую (белый список)": the main node(s), chains and nodes with "tun_bypass", their local sockets (+ IPs
     from runtime/system_tun.json when the core wrote it)."""
+    if raw_ids is None:
+        raw_ids = _systun_raw_ids()
     rt = _runtime_direct()
+    s = systun_settings()
     out: list[dict] = []
 
     def add(kind: str, id_: str, name: str, socket_: Any) -> None:
         r = rt.get((kind, id_)) or {}
         out.append({"kind": kind, "id": id_, "name": name, "socket": int(socket_ or 0) or None,
                     "host": r.get("host") or None, "ips": [str(x) for x in r.get("ips") or []]})
-    main = systun_chain(data, raw_ids)
-    if main:
-        add("main", main["id"], main.get("name") or main["id"], systun_settings()["port"])
+    main1 = systun_chain(data, raw_ids, slot=1)
+    if main1:
+        add("main", main1["id"], main1.get("name") or main1["id"], s["port"])
+    main2 = systun_chain(data, raw_ids, slot=2)
+    if main2 and _st_main2(s):
+        add("main", main2["id"], main2.get("name") or main2["id"], _st_port2(s))
     for c in data.get("chains") or []:
-        if c is not main and chain_bypass(c):
+        if c is not main1 and c is not main2 and chain_bypass(c):
             add("chain", c["id"], c.get("name") or c["id"], c.get("port"))
     for n in _bypass_nodes():
         add("node", str(n.get("sid") or ""), str(n.get("name") or n.get("sid") or ""), n.get("port"))
@@ -1775,19 +2163,30 @@ def _instances_flags() -> tuple[set, set]:
     return flags, explicit
 
 
-def systun_via_ctx(data: dict, nodes: list, apps: dict, raw_ids: Optional[set] = None) -> Optional[dict]:
+def systun_via_ctx(data: dict, nodes: list, apps: dict, raw_ids: Optional[Any] = None) -> Optional[dict]:
     """What every chain of one request needs to tell whether it goes through the main node; None - nothing goes through
     it now: the option is off, the main node is not made / cannot come up (chains_model.system_tun_problem - the host
     then keeps every node bound as with the option off), or the adapter v2s-system is down (stopped)."""
     s = systun_settings()
-    if not s["enabled"]:
+    if not s.get("enabled"):
         return None
-    main = systun_chain(data, raw_ids)
+    if raw_ids is None:
+        raw_ids = _systun_raw_ids()
+    c_slot = _st_chains_slot(s)
+    main = chains_main_chain(data, raw_ids)
     if main is None:
         return None
+    eff_slot = main_slot(main, raw_ids) or 1
     problem = getattr(cm, "system_tun_problem", None)
-    if callable(problem) and problem(data, nodes):
-        return None
+    if callable(problem):
+        if _accepts(problem, "slot"):
+            if problem(data, nodes, slot=eff_slot):
+                return None
+        elif eff_slot == 1:
+            if problem(data, nodes):
+                return None
+        elif not main.get("hops"):
+            return None
     tun = systun_tun_state()
     if tun == "stopped":
         return None
@@ -1800,13 +2199,20 @@ def systun_via_ctx(data: dict, nodes: list, apps: dict, raw_ids: Optional[set] =
     flags.discard("")
     plan_fn = getattr(cm, "tun_direct_plan", None)
     direct = set(plan_fn(data, nodes, sorted(flags))) if callable(plan_fn) else set()
+    if _st_main2(s):
+        c2 = systun_chain(data, raw_ids, slot=2)
+        if c2 and c2.get("hops"):
+            r2 = str(c2["hops"][0].get("ref") or "")
+            if r2:
+                direct.add(r2)
     awg = str(B.get("awg_bind_interface", "") or "").strip().lower() not in _AWG_BIND_OFF
     rt = rt_of(main)
     h = (main.get("hops") or [{}])[0]
     cur_sid = str(h.get("ref") or "")
+    port = _st_port2(s) if (c_slot == 2 and eff_slot == 2) else int(s["port"])
     return {"main": main, "direct": direct | flags | explicit, "awg_bound": awg, "nodes": nodes, "apps": apps,
             "data": data, "tun": tun,
-            "info": {"chain": main["id"], "name": main.get("name") or main["id"], "port": s["port"],
+            "info": {"chain": main["id"], "name": main.get("name") or main["id"], "port": port,
                      "state": rt["state"], "exit_ip": rt.get("exit_ip"), "exit_country": rt.get("exit_country"),
                      "ping_ms": rt.get("ping_ms"), "error": rt.get("error"), "tun": tun,
                      "current": {"sid": cur_sid, "name": cm.hop_title(h, nodes, apps)} if cur_sid else None}}
@@ -1824,6 +2230,8 @@ def _entry_sids(chain: dict, apps: dict) -> list[str]:
             if (units.get(u["id"]) or {}).get("active") and u.get("ref"):
                 return [str(u["ref"])]
     h = hops[0]
+    if is_carrier_hop(h):
+        return []
     if h.get("kind") == "group":
         sub = cm._group_sub(apps, str(h.get("ref") or ""))[2] if hasattr(cm, "_group_sub") else None
         return [str(x) for x in (sub or {}).get("proxies") or [] if x]
@@ -1842,6 +2250,16 @@ def systun_via(chain: dict, vctx: Optional[dict], raw_ids: Optional[set] = None,
     if chain.get("id") in seen:
         return None                               # a loop of chains riding each other: unknown - not shown
     seen.add(chain.get("id"))
+    if is_bridgeless(chain):
+        ref0 = str((chain.get("hops") or [{}])[0].get("ref") or "")
+        if ref0 == MAIN_PARALLEL_ID:
+            return None
+        slot = slot_of_id(ref0)
+        if slot:
+            rc = reserve_chain_of(vctx["data"], slot)
+            sub = systun_via(rc, vctx, raw_ids, seen) if rc is not None else None
+            return {**sub, "through": rc["id"]} if sub else None
+        return None
     nodes, apps, data = vctx["nodes"], vctx["apps"], vctx["data"]
     sids = _entry_sids(chain, apps)
     for sid in sids[:1]:                          # a group hop: its first proxy (as chains_model.nested_of)
@@ -1980,6 +2398,76 @@ def _sb_probe_apply(data: dict, nodes: list) -> None:
     cm.apply_direct_probe(data, {sid: r["ok"] for sid, r in res.items()}, nodes)
 
 
+def _ensure_main2(data: dict, nodes: list, port2: int, enabled: bool) -> tuple[Optional[dict], bool]:
+    """Ensure slot 2 Main Node chain ("Главный узел 2", service="system_tun_2") exists when enabled and keeps port2.
+    Calls chains_model.ensure_system_tun_chain(..., slot=2) when supported, with a safe fallback when the model
+    does not yet support slot=2 or the direct set is empty in sandbox."""
+    raw_ids = _systun_raw_ids()
+    ensure = getattr(cm, "ensure_system_tun_chain", None)
+    c2: Optional[dict] = None
+    changed = False
+    if callable(ensure) and _accepts(ensure, "slot"):
+        try:
+            c2, changed = ensure(data, nodes, port=port2, enabled=enabled, slot=2)
+        except Exception:                            # noqa: BLE001
+            c2, changed = None, False
+    if c2 is None:
+        c2 = systun_chain(data, raw_ids, slot=2)
+    if c2 is None and enabled:
+        c1 = systun_chain(data, raw_ids, slot=1)
+        c1_ref = str(((c1 or {}).get("hops") or [{}])[0].get("ref") or "")
+        used_entry = {str(((ch.get("hops") or [{}])[0]).get("ref") or "")
+                      for ch in data.get("chains") or []
+                      if isinstance(ch, dict) and not is_systun(ch, raw_ids)}
+        used_entry.discard("")
+        ref = ""
+        ds_fn = getattr(cm, "direct_set_sids", None)
+        members = list(ds_fn(data, nodes)) if callable(ds_fn) else []
+        for pool_cands in (
+            [x for x in members if x != c1_ref and x not in used_entry],
+            [x for x in members if x not in used_entry],
+            members,
+        ):
+            if pool_cands:
+                running = [x for x in pool_cands if (cm._node(nodes, x) or {}).get("running")]
+                ref = (running or pool_cands)[0]
+                break
+        if not ref:
+            vless_sids = [str(n.get("sid") or "") for n in nodes
+                          if isinstance(n, dict) and n.get("sid") and n.get("proto") == "vless"]
+            all_sids = [str(n.get("sid") or "") for n in nodes if isinstance(n, dict) and n.get("sid")]
+            for pool_cands in (
+                [x for x in vless_sids if x != c1_ref and x not in used_entry],
+                [x for x in vless_sids if x not in used_entry],
+                vless_sids,
+                [x for x in all_sids if x != c1_ref and x not in used_entry],
+                all_sids,
+            ):
+                if pool_cands:
+                    ref = pool_cands[0]
+                    break
+        if not ref and c1_ref:
+            ref = c1_ref
+        if ref:
+            first = {"kind": "proxy", "ref": ref, "auto": True, "pool": [ref]}
+            c2 = cm.new_chain(data, hops=[first], name=SYSTUN2_NAME, auto=True)
+            c2.update(named=True, owner="", service=SYSTUN2_SERVICE, port=int(port2))
+            chains = data.get("chains") or []
+            if c2 in chains:
+                chains.remove(c2)
+                idx = 1 if (chains and main_slot(chains[0], raw_ids) == 1) else 0
+                chains.insert(idx, c2)
+            changed = True
+    if c2 is not None:
+        if c2.get("service") != SYSTUN2_SERVICE:
+            c2["service"] = SYSTUN2_SERVICE
+            changed = True
+        if c2.get("port") != int(port2):
+            c2["port"] = int(port2)
+            changed = True
+    return c2, changed
+
+
 def _systun_ensure(data: dict, nodes: list, s: dict) -> tuple[Optional[dict], bool]:
     """chains_model.ensure_system_tun_chain: the chain of the main node (made when switched on and the direct set
     is not empty), hop 1 follows the set, the port - the setting. Sandbox: a chain made here starts stopped."""
@@ -1990,9 +2478,12 @@ def _systun_ensure(data: dict, nodes: list, s: dict) -> tuple[Optional[dict], bo
     try:
         c, changed = ensure(data, nodes, port=s["port"], enabled=s["enabled"])
     except Exception:
-        return None, False
+        c, changed = None, False
     if c is not None and not had and not live():
         B.rt.set_down(c["id"])
+    if _st_main2(s):
+        _c2, ch2 = _ensure_main2(data, nodes, _st_port2(s), True)
+        changed = changed or ch2
     return c, changed
 
 
@@ -2094,14 +2585,35 @@ class Ctx:
         """What ChainsConsole.commit does: refresh (auto names, node mode) + store (live: merged over what is stored
         now, prefer="theirs") + REFRESH to the mod / host / mod apps."""
         self._unit_back()
+        m2_keep: dict[str, int] = {}
+        if not hasattr(cm, "SERVICE_SYSTEM_TUN_2"):
+            for c in self.data.get("chains") or []:
+                if isinstance(c, dict) and c.get("service") == SYSTUN2_SERVICE and c.get("id"):
+                    m2_keep[str(c["id"])] = int(c.get("port") or _st_port2(systun_settings()))
         if self.nodes:
             cm.refresh(self.data, self.nodes, self.apps)
         if live():
             self.data = cm.save_merged(self.base, self.data, prefer="theirs", get=B.get, set_=B.set_)
             self.base = copy.deepcopy(self.data)
-            after_write()
         else:
             self.data = cm.save(self.data, B.set_)
+        if m2_keep:
+            restored = False
+            for c in self.data.get("chains") or []:
+                cid = str(c.get("id") or "")
+                if cid in m2_keep:
+                    if c.get("service") != SYSTUN2_SERVICE or c.get("port") != m2_keep[cid]:
+                        c["service"] = SYSTUN2_SERVICE
+                        c["port"] = m2_keep[cid]
+                        c.pop("tun_bypass", None)
+                        c.pop("parallel_main", None)
+                        restored = True
+            if restored:
+                B.set_(cm.SETTINGS_KEY, self.data)
+                if live():
+                    self.base = copy.deepcopy(self.data)
+        if live():
+            after_write()
 
     def save_apps(self) -> None:
         self.apps = apps_model.save(self.apps, B.set_)
@@ -2187,11 +2699,33 @@ def get_state():
         rc2 = reserve_chain_of(ctx.data, 2)
         if rc2 is None and on2:
             rc2 = ensure_reserve(ctx, slot=2)
-        # the main node (System TUN) always first (build/system_tun_brief.md 5), the reserve node right after it,
-        # then "Резервный узел 2"; each reserve node is hidden while its switch is off (never removed)
+        # Main 1 always first, then Main 2 (hidden when main2_enabled is False), then Reserve 1, then Reserve 2
+        # (each reserve hidden while its switch is off), then all other chains
+        m2_on = _st_main2(systun_settings())
+        mslots = {c["id"]: main_slot(c, ids) for c in ctx.data["chains"]}
         slots = {c["id"]: reserve_slot(c) for c in ctx.data["chains"]}
-        chains = sorted((c for c in ctx.data["chains"] if not slots[c["id"]] or slot_on(slots[c["id"]])),
-                        key=lambda c: 0 if is_systun(c, ids) else slots[c["id"]] or 3)
+
+        def _chain_visible(c: dict) -> bool:
+            cid = c["id"]
+            if mslots[cid] == 2 and not m2_on:
+                return False
+            if slots[cid] and not slot_on(slots[cid]):
+                return False
+            return True
+
+        def _chain_order(c: dict) -> int:
+            cid = c["id"]
+            if mslots[cid] == 1:
+                return 0
+            if mslots[cid] == 2:
+                return 1
+            if slots[cid] == 1:
+                return 2
+            if slots[cid] == 2:
+                return 3
+            return 4
+
+        chains = sorted((c for c in ctx.data["chains"] if _chain_visible(c)), key=_chain_order)
         try:
             via = systun_via_ctx(ctx.data, ctx.nodes, ctx.apps, ids)
         except Exception:                        # noqa: BLE001
@@ -2258,8 +2792,11 @@ def delete_chain(cid: str):
         c = ctx.chain(cid)
         if cm.is_service(c):
             raise conflict(cm.SERVICE_LOCKED)
-        if is_systun(c, _systun_raw_ids()):
+        mslot = main_slot(c, _systun_raw_ids())
+        if mslot == 1:
             raise conflict(getattr(cm, "SYSTEM_TUN_LOCKED", None) or SYSTUN_LOCKED)
+        if mslot == 2:
+            raise conflict(getattr(cm, "SYSTEM_TUN_2_LOCKED", None) or SYSTUN2_LOCKED)
         if is_reserve(c):
             raise conflict(reserve_text(reserve_slot(c) or 1, "locked"))
         if live():                                   # as the Tk window: the chain process goes down too
@@ -2307,8 +2844,11 @@ def _clear_sandbox_node_bypass(sids: list[str]) -> list[str]:
     return cleared
 
 
-def _apply_parallel_main(data: dict, cid: str, val: Any, raw_ids: Optional[set] = None) -> None:
+def _apply_parallel_main(data: dict, cid: str, val: Any, raw_ids: Optional[Any] = None) -> None:
     """Apply parallel_main via chains_model.set_parallel_main (or fallback); raises ValueError on refusal."""
+    c_chk = cm.find(data, cid)
+    if c_chk is not None and is_systun(c_chk, raw_ids):
+        raise ValueError("«Главный ∥ мост» - не для главного узла")
     fn = getattr(cm, "set_parallel_main", None)
     if callable(fn):
         try:
@@ -2316,26 +2856,26 @@ def _apply_parallel_main(data: dict, cid: str, val: Any, raw_ids: Optional[set] 
         except TypeError:
             fn(data, cid, val)
         return
-    c = cm.find(data, cid)
-    if c is None:
+    if c_chk is None:
         raise KeyError(cid)
-    if is_systun(c, raw_ids):
-        raise ValueError("«Главный ∥ мост» - не для главного узла")
     if val is True:
         mrp = getattr(cm, "_main_reach_problem", None)
         if callable(mrp):
-            why = mrp(data, c)
+            why = mrp(data, c_chk)
             if why:
                 raise ValueError(why)
     if val is None:
-        c.pop("parallel_main", None)
+        c_chk.pop("parallel_main", None)
     else:
-        c["parallel_main"] = val
+        c_chk["parallel_main"] = val
 
 
 def _apply_through_main(data: dict, cid: str, on: bool, ensure_auto: bool = True,
-                        raw_ids: Optional[set] = None) -> None:
+                        raw_ids: Optional[Any] = None) -> None:
     """Apply through_main via chains_model.set_through_main (or fallback); raises ValueError on refusal."""
+    c_chk = cm.find(data, cid)
+    if c_chk is not None and is_systun(c_chk, raw_ids):
+        raise ValueError("главный узел и так идёт напрямую")
     fn = getattr(cm, "set_through_main", None)
     if callable(fn):
         try:
@@ -2343,24 +2883,21 @@ def _apply_through_main(data: dict, cid: str, on: bool, ensure_auto: bool = True
         except TypeError:
             fn(data, cid, on, parallel_default())
         return
-    c = cm.find(data, cid)
-    if c is None:
+    if c_chk is None:
         raise KeyError(cid)
-    if is_systun(c, raw_ids):
-        raise ValueError("главный узел и так идёт напрямую")
     if on:
         mrp = getattr(cm, "_main_reach_problem", None)
         if callable(mrp):
-            why = mrp(data, c)
+            why = mrp(data, c_chk)
             if why:
                 raise ValueError(why)
-        if chain_parallel(c):
-            c["parallel_main"] = False
-        c.pop("tun_bypass", None)
+        if chain_parallel(c_chk):
+            c_chk["parallel_main"] = False
+        c_chk.pop("tun_bypass", None)
         if ensure_auto:
-            c["auto"] = True
+            c_chk["auto"] = True
     else:
-        c["tun_bypass"] = True
+        c_chk["tun_bypass"] = True
 
 
 def _automate_main_mode(cid: str, ctx: "Ctx", c: dict, *, mode: str, was_systun: bool,
@@ -2406,7 +2943,7 @@ def _automate_main_mode(cid: str, ctx: "Ctx", c: dict, *, mode: str, was_systun:
                 mod.refresh()
             except Exception:                    # noqa: BLE001
                 pass
-            main_c = systun_chain(ctx.data)
+            main_c = chains_main_chain(ctx.data)
             if main_c is not None:
                 mrt = rt_of(main_c)
                 if not mrt.get("running") or mrt.get("state") in ("down", "error", "unknown"):
@@ -2445,7 +2982,7 @@ def _automate_main_mode(cid: str, ctx: "Ctx", c: dict, *, mode: str, was_systun:
                 if cleared:
                     actions.append("снят «мимо TUN» с узла звена 1")
                     ctx.nodes = load_nodes()
-        main_c = systun_chain(ctx.data)
+        main_c = chains_main_chain(ctx.data)
         if main_c is not None and main_c.get("hops"):
             prev_main = rt_of(main_c).get("state")
             if hasattr(B.rt, "set_up"):
@@ -2486,11 +3023,12 @@ def patch_chain(cid: str, body: dict = Body(...)):
     auto-enables system_tun, retries TUN if needed and starts main + chain, returning automation: {actions, warnings};
     409 for the main node / reserve cycle; null - back to settings "parallel_main_default"); {tun_bypass?} -
     "Напрямую, мимо TUN" (chains_model.set_tun_bypass; 409 for the main node and for "off" while parallel_main is on);
-    {dup_vps?} - "Дублирование через VPS": the chain id in dup_vps.json "chains"."""
+    {dup_vps?} - "Дублирование через VPS": the chain id in dup_vps.json "chains"; {telegram_proxy?} - mark chain for
+    TelegramProxy dispatcher & Overview `sys:telegram`."""
     if isinstance(body, dict) and "enabled" in body and set(body) == {"enabled"}:
         with _lock:
             c0 = Ctx().chain(cid)
-            main = is_systun(c0, _systun_raw_ids())
+            mslot = main_slot(c0, _systun_raw_ids())
         if is_reserve(c0):                       # the reserve node: its switch IS settings "parallel_nodes"
             if not isinstance(body["enabled"], bool):
                 raise HTTPException(422, "enabled: true или false")
@@ -2500,10 +3038,13 @@ def patch_chain(cid: str, body: dict = Body(...)):
                 put_parallel_nodes({"enabled": body["enabled"]})
             with _lock:
                 return Ctx().out(cid)
-        if main:
+        if mslot in (1, 2):
             if not isinstance(body["enabled"], bool):
                 raise HTTPException(422, "enabled: true или false")
-            put_system_tun({"enabled": body["enabled"]})
+            if mslot == 2:
+                put_system_tun({"main2_enabled": body["enabled"]})
+            else:
+                put_system_tun({"enabled": body["enabled"]})
             with _lock:
                 return Ctx().out(cid)
     if "through_main" in body and not isinstance(body["through_main"], bool):
@@ -2512,6 +3053,8 @@ def patch_chain(cid: str, body: dict = Body(...)):
         raise HTTPException(422, "parallel_main: true, false или null")
     if "tun_bypass" in body and not isinstance(body["tun_bypass"], bool):
         raise HTTPException(422, "tun_bypass: true или false")
+    if "telegram_proxy" in body and not isinstance(body["telegram_proxy"], bool):
+        raise HTTPException(422, "telegram_proxy: true или false")
     if body.get("through_main") is True and body.get("parallel_main") is True:
         raise conflict("нельзя одновременно включить Through Главный TUN и Параллельный Главный узел")
     if body.get("through_main") is True and body.get("tun_bypass") is True:
@@ -2531,35 +3074,88 @@ def patch_chain(cid: str, body: dict = Body(...)):
 
         if "through_main" in body:
             if body["through_main"] is True:
-                # dry-validate refusal (main node / reserve cycle) BEFORE touching system_tun
-                try:
-                    _apply_through_main(copy.deepcopy(ctx.data), cid, True, ensure_auto=True, raw_ids=raw_ids)
-                except ValueError as e:
-                    raise conflict(e)
-                was_parallel = chain_parallel(c)
-                was_bypass = bool(c.get("tun_bypass"))
-                was_auto = bool(c.get("auto"))
-                if not was_systun:
-                    put_system_tun({"enabled": True})
-                    actions.append("включён Главный узел (System TUN)")
-                    ctx = Ctx()
-                    c = ctx.chain(cid)
-                    raw_ids = _systun_raw_ids()
-                    if "enabled" in body:
-                        c["auto"] = bool(body["enabled"])
-                try:
-                    _apply_through_main(ctx.data, cid, True, ensure_auto=("enabled" not in body), raw_ids=raw_ids)
-                except ValueError as e:
-                    raise conflict(e)
-                if was_parallel:
-                    actions.append("выключен параллельный режим")
-                if was_bypass:
-                    actions.append("снят прямой режим (мимо TUN)")
-                if not was_auto and c.get("auto"):
-                    actions.append("включён автозапуск цепочки")
-                changed_flags = bool(was_parallel or was_bypass or not was_systun)
-                auto_mode = "through_main"
+                if is_bridgeless(c):
+                    was_auto = bool(c.get("auto"))
+                    prev_ref = str((c.get("hops") or [{}])[0].get("ref") or "")
+                    if not was_systun:
+                        put_system_tun({"enabled": True})
+                        actions.append("включён Главный узел (System TUN)")
+                        ctx = Ctx()
+                        c = ctx.chain(cid)
+                        raw_ids = _systun_raw_ids()
+                        if "enabled" in body:
+                            c["auto"] = bool(body["enabled"])
+                    if prev_ref != MAIN_PARALLEL_ID:
+                        fn_sc = getattr(cm, "set_onbridge_carrier", None)
+                        try:
+                            if callable(fn_sc):
+                                kw_sc: dict[str, Any] = {}
+                                if _accepts(fn_sc, "rsvs"):
+                                    kw_sc["rsvs"] = _rsvs_arg(ctx.data)
+                                if _accepts(fn_sc, "default_par"):
+                                    kw_sc["default_par"] = parallel_default()
+                                fn_sc(ctx.data, cid, MAIN_PARALLEL_ID, **kw_sc)
+                            else:
+                                c["hops"][0]["ref"] = MAIN_PARALLEL_ID
+                        except (ValueError, KeyError) as e:
+                            raise conflict(str(e).strip("'"))
+                        if prev_ref in (RESERVE_ID, RESERVE2_ID):
+                            par = [x for x in (c["hops"][0].get("parallel") or []) if x != MAIN_PARALLEL_ID]
+                            if prev_ref not in par and len(par) < MAX_PARALLEL:
+                                par.insert(0, prev_ref)
+                            if par:
+                                c["hops"][0]["parallel"] = par
+                        actions.append("выходной узел переведён на Главный узел (TUN)")
+                    c.pop("tun_bypass", None)
+                    if chain_parallel(c):
+                        c["parallel_main"] = False
+                    if "enabled" not in body and not was_auto:
+                        c["auto"] = True
+                        actions.append("включён автозапуск цепочки")
+                    changed_flags = bool(prev_ref != MAIN_PARALLEL_ID or not was_systun)
+                    auto_mode = "through_main"
+                else:
+                    # dry-validate refusal (main node / reserve cycle) BEFORE touching system_tun
+                    try:
+                        _apply_through_main(copy.deepcopy(ctx.data), cid, True, ensure_auto=True, raw_ids=raw_ids)
+                    except ValueError as e:
+                        raise conflict(e)
+                    was_parallel = chain_parallel(c)
+                    was_bypass = bool(c.get("tun_bypass"))
+                    was_auto = bool(c.get("auto"))
+                    if not was_systun:
+                        put_system_tun({"enabled": True})
+                        actions.append("включён Главный узел (System TUN)")
+                        ctx = Ctx()
+                        c = ctx.chain(cid)
+                        raw_ids = _systun_raw_ids()
+                        if "enabled" in body:
+                            c["auto"] = bool(body["enabled"])
+                    try:
+                        _apply_through_main(ctx.data, cid, True, ensure_auto=("enabled" not in body), raw_ids=raw_ids)
+                    except ValueError as e:
+                        raise conflict(e)
+                    if was_parallel:
+                        actions.append("выключен параллельный режим")
+                    if was_bypass:
+                        actions.append("снят прямой режим (мимо TUN)")
+                    if not was_auto and c.get("auto"):
+                        actions.append("включён автозапуск цепочки")
+                    changed_flags = bool(was_parallel or was_bypass or not was_systun)
+                    auto_mode = "through_main"
             else:
+                if is_bridgeless(c) and str((c.get("hops") or [{}])[0].get("ref") or "") == MAIN_PARALLEL_ID:
+                    par_rsv = [s for s in cm.hop_parallel(c["hops"][0]) if s in (RESERVE_ID, RESERVE2_ID)]
+                    if not par_rsv:
+                        raise conflict("Цепочка работает без моста через Главный узел (TUN): сначала верните мост или добавьте Резервный узел")
+                    fn_sc = getattr(cm, "set_onbridge_carrier", None)
+                    try:
+                        if callable(fn_sc):
+                            fn_sc(ctx.data, cid, par_rsv[0])
+                        else:
+                            c["hops"][0]["ref"] = par_rsv[0]
+                    except (ValueError, KeyError) as e:
+                        raise conflict(str(e).strip("'"))
                 try:
                     _apply_through_main(ctx.data, cid, False, ensure_auto=False, raw_ids=raw_ids)
                 except ValueError as e:
@@ -2608,10 +3204,10 @@ def patch_chain(cid: str, body: dict = Body(...)):
         if "tun_bypass" in body:
             fn = getattr(cm, "set_tun_bypass", None)
             try:
+                if is_systun(c, raw_ids):
+                    raise ValueError("главный узел и так идёт напрямую")
                 if callable(fn):
                     fn(ctx.data, cid, body["tun_bypass"], parallel_default())
-                elif is_systun(c, raw_ids):
-                    raise ValueError("главный узел и так идёт напрямую")
                 elif body["tun_bypass"]:
                     c["tun_bypass"] = True
                 else:
@@ -2628,6 +3224,14 @@ def patch_chain(cid: str, body: dict = Body(...)):
                 c["allow_ru_by"] = True
             else:
                 c.pop("allow_ru_by", None)
+        if "telegram_proxy" in body:
+            fn = getattr(cm, "set_telegram_proxy", None)
+            if callable(fn):
+                fn(ctx.data, cid, body["telegram_proxy"])
+            elif body["telegram_proxy"]:
+                c["telegram_proxy"] = True
+            else:
+                c.pop("telegram_proxy", None)
         ctx.save()
         if auto_mode is not None:
             _automate_main_mode(cid, ctx, c, mode=auto_mode, was_systun=was_systun,
@@ -2666,13 +3270,126 @@ def clone(cid: str):
 
 
 # hops
+def _is_service_mid(chain: dict, index: int) -> bool:
+    """True when `index` is an intermediate hop (1..N-2) between hop 0 and the exit node of a service chain."""
+    hops = (chain or {}).get("hops") or []
+    return bool(cm.is_service(chain) and 1 <= index < len(hops) - 1)
+
+
+def _is_service_exit(chain: dict, index: int) -> bool:
+    """True when `index` is the exit hop (last hop, N-1 >= 1) of a service chain."""
+    hops = (chain or {}).get("hops") or []
+    return bool(cm.is_service(chain) and len(hops) >= 2 and index == len(hops) - 1)
+
+
+def _lock_reason_for(chain: dict, index: int) -> str:
+    """chains_model.lock_reason with fallback allowing intermediate hops on service chains."""
+    why = cm.lock_reason(chain, index)
+    if why and _is_service_mid(chain, index) and "служебной цепочки" in why:
+        return ""
+    return why
+
+
+def _mid_service_call(c: dict, index: int, fn: Callable[[], Any]) -> Any:
+    """Run `fn()` for an intermediate hop on a service chain; if an older chains_model still raises/returns
+    SERVICE_LOCKED for index >= 1, retry with service/pool_source temporarily masked."""
+    if not _is_service_mid(c, index):
+        return fn()
+    try:
+        res = fn()
+    except ValueError as e:
+        if cm.SERVICE_LOCKED not in str(e):
+            raise
+    else:
+        if res != cm.SERVICE_LOCKED:
+            return res
+    orig_svc = c.pop("service", None)
+    h0 = (c.get("hops") or [{}])[0]
+    orig_ps = h0.pop("pool_source", None) if isinstance(h0, dict) else None
+    try:
+        return fn()
+    finally:
+        if orig_svc is not None:
+            c["service"] = orig_svc
+        if orig_ps is not None and isinstance(h0, dict):
+            h0["pool_source"] = orig_ps
+
+
+def _hop_problem_for_chain(c: dict, base: list, index: int, hop_: dict, mode: str,
+                           nodes: list, apps: dict, cid: str) -> str:
+    """Validate `hop_` at `index` in `base`, allowing intermediate hops (between hop 0 and exit) on service chains."""
+    if cm.is_service(c):
+        if mode == "insert":
+            if len(base) < 3 or not (1 <= index < len(base) - 1):
+                return cm.SERVICE_LOCKED
+        elif mode == "replace":
+            if len(base) >= 2 and index == len(base) - 1:
+                same = base[index].get("kind") == hop_.get("kind") and base[index].get("ref") == hop_.get("ref")
+                return "" if same else cm.SERVICE_LOCKED
+        if 1 <= index < len(base) - 1:
+            why = cm.hop_problem(base, index, hop_, nodes, apps, chain_id=cid)
+            if why == cm.SERVICE_LOCKED:
+                base2 = [dict(x) for x in base]
+                base2[0].pop("pool_source", None)
+                why = cm.hop_problem(base2, index, hop_, nodes, apps, chain_id=cid)
+            if not why and hop_.get("kind") == "proxy" and str(hop_.get("ref") or "") == str(c.get("node") or ""):
+                why = "это звено уже есть в цепочке"
+            return why
+    return cm.hop_problem(base, index, hop_, nodes, apps, chain_id=cid)
+
+
+def _ensure_service_node_hop(ctx: Ctx, cid: str) -> None:
+    """Ensure a service chain's node_hop stays pinned to the last hop (len - 1) after save/refresh."""
+    saved = cm.find(ctx.data, cid)
+    if saved is None or not cm.is_service(saved):
+        return
+    hops = saved.get("hops") or []
+    if len(hops) < 2:
+        return
+    want = len(hops) - 1
+    if saved.get("node_hop") != want or not saved.get("exit_node"):
+        saved["node_hop"] = want
+        saved["exit_node"] = True
+        if live():
+            ctx.data = cm.save_merged(ctx.base, ctx.data, prefer="theirs", get=B.get, set_=B.set_)
+            ctx.base = copy.deepcopy(ctx.data)
+        else:
+            ctx.data = cm.save(ctx.data, B.set_)
+
+
 @app.post("/api/chains/{cid}/hops")
 def add_hop(cid: str, body: dict = Body(...)):
     with _lock:
         ctx = Ctx()
         c = ctx.chain(cid)
         hops = c.get("hops") or []
-        index = max(0, min(int(body.get("index", len(hops))), len(hops)))
+        raw_index = int(body.get("index", len(hops)))
+        if cm.is_service(c):
+            if len(hops) < 2 or not (1 <= raw_index <= len(hops) - 1):
+                raise conflict(cm.SERVICE_LOCKED)
+            if len(hops) >= cm.MAX_HOPS:
+                raise conflict(f"в цепочке уже {cm.MAX_HOPS} звеньев")
+            index = raw_index
+            h = _hop_body(body)
+            base = hops[:index] + [{"kind": "proxy", "ref": "<new hop>"}] + hops[index:]
+            why = _hop_problem_for_chain(c, base, index, h, "insert", ctx.nodes, ctx.apps, cid)
+            if why:
+                raise conflict(why)
+            fn = getattr(cm, "insert_service_hop", None)
+            try:
+                if callable(fn):
+                    fn(c, index, h)
+                else:
+                    cm.insert_hop(c, index, h)
+                    c["node_hop"] = len(c["hops"]) - 1
+                    c["exit_node"] = True
+            except ValueError as e:
+                raise conflict(e)
+            ctx.save()
+            _ensure_service_node_hop(ctx, cid)
+            _wake_restart_live(cid)
+            return ctx.out(cid)
+        index = max(0, min(raw_index, len(hops)))
         side = "left" if index == 0 and hops else "right"
         ok, why = cm.can_add(c, side, ctx.nodes, ctx.apps)
         if not ok:
@@ -2688,27 +3405,60 @@ def add_hop(cid: str, body: dict = Body(...)):
 
 
 def _replace(ctx: Ctx, c: dict, index: int, h: dict) -> None:
-    """ChainsConsole.replace_hop after the pick: a service chain - the chosen bridge becomes the preferred one of
-    its pool (must be from the bridge source); else replace_hop (+ the place stays "via the node's socket")."""
+    """ChainsConsole.replace_hop after the pick: a service chain - hop 0 changes bridge/carrier, intermediate hops
+    1..N-2 replace normally, exit hop N-1 is SERVICE_LOCKED; else replace_hop (+ keeps socket)."""
     old = c["hops"][index]
     if old.get("lock"):
         raise conflict("звено закреплено 🔒")
     if (h.get("kind"), h.get("ref")) == (old.get("kind"), old.get("ref")):
         return
     if cm.is_service(c):
-        if index != 0:
+        if _is_service_exit(c, index):
             raise conflict(cm.SERVICE_LOCKED)
-        ref = h["ref"]
-        if ref not in cm.onbridge_sources(ctx.data, c, ctx.nodes) and (
-                ctx.nodes or cm.bridge_source(c["hops"][0]) == cm.BRIDGE_SRC_SETS):
-            name = cm.hop_title(cm.hop("proxy", ref), ctx.nodes, ctx.apps)
-            raise conflict(f"мост: {name} - не из источника мостов звена")
-        try:
-            cm.set_onbridge_pool(ctx.data, c["node"], pref=ref,
-                                 exclude=[s for s in c["hops"][0].get("pool_exclude") or [] if s != ref],
-                                 nodes=ctx.nodes)
-        except (ValueError, KeyError) as e:
-            raise conflict(str(e).strip("'"))
+        if index == 0:
+            ref = h["ref"]
+            if is_carrier_ref(ref):
+                fn = getattr(cm, "set_onbridge_carrier", None)
+                if not callable(fn):
+                    raise conflict(cm.SERVICE_LOCKED)
+                try:
+                    kw: dict[str, Any] = {}
+                    if _accepts(fn, "rsvs"):
+                        kw["rsvs"] = _rsvs_arg(ctx.data)
+                    if _accepts(fn, "default_par"):
+                        kw["default_par"] = parallel_default()
+                    fn(ctx.data, c["id"], ref, **kw)
+                except (ValueError, KeyError) as e:
+                    raise conflict(str(e).strip("'"))
+                return
+            if is_bridgeless(c):
+                fn = getattr(cm, "restore_onbridge_bridge", None)
+                if not callable(fn):
+                    raise conflict(cm.SERVICE_LOCKED)
+                try:
+                    fn(ctx.data, c["id"], ctx.nodes, ref=ref)
+                except (ValueError, KeyError) as e:
+                    raise conflict(str(e).strip("'"))
+                return
+            if ref not in cm.onbridge_sources(ctx.data, c, ctx.nodes) and (
+                    ctx.nodes or cm.bridge_source(c["hops"][0]) == cm.BRIDGE_SRC_SETS):
+                name = cm.hop_title(cm.hop("proxy", ref), ctx.nodes, ctx.apps)
+                raise conflict(f"мост: {name} - не из источника мостов звена")
+            try:
+                cm.set_onbridge_pool(ctx.data, c["node"], pref=ref,
+                                     exclude=[s for s in c["hops"][0].get("pool_exclude") or [] if s != ref],
+                                     nodes=ctx.nodes)
+            except (ValueError, KeyError) as e:
+                raise conflict(str(e).strip("'"))
+            return
+        # intermediate hop (1 <= index < len(hops) - 1) on a service On-Bridge chain
+        why = _hop_problem_for_chain(c, c["hops"], index, h, "replace", ctx.nodes, ctx.apps, c.get("id", ""))
+        if why:
+            raise conflict(why)
+        socket_ = cm.hop_socket(old)
+        cm.replace_hop(c, index, h)
+        if socket_ and c["hops"][index].get("kind") == "proxy" and not cm.hop_socket(c["hops"][index]):
+            _mid_service_call(c, index, lambda: cm.set_hop_socket(c, index, True))
     else:
         _check_place(ctx, c["hops"], index, h, "replace", c.get("id", ""))
         socket_ = cm.hop_socket(old)
@@ -2723,8 +3473,12 @@ def put_hop(cid: str, index: int, body: dict = Body(...), unit: str = ""):
     with _lock:
         ctx = Ctx(unit)
         c, _old = ctx.hop_at(cid, index)
+        was_mid = _is_service_mid(c, index)
         _replace(ctx, c, index, _hop_body(body))
         ctx.save()
+        if was_mid:
+            _ensure_service_node_hop(ctx, cid)
+            _wake_restart_live(cid)
         return ctx.out(cid)
 
 
@@ -2769,6 +3523,34 @@ def delete_hop(cid: str, index: int):
         ctx = Ctx()
         c, _h = ctx.hop_at(cid, index)
         if cm.is_service(c):
+            if index == 0:
+                fn = getattr(cm, "remove_onbridge_bridge", None)
+                if not callable(fn):
+                    raise conflict(cm.SERVICE_LOCKED)
+                kw: dict[str, Any] = {}
+                if _accepts(fn, "system_tun_on"):
+                    kw["system_tun_on"] = bool(systun_settings()["enabled"])
+                if _accepts(fn, "default_par"):
+                    kw["default_par"] = parallel_default()
+                if _accepts(fn, "rsvs"):
+                    kw["rsvs"] = _rsvs_arg(ctx.data)
+                try:
+                    fn(ctx.data, cid, **kw)
+                except (ValueError, KeyError) as e:
+                    raise conflict(str(e).strip("'"))
+                ctx.save()
+                _wake_restart_live(cid)
+                return ctx.out(cid)
+            if _is_service_mid(c, index):
+                if not cm.remove_hop(c, index):
+                    raise conflict("у цепочки должно остаться хотя бы одно звено")
+                if len(c.get("hops") or []) >= 2:
+                    c["node_hop"] = len(c["hops"]) - 1
+                    c["exit_node"] = True
+                ctx.save()
+                _ensure_service_node_hop(ctx, cid)
+                _wake_restart_live(cid)
+                return ctx.out(cid)
             raise conflict(cm.SERVICE_LOCKED)
         if not cm.remove_hop(c, index):
             raise conflict("у цепочки должно остаться хотя бы одно звено")
@@ -2779,7 +3561,7 @@ def delete_hop(cid: str, index: int):
 def _reserve_stops(ctx: Ctx, c: dict, index: int, cid: str) -> list:
     """ChainsConsole.reserve_stops: running nodes the reserve of hop `index` would stop (minus the unreservable)."""
     probe = copy.deepcopy(c)
-    cm.set_hop_reserve(probe, index, True, ctx.nodes)
+    _mid_service_call(probe, index, lambda: cm.set_hop_reserve(probe, index, True, ctx.nodes))
     return [x for x in cm.nodes_to_stop(probe, index, ctx.nodes)
             if not cm.reserve_problem(x["sid"], ctx.nodes, ctx.apps, ctx.data, cid)]
 
@@ -2804,8 +3586,12 @@ def patch_hop(cid: str, index: int, body: dict = Body(...), unit: str = ""):
     with _lock:
         ctx = Ctx(unit)
         c, h = ctx.hop_at(cid, index)
+        was_mid = _is_service_mid(c, index)
         _patch_hop(ctx, c, h, index, body)
         ctx.save()
+        if was_mid:
+            _ensure_service_node_hop(ctx, cid)
+            _wake_restart_live(cid)
         return ctx.out(cid)
 
 
@@ -2813,22 +3599,22 @@ def _patch_hop(ctx: Ctx, c: dict, h: dict, index: int, body: dict) -> None:
     try:
         if "type" in body and body["type"] and body["type"] != cm.hop_type(h, ctx.nodes, ctx.apps):
             t_ = str(body["type"])
-            why = cm.type_problem(c, index, t_)
+            why = _mid_service_call(c, index, lambda: cm.type_problem(c, index, t_))
             if why:
                 raise conflict(why)
-            cm.set_hop_type(c, index, t_, str(body.get("ref") or ""), ctx.nodes)
+            _mid_service_call(c, index, lambda: cm.set_hop_type(c, index, t_, str(body.get("ref") or ""), ctx.nodes))
         if "lock" in body:
             on = bool(body["lock"])
-            why = cm.lock_reason(c, index)
+            why = _lock_reason_for(c, index)
             if on and why:
                 raise conflict(why)
-            cm.set_hop_lock(c, index, on)
+            _mid_service_call(c, index, lambda: cm.set_hop_lock(c, index, on))
         if "socket" in body:
-            cm.set_hop_socket(c, index, bool(body["socket"]))
+            _mid_service_call(c, index, lambda: cm.set_hop_socket(c, index, bool(body["socket"])))
         if "fast" in body:
-            cm.set_hop_fast(c, index, bool(body["fast"]))
+            _mid_service_call(c, index, lambda: cm.set_hop_fast(c, index, bool(body["fast"])))
         if "reserve" in body:
-            cm.set_hop_reserve(c, index, bool(body["reserve"]), ctx.nodes)
+            _mid_service_call(c, index, lambda: cm.set_hop_reserve(c, index, bool(body["reserve"]), ctx.nodes))
         if "parallel" in body:                   # the whole list of the hop's parallel reserve nodes
             if not isinstance(body["parallel"], list) or not all(isinstance(x, str) for x in body["parallel"]):
                 raise HTTPException(422, "parallel: список id прокси")
@@ -2847,16 +3633,20 @@ def move_hop(cid: str, index: int, body: dict = Body(...)):
     with _lock:
         ctx = Ctx()
         c, _h = ctx.hop_at(cid, index)
-        if cm.is_service(c):
-            raise conflict(cm.SERVICE_LOCKED)
         delta = int(body.get("delta") or 0)
+        if cm.is_service(c):
+            if not (_is_service_mid(c, index) and _is_service_mid(c, index + delta)):
+                raise conflict(cm.SERVICE_LOCKED)
         if not cm.move_hop(c, index, delta):
             raise conflict("нельзя сдвинуть звено")
         for k in (index, index + delta):
-            why = cm.hop_problem(c["hops"], k, c["hops"][k], ctx.nodes, ctx.apps, chain_id=cid)
+            why = _hop_problem_for_chain(c, c["hops"], k, c["hops"][k], "replace", ctx.nodes, ctx.apps, cid)
             if why:
                 raise conflict(why)
         ctx.save()
+        if cm.is_service(c):
+            _ensure_service_node_hop(ctx, cid)
+            _wake_restart_live(cid)
         return ctx.out(cid)
 
 
@@ -2866,6 +3656,8 @@ def hop_auto(cid: str, index: int, body: dict = Body(...), unit: str = ""):
     with _lock:
         ctx = Ctx(unit)
         c, h = ctx.hop_at(cid, index)
+        if _is_service_exit(c, index):
+            raise conflict(cm.SERVICE_LOCKED)
         _hop_auto(c, h, index, body)
         ctx.save()
         return ctx.out(cid)
@@ -2886,20 +3678,26 @@ def hop_sets(cid: str, index: int, body: dict = Body(...), unit: str = ""):
     with _lock:
         ctx = Ctx(unit)
         c, _h = ctx.hop_at(cid, index)
+        was_mid = _is_service_mid(c, index)
         _hop_sets(ctx, c, index, list(body.get("set_ids") or []))
         ctx.save()
+        if was_mid:
+            _ensure_service_node_hop(ctx, cid)
+            _wake_restart_live(cid)
         return ctx.out(cid)
 
 
 def _hop_sets(ctx: Ctx, c: dict, index: int, ids: list) -> None:
+    if _is_service_exit(c, index):
+        raise conflict(cm.SERVICE_LOCKED)
     try:
         if ids:
-            why = cm.sets_problem(c, index, ids, ctx.data, ctx.nodes)
+            why = _mid_service_call(c, index, lambda: cm.sets_problem(c, index, ids, ctx.data, ctx.nodes))
             if why:
                 raise conflict(why)
-            cm.bind_sets(ctx.data, c, index, ids, ctx.nodes)
+            _mid_service_call(c, index, lambda: cm.bind_sets(ctx.data, c, index, ids, ctx.nodes))
         else:
-            cm.bind_set(ctx.data, c, index, "", ctx.nodes)
+            _mid_service_call(c, index, lambda: cm.bind_set(ctx.data, c, index, "", ctx.nodes))
     except (ValueError, IndexError) as e:
         raise conflict(e)
 
@@ -2912,10 +3710,27 @@ def hop_next(cid: str, index: int, unit: str = ""):
     with _lock:
         ctx = Ctx(unit)
         c, h = ctx.hop_at(cid, index)
+        if _is_service_exit(c, index):
+            raise conflict(cm.SERVICE_LOCKED)
         if h.get("lock"):
             raise conflict("звено закреплено 🔒")
+        was_mid = _is_service_mid(c, index)
         try:
-            sid = cm.next_set_node(ctx.data, c, index, ctx.nodes, ctx.apps)
+            try:
+                sid = cm.next_set_node(ctx.data, c, index, ctx.nodes, ctx.apps)
+            except ValueError:
+                if not was_mid:
+                    raise
+                orig_svc = c.pop("service", None)
+                h0 = (c.get("hops") or [{}])[0]
+                orig_ps = h0.pop("pool_source", None) if isinstance(h0, dict) else None
+                try:
+                    sid = cm.next_set_node(ctx.data, c, index, ctx.nodes, ctx.apps)
+                finally:
+                    if orig_svc is not None:
+                        c["service"] = orig_svc
+                    if orig_ps is not None and isinstance(h0, dict):
+                        h0["pool_source"] = orig_ps
         except (ValueError, IndexError) as e:
             raise conflict(e)
         new = cm.hop("proxy", sid)
@@ -2923,6 +3738,9 @@ def hop_next(cid: str, index: int, unit: str = ""):
             new["type"] = h["type"]
         _replace(ctx, c, index, new)
         ctx.save()
+        if was_mid:
+            _ensure_service_node_hop(ctx, cid)
+            _wake_restart_live(cid)
         out = ctx.out(cid)
         out["picked"] = sid
         return out
@@ -2937,24 +3755,29 @@ def hop_menu(cid: str, index: int, unit: str = ""):
 
         def probe(fn, *a):
             try:
-                fn(copy.deepcopy(c), index, *a)
+                p = copy.deepcopy(c)
+                _mid_service_call(p, index, lambda: fn(p, index, *a))
                 return None
             except (ValueError, IndexError) as e:
                 return str(e)
         hops = c["hops"]
         wg = cm.wg_conflicts(c, ctx.nodes, ctx.apps)
+        is_mid = _is_service_mid(c, index)
         return {
             "hop_id": h.get("id"), "service": cm.is_service(c),
-            "types": {t_: cm.type_problem(c, index, t_) or None for t_ in cm.HOP_TYPES},
+            "types": {t_: _mid_service_call(c, index, lambda t_=t_: cm.type_problem(c, index, t_)) or None
+                      for t_ in cm.HOP_TYPES},
             "current_type": cm.hop_type(h, ctx.nodes, ctx.apps) or None,
-            "lock": cm.lock_reason(c, index) or None,
+            "lock": _lock_reason_for(c, index) or None,
             "socket": probe(cm.set_hop_socket, True), "fast": probe(cm.set_hop_fast, True),
             "reserve": probe(lambda ch, i, on: cm.set_hop_reserve(ch, i, on, ctx.nodes), True),
             "auto": probe(cm.set_hop_auto, True, h.get("pool") or []),
-            "left": None if index > 0 and not cm.is_service(c) else "нельзя",
-            "right": None if index < len(hops) - 1 and not cm.is_service(c) else "нельзя",
-            "remove": None if len(hops) > 1 and not cm.is_service(c) else "нельзя",
-            "sets_for": [s["id"] for s in cm.sets_for(ctx.data, hop_=h, nodes=ctx.nodes)],
+            "left": None if (index > 0 and not cm.is_service(c)) or (is_mid and _is_service_mid(c, index - 1)) else "нельзя",
+            "right": None if (index < len(hops) - 1 and not cm.is_service(c)) or (is_mid and _is_service_mid(c, index + 1)) else "нельзя",
+            "remove": None if (len(hops) > 1 and not cm.is_service(c)) or is_mid else "нельзя",
+            "sets_for": [s["id"] for s in _mid_service_call(
+                c, index, lambda: cm.sets_for_hop(ctx.data, c, index, nodes=ctx.nodes)
+            )],
             "wg_conflicts": [cm.conflict_text(x) for x in wg],
             "wg_conflict_items": [{"index": x.get("index"), "sid": x.get("sid"), "port": x.get("port") or None,
                                    "running": bool(x.get("running")), "apps": list(x.get("apps") or []),
@@ -2993,11 +3816,12 @@ def candidates(cid: str, index: int, mode: str = "insert", type: str = "", unit:
             return rows
         base = hops if mode == "replace" else hops[:index] + [{"kind": "proxy", "ref": "<new hop>"}] + hops[index:]
         out = []
+        chain_id = "" if cid == "new" else cid
         for n in ctx.nodes:
             if type and n.get("proto") != type:
                 continue
-            why = cm.hop_problem(base, index, cm.hop("proxy", n["sid"]), ctx.nodes, ctx.apps,
-                                 chain_id="" if cid == "new" else cid)
+            why = _hop_problem_for_chain(c, base, index, cm.hop("proxy", n["sid"]), mode,
+                                         ctx.nodes, ctx.apps, chain_id)
             if not why and cid != "new" and callable(getattr(cm, "chain_geo_problem", None)):
                 why = cm.chain_geo_problem(c, n["sid"], ctx.nodes)
             out.append(dict(node_json(n), problem=why or None))
@@ -3034,16 +3858,86 @@ def _unit_par_clash(ctx: "Ctx", index: int, sid: str) -> str:
 
 @app.post("/api/chains/{cid}/hops/{index}/parallel")
 def add_parallel(cid: str, index: int, body: dict = Body(...), unit: str = ""):
-    """{sid} - "＋ параллельно": a parallel reserve node of hop `index` (chains_model.add_parallel: at most
-    MAX_PARALLEL; 409 with the reason - the hop cannot run one / the proxy does not fit). The mod restarts the chain
-    once with the new level; then a dead member is left without a restart. `?unit=<uid>` (index 0): the OWN reserve
-    list of that failover unit's hop 1 (18.11.2026: every sub-chain / unit has its own; answers with its view)."""
-    sid = str((body or {}).get("sid") or "").strip()
-    if not sid:
-        raise HTTPException(422, "sid: id прокси")
+    """{sid?, sets?} - "＋ параллельно": a parallel reserve node of hop `index` (chains_model.add_parallel /
+    add_parallel_sets: at most MAX_PARALLEL; 409 with the reason - the hop cannot run one / the proxy does not fit).
+    When `sets` (non-empty list of favorites set ids) is passed, picks a fitting proxy (or uses `sid`) and binds those
+    favorites sets to the parallel reserve slot. `?unit=<uid>` (index 0): the OWN reserve list of that failover unit."""
+    if not isinstance(body, dict):
+        raise HTTPException(422, "ожидается объект {sid?, sets?}")
+    sid = str(body.get("sid") or "").strip()
+    raw_sets = body.get("sets")
+    sets: list[str] = []
+    if raw_sets is not None:
+        if not isinstance(raw_sets, list) or not all(isinstance(x, str) for x in raw_sets):
+            raise HTTPException(422, "sets: список id наборов")
+        sets = [x.strip() for x in raw_sets if x.strip()]
+    if not sid and not sets:
+        raise HTTPException(422, "sid: id прокси или sets: список id наборов")
     with _lock:
         ctx = Ctx(unit)
         c, _h = ctx.hop_at(cid, index)
+        if sets:
+            if sid:
+                clash = _unit_par_clash(ctx, index, sid)
+                if clash:
+                    raise conflict(clash)
+            fn = getattr(cm, "add_parallel_sets", None)
+            if callable(fn):
+                kw: dict[str, Any] = {
+                    "sid": sid,
+                    "nodes": ctx.nodes,
+                    "apps_data": ctx.apps,
+                    "front": chain_front_runs(c),
+                    **_par_kw(),
+                    **rsv_kw(ctx.data, fn),
+                }
+                kw = {k: v for k, v in kw.items() if k != "data" and _accepts(fn, k)}
+                try:
+                    if not sid and ctx._unit_at is not None and index == 0:
+                        cand_fn = getattr(cm, "parallel_set_candidates", None)
+                        if callable(cand_fn):
+                            ckw = {k: v for k, v in kw.items() if k not in ("sid", "data") and _accepts(cand_fn, k)}
+                            cands = cand_fn(ctx.data, c, index, sets, **ckw)
+                            picked = next((x for x in cands if not _unit_par_clash(ctx, index, x)), "")
+                            if not picked:
+                                raise ValueError("в выбранных наборах нет подходящего прокси для резерва")
+                            kw["sid"] = picked
+                    fn(ctx.data, c, index, sets, **kw)
+                except (ValueError, IndexError) as e:
+                    raise conflict(e)
+            else:
+                clean_sets: list[str] = []
+                for x in sets:
+                    if cm.find_set(ctx.data, x) is None:
+                        raise conflict("нет такого набора")
+                    if x not in clean_sets:
+                        clean_sets.append(x)
+                picked = sid
+                if not picked:
+                    union = cm.set_union(ctx.data, clean_sets, ctx.nodes)
+                    front = chain_front_runs(c)
+                    pkw = _par_kw()
+                    rkw = rsv_kw(ctx.data, cm.parallel_candidate_problem)
+                    valid = [x for x in union
+                             if not cm.parallel_candidate_problem(c, index, x, ctx.nodes, ctx.apps, front, **pkw, **rkw)
+                             and not _unit_par_clash(ctx, index, x)]
+                    if index == 0:
+                        valid.sort(key=lambda x: 0 if (cm._node(ctx.nodes, x) or {}).get("running") else 1)
+                    if not valid:
+                        raise conflict("в выбранных наборах нет подходящего прокси для резерва")
+                    picked = valid[0]
+                try:
+                    cm.add_parallel(c, index, picked, ctx.nodes, ctx.apps, chain_front_runs(c), **_par_kw(),
+                                    **rsv_kw(ctx.data, cm.add_parallel))
+                except (ValueError, IndexError) as e:
+                    raise conflict(e)
+                ps_key = str(getattr(cm, "PARALLEL_SETS_KEY", "parallel_sets"))
+                ps = c["hops"][index].setdefault(ps_key, {})
+                if isinstance(ps, dict):
+                    ps[picked] = clean_sets
+            ctx.save()
+            _wake_restart_live(cid)
+            return ctx.out(cid)
         clash = _unit_par_clash(ctx, index, sid)
         if clash:
             raise conflict(clash)
@@ -3064,6 +3958,12 @@ def remove_parallel(cid: str, index: int, sid: str, unit: str = ""):
         c, _h = ctx.hop_at(cid, index)
         if not cm.remove_parallel(c, index, sid):
             raise HTTPException(404, f"у звена {index + 1} нет резервного узла {sid}")
+        ps_key = str(getattr(cm, "PARALLEL_SETS_KEY", "parallel_sets"))
+        ps = c["hops"][index].get(ps_key)
+        if isinstance(ps, dict) and sid in ps:
+            ps.pop(sid, None)
+            if not ps:
+                c["hops"][index].pop(ps_key, None)
         ctx.save()
         return ctx.out(cid)
 
@@ -3983,7 +4883,8 @@ def reserve_json(ctx: "Ctx", n: int = 1) -> dict:
                 if not sids:
                     continue
                 via = "reserve" if sid_n in own else "own" if own or sid_n not in (lv or []) else "pool"
-                rows = parallel_json(hh, ctx.nodes, ctx.apps, pp or {}, chain_parallel_problem(c, i, front), lv, rsvs)
+                rows = parallel_json(hh, ctx.nodes, ctx.apps, pp or {}, chain_parallel_problem(c, i, front), lv, rsvs,
+                                     data=data)
                 applied.append({"cid": c["id"], "name": c.get("name") or c["id"], "hop": i, "index": i,
                                 "unit": uid, "via": via, "state": _applied_state(rows, via, sid_n),
                                 "role": cm.role(i, len(cj_hops)), "label": cm.hop_title(hh, ctx.nodes, ctx.apps),
@@ -4173,14 +5074,39 @@ def delete_system_tun_direct(sid: str):
         return _direct_reply()
 
 
+_SYSTUN_PUT_KEYS = {"enabled", "port", "tun_name", "main2_enabled", "port2", "tun_slot", "chains_slot"}
+
+
+def _parse_systun_port(v: Any) -> int:
+    if isinstance(v, bool) or not isinstance(v, (int, str)) or not str(v).strip().isdigit():
+        raise HTTPException(422, SYSTUN_PORT_BAD)
+    port = int(str(v).strip())
+    if not SYSTUN_PORT_MIN <= port <= SYSTUN_PORT_MAX:
+        raise HTTPException(422, SYSTUN_PORT_BAD)
+    return port
+
+
+def _parse_systun_slot(v: Any, field: str) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or v not in (1, 2):
+        raise HTTPException(422, f"{field}: 1 или 2")
+    return v
+
+
 @app.put("/api/settings/system_tun")
 def put_system_tun(body: dict = Body(...)):
-    """{enabled?: bool, port?: int} - stored in settings "system_tun" (tun_name is shown only, never changed here).
-    422 - a bad value, 409 - the port is taken by a node / chain / bridge / System / Work Proxy / the Telegram proxy.
-    The main node chain: chains_model.ensure_system_tun_chain (made at the first switch-on, its port follows the
-    setting, first in the list); live - the core restarts its front + TUN on a port change."""
-    if not isinstance(body, dict) or not ({"enabled", "port"} & set(body)):
-        raise HTTPException(422, "нужно enabled и/или port")
+    """{enabled?, port?, tun_name?, main2_enabled?, port2?, tun_slot?, chains_slot?} - stored in settings "system_tun".
+    422 - bad value/type, 409 - port conflict or selecting slot 2 while main2_enabled is false.
+    Manages Main Node 1 ("service": "system_tun") and Main Node 2 ("service": "system_tun_2"), and independent
+    role selection for system TUN (tun_slot) and chains (chains_slot)."""
+    if not isinstance(body, dict) or not (_SYSTUN_PUT_KEYS & set(body)):
+        raise HTTPException(422, "нужно хотя бы одно поле настройки system_tun")
+    tun_slot_changed = False
+    chains_slot_changed = False
+    port2_changed = False
+    main2_toggled_on = False
+    main2_toggled_off = False
+    c2_id: Optional[str] = None
+    affected_live_cids: list[str] = []
     with _lock:
         ctx = Ctx()
         cur = systun_settings()
@@ -4189,47 +5115,159 @@ def put_system_tun(body: dict = Body(...)):
             if not isinstance(body["enabled"], bool):
                 raise HTTPException(422, "enabled: true или false")
             new["enabled"] = body["enabled"]
+        if "tun_name" in body:
+            tn = body["tun_name"]
+            if not isinstance(tn, str):
+                raise HTTPException(422, "tun_name: строка")
+            tn = tn.strip()
+            if not tn or len(tn) > 32 or not all(ch.isalnum() or ch in "-_." for ch in tn):
+                raise HTTPException(422, "tun_name: 1–32 символа (буквы, цифры, - _ .)")
+            new["tun_name"] = tn
+        if "main2_enabled" in body:
+            if not isinstance(body["main2_enabled"], bool):
+                raise HTTPException(422, "main2_enabled: true или false")
+            new["main2_enabled"] = body["main2_enabled"]
         if "port" in body:
-            v = body["port"]
-            if isinstance(v, bool) or not isinstance(v, (int, str)) or not str(v).strip().isdigit():
-                raise HTTPException(422, SYSTUN_PORT_BAD)
-            port = int(str(v).strip())
-            if not SYSTUN_PORT_MIN <= port <= SYSTUN_PORT_MAX:
-                raise HTTPException(422, SYSTUN_PORT_BAD)
-            if port != cur["port"]:
-                c = systun_chain(ctx.data)
-                why = systun_port_problem(port, ctx.data, ctx.nodes, own=c["id"] if c else "", current=cur["port"])
+            new["port"] = _parse_systun_port(body["port"])
+        if "port2" in body:
+            new["port2"] = _parse_systun_port(body["port2"])
+        req_tun_slot = _parse_systun_slot(body["tun_slot"], "tun_slot") if "tun_slot" in body else None
+        req_chains_slot = _parse_systun_slot(body["chains_slot"], "chains_slot") if "chains_slot" in body else None
+
+        if (req_tun_slot == 2 or req_chains_slot == 2) and not new["main2_enabled"]:
+            raise conflict(SYSTUN2_ENABLE_FIRST)
+        if not new["main2_enabled"]:
+            new["tun_slot"] = 1
+            new["chains_slot"] = 1
+        else:
+            if req_tun_slot is not None:
+                new["tun_slot"] = req_tun_slot
+            if req_chains_slot is not None:
+                new["chains_slot"] = req_chains_slot
+
+        # Port collision checks
+        if "port2" in body:
+            if {new["port2"], cm.http_port(new["port2"])} & {new["port"], cm.http_port(new["port"])}:
+                raise conflict("Порт Главного узла 2 совпадает с портом Главного узла 1")
+            if new["port2"] != cur["port2"]:
+                c2_cur = systun_chain(ctx.data, slot=2)
+                why = systun_port_problem(new["port2"], ctx.data, ctx.nodes,
+                                          own=c2_cur["id"] if c2_cur else "", current=cur["port2"])
                 if why:
                     raise conflict(why)
-            new["port"] = port
+        if "port" in body:
+            if new["main2_enabled"] and ({new["port"], cm.http_port(new["port"])} & {new["port2"], cm.http_port(new["port2"])}):
+                raise conflict("Порт Главного узла 1 совпадает с портом Главного узла 2")
+            if new["port"] != cur["port"]:
+                c1_cur = systun_chain(ctx.data, slot=1)
+                why = systun_port_problem(new["port"], ctx.data, ctx.nodes,
+                                          own=c1_cur["id"] if c1_cur else "", current=cur["port"])
+                if why:
+                    raise conflict(why)
+            if not new["main2_enabled"] and new["port"] == new["port2"]:
+                new["port2"] = new["port"] + 1 if new["port"] < SYSTUN_PORT_MAX else SYSTUN_DEFAULTS["port2"]
+
+        tun_slot_changed = (new["tun_slot"] != cur["tun_slot"])
+        chains_slot_changed = (new["chains_slot"] != cur["chains_slot"])
+        port2_changed = (new["port2"] != cur["port2"])
+        main2_toggled_on = (new["main2_enabled"] and not cur["main2_enabled"])
+        main2_toggled_off = (not new["main2_enabled"] and cur["main2_enabled"])
+
         raw = B.get(SYSTUN_KEY, None)
         stored = dict(raw) if isinstance(raw, dict) else {}
-        stored.update(enabled=new["enabled"], port=new["port"], tun_name=cur["tun_name"])
+        stored.update(
+            enabled=new["enabled"],
+            port=new["port"],
+            tun_name=new["tun_name"],
+            main2_enabled=new["main2_enabled"],
+            port2=new["port2"],
+            tun_slot=new["tun_slot"],
+            chains_slot=new["chains_slot"],
+        )
         if stored != raw:
             B.set_(SYSTUN_KEY, stored)
             after_write()
-        # the core model (chains_model.ensure_system_tun_chain): made at the first switch-on, port follows the setting
+
+        # Main Node 1: chains_model.ensure_system_tun_chain
         ensure = getattr(cm, "ensure_system_tun_chain", None)
+        filled = False
+        changed1 = False
         if callable(ensure):
-            # sandbox (no host, no probe): the first switch-on fills the direct set with an imitated probe - the core
-            # makes the chain only when the set is not empty (a set emptied by the user stays empty)
-            filled = False
-            if (not live() and new["enabled"] and callable(getattr(cm, "apply_direct_probe", None))
+            if (not live() and (new["enabled"] or new["main2_enabled"])
+                    and callable(getattr(cm, "apply_direct_probe", None))
                     and cm.direct_set(ctx.data) is None):
                 _sb_probe_apply(ctx.data, ctx.nodes)
                 filled = True
-            had = systun_chain(ctx.data) is not None
+            had1 = systun_chain(ctx.data, slot=1) is not None
             try:
-                c, changed = ensure(ctx.data, ctx.nodes, port=new["port"], enabled=new["enabled"])
+                c1, changed1 = ensure(ctx.data, ctx.nodes, port=new["port"], enabled=new["enabled"])
             except Exception:
-                c, changed = None, False
-            if changed or filled:
-                # sandbox: only a chain made just now starts stopped - an existing (warm) main node is never put
-                # down by the switch (17.11.2026: the switch-on reuses its running units)
-                if changed and c is not None and not had and not live():
-                    B.rt.set_down(c["id"])
-                ctx.save()
-        return systun_json(ctx.data, ctx.nodes, ctx.apps)
+                c1, changed1 = None, False
+            if changed1 and c1 is not None and not had1 and not live():
+                B.rt.set_down(c1["id"])
+
+        # Main Node 2: ensure when enabled, or keep port2 synced if chain2 exists
+        c2 = systun_chain(ctx.data, slot=2)
+        changed2 = False
+        if new["main2_enabled"] or (c2 is not None and port2_changed):
+            c2, changed2 = _ensure_main2(ctx.data, ctx.nodes, new["port2"], new["main2_enabled"])
+
+        if changed1 or changed2 or filled:
+            ctx.save()
+
+        # Re-read chain2 after save
+        c2 = systun_chain(ctx.data, slot=2)
+        c2_id = c2["id"] if c2 else None
+
+        if not live():
+            if c2 is not None:
+                if new["main2_enabled"] and c2.get("hops"):
+                    if main2_toggled_on or port2_changed or B.rt.rt(c2)["state"] == "down":
+                        B.rt.set_up(c2["id"], c2)
+                elif main2_toggled_off:
+                    B.rt.stop_chain(c2["id"], c2)
+            # Sync MockRuntime's active Main Node for chains ('@main') immediately
+            ctx.data = load_data()
+        else:
+            if chains_slot_changed:
+                raw_ids_now = _systun_raw_ids()
+                for ch in ctx.data.get("chains") or []:
+                    if is_systun(ch, raw_ids_now):
+                        continue
+                    h0_ref = str(((ch.get("hops") or [{}])[0]).get("ref") or "")
+                    if (h0_ref == MAIN_PARALLEL_ID or chain_parallel(ch) or chain_through_main(ch, raw_ids_now)):
+                        if rt_of(ch).get("running"):
+                            affected_live_cids.append(ch["id"])
+
+        res = systun_json(ctx.data, ctx.nodes, ctx.apps)
+
+    # Live side effects (outside _lock, best-effort, never 500)
+    if live():
+        if tun_slot_changed and res.get("enabled"):
+            try:
+                from main_ui import ctx as mctx
+                mctx.host().call("settings.system_tun_retry", {"force_tick": True})
+            except Exception:                        # noqa: BLE001
+                pass
+        mod = getattr(B.rt, "client", None) or B.mod
+        if mod is not None:
+            try:
+                if main2_toggled_on and c2_id:
+                    mod.refresh()
+                    mod.start(c2_id)
+                elif main2_toggled_off and c2_id:
+                    mod.stop(c2_id)
+                elif port2_changed and c2_id and res.get("main2_enabled"):
+                    mod.refresh()
+                    mod.restart([c2_id])
+                if chains_slot_changed and affected_live_cids:
+                    mod.refresh()
+                    mod.restart(affected_live_cids)
+            except Exception:                        # noqa: BLE001
+                pass
+        if B.rt is not None and hasattr(B.rt, "wake"):
+            B.rt.wake()
+    return res
 
 
 # service On-Bridge chain: bridge hop menu
@@ -4285,6 +5323,27 @@ def bridge_exclude(cid: str, body: dict = Body(...), unit: str = ""):
 def bridge_drop(cid: str, unit: str = ""):
     return _bridge(cid, lambda ctx, node: cm.drop_current_bridge(ctx.data, node, ctx.nodes), recheck=True,
                    unit=unit)
+
+
+@app.post("/api/chains/{cid}/bridge/restore")
+def bridge_restore(cid: str, body: dict = Body(default={})):
+    """Restore a proxy bridge on a bridgeless service On-Bridge chain: {ref?: str} -> Chain."""
+    ref = str((body or {}).get("ref") or "").strip()
+    with _lock:
+        ctx = Ctx()
+        c = ctx.chain(cid)
+        if not cm.is_service(c):
+            raise conflict("не служебная цепочка On-Bridge")
+        fn = getattr(cm, "restore_onbridge_bridge", None)
+        if not callable(fn):
+            raise conflict(cm.SERVICE_LOCKED)
+        try:
+            fn(ctx.data, cid, ctx.nodes, ref=ref)
+        except (ValueError, KeyError) as e:
+            raise conflict(str(e).strip("'"))
+        ctx.save()
+        _wake_restart_live(cid)
+        return ctx.out(cid)
 
 
 # apps of a chain ("+ App.exe" page)
@@ -4394,6 +5453,10 @@ def sandbox_reset():
         B.set_(TUN_TETHERING_KEY, False)
     if B.get(SPEED_KEY, chain_speed.DEFAULT) != chain_speed.DEFAULT:
         B.set_(SPEED_KEY, chain_speed.DEFAULT)
+    raw_st = B.get(SYSTUN_KEY, None)
+    if isinstance(raw_st, dict) and (raw_st.get("main2_enabled") or raw_st.get("tun_slot") == 2 or raw_st.get("chains_slot") == 2):
+        st_clean = dict(raw_st, main2_enabled=False, tun_slot=1, chains_slot=1)
+        B.set_(SYSTUN_KEY, st_clean)
     B.rt.clear()
     _SPEED_RUNNING.clear()
     return {"ok": True}
@@ -4462,14 +5525,34 @@ def sandbox_donor(body: dict = Body(...)):
         fn = getattr(cm, "donor_pick", None)
         if not callable(fn):
             return {"donor": None, "problem": DONOR_OLD}
-        lent = [d["sid"] for x in rt.donors.values() for d in x.values()]
+        ids = _systun_raw_ids()
+        is_main = is_systun(c, ids)
+        is_rsv = is_reserve(c)
+        if is_main:
+            # Main is never blocked by Reserve-held donors
+            lent = [d["sid"] for ocid, x in rt.donors.items()
+                    if not is_reserve(cm.find(ctx.data, ocid)) for d in x.values()]
+        else:
+            lent = [d["sid"] for x in rt.donors.values() for d in x.values()]
+        skip = (sorted(cm.main_protected_sids(ctx.data))
+                if (is_rsv and callable(getattr(cm, "main_protected_sids", None))) else ())
         try:
-            pick = fn(ctx.data, c, hop, ctx.nodes, ctx.apps, _mock_states(ctx.data), unit=unit, skip=(), lent=lent)
+            pick = fn(ctx.data, c, hop, ctx.nodes, ctx.apps, _mock_states(ctx.data), unit=unit, skip=skip, lent=lent)
         except Exception as e:                   # noqa: BLE001 - the model's reason
             return {"donor": None, "problem": str(e) or DONOR_NONE}
         if not pick:
             return {"donor": None, "problem": DONOR_NONE}
-        d = {"sid": str(pick.get("sid") or ""), "from": pick.get("from_cid"), "from_name": pick.get("from_name"),
+        picked_sid = str(pick.get("sid") or "")
+        if is_main and picked_sid:
+            # Main preempts any Reserve donor currently holding picked_sid
+            for ocid in list(rt.donors):
+                if ocid != cid and is_reserve(cm.find(ctx.data, ocid)):
+                    for okey in [k for k, vd in (rt.donors.get(ocid) or {}).items()
+                                 if isinstance(vd, dict) and vd.get("sid") == picked_sid]:
+                        rt.donors[ocid].pop(okey, None)
+                    if not rt.donors.get(ocid):
+                        rt.donors.pop(ocid, None)
+        d = {"sid": picked_sid, "from": pick.get("from_cid"), "from_name": pick.get("from_name"),
              "from_hop": pick.get("from_hop"), "mode": "via" if pick.get("mode") == "via" else "member",
              "since": time.time(), "ok": True, "ms": pick.get("ms") if isinstance(pick.get("ms"), int) else None,
              "active": True}

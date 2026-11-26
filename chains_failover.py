@@ -89,7 +89,8 @@ def _solo_candidate(chain: dict) -> bool:
     settings (normalize): node mode, hop 1 a proxy, its own true or a service chain not switched off by itself."""
     cm = _cm()
     hops = chain.get("hops") or []
-    if has_subs(chain) or not hops or hops[0].get("kind") != "proxy" or cm.is_system_tun(chain):
+    if (has_subs(chain) or not hops or hops[0].get("kind") != "proxy" or cm.is_system_tun(chain)
+            or cm.is_bridgeless_onbridge(chain)):
         return False
     if not cm.node_index(chain):
         # no node hop: no front of its own. A chain whose exit is the socket of a node riding another chain
@@ -269,6 +270,8 @@ def _problem(chain: Optional[dict], nodes=(), apps_data=None) -> str:
     if hops[0].get("lock"):
         return "bridge1 закреплён 🔒: сабцепочке нечего подбирать"
     cm = _cm()
+    if cm.is_bridgeless_onbridge(c):
+        return "у цепочки убран прокси-мост: сабцепочки не поддерживаются"
     if any(cm.hop_reserve(h) for h in hops[1:]):
         return "резервные звенья (приватные копии) с сабцепочками не поддерживаются"
     if has_openvpn(c, nodes):
@@ -643,7 +646,7 @@ def clean(raw: dict, chain: dict, seen_ports: set, seen_bridges: set) -> None:
     cm = _cm()
     hops = chain.get("hops") or []
     subs_raw = raw.get("subs") if isinstance(raw.get("subs"), list) else []
-    if not hops or hops[0].get("kind") != "proxy":
+    if not hops or hops[0].get("kind") != "proxy" or cm.is_bridgeless_onbridge(chain):
         return
     seen_ids: set[str] = set()
 
@@ -695,8 +698,12 @@ def clean(raw: dict, chain: dict, seen_ports: set, seen_bridges: set) -> None:
             mine = [x for x in mine if x != ref][:cm.MAX_PARALLEL]
             if mine:
                 h[cm.PARALLEL_KEY] = mine
+                merged_ps = dict(cm.hop_parallel_sets(hops[0]))
+                merged_ps.update(cm.hop_parallel_sets(h))
+                cm._store_parallel_sets(h, merged_ps)
             else:
                 h.pop(cm.PARALLEL_KEY, None)
+                h.pop(cm.PARALLEL_SETS_KEY, None)
         subs.append({"id": sid, "ref": ref, "port": sp, "bridge_port": sb, "hop": h, PAR_OWN: True})
     if subs:
         chain["unit"] = {"id": mid, "port": p, "bridge_port": b}

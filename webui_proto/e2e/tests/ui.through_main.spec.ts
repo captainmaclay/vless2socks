@@ -80,9 +80,9 @@ test("Through Главный TUN and Параллельный Главный у�
   const errs = watchConsole(page);
   await open(page);
 
-  // Create a 1-hop ordinary chain
+  // Create a 1-hop ordinary chain (pick a node not used by the Main Node chain-0)
   await page.getByTestId("btn-new-chain").click();
-  await page.getByTestId("dlg-picker").locator('[data-testid="picker-node"]:not([data-disabled="true"])').first().click();
+  await page.getByTestId("dlg-picker").getByText("KZ Almaty · мост").click();
   await expect(page.getByTestId("dlg-picker")).toBeHidden();
   const d = L(page).detail();
   await expect(d.getByTestId("hop-card")).toHaveCount(1);

@@ -27,6 +27,7 @@ from host_web.nodes import find
 
 VIEW_KEY = "webui_main.overview"
 LIST, GROUPS = proxy_groups.VIEW_LIST, proxy_groups.VIEW_GROUPS
+TELEGRAM_CATEGORY_ID = getattr(proxy_groups, "TELEGRAM_CATEGORY_ID", "sys:telegram")
 UNSORTED = "__unsorted__"
 
 
@@ -369,6 +370,76 @@ def _pool(app, v: dict):
     return ws, pool, base, groups, member_ids, sets
 
 
+def _tg_chains() -> list[dict]:
+    """Chains marked ``telegram_proxy: True`` (never raises)."""
+    try:
+        import chains_model
+        loader = getattr(chains_model, "load_cached", None) or chains_model.load
+        return chains_model.telegram_proxy_chains(loader())
+    except Exception:
+        return []
+
+
+def _chain_running(app, cid: str, port: int, st_map: dict) -> bool:
+    st = st_map.get(cid) if isinstance(st_map, dict) else None
+    if isinstance(st, dict) and "running" in st:
+        return bool(st.get("running"))
+    cached = getattr(app, "_tg_chain_up", None)
+    if isinstance(cached, dict) and port in cached:
+        return bool(cached[port])
+    if port > 0:
+        try:
+            import socket
+            with socket.create_connection(("127.0.0.1", port), timeout=0.03):
+                return True
+        except OSError:
+            return False
+    return False
+
+
+def _tg_chain_cards(app, section: str) -> list[dict]:
+    """Read-only CardRow entries for chains marked ``telegram_proxy: True`` (shown in sys:telegram)."""
+    chains = _tg_chains()
+    if not chains:
+        return []
+    try:
+        import chains_model
+        st_map = chains_model.load_state() or {}
+    except Exception:
+        st_map = {}
+    cards: list[dict] = []
+    for c in chains:
+        try:
+            cid = str(c.get("id") or "")
+            if not cid:
+                continue
+            name = str(c.get("name") or cid)
+            try:
+                port = int(c.get("port") or 0)
+            except (TypeError, ValueError):
+                port = 0
+            running = _chain_running(app, cid, port, st_map)
+            dot = "up" if running else "down"
+            cards.append({
+                "kind": "card", "is_chain": True, "chain_id": cid, "sid": f"chain:{cid}",
+                "section": section, "port": port, "dot": dot, "order": 999999, "order_text": "⛓",
+                "name": name,
+                "ports": (f"SOCKS :{port} · HTTP :{port + 10000}" if port else "Порт не назначен"),
+                "geo": "", "geo_color": None, "ip": "", "ip_today": False,
+                "globe": "gray", "globe_state": "idle",
+                "bridge": None, "bridge_text": "", "bridge_click": None,
+                "badges": [
+                    {"text": "⛓ Цепочка", "color": "blue", "kind": "chain", "click": {"kind": "chain", "chain": cid}},
+                    {"text": "✈ TelegramProxy", "color": "peach", "kind": "telegram"},
+                ],
+                "toggle": {"label": "Стоп" if running else "Старт", "state": "stop" if running else "start"},
+                "running": running, "transitioning": False, "reserved": "", "system_proxy": False,
+            })
+        except Exception:
+            continue
+    return cards
+
+
 def build_rows(app, v: dict, reveal: bool = False) -> tuple[list, list, dict]:
     """(rows, shown card instances in order, extra) for the web view `v`."""
     mode = v["mode"]
@@ -407,9 +478,17 @@ def build_rows(app, v: dict, reveal: bool = False) -> tuple[list, list, dict]:
     elif system_tab is not None:
         members = [inst for inst in pool if proxy_groups.in_system_category(tab_gid, inst)]
         sec = header(system_tab, members, True, system=True)
-        if not members:
+        chain_cards = _tg_chain_cards(app, sec) if tab_gid == TELEGRAM_CATEGORY_ID else []
+        if chain_cards:
+            hdr = rows[-1]
+            total = len(members) + len(chain_cards)
+            hdr["count"] = total
+            hdr["count_text"] = f"({total})"
+        if not members and not chain_cards:
             rows.append(_hint(_t(app, "system_category_empty_hint")))
         cards(members, sec)
+        if chain_cards:
+            rows.extend(chain_cards)
     elif tab_group is not None:
         members = [inst for inst in pool if tab_group["id"] in member_ids[inst]]
         sec = header(tab_group, members, True)
@@ -514,12 +593,22 @@ def watcher_state(app) -> dict:
     targets = _targets(app)
     on_ar = auto_rotation.is_enabled()
     icons = getattr(app, "PILL_ICONS", {}) or {}
+    ws = proxy_watcher.scope_ws()
+    pool = workspaces.members(ws, app.instances) if ws is not None else list(app.instances)
+    tg_cards = _tg_chain_cards(app, "")
+    tg_nodes = [i for i in pool if i.is_telegram_proxy() and proxy_watcher.has_url(i.cfg)]
+    tg_up = sum(1 for i in tg_nodes if i.running) + sum(1 for c in tg_cards if c.get("running"))
+    tg_total = len(tg_nodes) + len(tg_cards)
+    tg_state = "none" if not tg_total else ("ok" if tg_up == tg_total else ("partial" if tg_up else "down"))
     pills = []
     for p in proxy_watcher.pills(app.instances, targets, groups):
         icon = icons.get(p.key, "🗂" if p.key.startswith(proxy_watcher.WORKSPACE_PREFIX) else "📁")
-        pills.append({"key": p.key, "label": p.label, "up": p.up, "total": p.total, "state": p.state, "icon": icon})
-    ws = proxy_watcher.scope_ws()
-    pool = workspaces.members(ws, app.instances) if ws is not None else list(app.instances)
+        if p.key == proxy_watcher.FLAG_TELEGRAM:
+            pills.append({"key": p.key, "label": p.label, "up": tg_up, "total": tg_total,
+                          "state": tg_state, "icon": icon})
+        else:
+            pills.append({"key": p.key, "label": p.label, "up": p.up, "total": p.total,
+                          "state": p.state, "icon": icon})
     counts = proxy_groups.member_counts(i.cfg for i in pool)
     vless, awg = auto_rotation.get_count("vless"), auto_rotation.get_count("awg")
     rows = [{"key": proxy_watcher.ALL,
@@ -621,6 +710,21 @@ def rev(app) -> str:
         parts.append(json.dumps(app._node_tags_store().__dict__, default=str)[:20000])
     except Exception:
         pass
+    try:
+        tg_chains = _tg_chains()
+        if tg_chains:
+            import chains_model
+            try:
+                st_map = chains_model.load_state() or {}
+            except Exception:
+                st_map = {}
+            parts.append([(c.get("id"), c.get("name"), c.get("port"),
+                           (st_map.get(c.get("id")) or {}).get("running"))
+                          for c in tg_chains])
+        else:
+            parts.append(())
+    except Exception:
+        pass
     parts.append((auto_rotation.is_enabled(), _watcher_enabled(app), tuple(_targets(app))))
     return hashlib.sha1(json.dumps(parts, default=str, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
@@ -695,6 +799,8 @@ def op_tab_picker(app, args: dict) -> dict:
             count = _call(app, "_mod_section_count", cat["id"]) or 0
         else:
             count = sum(1 for inst in app.instances if proxy_groups.in_system_category(cat["id"], inst))
+            if cat["id"] == TELEGRAM_CATEGORY_ID:
+                count += len(_tg_chains())
         row = {"id": cat["id"], "title": cat["name"], "icon": cat["icon"], "count": count, "open": cat["id"] in v["tabs"]}
         (types if proxy_groups.is_type_category(cat["id"]) else system).append(row)
     return {"system": system, "types": types,

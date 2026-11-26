@@ -28,18 +28,18 @@ path that is not a program path of the chains' apps.
 | DELETE | /api/chains/{cid} | | remove_chain (409 for a service On-Bridge chain, the main node and the reserve node chain) → `{ok}` |
 | POST | /api/chains/{cid}/rename | `{name}` | rename → Chain |
 | POST | /api/chains/{cid}/clone | | clone_chain → new Chain |
-| POST | /api/chains/{cid}/hops | `{index, kind, ref}` | can_add + hop_problem + insert_hop → Chain |
-| PUT | /api/chains/{cid}/hops/{i} | `{kind, ref}` | replace_hop; for hop 1 of a service chain, set_onbridge_pool(pref) → Chain |
-| DELETE | /api/chains/{cid}/hops/{i} | | remove_hop (409 for the last hop) → Chain |
-| PATCH | /api/chains/{cid}/hops/{i} | `{socket?,fast?,reserve?,lock?,type?,ref?}` | set_hop_socket/fast/reserve/lock/type; 409 with the reason from type_problem / lock_reason / reserve_problem / the ValueError → Chain |
+| POST | /api/chains/{cid}/hops | `{index, kind, ref}` | can_add + hop_problem + insert_hop → Chain; on a service On-Bridge chain allows inserting intermediate hops at `1 <= index <= len(hops) - 1` (between hop 0 and the exit node; `node_hop` shifts to `len - 1`); `index == 0` or `index >= len(hops)` → 409 `SERVICE_LOCKED` |
+| PUT | /api/chains/{cid}/hops/{i} | `{kind, ref}` | replace_hop; on a service chain: hop 0 (`@main`/`@reserve`/`@reserve2` → `set_onbridge_carrier`, proxy on bridgeless → `restore_onbridge_bridge`, else `set_onbridge_pool`), intermediate hops `1 <= i < len - 1` replace normally, exit hop `len - 1` → 409 `SERVICE_LOCKED` → Chain |
+| DELETE | /api/chains/{cid}/hops/{i} | | remove_hop (409 for the last hop); on a service On-Bridge chain: hop 0 calls `remove_onbridge_bridge` (bridgeless over `@main` / `@reserve` / `@reserve2`, 409 if no carrier is available), intermediate hops `1 <= i < len - 1` remove normally (shifting `node_hop` to `len - 1`), exit hop `len - 1` stays 409 `SERVICE_LOCKED` → Chain |
+| PATCH | /api/chains/{cid}/hops/{i} | `{socket?,fast?,reserve?,lock?,type?,ref?}` | set_hop_socket/fast/reserve/lock/type (allowed on intermediate hops `1 <= i < len - 1` of service On-Bridge chains; exit hop stays `SERVICE_LOCKED`); 409 with the reason from type_problem / lock_reason / reserve_problem / the ValueError → Chain |
 | POST | /api/chains/{cid}/start, /stop | | live: mod START / STOP → Chain; sandbox: mock → Chain |
 | POST | /api/chains/{cid}/check | | live: CHECK cid -1 in background → `{ok, started, chain}`; sandbox: mock → Chain |
 | GET | /api/events | | SSE, see "Live mode" (events `mod`, `status` (diffs only), `changed`, `check`, `chrome`) |
 
 `ref` in PATCH is optional: it names the proxy of the new type, for when the current one is a different type.
 
-The Chain contract fields are all present. Extra Chain fields: `service`, `service_node`, `clone_of`, `named`, `apps:[{sys,label}]`, `standard`, `units:[{id,main,ref,bridge}]`, `can_add_left`, `can_add_right` (null, or the reason it is not allowed), `through_main`, `through_main_blockers`, `parallel_main`, `parallel_main_source`, `parallel_paths`, `mock`, plus the runtime extras of "Live mode" (`running`, `ping_ms`, `exit_flag`, `exit_country_name`, `checked_at`, `error`, `retry_in`, `via`, `checking`, `users`; units get `active, ok, ms, error, running, kill, via`).
-Extra Hop fields: `flag`, `role` ("bridge1".."выход"), `pool`, `sets`, `lock_reason`, `node_hop`, and runtime `running, note, error, nested, cands, fav, fav_n, reserve_n, reserve_ok, checking`. `country` is the ISO code derived from the flag.
+The Chain contract fields are all present. Extra Chain fields: `service`, `service_node`, `bridgeless` (`bool`, service On-Bridge chain whose sole bridge was removed to ride `@main` / `@reserve` / `@reserve2`), `main_slot` (`1 | 2 | null`, Main Node slot), `clone_of`, `named`, `apps:[{sys,label}]`, `standard`, `units:[{id,main,ref,bridge}]`, `can_add_left`, `can_add_right` (null, or the reason it is not allowed), `through_main`, `through_main_blockers`, `parallel_main`, `parallel_main_source`, `parallel_paths`, `telegram_proxy` (`bool`, whether the chain is marked for TelegramProxy), `mock`, plus the runtime extras of "Live mode" (`running`, `ping_ms`, `exit_flag`, `exit_country_name`, `checked_at`, `error`, `retry_in`, `via`, `checking`, `users`; units get `active, ok, ms, error, running, kill, via`).
+Extra Hop fields: `carrier` (`"@main"|"@reserve"|"@reserve2"|null`, set on a bridgeless carrier hop 0), `flag`, `role` ("bridge1".."выход"), `pool`, `sets`, `lock_reason`, `node_hop`, and runtime `running, note, error, nested, cands, fav, fav_n, reserve_n, reserve_ok, checking`. `country` is the ISO code derived from the flag.
 Extra node fields: `flag`, `port`, `bridge`, `running`.
 Extra set fields: `types`, `builtin`, `proxies`, `users`.
 
@@ -47,7 +47,7 @@ Extra set fields: `types`, `builtin`, `proxies`, `users`.
 
 | Method | Path | Body | Purpose / model call |
 |---|---|---|---|
-| PATCH | /api/chains/{cid} | `{enabled?, through_main?, parallel_main?, tun_bypass?, dup_vps?, allow_ru_by?}` | chain switches: "авто" (`auto`), "Through Главный TUN" (automated enablement → Chain + `automation:{actions,warnings}`), "Параллельный Главный узел" (automated enablement → Chain + `automation:{actions,warnings}`), "Напрямую, мимо TUN", "Дублирование через VPS" |
+| PATCH | /api/chains/{cid} | `{enabled?, through_main?, parallel_main?, tun_bypass?, dup_vps?, allow_ru_by?, telegram_proxy?}` | chain switches: "авто" (`auto`), "Through Главный TUN" (automated enablement → Chain + `automation:{actions,warnings}`), "Параллельный Главный узел" (automated enablement → Chain + `automation:{actions,warnings}`), "Напрямую, мимо TUN", "Дублирование через VPS", `allow_ru_by`, `telegram_proxy` (`bool`, 422 on non-bool; marks chain for TelegramProxy dispatcher & Overview `sys:telegram`) |
 | POST | /api/check_all | | "⟳ Проверить все": live → `{ok, started:[cid]}` (running chains, background CHECK); sandbox → `{ok, chains}` |
 | POST | /api/chains/{cid}/chrome | | "◎ Chrome": live → START if needed + chrome_launch in background → `{ok, started}`, then SSE `chrome {cid, ok, error?}`; sandbox: mock |
 | POST | /api/chains/{cid}/hops/{i}/move | `{delta:-1\|1}` | "← Влево / Вправо →" (move_hop + hop_problem) |
@@ -64,7 +64,7 @@ Extra set fields: `types`, `builtin`, `proxies`, `users`.
 | GET / POST | /api/sets | `{name, types, proxies}` | "★ Избранное": list / new_set |
 | PUT / DELETE | /api/sets/{id} | `{name?, proxies?, types?}` | update_set (+sync_sets) / remove_set |
 | GET / PUT | /api/settings/failover | `{sets}` | ⚙ "Bridge отказоустойчивости" sets (set_failover_sets) |
-| GET / PUT | /api/settings/system_tun | `{enabled?, port?}` | ⚙ "Главный узел — TUN на всю систему" → SYSTUN (see "Main node") |
+| GET / PUT | /api/settings/system_tun | `{enabled?, port?, tun_name?, main2_enabled?, port2?, tun_slot?, chains_slot?}` | ⚙ "Главный узел — TUN на всю систему" + Dual Main Node ("Главный узел 2", independent `tun_slot`/`chains_slot`) → SYSTUN (see "Main node") |
 | GET / PUT | /api/settings/tun_allow_tethering_adapters | `{enabled: bool}` | ⚙ System TUN: allow USB/Wi-Fi tethering adapters (settings `tun_allow_tethering_adapters`, default `false`, 422 non-bool; live: triggers host IPC `settings.system_tun_retry` `{force_tick: true}` when enabled while TUN is stopped; reflected in `state.tun_allow_tethering_adapters` and SSE `changed`) |
 | POST | /api/settings/system_tun/direct/refresh | | "Обновить прямые": start the direct probe → `{direct_set (probing: true), direct_candidates}` |
 | POST | /api/settings/system_tun/direct | `{sid}` | add a VLESS proxy to the direct set by hand → `{direct_set, direct_candidates}`; 400 |
@@ -74,6 +74,7 @@ Extra set fields: `types`, `builtin`, `proxies`, `users`.
 | DELETE | /api/chains/{cid}/bridge/sets/{set_id} | | "－ Убрать набор" |
 | POST | /api/chains/{cid}/bridge/exclude | `{sid, on}` | "🚫 Исключить мост" / "↩ Вернуть мост" |
 | POST | /api/chains/{cid}/bridge/drop | | "🗑 Удалить текущий мост" → Chain + `dropped:{old,new}` |
+| POST | /api/chains/{cid}/bridge/restore | `{ref?}` | restore a proxy bridge on a bridgeless service On-Bridge chain (`restore_onbridge_bridge`; 409 if not a service chain or no bridge available) → Chain |
 | GET / POST | /api/chains/{cid}/apps | `{exe}` | "+ App.exe" page: list (with paths, `?paths=false` skips the lookup) / attach_chain |
 | DELETE | /api/chains/{cid}/apps/{sys} | | detach_chain |
 | POST | /api/sandbox/reset | | sandbox only (409 in live): copy the live settings into the sandbox again; resets `main_reserve_shared_vless` to `true`, `tun_allow_tethering_adapters` to `false`, `chains_speed_preset` to `"max"`, and clears mock runtime state |
@@ -120,19 +121,19 @@ As the Tk bridge menu (ChainsConsole._bridge_menu) reads hop 1:
 pool:[sid] (effective pool), current:{sid,name}|null, drop_problem:str|null, remove_set_problem:str|null}`.
 `exclude_problem` / `drop_problem` - why "🚫 Исключить" / "🗑 Удалить текущий мост" is off (the last bridge of the pool).
 PUT …/hops/0 of a service chain refuses (409) a bridge that is not from the source, as Tk.
+On a **bridgeless** service On-Bridge chain (`Chain.bridgeless: true`, after `DELETE /api/chains/{cid}/hops/0` or `PUT …/hops/0` with a carrier ref `@main`/`@reserve`/`@reserve2`): `Chain.bridge` returns `{bridgeless: true, carrier, source: "group", sets: [], sources: [], excluded: [], pool: [], current: {sid, name}, saved_bridge: {ref, name}|null, drop_problem, remove_set_problem}`; `hops[0]` carries `carrier`, `port` (Main TUN or Reserve chain port), `type` (`"tun"` / `"chain"`), and `status`/`ping_ms` from the carrier chain; when `hops[0].ref == "@main"`, `via_main` and `parallel_paths` are `null` (no duplicate Main Node). `PATCH /api/chains/{cid}` `{through_main: true}` on a bridgeless chain switches carrier to `"@main"` (preserving a previous `@reserve`/`@reserve2` in `hops[0].parallel`) and runs Main TUN automation. `POST /api/chains/{cid}/bridge/restore` (`{ref?}`) or `PUT …/hops/0` with a proxy `ref` restores the proxy bridge.
 
-### Main node (System TUN, build/system_tun_brief.md, 16.11.2026)
-settings.json `"system_tun": {"enabled": false, "port": 1888, "tun_name": "v2s-system"}`; the main node = the chain
-`"service": "system_tun"` in settings "chains" (created by the core at the first enabling, kept when switched off).
-- SYSTUN (GET /api/settings/system_tun, /api/state `system_tun`) = `{enabled, port, tun_name, chain: cid|null,
-  current: {sid,name}|null (hop 1 now), admin: true (enabling needs UAC), state}`.
-- PUT `{enabled?: bool, port?: int}` (at least one): 422 - not bool / not an integer 1024–65535; 409 `{detail}` - the port
-  is taken: a node's local port, a chain's SOCKS / HTTP (+10000) / bridge / unit port, the reserved ranges CHAIN_PORTS
-  1900–1999 (+HTTP 11900–11999) and BRIDGE_PORTS 2000–2099, the Telegram proxy (`telegram_proxy_port`, 9910). The own
-  port is no conflict. `tun_name` is never written here (shown only). Live: after the write - REFRESH (after_write);
-  the core restarts the front + TUN on a port change.
-- Chain `system_tun: bool` (the main node; `service` stays false - it is edited as an ordinary chain). GET /api/state
-  puts it first; DELETE → 409 "Главный узел удалить нельзя - выключите его в настройках …".
+### Main node (System TUN & Dual Main Node, build/system_tun_brief.md, 16.11.2026 / 25.11.2026)
+settings.json `"system_tun": {"enabled": false, "port": 1888, "tun_name": "v2s-system", "main2_enabled": false, "port2": 1889, "tun_slot": 1, "chains_slot": 1}`; Main Node 1 = the chain `"service": "system_tun"` (slot 1), Main Node 2 = the chain `"service": "system_tun_2"` (slot 2, hidden in `GET /api/state` while `main2_enabled` is false).
+- SYSTUN (`GET /api/settings/system_tun`, `/api/state` `system_tun`) = `{enabled, port, tun_name, main2_enabled, port2, tun_slot, chains_slot, chain: cid|null, current: {sid,name}|null (slot 1 hop 1), state, chain2: cid|null, current2: {sid,name}|null (slot 2 hop 1), state2, tun_chain: cid|null (active tun_slot chain), chains_chain: cid|null (active chains_slot chain), admin: true, direct, direct_set, direct_candidates, port_min, port_max}`.
+- `PUT /api/settings/system_tun` `{enabled?, port?, tun_name?, main2_enabled?, port2?, tun_slot?, chains_slot?}` (at least one):
+  - 422 on bad types (`enabled`/`main2_enabled` must be bool; `port`/`port2` int 1024–55535; `tun_slot`/`chains_slot` int 1 or 2; `tun_name` valid adapter string 1–32 chars).
+  - 409 `{detail}`: `tun_slot == 2` or `chains_slot == 2` while resulting `main2_enabled` is false (`"Сначала включите Главный узел 2"`); `port`/`port2` collision with each other or with a node / chain / bridge / unit / Telegram / System / Work Proxy port.
+  - Turning `main2_enabled` off automatically resets `tun_slot = 1` and `chains_slot = 1`, hides Main Node 2 from `GET /api/state`, and stops it.
+  - Turning `main2_enabled` on ensures the slot 2 chain (`"service": "system_tun_2"`, `"Главный узел 2"`, `port = port2`) exists and starts it.
+  - Changing `tun_slot` (live) notifies the host (`settings.system_tun_retry`) to rebind the system TUN adapter to the chosen Main Node; changing `chains_slot` switches which Main Node serves chains (`via_main`, `@main` carrier port/status/ping, `parallel_paths`, `MockRuntime.main_cid`) and restarts affected chains in live mode.
+- Chain fields: `system_tun: bool` (`true` for both slot 1 and slot 2), `main_slot: 1 | 2 | null`. For slot 2, `Chain.enabled` reflects `main2_enabled` and `PATCH /api/chains/{cid}` `{enabled}` updates `main2_enabled`. `GET /api/state` orders chains: Main 1, Main 2 (when enabled), Reserve 1, Reserve 2, then all other chains. `DELETE /api/chains/{cid}` returns 409 for both Main 1 and Main 2.
+- `SYSTUN.direct` whitelist includes Main 1 (`port`) and, when `main2_enabled` is true and slot 2 exists, Main 2 (`port2`).
 - UI: the row first with the plaque `systun-plaque` "Главный узел · TUN · :<port>" (`systun-onoff` вкл/выкл,
   `systun-current`), `data-systun="on"|"off"`; switched off - dim + `systun-open-settings`; in the detail
   `systun-off-banner` / `systun-banner-settings`; no chain yet - `systun-card` (placeholder). ⚙: `systun-section`
@@ -237,14 +238,14 @@ The runtime record of a chain the mod has not seen yet (just created) is `state:
 | PUT | /api/chains/{cid}/subs/{uid}/hop | `{kind, ref}` | hop 1 of unit `uid` from its mini strip (Tk unit_hop_click → _in_unit): main unit = PUT hop 0 of the chain; other unit = the same replace on `chains_failover.unit_chain` copy, then `set_unit_hop` → Chain. 404 unknown unit, 422 bad hop, 409 refusal (lock, hop_problem, bridge not from the source, set_unit_hop ValueError) |
 | GET | /api/chains/{cid}/hops/{i}/reserve_preview | | `{problem:str\|null, nodes_to_stop:[{sid,name,port}]}` — ask before PATCH {reserve:true} |
 | GET | /api/chains/{cid}/hops/{i}/menu | | + `wg_conflict_items:[{index,sid,port,running,apps,text}]` |
-| POST | /api/chains/{cid}/hops/{i}/parallel | `{sid}` | "Резервный узел" in parallel with hop i (18.11.2026): `chains_model.add_parallel` → hop `"parallel": [sid]` in settings → Chain; 409 with the reason (settings `parallel_nodes` off / proxy does not fit / more than `meta.max_parallel` = 3). ANY hop of the row (18.11.2026, second round): hop 1 (also an app group, also of a chain with sub-chains / "Параллельный Главный узел" - every unit's xray gets the member next to its own bridge; never a sub-chain's bridge), the node hop, a socket hop, a reserved hop (their own socket / private copy stays member 0 of the level; next to them a node of its own process - AmneziaWG / OpenVPN - fits through its socket). The mod restarts the chain once with the new level |
-| DELETE | /api/chains/{cid}/hops/{i}/parallel/{sid} | | removes it → Chain; 404 - no such reserve node |
+| POST | /api/chains/{cid}/hops/{i}/parallel | `{sid?, sets?}` | "Резервный узел" in parallel with hop i (18.11.2026): `chains_model.add_parallel` (or `add_parallel_sets` when non-empty `sets: [set_id]` is passed, picking a fitting proxy from the union of those favorites sets and storing `parallel_sets[sid] = sets`) → hop `"parallel": [sid]` in settings → Chain; 409 with the reason (settings `parallel_nodes` off / proxy does not fit / no fitting proxy in sets / more than `meta.max_parallel` = 3). ANY hop of the row (18.11.2026, second round): hop 1 (also an app group, also of a chain with sub-chains / "Параллельный Главный узел" - every unit's xray gets the member next to its own bridge; never a sub-chain's bridge), the node hop, a socket hop, a reserved hop (their own socket / private copy stays member 0 of the level; next to them a node of its own process - AmneziaWG / OpenVPN - fits through its socket). The mod restarts the chain once with the new level |
+| DELETE | /api/chains/{cid}/hops/{i}/parallel/{sid} | | removes it (and cleans up `parallel_sets[sid]`) → Chain; 404 - no such reserve node |
 | POST / DELETE / PATCH | …/hops/0/parallel[/{sid}]?unit=<uid>, …/hops/0?unit=<uid> `{parallel}`, GET …/candidates?index=0&mode=parallel&unit=<uid> | | hop 1 of a chain with failover units (sub-chains / "Параллельный Главный узел", 18.11.2026 third round): EVERY unit has its OWN reserve list (at most 3) next to its own bridge - the main unit = hop 1 of the chain (no `unit`), a sub - `?unit=<uid>` (its hop 1, `chains_failover.unit_parallel`; answers with the unit's view). The bridge of another unit → 409 (`уже мост основной единицы / сабцепочки этой цепочки`); the same proxy may stand in the lists of several units. Storage: sub `"hop": {"parallel": [...]}` + `"par_own": true`; an older sub without `par_own` gets hop 1's list (it was shared by every unit) copied on read, merged with its own, nothing lost. The mod gives each unit's xray hops 2..N shared + its own hop 1 list (`chains_units._unit_par`) |
 | GET / PUT | /api/settings/parallel_nodes | `{enabled: bool}` | ⚙ / chain header / main node plaque "Резервный узел" (settings `parallel_nodes`, no key - true): off - the members stay stored, every hop's `parallel_problem` says so (`active:false`, no "＋"), POST …/parallel → 409, the mod runs no level (each such chain restarts once); 422 - not a bool. GET /api/state carries `parallel_nodes` too |
 | PATCH | /api/chains/{cid}/hops/{i} | `{parallel:[sid]}` | the whole list (each checked as POST; nothing changes on a 409) |
 | GET | /api/chains/{cid}/candidates?index=i&mode=parallel | | picker for "＋ параллельно": every node with `problem` |
 | (field) | Hop.watcher_hold, ParallelNode.watcher_hold, Unit.watcher_hold | | the Watcher's stop-list / pause of that node (`node_backoff`, runtime/watcher_backoff.json, read-only by `chains_model.watcher_hold`, re-read on change; 18.11.2026): `"узел в стоп-листе Watcher"` / `"узел на паузе Watcher до HH:MM"` / null. The chains' auto-pick never takes such a node (`pool_candidates` "why": hop pools, On-Bridge / unit bridges, re-picks; the lean start's spares skip it); a hop the user set (fixed / locked, a reserve node, a manual unit bridge) keeps its node and is only marked - the scheme shows "⛔ Watcher". 19.11.2026 (`chains_model.picked_hold`): a hop / unit that picks its node itself (auto, a dynamic bridge pool, not 🔒) LEAVES a held node for the time of the hold - it is never started for it, hop 1 / the unit re-picks another live node of its pool; none - it waits dead (a unit in killswitch, the main node / Р1 / Р2 - the donor; a plain chain stops, `reason=watcher_hold`); after the hold the node is in the pool again. Known gap: an auto hop 2..N leaves a live held node only when it fails |
-| (field) | Chain.hops[i].parallel / parallel_problem | | `[{sid,label,type,country,flag,port,running,status,ping_ms,active}]` (status / ping - the member's own probe, STATE `par`; `active:false` - stored but the hop cannot run it now) / why "＋" is off; SSE `status` hops carry `parallel` too |
+| (field) | Chain.hops[i].parallel / parallel_problem | | `[{sid,label,type,country,flag,port,running,status,ping_ms,active,sets,set_names}]` (status / ping - the member's own probe, STATE `par`; `active:false` - stored but the hop cannot run it now; `sets` / `set_names` - bound favorites sets when added via `{sets}`) / why "＋" is off; SSE `status` hops carry `parallel` too |
 | POST | /api/nodes/stop | `{port}` | "Остановить узел :port (тот же ключ WireGuard)": host NODE_STOP → `{ok, error?}` (sandbox: mock) |
 | GET | /api/dedupe_awg | | preview: `{plan:[{keep, keep_name, drop:[sid], drop_names}], text}` (no key hashes) |
 | POST | /api/dedupe_awg | | refs → keepers in chains + apps (merged save), then host NODE_DELETE → `{ok, refs, app_refs, deleted, refused, text}` |
@@ -351,6 +352,12 @@ Allows the Main node (System TUN) and Reserve nodes (Р1/Р2) to share and gradu
 | (SSE) | status / changed | | `status` carries `shared_vless`; toggling `main_reserve_shared_vless` emits `changed` |
 | GET / PUT | /api/settings/main_reserve_shared_vless | `{enabled: bool}` | → `{enabled}`; 422 on non-bool (`"yes"`, `1`, `{}`, `null`) |
 | POST | /api/sandbox/reset | | resets `main_reserve_shared_vless` to `true`, `chains_speed_preset` to `"max"`, and clears mock `shared_vless` |
+
+### TelegramProxy chains (`Chain.telegram_proxy` & Overview `sys:telegram`)
+
+Any chain (including service chains) can be marked as a Telegram Proxy via `PATCH /api/chains/{cid}` `{telegram_proxy: bool}` (strict boolean, 422 on non-bool; calls `chains_model.set_telegram_proxy`, saves, and triggers `after_write()`). Cloned chains do not inherit `telegram_proxy`.
+- `Chain.telegram_proxy: bool` is returned on all chain responses (`GET /api/state`, `PATCH /api/chains/{cid}`, etc.).
+- Overview (`GET /api/main/overview/state` with `mode="group:sys:telegram"`): chains with `telegram_proxy: true` appear after plain TelegramProxy proxy cards as read-only `CardRow` entries with `is_chain: true`, `chain_id: "<cid>"`, `sid: "chain:<cid>"` (excluded from `visible` and from `header.members` so bulk node ops never touch chains; counted in `header.count`, `header.count_text`, and `GET /api/main/overview/tab_picker` for `sys:telegram`; tracked in Overview `rev`). Node ops ignore/refuse `chain:*` sids cleanly.
 
 ### Speed presets ("Скорость проверок", ⚙ of "Моды → Цепочки", 19.11.2026)
 

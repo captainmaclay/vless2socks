@@ -182,6 +182,9 @@ def busy_reasons(nodes: Optional[list], data: Optional[dict] = None, apps: Any =
                 add(u.get("ref"), f"chain {cid}/{u.get('id') or '?'}")
                 if u.get("via"):
                     add_port(u.get("via"), f"chain {cid}/{u.get('id') or '?'} (via)")
+        for dkey, dval in (st.get("donor") or {}).items() if isinstance(st.get("donor"), dict) else ():
+            if isinstance(dval, dict) and dval.get("sid"):
+                add(dval.get("sid"), f"donor of {cid}/{dkey}")
     if watcher is not None:
         try:
             for sid, (cid, uid) in watcher.bridges.snapshot().items():
@@ -201,6 +204,16 @@ def busy_reasons(nodes: Optional[list], data: Optional[dict] = None, apps: Any =
         try:
             for cid, sid in dict(watcher._fb_sid).items():
                 add(sid, f"fallback of {cid}")
+        except Exception:
+            pass
+        try:
+            all_fn = getattr(watcher, "all_donors", None)
+            donors_map = all_fn() if callable(all_fn) else dict(getattr(watcher, "_donors", None) or {})
+            for cid, ds in (donors_map or {}).items():
+                if isinstance(ds, dict):
+                    for dkey, dval in dict(ds).items():
+                        if isinstance(dval, dict) and dval.get("sid"):
+                            add(dval.get("sid"), f"donor of {cid}/{dkey}")
         except Exception:
             pass
         try:

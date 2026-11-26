@@ -2,6 +2,9 @@ import { CopyPlus, Pencil, Play, Plus, Square, Trash2, Loader2, ShieldCheck, Lay
 import { memo } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import {
+  ContextMenu, ContextMenuCheckboxItem, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { useQueryClient } from "@tanstack/react-query";
@@ -30,7 +33,9 @@ export function useChainActions() {
     remove: (c: Chain) => {
       const data = qc.getQueryData<AppState>(STATE_KEY);
       const nodes = data?.nodes ?? [];
-      if (c.system_tun) { toast.error(T.systun_locked); return; }
+      const ms = mainSlotOf(c, data);
+      if (ms === 2) { toast.error(T.systun2_locked); return; }
+      if (ms === 1) { toast.error(T.systun_locked); return; }
       if (c.reserve_node) { toast.error(rcText(slotOf(c, data) || 1).locked); return; }
       const users = c.users?.length ? c.users : (c.apps ?? []).map((a) => a.label || a.sys);
       const node = c.service_node ? nodes.find((n) => n.id === c.service_node)?.name ?? c.service_node : "";
@@ -44,18 +49,37 @@ export function useChainActions() {
       });
     },
     rename: (c: Chain) => useUi.getState().openRename(c.id),
+    setTelegramProxy: (c: Chain, on: boolean) =>
+      act(
+        () => api.setTelegramProxy(c.id, on).then((res) => { void qc.invalidateQueries({ queryKey: ["main", "overview"] }); return res; }),
+        on ? T.tg_proxy_on(c.name) : T.tg_proxy_off(c.name),
+      ),
   };
 }
 
-/** The main node (System TUN) first, right after it "Резервный узел", then "Резервный узел 2", then the rest. */
+/** Main Node slot: 1 = "Главный узел", 2 = "Главный узел 2", 0 = not a main node. */
+export const mainSlotOf = (c?: Chain | null, s?: AppState): 0 | 1 | 2 => {
+  if (!c) return 0;
+  if (c.main_slot === 2 || (s?.system_tun?.chain2 && c.id === s.system_tun.chain2)) return 2;
+  if (c.main_slot === 1 || c.system_tun) return 1;
+  return 0;
+};
+
+/** Main 1, then Main 2, right after them "Резервный узел", then "Резервный узел 2", then the rest. */
 export const sysTunFirst = (chains: Chain[], s?: AppState) => [
-  ...chains.filter((c) => c.system_tun),
+  ...chains.filter((c) => mainSlotOf(c, s) === 1),
+  ...chains.filter((c) => mainSlotOf(c, s) === 2),
   ...chains.filter((c) => !c.system_tun && slotOf(c, s) === 1),
   ...chains.filter((c) => !c.system_tun && slotOf(c, s) === 2),
   ...chains.filter((c) => !c.system_tun && !c.reserve_node),
 ];
-/** a chain that cannot be deleted: the main node, "Резервный узел", "Резервный узел 2" */
-export const lockedOf = (c?: Chain | null, s?: AppState) => (c?.system_tun ? T.systun_locked : c?.reserve_node ? rcText(slotOf(c, s) || 1).locked : "");
+/** a chain that cannot be deleted: Main 1, Main 2, "Резервный узел", "Резервный узел 2" */
+export const lockedOf = (c?: Chain | null, s?: AppState) => {
+  const ms = mainSlotOf(c, s);
+  if (ms === 2) return T.systun2_locked;
+  if (ms === 1) return T.systun_locked;
+  return c?.reserve_node ? rcText(slotOf(c, s) || 1).locked : "";
+};
 
 export function ChainList({ chains: raw }: { chains: Chain[] }) {
   const { selectedId, select, openPicker, selectMode } = useUi();
@@ -87,11 +111,14 @@ export function ChainList({ chains: raw }: { chains: Chain[] }) {
         {sysTun && !chains.some((c) => c.system_tun) && <SysTunPlaceholder st={sysTun} />}
         {chains.length === 0 && <p className="p-4 text-sm text-muted-foreground">{T.empty}</p>}
         <ul className="flex flex-col gap-1">
-          {chains.map((c) => (
-            <li key={c.id}>
-              <ChainRow chain={c} slot={slotOf(c, data)} active={c.id === selectedId} onSelect={select} sysTun={c.system_tun ? sysTun : undefined} />
-            </li>
-          ))}
+          {chains.map((c) => {
+            const ms = mainSlotOf(c, data);
+            return (
+              <li key={c.id}>
+                <ChainRow chain={c} slot={slotOf(c, data)} mainSlot={ms} active={c.id === selectedId} onSelect={select} sysTun={ms > 0 ? sysTun : undefined} />
+              </li>
+            );
+          })}
         </ul>
       </div>
     </aside>
@@ -131,18 +158,41 @@ function SelectBar({ chains }: { chains: Chain[] }) {
   );
 }
 
-/** The main node plaque: "Главный узел · TUN · :<port>", on / off, "∥ Резерв · вкл/выкл" (settings "parallel_nodes"
- * right after the main node), hop 1 now. */
+/** The main node plaque: "Главный узел · TUN · :<port>" (slot 1) or "Главный узел 2 · :<port>" (slot 2),
+ * on / off, role badges when Main 2 is enabled, "∥ Резерв · вкл/выкл" (slot 1), hop 1 now. */
 export function SysTunPlaque({ st, chain, className }: { st?: SystemTun; chain?: Chain; className?: string }) {
+  const data = useAppState().data;
+  const slot: 1 | 2 = mainSlotOf(chain, data) === 2 ? 2 : 1;
+  const main2On = !!st?.main2_enabled;
+  const isTun = (st?.tun_slot ?? 1) === slot;
+  const isChains = (st?.chains_slot ?? 1) === slot;
+  if (slot === 2) {
+    const port = st?.port2 ?? chain?.local_socks ?? 1889;
+    const on = !!st?.main2_enabled;
+    const cur = st?.current2?.name ?? chain?.hops[0]?.label ?? "";
+    return (
+      <div data-testid="systun-plaque" data-slot="2" data-enabled={on ? "1" : "0"} className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px]", className)}>
+        <Tip text={T.systun2_hint}>
+          <span className="inline-flex items-center gap-1 rounded bg-primary/15 px-1.5 py-px font-semibold text-primary"><Globe2 className="size-3" />{T.systun_badge_slot(2, port)}</span>
+        </Tip>
+        <span data-testid="systun-onoff" className={cn("rounded px-1 py-px font-medium", on ? "bg-ok/15 text-ok" : "bg-muted text-muted-foreground")}>{on ? T.systun_state_on : T.systun_state_off}</span>
+        {isTun && <span data-testid="systun-role-tun" className="rounded bg-primary/15 px-1 py-px font-semibold text-primary">{T.systun_role_tun_badge}</span>}
+        {isChains && <span data-testid="systun-role-chains" className="rounded bg-ok/15 px-1 py-px font-semibold text-ok">{T.systun_role_chains_badge}</span>}
+        {cur && <span data-testid="systun-current" className="truncate text-muted-foreground">{T.systun_now(cur)}</span>}
+      </div>
+    );
+  }
   const port = st?.port ?? chain?.local_socks ?? 0;
   const on = !!st?.enabled;
   const cur = st?.current?.name ?? chain?.hops[0]?.label ?? "";
   return (
-    <div data-testid="systun-plaque" data-enabled={on ? "1" : "0"} className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px]", className)}>
+    <div data-testid="systun-plaque" data-slot="1" data-enabled={on ? "1" : "0"} className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px]", className)}>
       <Tip text={T.systun_tip}>
-        <span className="inline-flex items-center gap-1 rounded bg-primary/15 px-1.5 py-px font-semibold text-primary"><Globe2 className="size-3" />{T.systun_badge(port)}</span>
+        <span className="inline-flex items-center gap-1 rounded bg-primary/15 px-1.5 py-px font-semibold text-primary"><Globe2 className="size-3" />{T.systun_badge_slot(1, port)}</span>
       </Tip>
       <span data-testid="systun-onoff" className={cn("rounded px-1 py-px font-medium", on ? "bg-ok/15 text-ok" : "bg-muted text-muted-foreground")}>{on ? T.systun_state_on : T.systun_state_off}</span>
+      {main2On && isTun && <span data-testid="systun-role-tun" className="rounded bg-primary/15 px-1 py-px font-semibold text-primary">{T.systun_role_tun_badge}</span>}
+      {main2On && isChains && <span data-testid="systun-role-chains" className="rounded bg-ok/15 px-1 py-px font-semibold text-ok">{T.systun_role_chains_badge}</span>}
       <RsvChip chain={chain} />
       <Rsv2Chip />
       {cur && <span data-testid="systun-current" className="truncate text-muted-foreground">{T.systun_now(cur)}</span>}
@@ -225,99 +275,134 @@ function SysTunPlaceholder({ st }: { st: SystemTun }) {
 
 /** 19.11.2026 (CPU): memo - an SSE "status" of one chain re-renders only that row (the cache keeps the other chains'
  * objects: structural sharing), not every row with its tooltips; the store is read by selectors for the same reason */
-const ChainRow = memo(function ChainRow({ chain: c, slot, active, onSelect, sysTun }: { chain: Chain; slot: 0 | ReserveSlot; active: boolean; onSelect: (id: string) => void; sysTun?: SystemTun }) {
+const ChainRow = memo(function ChainRow({ chain: c, slot, mainSlot, active, onSelect, sysTun }: { chain: Chain; slot: 0 | ReserveSlot; mainSlot: 0 | 1 | 2; active: boolean; onSelect: (id: string) => void; sysTun?: SystemTun }) {
   const a = useChainActions();
   const selectMode = useUi((s) => s.selectMode);
   const isChecked = useUi((s) => s.checked.includes(c.id));
   const toggleChecked = useUi((s) => s.toggleChecked);
   const openSettings = useUi((s) => s.openSettings);
   const onClick = () => onSelect(c.id);
-  const sysOff = !!c.system_tun && !sysTun?.enabled;
+  const sysOff = mainSlot === 2 ? !sysTun?.main2_enabled : mainSlot === 1 ? !sysTun?.enabled : false;
   const running = c.state === "up" || c.state === "starting";
   const subs = Math.max(0, (c.units?.length ?? 0) - 1);
+  const lockMsg = mainSlot === 2 ? T.systun2_locked : mainSlot === 1 ? T.systun_locked : c.reserve_node ? rcText(slot || 1).locked : "";
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      data-testid="chain-row"
-      data-chain={c.id}
-      data-systun={c.system_tun ? (sysOff ? "off" : "on") : undefined}
-      data-reserve={slot ? String(slot) : undefined}
-      data-state={c.state ?? "unknown"}
-      onClick={onClick}
-      onDoubleClick={() => a.rename(c)}
-      onKeyDown={(e) => e.key === "Enter" && onClick()}
-      className={cn(
-        "group flex cursor-pointer flex-col gap-1 rounded-lg border border-transparent px-3 py-2.5 transition-colors outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring/40",
-        active && "border-border bg-accent hover:bg-accent",
-        selectMode && isChecked && "border-primary/50",
-        (c.system_tun || c.reserve_node) && "border-primary/30 bg-primary/5",
-        sysOff && "opacity-60",
-      )}
-    >
-      {c.system_tun && <SysTunPlaque st={sysTun} chain={c} />}
-      {slot > 0 && !c.system_tun && <RsvChainPlaque chain={c} slot={slot || 1} />}
-      <div className="flex items-start gap-2">
-        {selectMode && (
-          <Tip text={T.select_card_tip}>
-            <input
-              type="checkbox"
-              data-testid="chain-check"
-              className="mt-[3px] size-3.5 shrink-0 cursor-pointer accent-[var(--primary)]"
-              checked={isChecked}
-              onClick={(e) => e.stopPropagation()}
-              onChange={() => toggleChecked(c.id)}
-            />
-          </Tip>
-        )}
-        <StateDot state={c.state} className="mt-[5px]" />
-        <span className="line-clamp-2 min-w-0 flex-1 text-[14px] leading-5 font-semibold break-words">{c.name}</span>
-        {c.tun_bypass && !c.system_tun && (
-          <Tip text={`↗ ${T.bypass}: ${T.bypass_tip}`}><span data-testid="chain-direct" className="mt-0.5 shrink-0 rounded bg-peach/15 px-1 text-[11px] font-semibold text-peach">↗ {T.direct_badge}</span></Tip>
-        )}
-        <Tip text={running ? T.stop_tip : T.start_tip}>
-          <button
-            onClick={(e) => { e.stopPropagation(); if (running) a.stop(c); else a.start(c); }}
-            className={cn(
-              "flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md opacity-0 transition-opacity group-hover:opacity-100 hover:bg-background/70",
-              active && "opacity-100",
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <div
+          role="button"
+          tabIndex={0}
+          data-testid="chain-row"
+          data-chain={c.id}
+          data-systun={mainSlot > 0 ? (sysOff ? "off" : "on") : undefined}
+          data-main-slot={mainSlot ? String(mainSlot) : undefined}
+          data-reserve={slot ? String(slot) : undefined}
+          data-state={c.state ?? "unknown"}
+          onClick={onClick}
+          onDoubleClick={() => a.rename(c)}
+          onKeyDown={(e) => e.key === "Enter" && onClick()}
+          className={cn(
+            "group flex cursor-pointer flex-col gap-1 rounded-lg border border-transparent px-3 py-2.5 transition-colors outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring/40",
+            active && "border-border bg-accent hover:bg-accent",
+            selectMode && isChecked && "border-primary/50",
+            (c.system_tun || c.reserve_node) && "border-primary/30 bg-primary/5",
+            sysOff && "opacity-60",
+          )}
+        >
+          {c.system_tun && <SysTunPlaque st={sysTun} chain={c} />}
+          {slot > 0 && !c.system_tun && <RsvChainPlaque chain={c} slot={slot || 1} />}
+          <div className="flex items-start gap-2">
+            {selectMode && (
+              <Tip text={T.select_card_tip}>
+                <input
+                  type="checkbox"
+                  data-testid="chain-check"
+                  className="mt-[3px] size-3.5 shrink-0 cursor-pointer accent-[var(--primary)]"
+                  checked={isChecked}
+                  onClick={(e) => e.stopPropagation()}
+                  onChange={() => toggleChecked(c.id)}
+                />
+              </Tip>
             )}
-          >
-            {c.state === "starting" ? <Loader2 className="size-3.5 animate-spin" /> : running ? <Square className="size-3.5 text-dead" /> : <Play className="size-3.5 text-ok" />}
-          </button>
-        </Tip>
-      </div>
-      <div className="flex items-center gap-2 pl-[18px] text-[12px] text-muted-foreground">
-        <Tip text={c.local_socks ? T.port_tip(c.local_socks, c.local_http) : T.port_none_tip}>
-          <span className="font-mono tabular">{c.local_socks ? `:${c.local_socks} / :${c.local_http}` : ":-"}</span>
-        </Tip>
-        <span className="text-border">|</span>
-        <span>{c.hops.length} {c.hops.length === 1 ? "звено" : c.hops.length < 5 ? "звена" : "звеньев"}</span>
-        {subs > 0 && (
-          <Tip text={c.standard ? T.std_toggle_n(subs + 1) : T.units_head}>
-            <span className={cn("inline-flex items-center gap-0.5", c.standard ? "text-ok" : "text-primary")}><Layers className="size-3" />+{subs}</span>
-          </Tip>
-        )}
-        <span className="ml-auto flex items-center gap-1"><DonorChips c={c} />{STATE_TEXT[c.state ?? "unknown"]}</span>
-      </div>
-      <div className="flex h-[18px] items-center gap-1.5 pl-[18px] text-[12px]">
-        <CountryChip cc={c.exit_country} />
-        <span className={cn("truncate font-mono tabular", c.exit_ip ? "text-foreground/90" : "text-muted-foreground/60")}>{c.exit_ip ?? (c.state == null || c.state === "unknown" ? "—" : "выход не проверен")}</span>
-        {c.reserve_node ? (
-          <span className="ml-auto truncate text-[11px] text-primary">{rcText(slot || 1).service}</span>
-        ) : c.service ? (
-          <span className="ml-auto truncate text-[11px] text-peach">служебная · On-Bridge</span>
-        ) : c.owner ? (
-          <span className="ml-auto truncate text-[11px] text-muted-foreground">{T.owner(c.owner)}</span>
-        ) : c.apps?.length ? (
-          <span className="ml-auto truncate text-[11px] text-muted-foreground">{T.owner(c.apps[0].sys)}{c.apps.length > 1 ? ` +${c.apps.length - 1}` : ""}</span>
-        ) : null}
-      </div>
-      {sysOff && (
-        <div className="pl-[18px]">
-          <Button size="xs" variant="outline" data-testid="systun-open-settings" onClick={(e) => { e.stopPropagation(); openSettings(true); }}><Settings />{T.systun_enable}</Button>
+            <StateDot state={c.state} className="mt-[5px]" />
+            <span className="line-clamp-2 min-w-0 flex-1 text-[14px] leading-5 font-semibold break-words">{c.name}</span>
+            {c.telegram_proxy && (
+              <Tip text={T.tg_proxy_tip}>
+                <span data-testid="chain-tg-badge" className="mt-0.5 shrink-0 rounded bg-primary/15 px-1 text-[11px] font-semibold text-primary">
+                  {T.tg_proxy_badge}
+                </span>
+              </Tip>
+            )}
+            {c.tun_bypass && !c.system_tun && !(c.bridgeless && (c.hops[0]?.carrier ?? c.hops[0]?.ref) === "@main") && (
+              <Tip text={`↗ ${T.bypass}: ${T.bypass_tip}`}><span data-testid="chain-direct" className="mt-0.5 shrink-0 rounded bg-peach/15 px-1 text-[11px] font-semibold text-peach">↗ {T.direct_badge}</span></Tip>
+            )}
+            <Tip text={running ? T.stop_tip : T.start_tip}>
+              <button
+                onClick={(e) => { e.stopPropagation(); if (running) a.stop(c); else a.start(c); }}
+                className={cn(
+                  "flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md opacity-0 transition-opacity group-hover:opacity-100 hover:bg-background/70",
+                  active && "opacity-100",
+                )}
+              >
+                {c.state === "starting" ? <Loader2 className="size-3.5 animate-spin" /> : running ? <Square className="size-3.5 text-dead" /> : <Play className="size-3.5 text-ok" />}
+              </button>
+            </Tip>
+          </div>
+          <div className="flex items-center gap-2 pl-[18px] text-[12px] text-muted-foreground">
+            <Tip text={c.local_socks ? T.port_tip(c.local_socks, c.local_http) : T.port_none_tip}>
+              <span className="font-mono tabular">{c.local_socks ? `:${c.local_socks} / :${c.local_http}` : ":-"}</span>
+            </Tip>
+            <span className="text-border">|</span>
+            <span>{c.hops.length} {c.hops.length === 1 ? "звено" : c.hops.length < 5 ? "звена" : "звеньев"}</span>
+            {subs > 0 && (
+              <Tip text={c.standard ? T.std_toggle_n(subs + 1) : T.units_head}>
+                <span className={cn("inline-flex items-center gap-0.5", c.standard ? "text-ok" : "text-primary")}><Layers className="size-3" />+{subs}</span>
+              </Tip>
+            )}
+            <span className="ml-auto flex items-center gap-1"><DonorChips c={c} />{STATE_TEXT[c.state ?? "unknown"]}</span>
+          </div>
+          <div className="flex h-[18px] items-center gap-1.5 pl-[18px] text-[12px]">
+            <CountryChip cc={c.exit_country} />
+            <span className={cn("truncate font-mono tabular", c.exit_ip ? "text-foreground/90" : "text-muted-foreground/60")}>{c.exit_ip ?? (c.state == null || c.state === "unknown" ? "—" : "выход не проверен")}</span>
+            {c.reserve_node ? (
+              <span className="ml-auto truncate text-[11px] text-primary">{rcText(slot || 1).service}</span>
+            ) : c.service ? (
+              <span className="ml-auto truncate text-[11px] text-peach">служебная · On-Bridge</span>
+            ) : c.owner ? (
+              <span className="ml-auto truncate text-[11px] text-muted-foreground">{T.owner(c.owner)}</span>
+            ) : c.apps?.length ? (
+              <span className="ml-auto truncate text-[11px] text-muted-foreground">{T.owner(c.apps[0].sys)}{c.apps.length > 1 ? ` +${c.apps.length - 1}` : ""}</span>
+            ) : null}
+          </div>
+          {sysOff && (
+            <div className="pl-[18px]">
+              <Button size="xs" variant="outline" data-testid="systun-open-settings" onClick={(e) => { e.stopPropagation(); openSettings(true); }}><Settings />{T.systun_enable}</Button>
+            </div>
+          )}
         </div>
-      )}
-    </div>
+      </ContextMenuTrigger>
+      <ContextMenuContent data-testid="chain-row-ctx" className="w-64">
+        <ContextMenuLabel className="truncate text-foreground">{c.name}</ContextMenuLabel>
+        <ContextMenuSeparator />
+        <ContextMenuCheckboxItem
+          data-testid="chain-ctx-telegram-proxy"
+          checked={!!c.telegram_proxy}
+          onCheckedChange={(v) => void a.setTelegramProxy(c, !!v)}
+        >
+          ✈ Telegram Proxy
+        </ContextMenuCheckboxItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem onSelect={() => (running ? a.stop(c) : a.start(c))}>
+          {running ? <Square className="text-dead" /> : <Play className="text-ok" />}
+          {running ? T.stop : T.start}
+        </ContextMenuItem>
+        <ContextMenuItem onSelect={() => a.rename(c)}><Pencil />{T.rename}…</ContextMenuItem>
+        <ContextMenuItem onSelect={() => a.clone(c)}><CopyPlus />{T.copy}</ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem variant="destructive" disabled={!!lockMsg} onSelect={() => a.remove(c)}>
+          <Trash2 />{lockMsg || T.delete_tip}
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
   );
 });

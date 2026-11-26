@@ -256,8 +256,13 @@ class TelegramProxyDispatcher:
                 if not p_str.isdigit():
                     continue
                 p = int(p_str)
+                if p <= 0:
+                    continue
                 name = cfg.get("name", f"Proxy-{p}")
                 is_tp = bool(cfg.get("telegram_proxy", cfg.get("TelegramProxy", False)))
+                if is_tp and "running" in cfg:
+                    healthy = bool(cfg["running"]) and cfg.get("healthy", True) is not False
+                    self._health[(h, int(p))] = healthy
             else:
                 continue
 

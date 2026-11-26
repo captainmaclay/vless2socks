@@ -1,4 +1,4 @@
-import { Ban, Minus, Plus, Trash2, Undo2 } from "lucide-react";
+import { Ban, Check, Minus, Plus, ShieldCheck, Trash2, Undo2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
@@ -6,8 +6,17 @@ import { api, useAct, useAppState } from "@/hooks";
 import { scoped } from "@/api";
 import { useUi } from "@/store";
 import { T } from "@/texts";
-import type { Chain, Hop } from "@/types";
+import { MAIN_SID, RESERVE2_SID, RESERVE_SID, type Chain, type Hop } from "@/types";
 import { CountryChip, PingBadge } from "./bits";
+
+export const isCarrierRef = (ref?: string | null) => ref === MAIN_SID || ref === RESERVE_SID || ref === RESERVE2_SID;
+export const isCarrierHop = (hop?: Hop | null) => !!hop && (!!hop.carrier || isCarrierRef(hop.ref));
+
+export const CARRIER_OPTIONS = [
+  { ref: MAIN_SID, label: "Главный узел (TUN)", short: "Главный узел", badge: "TUN", testid: "bridge-carrier-main" },
+  { ref: RESERVE_SID, label: "Резервный узел", short: "Резервный узел", badge: "‖ Резерв", testid: "bridge-carrier-reserve" },
+  { ref: RESERVE2_SID, label: "Резервный узел 2", short: "Резервный узел 2", badge: "‖ Резерв 2", testid: "bridge-carrier-reserve2" },
+] as const;
 
 /** The bridge view the panel renders: every id is a string, every name resolved. */
 export interface BridgeView {
@@ -75,16 +84,86 @@ export function bridgeOf(chain: Chain, nodeName: (sid: string) => string = (s) =
 }
 
 /** The bridge menu of hop 1 of a service On-Bridge chain (chains_console bridge items). */
-export function BridgePanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; onDone?: () => void }) {
+export function BridgePanel({ chain, hop, onDone, inContextMenu }: { chain: Chain; hop: Hop; onDone?: () => void; inContextMenu?: boolean }) {
   const act = useAct();
   const { pickSets, ask } = useUi();
   const state = useAppState().data;
   const nodeName = (sid: string | null) => state?.nodes.find((n) => n.id === sid)?.name ?? sid ?? "—";
   const nodeCc = (sid: string) => state?.nodes.find((n) => n.id === sid)?.country ?? null;
   const setName = (id: string) => state?.sets.find((s) => s.id === id)?.name ?? id;
+  const own = chain.service_node ? nodeName(chain.service_node) : chain.name;
+  const bridgeless = !!chain.bridgeless || isCarrierHop(hop);
+
+  if (bridgeless) {
+    const carrierRef = hop.carrier || (isCarrierRef(hop.ref) ? hop.ref : MAIN_SID);
+    const curOpt = CARRIER_OPTIONS.find((o) => o.ref === carrierRef) ?? CARRIER_OPTIONS[0];
+    const switchCarrier = (ref: string, label: string) => {
+      if (ref === carrierRef) return;
+      onDone?.();
+      void act(
+        () => api.replaceHop(chain.id, 0, { kind: "proxy", ref }),
+        (r) => T.bridge_carrier_switched((r as Chain)?.hops?.[0]?.label ?? label),
+      );
+    };
+    const restore = () => {
+      onDone?.();
+      void act(
+        () => api.restoreBridge(chain.id),
+        (r) => T.bridge_restored((r as Chain)?.hops?.[0]?.label ?? ""),
+      );
+    };
+    return (
+      <div data-testid="bridge-panel" data-bridgeless="1" className="flex flex-col gap-3">
+        <div className="flex items-start gap-2">
+          <span className="flex shrink-0 items-center gap-0.5 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-bold text-primary">
+            {carrierRef === MAIN_SID && <ShieldCheck className="size-3" />}
+            {curOpt.badge}
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-sm font-semibold" title={hop.label || curOpt.label}>
+              {hop.label || curOpt.label}
+              {hop.port ? <span className="ml-1.5 font-mono text-xs font-normal text-muted-foreground">:{hop.port}</span> : null}
+            </div>
+            <div className="text-xs text-muted-foreground">{T.bridge_carrier_head} · {T.service(own)}</div>
+          </div>
+          <PingBadge status={hop.status} ms={hop.ping_ms} />
+        </div>
+        <p className="rounded-md bg-primary/5 px-2.5 py-2 text-xs leading-snug text-muted-foreground">{T.bridgeless_tip}</p>
+        <div className="flex flex-col gap-1">
+          <span className="text-xs text-muted-foreground">Переключить несущий узел</span>
+          <div className="grid grid-cols-1 gap-1 rounded-md border bg-card/60 p-1 text-[13px]">
+            {CARRIER_OPTIONS.map((opt) => {
+              const active = opt.ref === carrierRef;
+              return (
+                <button
+                  key={opt.ref}
+                  type="button"
+                  data-testid={opt.testid}
+                  data-carrier={opt.ref}
+                  data-active={active ? "1" : "0"}
+                  onClick={() => switchCarrier(opt.ref, opt.label)}
+                  className={cn(
+                    "flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-accent",
+                    active && "bg-primary/10 font-medium text-primary",
+                  )}
+                >
+                  <span className="flex w-4 items-center justify-center">{active ? <Check className="size-3.5" /> : "○"}</span>
+                  <span className="flex-1 truncate">{opt.label}</span>
+                  <span className="rounded bg-primary/10 px-1 py-px text-[10px] font-semibold text-primary">{opt.badge}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <Button size="xs" variant="outline" data-testid="bridge-restore" onClick={restore}>
+          <Undo2 />{T.bridge_restore}
+        </Button>
+      </div>
+    );
+  }
+
   const b = bridgeOf(chain, nodeName, setName);
   const setIds = b.sets.map((s) => s.id);
-  const own = chain.service_node ? nodeName(chain.service_node) : chain.name;
   const poolN = (c: unknown) => ((c as Chain)?.bridge?.pool ?? b.pool).length;
 
   const toGroup = () => act(() => api.bridgeSource(scoped(chain), "group"), (r) => T.bridge_source_group(own, poolN(r)));
@@ -194,6 +273,27 @@ export function BridgePanel({ chain, hop, onDone }: { chain: Chain; hop: Hop; on
       <Button size="xs" variant="destructive" data-testid="btn-bridge-drop" disabled={last || !b.current || !!b.drop_problem} onClick={drop} title={last ? T.bridge_drop_last : undefined}>
         <Trash2 />{last ? T.bridge_drop_last.replace("🗑 ", "") : T.bridge_drop_current(b.currentName ?? "—").replace("🗑 ", "")}
       </Button>
+      {!inContextMenu && (
+        <div className="flex flex-col gap-1.5 border-t pt-2.5">
+          <Tip text={T.bridge_remove_tip} side="left">
+            <Button
+              size="xs"
+              variant="outline"
+              data-testid="bridge-remove"
+              onClick={() => {
+                onDone?.();
+                void act(
+                  () => api.deleteHop(chain.id, 0),
+                  (r) => T.bridge_removed((r as Chain)?.hops?.[0]?.label ?? "Главный / Резерв"),
+                );
+              }}
+            >
+              <Trash2 />{T.bridge_remove}
+            </Button>
+          </Tip>
+          <p className="text-[11px] leading-snug text-muted-foreground">{T.bridge_remove_tip}</p>
+        </div>
+      )}
     </div>
   );
 }

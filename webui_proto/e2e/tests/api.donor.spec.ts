@@ -178,11 +178,13 @@ test("Р1 and Р2: dead hop 1 -> DonorRow; /api/reserve?n=k donors; not each oth
     try {
       expect(row.hop).toBe(0);
       expect(row.from_chain).not.toBe(rid);
+      if (MAIN) expect(row.from_chain).not.toBe(MAIN);
       expect(row.sid.startsWith("@reserve")).toBe(false);
       const st = await state(request);
       expect(chainOf(st, rid).hops[0].donor).toMatchObject({ sid: row.sid, from_chain: row.from_chain });
       expect(chainOf(st, rid).donors!.map((x) => x.sid)).toEqual([row.sid]);
       expect(chainOf(st, row.from_chain).lent).toContainEqual(expect.objectContaining({ sid: row.sid, to_chain: rid }));
+      if (MAIN) expect(chainOf(st, MAIN).lent ?? []).toEqual([]);
       const g = await (await request.get(`/api/reserve?n=${n}`)).json();
       expect(g.donors.map((x: Row) => [x.sid, x.hop])).toEqual([[row.sid, 0]]);
       const other = await (await request.get(`/api/reserve?n=${3 - n}`)).json();
@@ -191,6 +193,27 @@ test("Р1 and Р2: dead hop 1 -> DonorRow; /api/reserve?n=k donors; not each oth
       await donor(request, rid, 0, false);
     }
     expect(chainOf(await state(request), rid).donors).toEqual([]);
+  }
+});
+
+test("Main preempts Reserve donor in sandbox and Reserve never takes Main's proxies", async ({ request }) => {
+  test.skip(!MAIN || !R1, "the sandbox has no main node or reserve chain 1");
+  try {
+    const rRow = await lend(request, R1, 0);
+    expect(rRow.from_chain).not.toBe(MAIN);
+    expect(chainOf(await state(request), MAIN!).lent ?? []).toEqual([]);
+    // Main requests a donor while R1 holds rRow.sid: Main always succeeds (preempting R1 if same sid)
+    const mRow = await lend(request, MAIN!, 0);
+    expect(mRow.sid).toBeTruthy();
+    const st = await state(request);
+    expect(chainOf(st, MAIN!).donors!.map((x) => x.sid)).toEqual([mRow.sid]);
+    if (mRow.sid === rRow.sid) {
+      expect(chainOf(st, R1).donors ?? []).toEqual([]);
+    }
+    expect(chainOf(st, MAIN!).lent ?? []).toEqual([]);
+  } finally {
+    await donor(request, MAIN!, 0, false);
+    await donor(request, R1, 0, false);
   }
 });
 

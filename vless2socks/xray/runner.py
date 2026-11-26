@@ -63,12 +63,13 @@ def write_config(
 
     data = build_xray_config(config, legacy_vnext=legacy_vnext)
     data = _apply_dup_vps(config, data)
-    path.write_text(
-        json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    tmp = target_dir / f".{filename}.{os.getpid()}.tmp"
+    tmp.write_text(payload, encoding="utf-8")
     if sys.platform != "win32":
         with contextlib.suppress(OSError):
-            path.chmod(0o600)
+            tmp.chmod(0o600)
+    os.replace(tmp, path)
     return path
 
 

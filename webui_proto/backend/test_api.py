@@ -360,7 +360,8 @@ def test_patch_tun_bypass_of_a_service_onbridge_chain(client):
     c, _ = client
     s = c.get("/api/state").json()
     svc = next((ch for ch in s["chains"]
-                if ch.get("service") and not ch.get("system_tun") and not ch.get("parallel_main")), None)
+                if ch.get("service") and not ch.get("system_tun") and not ch.get("parallel_main")
+                and not ch.get("bridgeless")), None)
     if svc is None:
         pytest.skip("no service On-Bridge chain in the sandbox")
     cid, hops = svc["id"], [h["ref"] for h in svc["hops"]]
@@ -1290,7 +1291,8 @@ def test_reserve_chain_created_migrated_and_hidden(par_client):
         idx = {ch["id"]: k for k, ch in enumerate(s["chains"])}
         first = [ch for ch in s["chains"] if not ch.get("system_tun")][0]
         assert first["id"] == rid and first["reserve_node"] is True and first["name"] == "Резервный узел"
-        assert idx[rid] <= 1
+        n_main = sum(1 for ch in s["chains"] if ch.get("system_tun"))
+        assert idx[rid] <= max(1, n_main)
         assert first["local_socks"] in range(1900, 2000) and first["tun_bypass"] is True and first["enabled"] is True
         stored = server.cm.find(server.load_data(), rid)
         assert stored["hops"] == [{"kind": "proxy", "ref": "PV-5", "auto": True, "pool": ["PV-5", "PV-6", "PV-7"]}]
@@ -1901,6 +1903,51 @@ def test_donor_sandbox_pick_views_and_release(par_client):
         _rsv2_reset(server)
 
 
+def test_donor_sandbox_reserve_never_takes_from_main_and_main_preempts(par_client):
+    """POST /api/sandbox/donor: Reserve (R1/R2) never borrows from Main 1 (or Main 2), Main's `lent` stays [],
+    and when Main requests a donor that R1 holds from an ordinary chain, Main preempts R1's donor."""
+    c, server, made = par_client
+    _rsv2_reset(server)
+    main_id, keep = _main_clean(server)
+    try:
+        rid = _rsv_state(c)["reserve_chain"]
+        for i, ref in enumerate(("PV-6", "PV-7")):
+            assert c.post(f"/api/chains/{rid}/hops", json={"index": i, "kind": "proxy", "ref": ref}).status_code == 200
+        # Ensure Main 1 has 2 hops (PV-1, PV-2), and ONLY Main 1 + R1 are up (no ordinary chains running)
+        d0 = server.load_data()
+        mc = server.cm.find(d0, main_id)
+        mc["hops"] = [server.cm.hop("proxy", "PV-1"), server.cm.hop("proxy", "PV-2")]
+        server.cm.save(d0, server.B.set_)
+        server.B.rt.m.clear()
+        _mock_up(server, main_id, 2)
+        _mock_up(server, rid, 2)
+
+        # 1. Only Main 1 is up -> R1 gets NO donor on hop 1, Main 1's lent stays []
+        r_rsv = c.post("/api/sandbox/donor", json={"cid": rid, "hop": 1, "dead": True})
+        assert r_rsv.status_code == 200, r_rsv.text
+        assert r_rsv.json()["donor"] is None
+        st1 = _rsv_state(c)
+        assert next(x for x in st1["chains"] if x["id"] == main_id)["lent"] == []
+
+        # 2. Add ONE ordinary chain (PV-3, PV-4) with only hop 1 up -> R1 takes PV-4 -> Main 1 preempts PV-4!
+        src = _par_chain(c, made, ("PV-3", "PV-4"))["id"]
+        _mock_up(server, src, 2)
+        server.B.rt.m[src]["pings"] = {0: ("dead", None), 1: ("ok", 45)}
+        r_rsv2 = c.post("/api/sandbox/donor", json={"cid": rid, "hop": 1, "dead": True}).json()
+        assert r_rsv2["donor"] is not None and r_rsv2["donor"]["sid"] == "PV-4"
+        assert r_rsv2["donor"]["from_chain"] == src
+
+        r_main = c.post("/api/sandbox/donor", json={"cid": main_id, "hop": 1, "dead": True}).json()
+        assert r_main["donor"] is not None and r_main["donor"]["sid"] == "PV-4"
+        st2 = _rsv_state(c)
+        assert [x["sid"] for x in next(x for x in st2["chains"] if x["id"] == main_id)["donors"]] == ["PV-4"]
+        assert next(x for x in st2["chains"] if x["id"] == rid)["donors"] == []
+        assert next(x for x in st2["chains"] if x["id"] == main_id)["lent"] == []
+    finally:
+        _main_back(server, keep)
+        _rsv2_reset(server)
+
+
 def test_shared_vless_settings_state_and_sharing(par_client):
     """⚙ "Общие VLESS-прокси Главного и Резервного узла": GET / PUT /api/settings/main_reserve_shared_vless
     ({enabled}, default True, 422 on non-bool), state main_reserve_shared_vless, Chain.shared_vless passthrough
@@ -2427,6 +2474,707 @@ def test_tun_allow_tethering_adapters_setting(par_client, monkeypatch):
         server.B.set_(server.TUN_TETHERING_KEY, orig)
 
 
+def test_chain_telegram_proxy_flag_and_overview_group(par_client):
+    """PATCH /api/chains/{cid} {telegram_proxy} + read-only chain card in Overview sys:telegram."""
+    c, _server, made = par_client
+    r = c.post("/api/chains", json={"name": "TG Chain Test", "hops": [{"kind": "proxy", "ref": "PV-1"}]})
+    assert r.status_code == 200, r.text
+    cid = r.json()["id"]
+    made.append(cid)
+    assert r.json()["telegram_proxy"] is False
+
+    try:
+        # 422 on non-bool values
+        for bad in ("yes", 1, 0, None, []):
+            rb = c.patch(f"/api/chains/{cid}", json={"telegram_proxy": bad})
+            assert rb.status_code == 422, (bad, rb.status_code, rb.text)
+
+        # Open sys:telegram tab and capture baseline counts + rev
+        assert c.post("/api/main/overview/tabs", json={"open": ["sys:telegram"]}).status_code == 200
+        st0 = c.get("/api/main/overview/state").json()
+        assert st0["view"]["mode"] == "group:sys:telegram"
+        hdr0 = next(row for row in st0["rows"] if row.get("kind") == "header" and row.get("key") == "sys:telegram")
+        base_count = hdr0["count"]
+        base_members = list(hdr0["members"])
+        base_visible = list(st0["visible"])
+        base_rev = st0["rev"]
+        tp0 = next(x for x in c.get("/api/main/overview/tab_picker").json()["system"] if x["id"] == "sys:telegram")
+        base_tp_count = tp0["count"]
+
+        # Enable telegram_proxy on chain -> 200 & flag True
+        r_on = c.patch(f"/api/chains/{cid}", json={"telegram_proxy": True})
+        assert r_on.status_code == 200, r_on.text
+        assert r_on.json()["telegram_proxy"] is True
+
+        # Overview sys:telegram now shows the read-only chain card, updates count/tab_picker/rev,
+        # and keeps visible + header.members strictly plain node sids
+        st1 = c.get("/api/main/overview/state").json()
+        assert st1["rev"] != base_rev
+        chain_rows = [row for row in st1["rows"] if row.get("kind") == "card" and row.get("is_chain") is True]
+        card = next((row for row in chain_rows if row.get("chain_id") == cid), None)
+        assert card is not None, st1["rows"]
+        assert card["sid"] == f"chain:{cid}"
+        assert card["section"] == "sec:sys:telegram"
+        assert card["name"] == "TG Chain Test"
+        assert f"chain:{cid}" not in st1["visible"]
+        assert st1["visible"] == base_visible
+        hdr1 = next(row for row in st1["rows"] if row.get("kind") == "header" and row.get("key") == "sys:telegram")
+        assert f"chain:{cid}" not in hdr1["members"]
+        assert hdr1["members"] == base_members
+        assert hdr1["count"] == base_count + 1
+        tp1 = next(x for x in c.get("/api/main/overview/tab_picker").json()["system"] if x["id"] == "sys:telegram")
+        assert tp1["count"] == base_tp_count + 1
+
+        # Guard: passing chain:* sid to node ops never crashes (422 bad_args, never 500)
+        r_guard = c.post("/api/main/overview/nodes/set", json={"sids": [f"chain:{cid}"], "set": {"killswitch": False}})
+        assert r_guard.status_code == 422, r_guard.text
+        r_menu_guard = c.get(f"/api/main/overview/nodes/chain:{cid}/menu")
+        assert r_menu_guard.status_code == 422, r_menu_guard.text
+
+        # Clone does not inherit telegram_proxy
+        r_clone = c.post(f"/api/chains/{cid}/clone")
+        assert r_clone.status_code == 200, r_clone.text
+        clone_id = r_clone.json()["id"]
+        made.append(clone_id)
+        assert r_clone.json()["telegram_proxy"] is False
+
+        # Disable telegram_proxy -> disappears from Overview sys:telegram
+        r_off = c.patch(f"/api/chains/{cid}", json={"telegram_proxy": False})
+        assert r_off.status_code == 200, r_off.text
+        assert r_off.json()["telegram_proxy"] is False
+
+        st2 = c.get("/api/main/overview/state").json()
+        assert not any(row.get("chain_id") == cid for row in st2["rows"])
+        hdr2 = next(row for row in st2["rows"] if row.get("kind") == "header" and row.get("key") == "sys:telegram")
+        assert hdr2["count"] == base_count
+        tp2 = next(x for x in c.get("/api/main/overview/tab_picker").json()["system"] if x["id"] == "sys:telegram")
+        assert tp2["count"] == base_tp_count
+    finally:
+        c.delete("/api/main/overview/tabs/sys:telegram")
+
+
+def test_onbridge_bridgeless_api(par_client, monkeypatch):
+    """Bridgeless On-Bridge API: DELETE hops/0 (with Main TUN, with @reserve, refusal without carrier),
+    DELETE hops/1 still 409 SERVICE_LOCKED, PUT carrier/proxy switch, PATCH through_main on @reserve,
+    POST bridge/restore, MockRuntime carrier status/ping."""
+    c, server, _made = par_client
+    orig_st = server.systun_settings()
+    orig_pn = server.parallel_nodes()
+    nodes = [dict(n, bridge=(n["sid"] in ("PV-1", "PV-2", "PV-3"))) for n in _PAR_NODES]
+    monkeypatch.setattr(server, "load_nodes", lambda: [dict(n) for n in nodes])
+
+    svc_id = None
+    rsv_id = None
+    try:
+        # Ensure Main Node (System TUN) and Reserve Node 1 exist and are up
+        assert c.put("/api/settings/parallel_nodes", json={"enabled": True}).status_code == 200
+        st0 = c.get("/api/state").json()
+        rsv_id = st0["reserve_chain"]
+        assert rsv_id
+        # Give reserve chain a hop so it can be up
+        r_rc = next(ch for ch in st0["chains"] if ch["id"] == rsv_id)
+        if not r_rc["hops"]:
+            assert c.post(f"/api/chains/{rsv_id}/hops", json={"index": 0, "kind": "proxy", "ref": "PV-6"}).status_code == 200
+        d_rsv = server.load_data()
+        rc_obj = server.cm.find(d_rsv, rsv_id)
+        if not rc_obj.get("port"):
+            server.cm.allocate_port(d_rsv, rsv_id, nodes, is_free=lambda _p: True)
+            server.cm.save(d_rsv, server.B.set_)
+        rc_obj = server.cm.find(server.load_data(), rsv_id)
+        rsv_port = int(rc_obj["port"])
+        server.B.rt.set_up(rsv_id, rc_obj)
+
+        # Ensure System TUN is enabled and its main chain is up
+        assert c.put("/api/settings/system_tun", json={"enabled": True}).status_code == 200
+        d_st = server.load_data()
+        mc = server.systun_chain(d_st)
+        if mc is None:
+            mc = server.cm.new_chain(d_st, hops=[server.cm.hop("proxy", "PV-7")], name="Главный узел", nodes=nodes)
+            mc["service"] = server.SYSTUN_SERVICE
+            mc["port"] = server.systun_settings()["port"]
+            server.cm.save(d_st, server.B.set_)
+        mc = server.systun_chain(server.load_data())
+        server.B.rt.set_up(mc["id"], mc)
+        systun_port = server.systun_settings()["port"]
+
+        # Create a service On-Bridge chain (bridge PV-1 -> exit PA-1) with a sub-chain and @reserve parallel
+        d = server.load_data()
+        svc = server.cm.new_chain(
+            d,
+            hops=[
+                {"kind": "proxy", "ref": "PV-1", "auto": True, "pool_source": server.cm.POOL_BRIDGE,
+                 "pool": ["PV-1", "PV-2", "PV-3"], "pref": "PV-1", "parallel": ["@reserve"]},
+                {"kind": "proxy", "ref": "PA-1"},
+            ],
+            name="OnBridge Test",
+            nodes=nodes,
+        )
+        svc["service"] = server.cm.SERVICE_ONBRIDGE
+        svc["node"] = "PA-1"
+        svc["node_hop"] = 1
+        svc["exit_node"] = True
+        svc["parallel_main"] = False
+        svc["subs"] = [{"id": "unit-2", "hop": {"kind": "proxy", "ref": "PV-2", "auto": True,
+                                                "pool_source": server.cm.POOL_BRIDGE, "pool": ["PV-2", "PV-3"]}}]
+        svc_id = svc["id"]
+        server.cm.save(d, server.B.set_)
+        server.B.rt.set_up(svc_id, server.cm.find(server.load_data(), svc_id))
+
+        # 1. DELETE /api/chains/{svc}/hops/1 (exit node) -> 409 SERVICE_LOCKED
+        r_exit = c.delete(f"/api/chains/{svc_id}/hops/1")
+        assert r_exit.status_code == 409
+        assert server.cm.SERVICE_LOCKED in r_exit.json()["detail"]
+
+        # 2. DELETE /api/chains/{svc}/hops/0 with through_main ON -> bridgeless @main, keeps @reserve, clears subs
+        r_del = c.delete(f"/api/chains/{svc_id}/hops/0")
+        assert r_del.status_code == 200, r_del.text
+        ch = r_del.json()
+        assert ch["bridgeless"] is True
+        assert ch["via_main"] is None
+        assert ch["parallel_paths"] is None
+        assert ch["units"] == []
+        assert ch["bridge"]["bridgeless"] is True and ch["bridge"]["carrier"] == "@main"
+        h0 = ch["hops"][0]
+        assert h0["ref"] == "@main" and h0["carrier"] == "@main"
+        assert h0["type"] == "tun" and h0["port"] == systun_port
+        assert h0["label"] == "Главный узел (TUN)"
+        assert [p["sid"] for p in h0["parallel"]] == ["@reserve"]
+        assert h0["status"] == "ok" and isinstance(h0["ping_ms"], int) and h0["ping_ms"] > 0
+
+        # MockRuntime: when Main Node is down, carrier hop 0 shows status "dead"
+        server.B.rt.set_down(mc["id"])
+        ch_down = next(x for x in c.get("/api/state").json()["chains"] if x["id"] == svc_id)
+        assert ch_down["hops"][0]["status"] == "dead" and ch_down["hops"][0]["ping_ms"] is None
+        server.B.rt.set_up(mc["id"], mc)
+
+        # 3. PUT hops/0 with @reserve switches carrier to @reserve
+        r_sw = c.put(f"/api/chains/{svc_id}/hops/0", json={"kind": "proxy", "ref": "@reserve"})
+        assert r_sw.status_code == 200, r_sw.text
+        ch_sw = r_sw.json()
+        assert ch_sw["bridgeless"] is True
+        assert ch_sw["hops"][0]["ref"] == "@reserve" and ch_sw["hops"][0]["carrier"] == "@reserve"
+        assert ch_sw["hops"][0]["type"] == "chain" and ch_sw["hops"][0]["port"] == rsv_port
+        assert ch_sw["hops"][0]["status"] == "ok" and isinstance(ch_sw["hops"][0]["ping_ms"], int)
+
+        # 4. PATCH {through_main: true} on bridgeless @reserve switches carrier to @main & keeps @reserve in parallel
+        r_tm = c.patch(f"/api/chains/{svc_id}", json={"through_main": True})
+        assert r_tm.status_code == 200, r_tm.text
+        ch_tm = r_tm.json()
+        assert ch_tm["bridgeless"] is True
+        assert ch_tm["hops"][0]["ref"] == "@main"
+        assert ch_tm["via_main"] is None
+        assert "@reserve" in [p["sid"] for p in ch_tm["hops"][0]["parallel"]]
+        assert "automation" in ch_tm
+
+        # 5. POST /api/chains/{svc}/bridge/restore -> restores bridgeless: False and normal bridge proxy
+        r_res = c.post(f"/api/chains/{svc_id}/bridge/restore", json={})
+        assert r_res.status_code == 200, r_res.text
+        ch_res = r_res.json()
+        assert ch_res["bridgeless"] is False
+        assert ch_res["hops"][0]["ref"] == "PV-1"
+        assert ch_res["hops"][0]["carrier"] is None
+        assert not ch_res["bridge"].get("bridgeless")
+
+        # 6. DELETE hops/0 with tun_bypass: True (and parallel_main: False) and @reserve on hop 0 -> promotes @reserve
+        assert c.patch(f"/api/chains/{svc_id}", json={"tun_bypass": True, "parallel_main": False}).status_code == 200
+        r_rsv = c.delete(f"/api/chains/{svc_id}/hops/0")
+        assert r_rsv.status_code == 200, r_rsv.text
+        ch_rsv = r_rsv.json()
+        assert ch_rsv["bridgeless"] is True
+        assert ch_rsv["hops"][0]["ref"] == "@reserve" and ch_rsv["hops"][0]["carrier"] == "@reserve"
+        assert ch_rsv["hops"][0]["port"] == rsv_port
+
+        # PUT hops/0 with a proxy ref on a bridgeless chain restores the bridge to that proxy
+        r_put_b = c.put(f"/api/chains/{svc_id}/hops/0", json={"kind": "proxy", "ref": "PV-2"})
+        assert r_put_b.status_code == 200, r_put_b.text
+        assert r_put_b.json()["bridgeless"] is False and r_put_b.json()["hops"][0]["ref"] == "PV-2"
+
+        # 7. DELETE hops/0 with tun_bypass: True (and parallel_main: False) and NO reserves -> 409 conflict
+        assert c.delete(f"/api/chains/{svc_id}/hops/0/parallel/@reserve").status_code in (200, 404)
+        assert c.patch(f"/api/chains/{svc_id}", json={"tun_bypass": True, "parallel_main": False}).status_code == 200
+        r_refuse = c.delete(f"/api/chains/{svc_id}/hops/0")
+        assert r_refuse.status_code == 409, r_refuse.text
+    finally:
+        monkeypatch.undo()
+        if svc_id:
+            d_end = server.load_data()
+            d_end["chains"] = [x for x in d_end["chains"] if x["id"] != svc_id]
+            server.cm.save(d_end, server.B.set_)
+        c.put("/api/settings/system_tun", json={"enabled": orig_st["enabled"]})
+        c.put("/api/settings/parallel_nodes", json={"enabled": orig_pn})
+
+
+def test_parallel_sets_add_and_remove_api(par_client):
+    """POST /hops/{i}/parallel with {sets} binds favorites sets to parallel reserve slot (incl. unit-scoped),
+    returns sets & set_names in ParallelNode, and DELETE /parallel/{sid} cleans up parallel_sets."""
+    c, server, made = par_client
+    s_ok = c.post("/api/sets", json={"name": "ParFav", "types": ["vless"], "proxies": ["PV-3", "PV-4"]}).json()
+    s_bad = c.post("/api/sets", json={"name": "ParUsed", "types": ["vless"], "proxies": ["PV-1"]}).json()
+    ch = c.post("/api/chains", json={"hops": [{"kind": "proxy", "ref": "PV-1"}, {"kind": "proxy", "ref": "PV-2"}]}).json()
+    cid = ch["id"]
+    made.append(cid)
+    try:
+        # 422 validation
+        assert c.post(f"/api/chains/{cid}/hops/0/parallel", json={}).status_code == 422
+        assert c.post(f"/api/chains/{cid}/hops/0/parallel", json={"sets": "not-a-list"}).status_code == 422
+        assert c.post(f"/api/chains/{cid}/hops/0/parallel", json={"sets": [123]}).status_code == 422
+        # 409 nonexistent set / no fitting proxy
+        assert c.post(f"/api/chains/{cid}/hops/0/parallel", json={"sets": ["set-nope"]}).status_code == 409
+        assert c.post(f"/api/chains/{cid}/hops/0/parallel", json={"sets": [s_bad["id"]]}).status_code == 409
+
+        # Add parallel reserve from favorites set on hop 0
+        r = c.post(f"/api/chains/{cid}/hops/0/parallel", json={"sets": [s_ok["id"]]})
+        assert r.status_code == 200, r.text
+        par0 = r.json()["hops"][0]["parallel"]
+        assert len(par0) == 1
+        picked = par0[0]["sid"]
+        assert picked in ("PV-3", "PV-4")
+        assert par0[0]["sets"] == [s_ok["id"]]
+        assert par0[0]["set_names"] == ["ParFav"]
+
+        # Persists across /api/state reload
+        st = next(x for x in c.get("/api/state").json()["chains"] if x["id"] == cid)
+        assert st["hops"][0]["parallel"][0]["sid"] == picked
+        assert st["hops"][0]["parallel"][0]["sets"] == [s_ok["id"]]
+        assert st["hops"][0]["parallel"][0]["set_names"] == ["ParFav"]
+
+        # Unit-scoped POST /hops/0/parallel?unit=unit-2 with {sets}
+        _with_sub(server, cid, "PV-5")
+        ru = c.post(f"/api/chains/{cid}/hops/0/parallel?unit=unit-2", json={"sets": [s_ok["id"]]})
+        assert ru.status_code == 200, ru.text
+        up0 = ru.json()["hops"][0]["parallel"]
+        assert any(p["sets"] == [s_ok["id"]] and p["set_names"] == ["ParFav"] for p in up0)
+
+        # DELETE cleans up both parallel and parallel_sets
+        rd = c.delete(f"/api/chains/{cid}/hops/0/parallel/{picked}")
+        assert rd.status_code == 200, rd.text
+        assert rd.json()["hops"][0]["parallel"] == []
+        stored_h0 = server.cm.find(server.load_data(), cid)["hops"][0]
+        assert not (stored_h0.get("parallel_sets") or {}).get(picked)
+    finally:
+        c.delete(f"/api/sets/{s_ok['id']}")
+        c.delete(f"/api/sets/{s_bad['id']}")
+
+
+def test_service_onbridge_midhop_api(par_client, monkeypatch):
+    """Intermediate hops on service On-Bridge chains (bridgeless & bridged):
+    candidates(mode=insert), POST /hops at index=1 -> 3 hops with node_hop=2, PUT/PATCH/sets/next/menu on hop 1,
+    DELETE /hops/1 restores 2 hops; exit hop and index=0/len still return 409 SERVICE_LOCKED."""
+    c, server, _made = par_client
+    orig_st = server.systun_settings()
+    orig_pn = server.parallel_nodes()
+    nodes = [dict(n, bridge=(n["sid"] in ("PV-1", "PV-2", "PV-3"))) for n in _PAR_NODES]
+    monkeypatch.setattr(server, "load_nodes", lambda: [dict(n) for n in nodes])
+
+    svc_id = None
+    mid_set_id = None
+    try:
+        assert c.put("/api/settings/system_tun", json={"enabled": True}).status_code == 200
+        d_st = server.load_data()
+        mc = server.systun_chain(d_st)
+        if mc is None:
+            mc = server.cm.new_chain(d_st, hops=[server.cm.hop("proxy", "PV-7")], name="Главный узел", nodes=nodes)
+            mc["service"] = server.SYSTUN_SERVICE
+            mc["port"] = server.systun_settings()["port"]
+            server.cm.save(d_st, server.B.set_)
+        mc = server.systun_chain(server.load_data())
+        server.B.rt.set_up(mc["id"], mc)
+
+        mid_set = c.post("/api/sets", json={"name": "MidSet", "types": ["vless"], "proxies": ["PV-4", "PV-5"]}).json()
+        mid_set_id = mid_set["id"]
+
+        # Create a bridgeless On-Bridge chain (@main -> PA-1)
+        d = server.load_data()
+        svc = server.cm.new_chain(
+            d,
+            hops=[
+                {"kind": "proxy", "ref": "@main"},
+                {"kind": "proxy", "ref": "PA-1"},
+            ],
+            name="OnBridge MidHop Test",
+            nodes=nodes,
+        )
+        svc["service"] = server.cm.SERVICE_ONBRIDGE
+        svc["node"] = "PA-1"
+        svc["node_hop"] = 1
+        svc["exit_node"] = True
+        svc["parallel_main"] = False
+        svc_id = svc["id"]
+        server.cm.save(d, server.B.set_)
+        server.B.rt.set_up(svc_id, server.cm.find(server.load_data(), svc_id))
+
+        # Candidates for insert at index=1 allow VLESS proxies (not SERVICE_LOCKED), exclude exit node PA-1
+        cands1 = c.get(f"/api/chains/{svc_id}/candidates?index=1&mode=insert").json()
+        by_id = {x["id"]: x["problem"] for x in cands1}
+        assert by_id["PV-4"] is None and by_id["PV-5"] is None
+        assert by_id["PA-1"] is not None
+
+        # Candidates for insert at index=0 or index=2 are SERVICE_LOCKED
+        cands0 = c.get(f"/api/chains/{svc_id}/candidates?index=0&mode=insert").json()
+        cands2 = c.get(f"/api/chains/{svc_id}/candidates?index=2&mode=insert").json()
+        assert all(x["problem"] == server.cm.SERVICE_LOCKED for x in cands0)
+        assert all(x["problem"] == server.cm.SERVICE_LOCKED for x in cands2)
+
+        # POST /hops at index=0 or index=2 -> 409 SERVICE_LOCKED
+        assert c.post(f"/api/chains/{svc_id}/hops", json={"index": 0, "kind": "proxy", "ref": "PV-4"}).status_code == 409
+        assert c.post(f"/api/chains/{svc_id}/hops", json={"index": 2, "kind": "proxy", "ref": "PV-4"}).status_code == 409
+
+        # POST /hops at index=1 -> 3 hops (@main -> PV-4 -> PA-1), node_hop shifts to 2
+        r_ins = c.post(f"/api/chains/{svc_id}/hops", json={"index": 1, "kind": "proxy", "ref": "PV-4"})
+        assert r_ins.status_code == 200, r_ins.text
+        ch = r_ins.json()
+        assert ch["bridgeless"] is True
+        assert [h["ref"] for h in ch["hops"]] == ["@main", "PV-4", "PA-1"]
+        assert ch["hops"][0]["node_hop"] is False
+        assert ch["hops"][1]["node_hop"] is False
+        assert ch["hops"][2]["node_hop"] is True
+        # MockRuntime cleanly handles all 3 hops
+        assert ch["hops"][0]["status"] == "ok"
+        assert ch["hops"][1]["status"] == "ok" and isinstance(ch["hops"][1]["ping_ms"], int)
+        assert ch["hops"][2]["status"] == "ok" and isinstance(ch["hops"][2]["ping_ms"], int)
+
+        # POST /hops at index=0 or index=3 (after exit) -> still 409 SERVICE_LOCKED
+        assert c.post(f"/api/chains/{svc_id}/hops", json={"index": 0, "kind": "proxy", "ref": "PV-6"}).status_code == 409
+        assert c.post(f"/api/chains/{svc_id}/hops", json={"index": 3, "kind": "proxy", "ref": "PV-6"}).status_code == 409
+
+        # PUT / PATCH / sets / next / menu on intermediate hop 1 all work
+        assert c.put(f"/api/chains/{svc_id}/hops/1", json={"kind": "proxy", "ref": "PV-5"}).json()["hops"][1]["ref"] == "PV-5"
+        assert c.patch(f"/api/chains/{svc_id}/hops/1", json={"lock": True}).json()["hops"][1]["lock"] is True
+        assert c.patch(f"/api/chains/{svc_id}/hops/1", json={"lock": False}).json()["hops"][1]["lock"] is False
+        assert c.patch(f"/api/chains/{svc_id}/hops/1", json={"fast": True}).json()["hops"][1]["fast"] is True
+        r_sets = c.post(f"/api/chains/{svc_id}/hops/1/sets", json={"set_ids": [mid_set_id]})
+        assert r_sets.status_code == 200, r_sets.text
+        assert r_sets.json()["hops"][1]["sets"] == [mid_set_id]
+        r_next = c.post(f"/api/chains/{svc_id}/hops/1/next")
+        assert r_next.status_code == 200, r_next.text
+        assert r_next.json()["picked"] == "PV-4" and r_next.json()["hops"][1]["ref"] == "PV-4"
+        menu1 = c.get(f"/api/chains/{svc_id}/hops/1/menu").json()
+        assert menu1["remove"] is None and menu1["lock"] is None
+
+        # Exit hop (index=2) stays SERVICE_LOCKED on DELETE / PUT / sets
+        r_del_exit = c.delete(f"/api/chains/{svc_id}/hops/2")
+        assert r_del_exit.status_code == 409 and server.cm.SERVICE_LOCKED in r_del_exit.json()["detail"]
+        assert c.put(f"/api/chains/{svc_id}/hops/2", json={"kind": "proxy", "ref": "PV-6"}).status_code == 409
+        assert c.post(f"/api/chains/{svc_id}/hops/2/sets", json={"set_ids": [mid_set_id]}).status_code == 409
+
+        # DELETE intermediate hop 1 -> back to 2 hops (@main -> PA-1), node_hop shifts back to 1
+        r_del1 = c.delete(f"/api/chains/{svc_id}/hops/1")
+        assert r_del1.status_code == 200, r_del1.text
+        ch2 = r_del1.json()
+        assert [h["ref"] for h in ch2["hops"]] == ["@main", "PA-1"]
+        assert ch2["hops"][1]["node_hop"] is True
+    finally:
+        monkeypatch.undo()
+        if mid_set_id:
+            c.delete(f"/api/sets/{mid_set_id}")
+        if svc_id:
+            d_end = server.load_data()
+            d_end["chains"] = [x for x in d_end["chains"] if x["id"] != svc_id]
+            server.cm.save(d_end, server.B.set_)
+        c.put("/api/settings/system_tun", json={"enabled": orig_st["enabled"]})
+        c.put("/api/settings/parallel_nodes", json={"enabled": orig_pn})
+
+
+def test_dual_main_node_api(par_client, monkeypatch):
+    """Dual Main Node API: enable Main 2, port2 validation/update, independent tun_slot & chains_slot switching,
+    via_main & @main carrier following chains_slot, PATCH enabled / 409 on DELETE Main 2, hide + reset slots on disable."""
+    c, server, _made = par_client
+    orig_st = server.systun_settings()
+    orig_pn = server.parallel_nodes()
+    nodes = [dict(n, bridge=(n["sid"] in ("PV-1", "PV-2", "PV-3"))) for n in _PAR_NODES]
+    monkeypatch.setattr(server, "load_nodes", lambda: [dict(n) for n in nodes])
+
+    ord_id = None
+    svc_id = None
+    c2_id = None
+    try:
+        # Ensure Main 1 exists, direct_set contains test VLESS nodes, System TUN is enabled, and Main 2 starts disabled
+        d_init = server.load_data()
+        if callable(getattr(server.cm, "direct_set_add", None)):
+            server.cm.direct_set_add(d_init, "PV-7", nodes)
+            server.cm.direct_set_add(d_init, "PV-6", nodes)
+            server.cm.save(d_init, server.B.set_)
+        assert c.put("/api/settings/system_tun", json={"enabled": True, "main2_enabled": False}).status_code == 200
+        d_st = server.load_data()
+        mc1 = server.systun_chain(d_st, slot=1)
+        if mc1 is None:
+            mc1 = server.cm.new_chain(d_st, hops=[server.cm.hop("proxy", "PV-7")], name="Главный узел", nodes=nodes)
+            mc1["service"] = server.SYSTUN_SERVICE
+            mc1["port"] = server.systun_settings()["port"]
+            server.cm.save(d_st, server.B.set_)
+        mc1 = server.systun_chain(server.load_data(), slot=1)
+        server.B.rt.set_up(mc1["id"], mc1)
+        p1 = server.systun_settings()["port"]
+
+        # 1. Default dual main settings & validation (422 / 409)
+        st0 = c.get("/api/settings/system_tun").json()
+        assert st0["main2_enabled"] is False
+        assert st0["tun_slot"] == 1 and st0["chains_slot"] == 1
+        assert st0["tun_chain"] == mc1["id"] and st0["chains_chain"] == mc1["id"]
+
+        assert c.put("/api/settings/system_tun", json={"main2_enabled": "yes"}).status_code == 422
+        assert c.put("/api/settings/system_tun", json={"tun_slot": 3}).status_code == 422
+        assert c.put("/api/settings/system_tun", json={"tun_slot": True}).status_code == 422
+        assert c.put("/api/settings/system_tun", json={"chains_slot": 0}).status_code == 422
+        assert c.put("/api/settings/system_tun", json={"port2": "bad"}).status_code == 422
+
+        r_dis_tun = c.put("/api/settings/system_tun", json={"tun_slot": 2})
+        assert r_dis_tun.status_code == 409
+        assert "Сначала включите Главный узел 2" in r_dis_tun.json()["detail"]
+        r_dis_ch = c.put("/api/settings/system_tun", json={"chains_slot": 2})
+        assert r_dis_ch.status_code == 409
+        assert "Сначала включите Главный узел 2" in r_dis_ch.json()["detail"]
+
+        # 2. Enable Main 2 -> created, up in MockRuntime, listed right after Main 1, included in direct whitelist
+        r_on = c.put("/api/settings/system_tun", json={"main2_enabled": True})
+        assert r_on.status_code == 200, r_on.text
+        st_on = r_on.json()
+        assert st_on["main2_enabled"] is True
+        c2_id = st_on["chain2"]
+        assert c2_id and c2_id != mc1["id"]
+        assert st_on["current2"] and st_on["current2"]["sid"]
+        assert st_on["state2"] == "up"
+        assert st_on["tun_slot"] == 1 and st_on["chains_slot"] == 1
+        assert any(d["kind"] == "main" and d["id"] == mc1["id"] and d["socket"] == p1 for d in st_on["direct"])
+        assert any(d["kind"] == "main" and d["id"] == c2_id and d["socket"] == st_on["port2"] for d in st_on["direct"])
+
+        state_on = c.get("/api/state").json()
+        cids_on = [ch["id"] for ch in state_on["chains"]]
+        assert cids_on[0] == mc1["id"] and cids_on[1] == c2_id
+        ch1 = state_on["chains"][0]
+        ch2 = state_on["chains"][1]
+        assert ch1["system_tun"] is True and ch1["main_slot"] == 1 and ch1["enabled"] is True
+        assert ch2["system_tun"] is True and ch2["main_slot"] == 2 and ch2["enabled"] is True
+        assert ch2["local_socks"] == st_on["port2"]
+
+        # 3. port2 validation: refuse port2 == port (409), allow valid port2 change & sync chain port
+        assert c.put("/api/settings/system_tun", json={"port2": p1}).status_code == 409
+        new_p2 = 1895 if p1 != 1895 else 1896
+        r_p2 = c.put("/api/settings/system_tun", json={"port2": new_p2})
+        assert r_p2.status_code == 200, r_p2.text
+        assert r_p2.json()["port2"] == new_p2
+        assert any(d["kind"] == "main" and d["id"] == c2_id and d["socket"] == new_p2 for d in r_p2.json()["direct"])
+        ch2_p2 = next(ch for ch in c.get("/api/state").json()["chains"] if ch["id"] == c2_id)
+        assert ch2_p2["local_socks"] == new_p2
+
+        # Create an ordinary chain (hop 0 = PV-5, not main1/main2 hop) + a bridgeless On-Bridge chain riding @main
+        m1_ref = (mc1.get("hops") or [{}])[0].get("ref")
+        m2_ref = (server.systun_chain(server.load_data(), slot=2).get("hops") or [{}])[0].get("ref")
+        free_ref = next(s for s in ("PV-5", "PV-4", "PV-3", "PV-2", "PV-1") if s not in (m1_ref, m2_ref))
+        r_ord = c.post("/api/chains", json={"name": "DualMainOrd", "hops": [{"kind": "proxy", "ref": free_ref},
+                                                                            {"kind": "proxy", "ref": "PV-6"}]})
+        assert r_ord.status_code == 200, r_ord.text
+        ord_id = r_ord.json()["id"]
+        assert c.patch(f"/api/chains/{ord_id}", json={"through_main": True}).status_code == 200
+
+        d_svc = server.load_data()
+        svc = server.cm.new_chain(
+            d_svc,
+            hops=[{"kind": "proxy", "ref": "@main"}, {"kind": "proxy", "ref": "PA-1"}],
+            name="DualMainBridgeless",
+            nodes=nodes,
+        )
+        svc["service"] = server.cm.SERVICE_ONBRIDGE
+        svc["node"] = "PA-1"
+        svc["node_hop"] = 1
+        svc["exit_node"] = True
+        svc["parallel_main"] = False
+        svc_id = svc["id"]
+        server.cm.save(d_svc, server.B.set_)
+        server.B.rt.set_up(svc_id, server.cm.find(server.load_data(), svc_id))
+
+        # Before switching chains_slot: via_main and @main carrier point to Main 1 (p1)
+        st_s1 = c.get("/api/state").json()
+        ord_s1 = next(ch for ch in st_s1["chains"] if ch["id"] == ord_id)
+        svc_s1 = next(ch for ch in st_s1["chains"] if ch["id"] == svc_id)
+        assert ord_s1["via_main"] and ord_s1["via_main"]["chain"] == mc1["id"] and ord_s1["via_main"]["port"] == p1
+        assert svc_s1["hops"][0]["port"] == p1 and svc_s1["hops"][0]["status"] == "ok"
+
+        # 4. Switch tun_slot=2 & chains_slot=2 -> via_main & @main carrier follow Main 2 (new_p2)
+        r_sw = c.put("/api/settings/system_tun", json={"tun_slot": 2, "chains_slot": 2})
+        assert r_sw.status_code == 200, r_sw.text
+        sw = r_sw.json()
+        assert sw["tun_slot"] == 2 and sw["chains_slot"] == 2
+        assert sw["tun_chain"] == c2_id and sw["chains_chain"] == c2_id
+        assert server.tun_main_port() == new_p2 and server.chains_main_port() == new_p2
+        assert server.B.rt.main_cid == c2_id
+
+        st_s2 = c.get("/api/state").json()
+        ord_s2 = next(ch for ch in st_s2["chains"] if ch["id"] == ord_id)
+        svc_s2 = next(ch for ch in st_s2["chains"] if ch["id"] == svc_id)
+        assert ord_s2["via_main"] and ord_s2["via_main"]["chain"] == c2_id and ord_s2["via_main"]["port"] == new_p2
+        assert svc_s2["hops"][0]["port"] == new_p2 and svc_s2["hops"][0]["status"] == "ok"
+        assert svc_s2["hops"][0]["running"] is True and isinstance(svc_s2["hops"][0]["ping_ms"], int)
+
+        # When Main 2 goes down while Main 1 is still up, @main carrier reflects Main 2 (dead)
+        server.B.rt.set_down(c2_id)
+        svc_m2_down = next(ch for ch in c.get("/api/state").json()["chains"] if ch["id"] == svc_id)
+        assert svc_m2_down["hops"][0]["status"] == "dead" and svc_m2_down["hops"][0]["running"] is False
+        server.B.rt.set_up(c2_id, server.systun_chain(server.load_data(), slot=2))
+
+        # 5. Independent role switch: chains_slot back to 1 while tun_slot stays 2
+        r_ind = c.put("/api/settings/system_tun", json={"chains_slot": 1})
+        assert r_ind.status_code == 200, r_ind.text
+        ind = r_ind.json()
+        assert ind["tun_slot"] == 2 and ind["chains_slot"] == 1
+        assert ind["tun_chain"] == c2_id and ind["chains_chain"] == mc1["id"]
+        assert server.tun_main_port() == new_p2 and server.chains_main_port() == p1
+        ord_ind = next(ch for ch in c.get("/api/state").json()["chains"] if ch["id"] == ord_id)
+        assert ord_ind["via_main"] and ord_ind["via_main"]["chain"] == mc1["id"] and ord_ind["via_main"]["port"] == p1
+
+        # 6. DELETE Main 2 -> 409; PATCH tun_bypass/parallel_main on Main 2 -> 409
+        assert c.delete(f"/api/chains/{c2_id}").status_code == 409
+        assert c.patch(f"/api/chains/{c2_id}", json={"tun_bypass": False}).status_code == 409
+        assert c.patch(f"/api/chains/{c2_id}", json={"parallel_main": True}).status_code == 409
+
+        # 7. PATCH Main 2 {enabled: false} -> disables main2_enabled, resets tun_slot/chains_slot to 1, hides Main 2
+        assert c.put("/api/settings/system_tun", json={"chains_slot": 2}).status_code == 200
+        r_p_off = c.patch(f"/api/chains/{c2_id}", json={"enabled": False})
+        assert r_p_off.status_code == 200, r_p_off.text
+        assert r_p_off.json()["enabled"] is False and r_p_off.json()["main_slot"] == 2
+
+        st_off = c.get("/api/settings/system_tun").json()
+        assert st_off["main2_enabled"] is False
+        assert st_off["tun_slot"] == 1 and st_off["chains_slot"] == 1
+        assert st_off["tun_chain"] == mc1["id"] and st_off["chains_chain"] == mc1["id"]
+        assert not any(d["id"] == c2_id for d in st_off["direct"])
+
+        state_off = c.get("/api/state").json()
+        assert not any(ch["id"] == c2_id for ch in state_off["chains"])
+
+        # Re-enabling reuses the same chain2 id
+        r_re = c.put("/api/settings/system_tun", json={"main2_enabled": True})
+        assert r_re.status_code == 200 and r_re.json()["chain2"] == c2_id
+    finally:
+        monkeypatch.undo()
+        c.put("/api/settings/system_tun", json={"main2_enabled": False, "port2": orig_st.get("port2", 1889)})
+        if ord_id or svc_id or c2_id:
+            d_end = server.load_data()
+            drop = {x for x in (ord_id, svc_id, c2_id) if x}
+            d_end["chains"] = [x for x in d_end["chains"] if x["id"] not in drop]
+            server.cm.save(d_end, server.B.set_)
+        c.put("/api/settings/system_tun", json={"enabled": orig_st["enabled"], "port": orig_st["port"]})
+        c.put("/api/settings/parallel_nodes", json={"enabled": orig_pn})
+
+
+def test_hop_any_favorites_sets_api(client):
+    """Any favorites set (including different protocol or mixed protocols) can be bound to hop 0 (Main Node 2 /
+    ordinary chains) and any compatible sets to hops 2..N; GET /hops/{i}/menu sets_for returns all allowed sets."""
+    c, server = client
+    orig_st = c.get("/api/settings/system_tun").json()
+    made_sets: list[str] = []
+    made_chains: list[str] = []
+    try:
+        ctx0 = server.Ctx()
+        nodes = ctx0.nodes
+        apps = ctx0.apps
+        vless_sids = [n["sid"] for n in nodes if n.get("proto") == "vless" and n.get("port")]
+        awg_sids = [n["sid"] for n in nodes if n.get("proto") == "amneziawg" and n.get("port")]
+        wg_sids = [n["sid"] for n in nodes if n.get("proto") == "wireguard" and n.get("port")]
+        if not vless_sids or not (awg_sids or wg_sids):
+            pytest.skip("sandbox needs vless and wireguard/amneziawg nodes")
+
+        s_v = c.post("/api/sets", json={"name": "AnySet-V", "type": "vless", "proxies": vless_sids[:2]}).json()
+        made_sets.append(s_v["id"])
+        alt_proto = "amneziawg" if awg_sids else "wireguard"
+        alt_sids = awg_sids if awg_sids else wg_sids
+        s_alt = c.post("/api/sets", json={"name": "AnySet-Alt", "type": alt_proto, "proxies": alt_sids[:2]}).json()
+        made_sets.append(s_alt["id"])
+
+        # Ordinary 2-hop chain starting with VLESS on both hops
+        ch = c.post("/api/chains", json={
+            "name": "AnySetsTest",
+            "hops": [{"kind": "proxy", "ref": vless_sids[0]}, {"kind": "proxy", "ref": vless_sids[1]}],
+        }).json()
+        cid = ch["id"]
+        made_chains.append(cid)
+
+        # Hop 0 menu must allow BOTH VLESS and AmneziaWG/WireGuard sets (and built-ins)
+        m0 = c.get(f"/api/chains/{cid}/hops/0/menu").json()
+        assert s_v["id"] in m0["sets_for"]
+        assert s_alt["id"] in m0["sets_for"]
+        assert f"all:{alt_proto}" in m0["sets_for"]
+        assert "all:openvpn" in m0["sets_for"]
+
+        # Hop 1 menu must also allow VLESS + WireGuard + AmneziaWG (not locked to current VLESS type),
+        # while excluding OpenVPN on a non-socket hop 2
+        m1 = c.get(f"/api/chains/{cid}/hops/1/menu").json()
+        assert s_v["id"] in m1["sets_for"]
+        assert s_alt["id"] in m1["sets_for"]
+        assert "all:openvpn" not in m1["sets_for"]
+
+        # Bind ONLY the alt-protocol set onto hop 0 (currently VLESS) -> switches ref & type cleanly
+        r_alt = c.post(f"/api/chains/{cid}/hops/0/sets", json={"set_ids": [s_alt["id"]]})
+        assert r_alt.status_code == 200, r_alt.text
+        h0 = r_alt.json()["hops"][0]
+        assert h0["sets"] == [s_alt["id"]]
+        assert h0["ref"] == alt_sids[0]
+        assert h0["type"] == alt_proto
+
+        # Bind MIXED sets (VLESS + alt_proto) onto hop 0 -> succeeds, pool has both, next_set_node walks both
+        r_mix = c.post(f"/api/chains/{cid}/hops/0/sets", json={"set_ids": [s_alt["id"], s_v["id"]]})
+        assert r_mix.status_code == 200, r_mix.text
+        h0m = r_mix.json()["hops"][0]
+        assert h0m["sets"] == [s_alt["id"], s_v["id"]]
+        d_now = server.load_data()
+        raw_ch = server.cm.find(d_now, cid)
+        assert "type" not in raw_ch["hops"][0]
+        assert alt_sids[0] in raw_ch["hops"][0]["pool"] and vless_sids[0] in raw_ch["hops"][0]["pool"]
+        assert not server.cm.sync_sets(d_now, nodes)
+
+        # Next node walks into the VLESS set even though current ref is alt_proto
+        raw_ch["hops"][0]["ref"] = alt_sids[0]
+        nxt = server.cm.next_set_node(d_now, raw_ch, 0, nodes, apps)
+        assert nxt in set(alt_sids[:2] + vless_sids[:2]) - {alt_sids[0]}
+
+        # On Main Node 2: menu allows alt_proto set, binding it works and persists across ensure_system_tun_chain
+        r_m2 = c.put("/api/settings/system_tun", json={"enabled": True, "main2_enabled": True})
+        assert r_m2.status_code == 200, r_m2.text
+        c2_id = r_m2.json()["chain2"]
+        assert c2_id
+        m2_menu = c.get(f"/api/chains/{c2_id}/hops/0/menu").json()
+        assert s_alt["id"] in m2_menu["sets_for"] and s_v["id"] in m2_menu["sets_for"]
+        r_bind_m2 = c.post(f"/api/chains/{c2_id}/hops/0/sets", json={"set_ids": [s_alt["id"]]})
+        assert r_bind_m2.status_code == 200, r_bind_m2.text
+        assert r_bind_m2.json()["hops"][0]["sets"] == [s_alt["id"]]
+        assert r_bind_m2.json()["hops"][0]["ref"] == alt_sids[0]
+        # ensure_system_tun_chain must keep user's chosen AmneziaWG/WG set on Main Node 2
+        d_m2 = server.load_data()
+        c2_after, _ = server.cm.ensure_system_tun_chain(d_m2, nodes, enabled=True, slot=2)
+        assert c2_after["hops"][0]["sets"] == [s_alt["id"]]
+    finally:
+        c.put("/api/settings/system_tun", json={
+            "enabled": orig_st["enabled"], "port": orig_st["port"],
+            "main2_enabled": orig_st.get("main2_enabled", False),
+        })
+        for cid in made_chains:
+            c.delete(f"/api/chains/{cid}")
+        for sid in made_sets:
+            c.delete(f"/api/sets/{sid}")
+
+
+def test_reserve_member_json_reflects_up_state_immediately(client):
+    """Regression (25.11.2026): when Reserve Node 2 (`@reserve2`) is itself `state == "up"`, its parallel card in
+    other chains must report `status == "ok"` (using its own ping_ms if `par` probe is stale/missing) rather than
+    stale `"dead"` ("не отвечает"), and `"dead"` when the reserve chain itself is not `up`."""
+    _c, server = client
+    rsv_up = {"cid": "chain-35", "name": "Резервный узел 2", "port": 1906, "state": "up",
+              "running": True, "ping_ms": 219, "exit_country": "RU", "exit_flag": "🇷🇺", "enabled": True, "slot": 2}
+    # Stale par probe (ok=False) while reserve chain 2 is UP -> must show ok + fallback ping_ms 219
+    stale = server.reserve_member_json({"sid": "@reserve2", "ok": False, "ms": None}, rsv_up, True, 0, 1, False, slot=2)
+    assert stale["status"] == "ok" and stale["ping_ms"] == 219 and stale["state"] == "up"
+    # Fresh par probe (ok=True, ms=185) -> uses par probe ms
+    fresh = server.reserve_member_json({"sid": "@reserve2", "ok": True, "ms": 185}, rsv_up, True, 0, 1, False, slot=2)
+    assert fresh["status"] == "ok" and fresh["ping_ms"] == 185
+    # Empty par probe while UP -> still ok + fallback ping_ms 219
+    empty = server.reserve_member_json({}, rsv_up, True, 0, 1, False, slot=2)
+    assert empty["status"] == "ok" and empty["ping_ms"] == 219
+    # Reserve chain 2 down/error -> dead, no ping
+    rsv_err = dict(rsv_up, state="error", ping_ms=None)
+    dead = server.reserve_member_json({"sid": "@reserve2", "ok": True, "ms": 185}, rsv_err, True, 0, 1, False, slot=2)
+    assert dead["status"] == "dead" and dead["ping_ms"] is None
+
+
 # the model (part A) and the watcher (part C) tests of RESERVE2_DONOR_CONTRACT.md ride in this run
 try:
     from test_reserve2_donor_model import *  # noqa
@@ -2444,3 +3192,12 @@ from test_shared_vless_watcher import *  # noqa: F401, F403
 # Through Главный TUN + Parallel Main Node on hop 1 (25.11.2026)
 from test_through_main_model import *  # noqa: F401, F403
 from test_parallel_hop1_runtime import *  # noqa: F401, F403
+
+# Bridgeless On-Bridge chains (25.11.2026)
+from test_onbridge_bridgeless import *  # noqa: F401, F403
+
+# Parallel favorites sets + intermediate hops on service On-Bridge chains (25.11.2026)
+try:
+    from test_parallel_sets_and_midhop import *  # noqa: F401, F403
+except ImportError:
+    pass

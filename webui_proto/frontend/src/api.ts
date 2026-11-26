@@ -76,6 +76,7 @@ export const api = {
   setTunBypass: (cid: string, tun_bypass: boolean) => request<Chain>("PATCH", ch(cid), { tun_bypass }),
   setThroughMain: (cid: string, through_main: boolean) => request<Chain>("PATCH", ch(cid), { through_main }),
   setAllowRuBy: (cid: string, allow_ru_by: boolean) => request<Chain>("PATCH", ch(cid), { allow_ru_by }),
+  setTelegramProxy: (cid: string, telegram_proxy: boolean) => request<Chain>("PATCH", ch(cid), { telegram_proxy }),
   /** null - back to settings "parallel_main_default" */
   setParallelMain: (cid: string, parallel_main: boolean | null) => request<Chain>("PATCH", ch(cid), { parallel_main }),
   setDupVps: (cid: string, dup_vps: boolean) => request<Chain>("PATCH", ch(cid), { dup_vps }),
@@ -94,8 +95,9 @@ export const api = {
     request<(NodeInfo & { problem: string | null })[]>("GET", `${ch(cid)}/candidates?index=${index}&mode=${mode}${uq(cid, "&")}`),
   hopMenu: (cid: string, index: number) => request<HopMenuState>("GET", `${hp(cid, index)}/menu${uq(cid)}`),
   globe: (cid: string, index: number) => request<GlobeResult>("POST", `${hp(cid, index)}/globe${uq(cid)}`, {}),
-  /** "＋ параллельно": a parallel reserve node of hop `index` ("Резервный узел") */
-  addParallel: (cid: string, index: number, sid: string) => request<Chain>("POST", `${hp(cid, index)}/parallel${uq(cid)}`, { sid }),
+  /** "＋ параллельно": a parallel reserve node of hop `index` ("Резервный узел"), optionally backed by favorites set(s) */
+  addParallel: (cid: string, index: number, sid?: string, sets?: string[]) =>
+    request<Chain>("POST", `${hp(cid, index)}/parallel${uq(cid)}`, sets?.length ? (sid ? { sid, sets } : { sets }) : { sid }),
   removeParallel: (cid: string, index: number, sid: string) => request<Chain>("DELETE", `${hp(cid, index)}/parallel/${enc(sid)}${uq(cid)}`),
   reservePreview: (cid: string, index: number) => request<ReservePreview>("GET", `${hp(cid, index)}/reserve_preview`),
   stopNode: (port: number) => request("POST", "/api/nodes/stop", { port }),
@@ -154,7 +156,8 @@ export const api = {
   putFailover: (sets: string[]) => request<{ sets: string[] }>("PUT", "/api/settings/failover", { sets }),
   // ⚙ the main node (System TUN)
   getSystemTun: () => request<SystemTun>("GET", "/api/settings/system_tun"),
-  putSystemTun: (p: { enabled?: boolean; port?: number }) => request<SystemTun>("PUT", "/api/settings/system_tun", p),
+  putSystemTun: (p: { enabled?: boolean; port?: number; tun_name?: string; main2_enabled?: boolean; port2?: number; tun_slot?: 1 | 2; chains_slot?: 1 | 2 }) =>
+    request<SystemTun>("PUT", "/api/settings/system_tun", p),
   // the direct set of the main node ("Главный узел - прямые")
   directRefresh: () => request<DirectSetReply>("POST", "/api/settings/system_tun/direct/refresh"),
   directAdd: (sid: string) => request<DirectSetReply>("POST", "/api/settings/system_tun/direct", { sid }),
@@ -165,6 +168,7 @@ export const api = {
   bridgeRemoveSet: (cid: string, sid: string) => request<Chain>("DELETE", `${ch(cid)}/bridge/sets/${enc(sid)}${uq(cid)}`),
   bridgeExclude: (cid: string, sid: string, on: boolean) => request<Chain>("POST", `${ch(cid)}/bridge/exclude${uq(cid)}`, { sid, on }),
   bridgeDrop: (cid: string) => request<Chain & { dropped?: { old: string; new: string } }>("POST", `${ch(cid)}/bridge/drop${uq(cid)}`),
+  restoreBridge: (cid: string, ref?: string) => request<Chain>("POST", `${ch(cid)}/bridge/restore`, ref ? { ref } : {}),
   // App.exe page
   apps: (cid: string) => request<ChainApp[]>("GET", `${ch(cid)}/apps`),
   addApp: (cid: string, exe: string) => request<Chain>("POST", `${ch(cid)}/apps`, { exe }),

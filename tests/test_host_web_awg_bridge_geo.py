@@ -71,15 +71,19 @@ class WarpAndBridgeGeoTest(unittest.TestCase):
         self.assertFalse(chains_model.is_cloudflare_warp({"ip": "not-an-ip"}))
         self.assertFalse(chains_model.is_cloudflare_warp(None))
 
-    def test_unit_bridge_unfit_wording_applies_to_all_nodes_and_exempts_warp(self):
+    def test_unit_bridge_unfit_wording_applies_to_all_nodes_including_warp_ru_by(self):
         warp_ru = _node("Proxy-341", 1307, proto="amneziawg", ip="104.28.198.244", country="Russia", flag="🇷🇺")
         warp_by = _node("Proxy-342", 1308, proto="amneziawg", ip="2a09:bac5::1", country="Belarus", flag="🇧🇾")
+        warp_nl = _node("Proxy-343", 1309, proto="amneziawg", ip="104.28.198.245", country="Netherlands", flag="🇳🇱")
         ru_vps = _node("Proxy-62", 1134, proto="vless", ip="193.233.48.175", country="Russia", flag="🇷🇺")
 
-        self.assertEqual(chains_model.unit_bridge_unfit(warp_ru), "")
-        self.assertEqual(chains_model.blocked_country(warp_ru), "")
-        self.assertEqual(chains_model.unit_bridge_unfit(warp_by), "")
-        self.assertEqual(chains_model.blocked_country(warp_by), "")
+        self.assertIn("IP Russia", chains_model.unit_bridge_unfit(warp_ru))
+        self.assertIn("IP Russia", chains_model.blocked_country(warp_ru))
+        self.assertIn("IP Belarus", chains_model.unit_bridge_unfit(warp_by))
+        self.assertIn("IP Belarus", chains_model.blocked_country(warp_by))
+        self.assertEqual(chains_model.unit_bridge_unfit(warp_nl), "")
+        self.assertEqual(chains_model.blocked_country(warp_nl), "")
+        self.assertEqual(chains_model.unit_bridge_unfit(warp_ru, {"id": "chain-1", "allow_ru_by": True}), "")
 
         msg = chains_model.unit_bridge_unfit(ru_vps)
         self.assertIn("IP Russia", msg)
@@ -137,9 +141,11 @@ class WarpAndBridgeGeoTest(unittest.TestCase):
         self.assertEqual([c["sid"] for c in chains_failover.bridge_pool(ch, nodes, data=data, uid="unit-7")], ["Proxy-34"])
         self.assertIn("IP Russia", chains_failover.bridge_reject_reason(ch, "Proxy-62", nodes, data=data, uid="unit-7"))
 
-        # WARP on sub-chain is allowed even with allow_ru_by=False
+        # WARP with RU IP on sub-chain is ALSO excluded while allow_ru_by=False (and geo_blocked_hops catches it on non-SP chains)
         sub_pool = [c["sid"] for c in chains_failover.bridge_pool(ch, nodes, data=data, uid="unit-4")]
-        self.assertIn("Proxy-341", sub_pool)
+        self.assertNotIn("Proxy-341", sub_pool)
+        self.assertIn("Proxy-298", sub_pool)
+        self.assertEqual([i for i, _w in chains_model.geo_blocked_hops(ch, nodes)], [0])
 
         # Turn ON per-chain allow_ru_by -> RU/BY allowed across ALL hops, bridge_pool, and parallel
         chains_model.set_allow_ru_by(data, "chain-22", True)

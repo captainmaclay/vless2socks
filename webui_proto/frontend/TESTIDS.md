@@ -25,7 +25,9 @@ bridge panel on hop 1). Failover sets: "Быстрые мосты". AWG duplicat
 |---|---|
 | `btn-new-chain` | "+ Новая цепочка" -> `dlg-picker` |
 | `btn-list-clone`, `btn-list-rename`, `btn-list-startstop`, `btn-list-delete` | toolbar over the selected chain |
-| `chain-row` | a chain card; attribute `data-chain="<cid>"` |
+| `chain-row` | a chain card; attribute `data-chain="<cid>"`; right-click opens `chain-row-ctx` |
+| `chain-row-ctx`, `chain-ctx-telegram-proxy` | right-click context menu on a chain card and its `✈ Telegram Proxy` checkbox item |
+| `chain-tg-badge` | `✈ TelegramProxy` badge on a chain card when `telegram_proxy` is on |
 | `chain-direct` | `↗` bypass badge on a chain card when `tun_bypass` is on |
 | `chain-check` | checkbox on a card (select mode only) |
 | `select-bar` | select mode bar |
@@ -35,17 +37,20 @@ bridge panel on hop 1). Failover sets: "Быстрые мосты". AWG duplicat
 ## Chain detail
 | testid | what |
 |---|---|
-| `chain-detail`, `chain-title`, `chain-total`, `chain-detail-direct` | the pane, its name (dblclick = rename), the "Итог:" state text, `↗ Напрямую, мимо TUN` subtitle badge when `tun_bypass` is on |
+| `chain-detail`, `chain-title`, `chain-total`, `chain-detail-direct`, `chain-detail-bridgeless`, `chain-detail-tg` | the pane, its name (dblclick = rename), the "Итог:" state text, `↗ Напрямую, мимо TUN` subtitle badge when `tun_bypass` is on, `без моста` subtitle badge when `bridgeless` is on, `✈ TelegramProxy` subtitle badge when `telegram_proxy` is on |
 | `btn-start` / `btn-stop`, `switch-auto`, `btn-check`, `btn-chrome`, `btn-clone` | header actions |
+| `btn-main-set-tun`, `btn-main-set-chains` | quick role buttons on Main Node 1 / 2 detail header when Main Node 2 is enabled (`data-active="1"\|"0"`) |
+| `systun-plaque`, `systun-onoff`, `systun-role-tun`, `systun-role-chains`, `systun-current` | Main Node plaque (`data-slot="1"\|"2"`, `data-enabled="1"\|"0"`); `systun-role-tun` ("TUN") and `systun-role-chains` ("Цепочки") shown when Main Node 2 is enabled |
 | `through-main`, `switch-through-main`, `through-main-warn` | "Through Главный TUN" toggle (`data-on="1"\|"0"`, on every chain except the main node, always visible); warning icon shown when active with blockers |
 | `parallel-main`, `switch-parallel-main`, `parallel-main-default`, `parallel-main-route`, `btn-parallel-reset` | "Параллельный Главный узел" toggle (`data-on="1"\|"0"`, on level 1 for any chain except the main node, always visible); `parallel-main-default` / `btn-parallel-reset` for service chains; `parallel-main-route` (`data-route`, `data-on`) for exit-node route |
 | `btn-apps` | "App.exe · N" -> `apps-page` |
-| `btn-chain-menu` | ⋯ menu: `menu-sub-add`, `menu-standard`, `menu-tun-bypass` (`menu-tun-bypass-note` when System TUN is off), `menu-delete` |
+| `btn-chain-menu` | ⋯ menu: `menu-sub-add`, `menu-standard`, `menu-tun-bypass` (`menu-tun-bypass-note` when System TUN is off), `menu-telegram-proxy`, `menu-delete` |
 | `switch-standard` | "Стандартная отказоустойчивость (3 цепи)" (off -> `dlg-confirm-std-off`) |
 | `btn-sub-add` | "＋ Сабцепочка" |
 | `btn-add-left`, `btn-add-right` | (+) on the graph |
+| `btn-insert-between` | inline circular (+) between adjacent hops `i` and `i + 1` (`data-index="<i+1>"`) -> opens `dlg-picker` in `insert` mode (works on ordinary and service On-Bridge chains between hop 0 and exit) |
 | `via-main`, `par-badge` | main node card on the graph (`data-state`, `data-chain`, `data-parallel`, `data-alive`; inside `via-main-current`, `via-main-down`) and "∥ параллельно" badge between `via-main` and hop 1 in parallel mode |
-| `hop-card` | hop card on the graph (`data-hop="<index>"`); click = popover `hop-panel`, right click = context menu |
+| `hop-card` | hop card on the graph (`data-hop="<index>"`, `data-carrier="@main"\|"@reserve"\|"@reserve2"` when bridgeless); click = popover `hop-panel`, right click = context menu (includes `hop-ctx-remove-bridge` / `hop-ctx-restore-bridge` on service hop 0, and `hop-ctx-telegram-proxy` for `✈ Telegram Proxy (для цепочки)`) |
 | `hop-globe` | 🌐 on a hop card |
 | `hop-nested` | nested-chain link on a hop card (click = select that chain) |
 | `hop-row` | hop row in the table; `hop-row-globe`, `hop-row-nested`, `hop-row-menu` (⋯ -> `hop-panel`) |
@@ -57,7 +62,9 @@ bridge panel on hop 1). Failover sets: "Быстрые мосты". AWG duplicat
 
 ## Service On-Bridge chain: bridge panel (`bridge-panel`, hop 1 of a service chain)
 `btn-bridge-group`, `btn-bridge-sets` (-> `dlg-sets-pick`), `btn-bridge-add-sets`, `btn-bridge-remove-set`,
-`bridge-item` (one per bridge), `btn-bridge-exclude`, `btn-bridge-include`, `btn-bridge-drop` (-> `dlg-confirm-bridge-drop`).
+`bridge-item` (one per bridge), `btn-bridge-exclude`, `btn-bridge-include`, `btn-bridge-drop` (-> `dlg-confirm-bridge-drop`),
+`bridge-remove` ("Убрать мост (на Главный / Резерв)"), `bridge-restore` ("Вернуть прокси-мост", shown in bridgeless mode `data-bridgeless="1"` alongside carrier switch buttons `bridge-carrier-main` / `bridge-carrier-reserve` / `bridge-carrier-reserve2`).
+Right-click menu on service hop 0: `hop-ctx-remove-bridge` (normal mode), `hop-ctx-restore-bridge` and `hop-ctx-carrier-main` / `hop-ctx-carrier-reserve` / `hop-ctx-carrier-reserve2` (bridgeless mode).
 
 ## Failover units (`units-panel`)
 `unit-row` (`data-unit="<uid>"`), `btn-unit-remove` (-> `dlg-confirm-sub-delete`), `unit-hop1` (hop 1 of a sub-chain:
@@ -75,7 +82,7 @@ popover with `btn-unit-hop-replace` -> `dlg-picker` in unit mode), `unit-hop` (s
 | `dlg-sets` | sets manager: `set-row` (`data-set`), `btn-set-edit`, `btn-set-delete` (-> `dlg-confirm-set-delete`), `btn-set-new` |
 | `dlg-set-edit` | `set-name`, `set-type-<vless\|wireguard\|amneziawg\|socks5\|openvpn>`, `btn-set-save` |
 | `dlg-sets-pick` | multi-choice of sets: `sets-pick-item`, `btn-sets-pick-ok` |
-| `dlg-settings` | ⚙: `fo-sets-now`, `btn-fo-choose`, `btn-awg-dedupe` (-> `dlg-confirm-awg`) |
+| `dlg-settings` | ⚙: `systun-section`, `systun-switch`, `systun-port`, `systun-port-save`, `systun-port-error`, `systun-main2-section` (`data-enabled="1"\|"0"`), `systun-main2-switch`, `systun-port2`, `systun-port2-save`, `systun-port2-error`, `systun-tun-slot` (`systun-tun-slot-1`, `systun-tun-slot-2`, `data-active="1"\|"0"`), `systun-chains-slot` (`systun-chains-slot-1`, `systun-chains-slot-2`, `data-active="1"\|"0"`), `fo-sets-now`, `btn-fo-choose`, `btn-awg-dedupe` (-> `dlg-confirm-awg`) |
 | `dlg-reserve` | 🛡 confirm: `reserve-nodes` (nodes that will stop), `btn-reserve-ok` |
 | confirm dialogs | every confirm has `data-dialog="confirm"` and a testid: `dlg-confirm-chain-delete`, `dlg-confirm-hop-delete`, `dlg-confirm-set-delete`, `dlg-confirm-sub-delete`, `dlg-confirm-std-off`, `dlg-confirm-bridge-drop`, `dlg-confirm-app-detach`, `dlg-confirm-awg`; buttons `btn-confirm-ok`, `btn-confirm-cancel` |
 
@@ -94,7 +101,7 @@ with `?rsvoff=1` both reserve chains are hidden (Р2 works only under "parallel_
 | `rsv2-plaque` | "‖ Резерв 2 · вкл/выкл" next to the main node, only while settings "reserve2" is on: `data-on`, `data-chain` (click - Р2 / ⚙ when off) |
 | `rsvchain-block` | block of the reserve chain detail: `data-slot`, `data-on`; `rsvchain-enabled` (`data-slot`, `data-on`) with `rsvchain-enabled-switch` (slot 2 -> `PUT /api/settings/reserve2`, disabled while "parallel_nodes" is off), `rsvchain-need-main` ("Сначала включите «Резервный узел» - общий выключатель резервов"), `rsvchain-empty`, `rsvchain-off`, `rsvchain-mode`, `rsvchain-default` (default_all of that slot), `rsvchain-where` (`data-chain`, `data-hop`, `data-unit`, `data-via`, `data-state`) with `rsvchain-where-state` / `rsvchain-where-remove`, `rsvchain-where-none`, `rsvchain-where-own`, `rsvchain-apply-row` (`data-chain`; the other reserve chain is listed too) with `rsvchain-apply-all`, `rsvchain-apply-one` -> `rsvchain-apply-menu` > `rsvchain-apply-hop` (`data-hop`), `rsvchain-apply-scheme` |
 | `rsvchain-strip` | compact strip on top of the reserve chain detail: `data-slot`, `data-applied`, `data-active` |
-| `rsv-node` | a reserve member card under a hop: `data-hop`, `data-sid`, `data-status`, `data-active`, `data-in-use`, `data-pool` (by default_all); a reserve chain member has `data-reserve-chain="1"\|"2"` (click - that chain), inside `rsv-in-use`, `rsv-remove`, `rsv-goto`; a proxy member - `rsv-hold` |
+| `rsv-node` | a reserve member card under a hop: `data-hop`, `data-sid`, `data-status`, `data-active`, `data-in-use`, `data-pool` (by default_all); a reserve chain member has `data-reserve-chain="1"\|"2"` (click - that chain), inside `rsv-in-use`, `rsv-remove`, `rsv-goto`; a proxy member - `rsv-hold`, and `rsv-sets` (`⭐ <set_names>`) when backed by favorites set(s) |
 | `chain-graph` | `data-rsv` - the deepest ladder under a hop (reserves + donor), e.g. `2` with `"@reserve"` and `"@reserve2"` at one hop |
 | `btn-add-par` | "＋ резерв" under a hop (`data-hop`, `data-why` when refused) -> `dlg-picker` in parallel mode |
 | `picker-rsv-group` | group of reserve chains at the top of the parallel picker: `picker-node[data-reserve-chain="1"]` first, `picker-node[data-reserve-chain="2"]` second (only while settings "reserve2" is on); `data-why` / `aria-disabled="true"` when refused |
@@ -139,3 +146,9 @@ level is dead and the donor carries it), `?donorvia=1` (mode "via"), `?donoroff=
 | `apps-settings-noclone-hint` | its hint (on / off, On-Bridge are always copied) |
 | `apps-settings-close` | «Закрыть» of the dialog |
 | `apps-chooser-copy-<cid>` | «⧉ дубль» on a card of the chain chooser: choosing this ordinary chain gives the app a copy; `data-clone` - the name of the copy the app already has (none - a new one is made) |
+
+## Overview -> TelegramProxy service group: read-only chain cards
+| testid | what |
+|---|---|
+| `ov-chain-card-<cid>` | read-only chain card (`data-chain="<cid>"`, `data-is-chain="1"`, `data-section`, `data-running`); no node context menu / toggle / groups / sid / chrome / rename / globe / select checkbox |
+| `ov-chain-open-<cid>` | «Открыть цепочку» button on `ov-chain-card-<cid>` -> opens the chain in `#/mods/chains/<cid>` |

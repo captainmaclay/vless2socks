@@ -80,7 +80,8 @@ export interface paths {
          *     auto-enables system_tun, retries TUN if needed and starts main + chain, returning automation: {actions, warnings};
          *     409 for the main node / reserve cycle; null - back to settings "parallel_main_default"); {tun_bypass?} -
          *     "Напрямую, мимо TUN" (chains_model.set_tun_bypass; 409 for the main node and for "off" while parallel_main is on);
-         *     {dup_vps?} - "Дублирование через VPS": the chain id in dup_vps.json "chains".
+         *     {dup_vps?} - "Дублирование через VPS": the chain id in dup_vps.json "chains"; {telegram_proxy?} - mark chain for
+         *     TelegramProxy dispatcher & Overview `sys:telegram`.
          */
         patch: operations["patch_chain_api_chains__cid__patch"];
         trace?: never;
@@ -338,10 +339,10 @@ export interface paths {
         put?: never;
         /**
          * Add Parallel
-         * @description {sid} - "＋ параллельно": a parallel reserve node of hop `index` (chains_model.add_parallel: at most
-         *     MAX_PARALLEL; 409 with the reason - the hop cannot run one / the proxy does not fit). The mod restarts the chain
-         *     once with the new level; then a dead member is left without a restart. `?unit=<uid>` (index 0): the OWN reserve
-         *     list of that failover unit's hop 1 (18.11.2026: every sub-chain / unit has its own; answers with its view).
+         * @description {sid?, sets?} - "＋ параллельно": a parallel reserve node of hop `index` (chains_model.add_parallel /
+         *     add_parallel_sets: at most MAX_PARALLEL; 409 with the reason - the hop cannot run one / the proxy does not fit).
+         *     When `sets` (non-empty list of favorites set ids) is passed, picks a fitting proxy (or uses `sid`) and binds those
+         *     favorites sets to the parallel reserve slot. `?unit=<uid>` (index 0): the OWN reserve list of that failover unit.
          */
         post: operations["add_parallel_api_chains__cid__hops__index__parallel_post"];
         delete?: never;
@@ -1119,10 +1120,10 @@ export interface paths {
         get: operations["get_system_tun_api_settings_system_tun_get"];
         /**
          * Put System Tun
-         * @description {enabled?: bool, port?: int} - stored in settings "system_tun" (tun_name is shown only, never changed here).
-         *     422 - a bad value, 409 - the port is taken by a node / chain / bridge / System / Work Proxy / the Telegram proxy.
-         *     The main node chain: chains_model.ensure_system_tun_chain (made at the first switch-on, its port follows the
-         *     setting, first in the list); live - the core restarts its front + TUN on a port change.
+         * @description {enabled?, port?, tun_name?, main2_enabled?, port2?, tun_slot?, chains_slot?} - stored in settings "system_tun".
+         *     422 - bad value/type, 409 - port conflict or selecting slot 2 while main2_enabled is false.
+         *     Manages Main Node 1 ("service": "system_tun") and Main Node 2 ("service": "system_tun_2"), and independent
+         *     role selection for system TUN (tun_slot) and chains (chains_slot).
          */
         put: operations["put_system_tun_api_settings_system_tun_put"];
         post?: never;
@@ -1282,6 +1283,26 @@ export interface paths {
         put?: never;
         /** Bridge Drop */
         post: operations["bridge_drop_api_chains__cid__bridge_drop_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/chains/{cid}/bridge/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bridge Restore
+         * @description Restore a proxy bridge on a bridgeless service On-Bridge chain: {ref?: str} -> Chain.
+         */
+        post: operations["bridge_restore_api_chains__cid__bridge_restore_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6765,6 +6786,43 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bridge_restore_api_chains__cid__bridge_restore_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

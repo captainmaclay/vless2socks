@@ -394,8 +394,12 @@ def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports
     # the last hop is a node through its own socket (the exit node, a socket hop): probe() of the chain port and of
     # probe-N asks what that node lets through (a split-tunnel WireGuard node - its own subnets, 17.11.2026)
     last = exit_port if exit_mode and ni == n - 1 else sockets.get(n - 1)
+    is_split_exit = bool(
+        exit_mode and ni == n - 1
+        and tuple(ANY_DEST) in {tuple(d) for d in _bridge_dests_of(bridge_dests, ni)}
+    )
     _note_exit_node([port] + probe_ports + [int(p) for items in (candidates or {}).values() for _u, p in items],
-                    [port, probe_ports[-1]], last)
+                    [port, probe_ports[-1]], last, split_exit=is_split_exit)
     out = {
         # no access log: it would list every site visited; warnings only
         "log": {"loglevel": "warning", "access": "none"},
@@ -1038,6 +1042,7 @@ NODE_CONFIG = "xray-config-{port}.json"  # == xray.runner.write_config: the xray
 _DEFAULT_ROUTES = frozenset({"0.0.0.0/0", "::/0"})
 
 _exit_nodes: dict[int, int] = {}         # chain port / probe-N port -> local port of the node that is the last hop
+_split_exit_ports: set[int] = set()      # chain port / probe-N ports pinned to split-tunnel probing (never fallback)
 _runtime_dirs: list = []                 # folders of the nodes' configs (<runtime>; learnt from <runtime>/mods/chains)
 _split_cache: dict = {}                  # config path -> (mtime, targets)
 _split_good: dict[int, tuple] = {}       # node port -> (ip, port) that answered last
@@ -1053,17 +1058,28 @@ def _note_runtime_dir(chains_dir: Path) -> None:
         _runtime_dirs.insert(0, root)
 
 
-def _note_exit_node(ports: list, last_ports: list, node_port: Optional[int]) -> None:
+def _note_exit_node(ports: list, last_ports: list, node_port: Optional[int], *, split_exit: bool = False) -> None:
     """A chain config was built: its ports forget what they meant before; the chain port and probe-N (the ways that
-    end at the last hop) remember the node of the last hop (`node_port`; None - the last hop is dialled by URL)."""
+    end at the last hop) remember the node of the last hop (`node_port`; None - the last hop is dialled by URL).
+    When `split_exit` is True (ANY_DEST split-tunnel WireGuard exit) or the node's config already exposes split
+    routes, those ports are pinned to split probing so a transient missing xray-config-<port>.json during
+    NODE_RESTART never falls back to the ordinary internet probe."""
     for p in ports:
         try:
-            _exit_nodes.pop(int(p), None)
+            ip = int(p)
         except (TypeError, ValueError):
             continue
+        _exit_nodes.pop(ip, None)
+        _split_exit_ports.discard(ip)
     if node_port:
+        np = int(node_port)
+        warmed = node_split_targets(np)          # pre-warm before NODE_RESTART unlinks xray-config-<port>.json
+        mark_split = bool(split_exit or warmed)
         for p in last_ports:
-            _exit_nodes[int(p)] = int(node_port)
+            ip = int(p)
+            _exit_nodes[ip] = np
+            if mark_split:
+                _split_exit_ports.add(ip)
 
 
 def exit_node_port(port: int) -> int:
@@ -1129,25 +1145,34 @@ def split_targets(routes: list) -> list[str]:
 
 def node_split_targets(node_port: int) -> list[str]:
     """split_targets of the node on `node_port` when it is a split-tunnel WireGuard node (read from its xray config,
-    cached by mtime); [] - not one / no config. Never raises."""
+    cached by mtime); [] - not one / no config. Never raises.
+    When xray-config-<port>.json is transiently missing or unreadable during NODE_RESTART (XrayProcess.stop() unlinks
+    it before start() rewrites it), keep returning the last cached non-empty split targets so probe() never falls back
+    to the ordinary internet probe (which leaves via the node's fallback outbound and falsely reports a dead WG tunnel
+    as up)."""
+    fallback_cached: Optional[list[str]] = None
     for path in _node_config_paths(node_port):
+        key = str(path)
+        cached = _split_cache.get(key)
         try:
             mtime = path.stat().st_mtime
         except OSError:
+            if cached and cached[1] and fallback_cached is None:
+                fallback_cached = list(cached[1])
             continue
-        key = str(path)
-        cached = _split_cache.get(key)
         if cached and cached[0] == mtime:
             return list(cached[1])
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            if cached and cached[1]:
+                return list(cached[1])
             return []
         routes = _split_routes(data if isinstance(data, dict) else {})
         targets = split_targets(routes) if routes else []
         _split_cache[key] = (mtime, targets)
         return list(targets)
-    return []
+    return fallback_cached if fallback_cached is not None else []
 
 
 def probe_split(port: int, targets: list, timeout: float = 8.0, node_port: int = 0) -> tuple[bool, Optional[int]]:
@@ -1221,12 +1246,21 @@ def probe_split(port: int, targets: list, timeout: float = 8.0, node_port: int =
 
 
 def _split_probe_of(port: int) -> Optional[tuple]:
-    """(node port, targets) when the way behind `port` ends at a split-tunnel node, else None."""
+    """(node port, targets) when the way behind `port` ends at a split-tunnel node, else None.
+    A port pinned in _split_exit_ports returns (node, []) rather than None when the node's config file has not been
+    written yet so probe() fails closed instead of probing the node's fallback outbound."""
     node = exit_node_port(port)
     if not node:
         return None
     targets = node_split_targets(node)
-    return (node, targets) if targets else None
+    if targets:
+        return (node, targets)
+    try:
+        if int(port) in _split_exit_ports:
+            return (node, [])
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def probe(port: int, timeout: float = 8.0, hosts: Any = ()) -> tuple[bool, Optional[int]]:

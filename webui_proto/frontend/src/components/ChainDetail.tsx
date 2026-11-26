@@ -16,7 +16,7 @@ import type { Chain, Hop } from "@/types";
 import { CountryChip, hasExitNode, HopFlags, nestedOf, PingBadge, STATE_TEXT, StateDot, statusText } from "./bits";
 import { ChainGraph } from "./ChainGraph";
 import { HopPanel, NextSetNodeButton } from "./HopMenu";
-import { lockedOf, SysTunPlaque, useChainActions } from "./ChainList";
+import { lockedOf, mainSlotOf, SysTunPlaque, useChainActions } from "./ChainList";
 import { ReserveBlock, ReserveStrip, RsvChainPlaque, slotOf } from "./ReserveChain";
 import { useGlobe } from "./globe";
 import { UnitBanner, UnitsPanel, useUnitScreen } from "./Units";
@@ -85,8 +85,12 @@ export function ChainDetail({ chain }: { chain: Chain }) {
   const dup = chain.dup_vps;
   const showDup = !!chain.service && !chain.system_tun && !!dup && (hasSubs || dup.enabled);
   const dupBlocked = !!dup && !dup.ready && !dup.enabled;
-  const sysTun = chain.system_tun ? data?.system_tun : undefined;
-  const sysOff = !!chain.system_tun && !sysTun?.enabled;
+  const mslot = mainSlotOf(chain, data);
+  const sysTun = mslot > 0 ? data?.system_tun : undefined;
+  const sysOff = mslot === 2 ? !sysTun?.main2_enabled : mslot === 1 ? !sysTun?.enabled : false;
+  const main2On = !!data?.system_tun?.main2_enabled;
+  const isTunRole = mslot > 0 && (data?.system_tun?.tun_slot ?? 1) === mslot;
+  const isChainsRole = mslot > 0 && (data?.system_tun?.chains_slot ?? 1) === mslot;
   const serviceNode = chain.service_node ? nodes.find((n) => n.id === chain.service_node)?.name ?? chain.service_node : "";
   const addSub = () =>
     act(() => api.addSub(chain.id), (r) => {
@@ -124,9 +128,11 @@ export function ChainDetail({ chain }: { chain: Chain }) {
             <span>{STATE_TEXT[chain.state ?? "unknown"]}</span>
             {chain.owner && (<><span>·</span><span>{T.owner(chain.owner)}</span></>)}
             {chain.service && !chain.system_tun && !chain.reserve_node && (<><span>·</span><Tip text={T.service_tip}><span className="text-peach">{T.service(serviceNode)}</span></Tip></>)}
+            {chain.bridgeless && (<><span>·</span><Tip text={T.bridgeless_tip}><span data-testid="chain-detail-bridgeless" className="rounded bg-primary/15 px-1.5 py-px font-medium text-primary">{T.bridgeless_badge}</span></Tip></>)}
             {chain.standard && (<><span>·</span><span className="text-ok">{T.std_toggle_n(units.length || stdSubs + 1)}</span></>)}
-            {chain.tun_bypass && !chain.system_tun && (<><span>·</span><Tip text={T.bypass_tip}><span data-testid="chain-detail-direct" className="text-peach">↗ {T.bypass}{data?.system_tun?.enabled ? "" : ` (${T.bypass_off_note})`}</span></Tip></>)}
+            {chain.tun_bypass && !chain.system_tun && !(chain.bridgeless && (chain.hops[0]?.carrier ?? chain.hops[0]?.ref) === "@main") && (<><span>·</span><Tip text={T.bypass_tip}><span data-testid="chain-detail-direct" className="text-peach">↗ {T.bypass}{data?.system_tun?.enabled ? "" : ` (${T.bypass_off_note})`}</span></Tip></>)}
             {chain.allow_ru_by && (<><span>·</span><Tip text={T.chain_allow_ru_by_badge_tip}><span data-testid="chain-detail-allow-ru-by" className="text-peach">{T.chain_allow_ru_by_badge}</span></Tip></>)}
+            {chain.telegram_proxy && (<><span>·</span><Tip text={T.tg_proxy_tip}><span data-testid="chain-detail-tg" className="font-medium text-primary">{T.tg_proxy_badge}</span></Tip></>)}
           </div>
           {chain.system_tun && <SysTunPlaque st={sysTun} chain={chain} className="mt-1" />}
           {slot > 0 && !chain.system_tun && <RsvChainPlaque chain={chain} slot={slot || 1} className="mt-1" />}
@@ -147,6 +153,35 @@ export function ChainDetail({ chain }: { chain: Chain }) {
               {T.auto}
             </label>
           </Tip>
+          {mslot > 0 && main2On && (() => {
+            const slotVal: 1 | 2 = mslot === 2 ? 2 : 1;
+            return (
+              <>
+                <Button
+                  size="sm"
+                  variant={isTunRole ? "secondary" : "outline"}
+                  data-testid="btn-main-set-tun"
+                  data-active={isTunRole ? "1" : "0"}
+                  disabled={isTunRole}
+                  onClick={() => void act(() => api.putSystemTun({ tun_slot: slotVal }), T.systun_role_tun_set(slotVal))}
+                >
+                  {isTunRole && <Check className="text-ok" />}
+                  {isTunRole ? T.systun_role_tun_active : T.systun_btn_set_tun}
+                </Button>
+                <Button
+                  size="sm"
+                  variant={isChainsRole ? "secondary" : "outline"}
+                  data-testid="btn-main-set-chains"
+                  data-active={isChainsRole ? "1" : "0"}
+                  disabled={isChainsRole}
+                  onClick={() => void act(() => api.putSystemTun({ chains_slot: slotVal }), T.systun_role_chains_set(slotVal))}
+                >
+                  {isChainsRole && <Check className="text-ok" />}
+                  {isChainsRole ? T.systun_role_chains_active : T.systun_btn_set_chains}
+                </Button>
+              </>
+            );
+          })()}
           {parAllowed && (
             <Tip text={T.through_main_tip}>
               <label data-testid="through-main" data-on={throughOn ? "1" : "0"}
@@ -217,13 +252,19 @@ export function ChainDetail({ chain }: { chain: Chain }) {
                 <span className="flex-1">{T.std_toggle_n(stdSubs + 1)}</span>
                 {chain.standard && <Check className="text-ok" />}
               </DropdownMenuItem>
-              <DropdownMenuCheckboxItem data-testid="menu-tun-bypass" checked={!!chain.tun_bypass} disabled={!!chain.system_tun || !!chain.parallel_main}
+              <DropdownMenuCheckboxItem data-testid="menu-tun-bypass" checked={!!chain.tun_bypass}
+                disabled={!!chain.system_tun || !!chain.parallel_main || (!!chain.bridgeless && (chain.hops[0]?.carrier ?? chain.hops[0]?.ref) === "@main")}
                 onSelect={() => void act(() => api.setTunBypass(chain.id, !chain.tun_bypass), !chain.tun_bypass ? T.bypass_on(chain.name) : T.bypass_off(chain.name))}>
                 <span className="flex flex-col">
                   <span>↗ {T.bypass}</span>
                   {chain.system_tun ? <span className="text-[11px] text-muted-foreground">{T.bypass_main}</span>
+                    : (chain.bridgeless && (chain.hops[0]?.carrier ?? chain.hops[0]?.ref) === "@main") ? <span className="text-[11px] text-muted-foreground">без моста: идёт через Главный узел (TUN)</span>
                     : !data?.system_tun?.enabled && <span data-testid="menu-tun-bypass-note" className="text-[11px] text-muted-foreground">{T.bypass_off_note}</span>}
                 </span>
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem data-testid="menu-telegram-proxy" checked={!!chain.telegram_proxy}
+                onSelect={() => void a.setTelegramProxy(chain, !chain.telegram_proxy)}>
+                {T.tg_proxy_menu}
               </DropdownMenuCheckboxItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem variant="destructive" data-testid="menu-delete" disabled={!!lockedOf(chain, data)} onSelect={() => a.remove(chain)}><Trash2 />{lockedOf(chain, data) || T.delete_tip}</DropdownMenuItem>
@@ -422,8 +463,10 @@ function HopRow({ chain, h }: { chain: Chain; h: Hop }) {
         {h.error && <div className="text-[11px] text-dead">{h.error}</div>}
       </td>
       <td className="px-2 py-2 whitespace-nowrap text-purple">
-        {chain.service && h.index === 0 ? "🌉 мост" : protoTitle(h.type ?? "")}
-        {h.socket && h.port ? <span className="ml-1 font-mono text-[11px] text-muted-foreground">:{h.port}</span> : null}
+        {h.carrier || h.ref === "@main" || h.ref === "@reserve" || h.ref === "@reserve2"
+          ? ((h.carrier || h.ref) === "@main" ? "TUN" : (h.carrier || h.ref) === "@reserve2" ? "‖ Резерв 2" : "‖ Резерв")
+          : chain.service && h.index === 0 ? "🌉 мост" : protoTitle(h.type ?? "")}
+        {(h.socket || h.carrier || h.ref === "@main" || h.ref === "@reserve" || h.ref === "@reserve2") && h.port ? <span className="ml-1 font-mono text-[11px] text-muted-foreground">:{h.port}</span> : null}
       </td>
       <td className="px-2 py-2"><span className="inline-flex items-center gap-1"><HopFlags hop={h} /><NextSetNodeButton chain={chain} hop={h} testid="hop-row-next" /></span></td>
       <td className="px-2 py-2 whitespace-nowrap text-muted-foreground">{statusText(h.status)}</td>
@@ -470,7 +513,7 @@ function HopTable({ chain }: { chain: Chain }) {
             </tr>
           </thead>
           <tbody>
-            {chain.hops.map((h) => <HopRow key={h.id} chain={chain} h={h} />)}
+            {chain.hops.map((h) => <HopRow key={h.id ?? `${h.index}:${h.ref}`} chain={chain} h={h} />)}
           </tbody>
         </table>
       </div>

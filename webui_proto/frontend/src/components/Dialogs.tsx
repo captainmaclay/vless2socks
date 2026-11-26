@@ -61,7 +61,7 @@ export function NodePicker({ state }: { state: AppState }) {
     : picker?.mode === "replace" || picker?.mode === "parallel" ? chain?.hops[picker.index]?.ref : unit?.ref ?? undefined;
   const nodes = state.nodes.filter((n) => !type || n.proto === type);
   const sets = state.sets.filter((s) => !type || s.type === type || (s.types ?? []).includes(type));
-  const setsAllowed = picker?.mode !== "unit" && picker?.mode !== "parallel";
+  const setsAllowed = picker?.mode !== "unit";
 
   const run = (r: HopRef, setIds: string[]) => {
     if (!picker) return;
@@ -72,7 +72,8 @@ export function NodePicker({ state }: { state: AppState }) {
       const idx = picker.mode === "new" || picker.mode === "unit" ? 0 : picker.index;
       return api.bindSets(ch.id, idx, setIds);
     };
-    const what = setIds.length ? T.sets_bound(place + 1, state.sets.filter((s) => setIds.includes(s.id)).map((s) => s.name).join(", "), setIds.length) : undefined;
+    const setNames = state.sets.filter((s) => setIds.includes(s.id)).map((s) => s.name).join(", ");
+    const what = setIds.length ? T.sets_bound(place + 1, setNames, setIds.length) : undefined;
     if (picker.mode === "new") {
       void act(() => api.createChain(undefined, [r]).then(bind), (res) => {
         const c = res as Chain;
@@ -83,7 +84,10 @@ export function NodePicker({ state }: { state: AppState }) {
       void act(() => api.unitHop(picker.cid, picker.uid, r.ref), T.unit_hop_saved(picker.n));
     } else if (picker.mode === "parallel") {
       useUi.getState().setRsvPick(null);              // the add mode of the header ends with the first reserve node
-      void act(() => api.addParallel(picker.cid, picker.index, r.ref), parUnit ? T.rsv_unit_added(parUnitName) : T.rsv_added(roleOf(picker.index, chain?.hops.length ?? 0)));
+      const msg = setIds.length
+        ? (parUnit ? T.rsv_unit_sets_added(parUnitName, setNames) : T.rsv_sets_added(roleOf(picker.index, chain?.hops.length ?? 0), setNames))
+        : (parUnit ? T.rsv_unit_added(parUnitName) : T.rsv_added(roleOf(picker.index, chain?.hops.length ?? 0)));
+      void act(() => api.addParallel(picker.cid, picker.index, r.ref || undefined, setIds.length ? setIds : undefined), msg);
     } else if (picker.mode === "insert") {
       void act(() => api.insertHop(picker.cid, picker.index, r).then(bind), what ?? "Звено добавлено");
     } else {
@@ -93,6 +97,7 @@ export function NodePicker({ state }: { state: AppState }) {
   const chooseProxy = (id: string) => run({ kind: "proxy", ref: id }, []);
   const chooseSets = () => {
     // the real backend puts a proxy into the hop, then binds the sets (POST .../hops/{i}/sets)
+    // for parallel reserves, POST .../hops/{i}/parallel accepts {sid?, sets} directly
     const ids = chosenSets;
     // a set keeps the ids of proxies deleted from vless2socks: only the proxies that still exist may take the hop
     // (live bug 16.11.2026: the first proxy of the set was a deleted one - "нет такого прокси")
@@ -100,9 +105,13 @@ export function NodePicker({ state }: { state: AppState }) {
     const proxies = state.sets.filter((s) => ids.includes(s.id))
       .flatMap((s) => s.proxies ?? state.nodes.filter((n) => n.proto === s.type).map((n) => n.id))
       .filter((p) => known.has(p));
-    const first = proxies.find((p) => !problems.get(p)) ?? proxies[0];
+    const valid = proxies.filter((p) => !problems.get(p));
+    const runningMap = new Map(state.nodes.map((n) => [n.id, !!n.running]));
+    const first = (picker?.mode === "parallel" && place === 0
+      ? valid.find((p) => runningMap.get(p))
+      : undefined) ?? valid[0] ?? proxies[0];
     if (!first) { toast.error(T.sets_pick_no_proxy); return; }
-    run({ kind: "proxy", ref: first }, ids);
+    run({ kind: "proxy", ref: picker?.mode === "parallel" && !valid.length ? "" : first }, ids);
   };
 
   return (
@@ -110,7 +119,7 @@ export function NodePicker({ state }: { state: AppState }) {
       <DialogContent data-testid="dlg-picker" className="gap-3 p-0 sm:max-w-[600px]">
         <DialogHeader className="px-5 pt-5">
           <DialogTitle className="leading-snug">{title}</DialogTitle>
-          <DialogDescription>{picker?.mode === "parallel" ? T.rsv_pick_sub : kind === "proxy" ? T.kind_proxy_sub : T.kind_sets_sub}</DialogDescription>
+          <DialogDescription>{picker?.mode === "parallel" ? (kind === "sets" ? T.rsv_pick_sets_sub : T.rsv_pick_sub) : kind === "proxy" ? T.kind_proxy_sub : T.kind_sets_sub}</DialogDescription>
         </DialogHeader>
         {setsAllowed && (
           <div className="mx-5 grid grid-cols-2 gap-1 rounded-lg bg-secondary p-1 text-[13px]">

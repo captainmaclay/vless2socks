@@ -240,12 +240,14 @@ class SharedVlessBridgesTest(unittest.TestCase):
             self.assertIn(sid, _cm.bridge_holders(d2, r1_2, nodes=nodes))
             self.assertTrue(_cm.bridge_taken(d2, r1_2, sid, nodes=nodes).startswith(_cm.BRIDGE_TAKEN))
 
-        # Disabled setting restores strict exclusivity between Main and R1 on VLESS
+        # Disabled setting restores strict exclusivity: Main's V1 still blocks R1,
+        # while Reserve R1's V2 NEVER blocks Main (strict Main-over-Reserve priority).
         self.assertIn("V1", _cm.bridge_holders(d, r1, nodes=nodes, shared_vless=False))
         with mock.patch.object(_cm, "main_reserve_shared_vless_enabled", lambda get=None: False):
             self.assertIn("V1", _cm.bridge_holders(d, r1, nodes=nodes))
             self.assertTrue(_cm.bridge_taken(d, r1, "V1", nodes=nodes).startswith(_cm.BRIDGE_TAKEN))
-            self.assertIn("V2", _cm.bridge_holders(d, main, nodes=nodes))
+            self.assertNotIn("V2", _cm.bridge_holders(d, main, nodes=nodes))
+            self.assertIn("V4", _cm.bridge_holders(d, main, nodes=nodes))
 
 
 class SharedVlessFailoverTest(unittest.TestCase):
@@ -296,13 +298,14 @@ class SharedVlessFailoverTest(unittest.TestCase):
         main = _cm.find(d, "chain-1")
         r1 = _cm.find(d, "chain-2")
 
-        # WG bridges stay exclusive between Main and R1 in bridge_pool / free_bridge
+        # WG bridges: Reserve R1 NEVER blocks Main's bridge_pool, while Main's W1 still blocks R1
         d["failover"] = {"sets": ["set-2"]}
         main["hops"][0] = _sv_px("W1", auto=True, pool=["W1", "W2"], sets=["set-2"], set="set-2")
         r1["hops"][0] = _sv_px("W2", auto=True, pool=["W2", "W1"], sets=["set-2"], set="set-2")
-        self.assertEqual([c["sid"] for c in _cf.bridge_pool(main, nodes=nodes, data=d)], ["W1"])
+        self.assertEqual([c["sid"] for c in _cf.bridge_pool(main, nodes=nodes, data=d)], ["W1", "W2"])
+        self.assertEqual([c["sid"] for c in _cf.bridge_pool(r1, nodes=nodes, data=d)], ["W2"])
         with self.assertRaises(ValueError):
-            _cf.add_sub(main, nodes=nodes, data=d)
+            _cf.add_sub(r1, nodes=nodes, data=d)
 
         # RU VLESS bridge is still excluded for sub-chains via unit_bridge_unfit
         d2 = _sv_world()

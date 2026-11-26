@@ -57,6 +57,8 @@ export interface Hop {
   /** "Донор прокси вне очереди" (RESERVE2_DONOR_CONTRACT.md §2.4): a live proxy of another chain borrowed for this dead
    * level - the last member of the ladder (after the hop and its reserves); null - none */
   donor?: DonorRow | null;
+  /** Bridgeless On-Bridge carrier ref ("@main" | "@reserve" | "@reserve2") when hop 0 rides a service chain directly */
+  carrier?: string | null;
 }
 
 /** "Резервный узел" in parallel with a hop (Hop.parallel, 18.11.2026): a proxy that runs at the same time as the hop
@@ -87,6 +89,9 @@ export interface ParallelNode {
   reserve?: boolean;
   /** a borrowed donor proxy at the end of the level (Chain.par_reserve may carry it too) */
   donor?: boolean;
+  /** favorites sets bound to this parallel reserve slot (auto-rotates on failure) */
+  sets?: string[];
+  set_names?: string[];
 }
 
 /** "Донор прокси вне очереди" (§2.4 DonorRow): a proxy of another chain lent to a dead level of the main node /
@@ -226,10 +231,12 @@ export interface ViaMain {
 export interface ParallelPath { alive: boolean; ms: number | null }
 /** The id of "Резервный узел" in Hop.parallel / Unit.parallel / candidates?mode=parallel (RESERVE_CHAIN_CONTRACT.md,
  * 18.11.2026): the level's reserve goes through the local SOCKS of the reserve service chain. */
+export const MAIN_SID = "@main";
 export const RESERVE_SID = "@reserve";
 /** "Резервный узел 2" (RESERVE2_DONOR_CONTRACT.md §1): the second reserve service chain, the same as the first */
 export const RESERVE2_SID = "@reserve2";
 export const RESERVE_SIDS = [RESERVE_SID, RESERVE2_SID] as const;
+export const CARRIER_SIDS = [MAIN_SID, RESERVE_SID, RESERVE2_SID] as const;
 export type ReserveSlot = 1 | 2;
 
 /** GET /api/reserve: "Резервный узел" - the reserve service chain (Chain.reserve_node) and where "@reserve" stands. */
@@ -363,10 +370,14 @@ export interface Chain {
   shared_vless?: SharedVlessState | null;
   /** the main node: the service chain "system_tun" (build/system_tun_brief.md) - always first, cannot be deleted */
   system_tun?: boolean;
+  /** 1 - "Главный узел", 2 - "Главный узел 2" (both have system_tun: true); null - an ordinary chain */
+  main_slot?: 1 | 2 | null;
   /** "Напрямую, мимо TUN": the hops and hop 1 bridges go out directly while the System TUN is on (main node - always) */
   tun_bypass?: boolean;
   /** Per-chain ⚙ setting: true when nodes with IP in Russia / Belarus are allowed on all hops of this chain */
   allow_ru_by?: boolean;
+  /** Marked as a Telegram Proxy node: appears read-only in Overview -> TelegramProxy service group */
+  telegram_proxy?: boolean;
   /** the main node as the first link before hop 1: the hop 1 node dials its server through the system TUN; null - the
    * chain goes past it (direct node / "↗ мимо TUN" / main node off or not up / the main node itself) */
   via_main?: ViaMain | null;
@@ -407,6 +418,8 @@ export interface Chain {
   can_add_left?: string | null;
   can_add_right?: string | null;
   bridge?: BridgeInfo | null;
+  /** true when the sole bridge1 of a service On-Bridge chain was removed so exit rides @main / @reserve directly */
+  bridgeless?: boolean;
   mock?: boolean;
   // live runtime extras
   running?: boolean | null;
@@ -488,6 +501,16 @@ export interface SystemTun {
   direct_set?: DirectSet;
   /** VLESS proxies outside the set (to add by hand) */
   direct_candidates?: DirectCandidate[];
+  /** Dual Main Node ("Главный узел 2"): independent second Main Node + role selection */
+  main2_enabled?: boolean;
+  port2?: number;
+  tun_slot?: 1 | 2;
+  chains_slot?: 1 | 2;
+  chain2?: string | null;
+  state2?: ChainState | null;
+  current2?: { sid: string; name: string } | null;
+  tun_chain?: string | null;
+  chains_chain?: string | null;
 }
 
 /** One proxy of the direct set + the result of its last direct probe. */

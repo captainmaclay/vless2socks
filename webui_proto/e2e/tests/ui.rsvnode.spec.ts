@@ -34,7 +34,7 @@ test("＋ параллельно: add a reserve node at a hop, stacked under it 
   await p2.click();
   const dlg = page.getByTestId("dlg-picker");
   await expect(dlg).toContainText("Резервный узел параллельно: выход");
-  await expect(page.getByTestId("picker-kind-sets")).toHaveCount(0);   // one proxy only, no favorites sets
+  await expect(page.getByTestId("picker-kind-sets")).toBeVisible();     // favorites sets allowed in parallel reserve picker
   // the hop's own proxy and an AmneziaWG (own process) are refused with the reason
   await expect(dlg.getByTestId("picker-node").filter({ hasText: "NL Amsterdam · Aeza" })).toContainText("это сам узел звена");
   await expect(dlg.getByTestId("picker-node").filter({ hasText: "SE Stockholm · AmneziaWG 2" })).toContainText("работает в своём процессе");

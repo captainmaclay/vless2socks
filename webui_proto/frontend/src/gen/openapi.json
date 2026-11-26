@@ -113,7 +113,7 @@
       },
       "patch": {
         "summary": "Patch Chain",
-        "description": "{enabled?} - the \"авто\" checkbox of the card (chain[\"auto\"]); the main node - settings \"system_tun\" \"enabled\"\n(as PUT /api/settings/system_tun: one switch, no \"on here, off in ⚙\" contradiction, 17.11.2026); {through_main?}\n- \"Through Главный TUN\": true automates enabling system_tun, clearing parallel_main / tun_bypass / node tun_bypass,\nretrying TUN and starting main + chain (returns Chain + automation: {actions, warnings}); false sets tun_bypass;\n{parallel_main?} - \"Параллельный Главный узел\" (chains_model.set_parallel_main, before tun_bypass; true also\nauto-enables system_tun, retries TUN if needed and starts main + chain, returning automation: {actions, warnings};\n409 for the main node / reserve cycle; null - back to settings \"parallel_main_default\"); {tun_bypass?} -\n\"Напрямую, мимо TUN\" (chains_model.set_tun_bypass; 409 for the main node and for \"off\" while parallel_main is on);\n{dup_vps?} - \"Дублирование через VPS\": the chain id in dup_vps.json \"chains\".",
+        "description": "{enabled?} - the \"авто\" checkbox of the card (chain[\"auto\"]); the main node - settings \"system_tun\" \"enabled\"\n(as PUT /api/settings/system_tun: one switch, no \"on here, off in ⚙\" contradiction, 17.11.2026); {through_main?}\n- \"Through Главный TUN\": true automates enabling system_tun, clearing parallel_main / tun_bypass / node tun_bypass,\nretrying TUN and starting main + chain (returns Chain + automation: {actions, warnings}); false sets tun_bypass;\n{parallel_main?} - \"Параллельный Главный узел\" (chains_model.set_parallel_main, before tun_bypass; true also\nauto-enables system_tun, retries TUN if needed and starts main + chain, returning automation: {actions, warnings};\n409 for the main node / reserve cycle; null - back to settings \"parallel_main_default\"); {tun_bypass?} -\n\"Напрямую, мимо TUN\" (chains_model.set_tun_bypass; 409 for the main node and for \"off\" while parallel_main is on);\n{dup_vps?} - \"Дублирование через VPS\": the chain id in dup_vps.json \"chains\"; {telegram_proxy?} - mark chain for\nTelegramProxy dispatcher & Overview `sys:telegram`.",
         "operationId": "patch_chain_api_chains__cid__patch",
         "parameters": [
           {
@@ -972,7 +972,7 @@
     "/api/chains/{cid}/hops/{index}/parallel": {
       "post": {
         "summary": "Add Parallel",
-        "description": "{sid} - \"＋ параллельно\": a parallel reserve node of hop `index` (chains_model.add_parallel: at most\nMAX_PARALLEL; 409 with the reason - the hop cannot run one / the proxy does not fit). The mod restarts the chain\nonce with the new level; then a dead member is left without a restart. `?unit=<uid>` (index 0): the OWN reserve\nlist of that failover unit's hop 1 (18.11.2026: every sub-chain / unit has its own; answers with its view).",
+        "description": "{sid?, sets?} - \"＋ параллельно\": a parallel reserve node of hop `index` (chains_model.add_parallel /\nadd_parallel_sets: at most MAX_PARALLEL; 409 with the reason - the hop cannot run one / the proxy does not fit).\nWhen `sets` (non-empty list of favorites set ids) is passed, picks a fitting proxy (or uses `sid`) and binds those\nfavorites sets to the parallel reserve slot. `?unit=<uid>` (index 0): the OWN reserve list of that failover unit.",
         "operationId": "add_parallel_api_chains__cid__hops__index__parallel_post",
         "parameters": [
           {
@@ -2742,7 +2742,7 @@
       },
       "put": {
         "summary": "Put System Tun",
-        "description": "{enabled?: bool, port?: int} - stored in settings \"system_tun\" (tun_name is shown only, never changed here).\n422 - a bad value, 409 - the port is taken by a node / chain / bridge / System / Work Proxy / the Telegram proxy.\nThe main node chain: chains_model.ensure_system_tun_chain (made at the first switch-on, its port follows the\nsetting, first in the list); live - the core restarts its front + TUN on a port change.",
+        "description": "{enabled?, port?, tun_name?, main2_enabled?, port2?, tun_slot?, chains_slot?} - stored in settings \"system_tun\".\n422 - bad value/type, 409 - port conflict or selecting slot 2 while main2_enabled is false.\nManages Main Node 1 (\"service\": \"system_tun\") and Main Node 2 (\"service\": \"system_tun_2\"), and independent\nrole selection for system TUN (tun_slot) and chains (chains_slot).",
         "operationId": "put_system_tun_api_settings_system_tun_put",
         "requestBody": {
           "content": {
@@ -3132,6 +3132,56 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chains/{cid}/bridge/restore": {
+      "post": {
+        "summary": "Bridge Restore",
+        "description": "Restore a proxy bridge on a bridgeless service On-Bridge chain: {ref?: str} -> Chain.",
+        "operationId": "bridge_restore_api_chains__cid__bridge_restore_post",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Cid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "default": {},
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",

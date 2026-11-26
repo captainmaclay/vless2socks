@@ -1,6 +1,6 @@
 /** Обзор: the proxy card (CardModel of Tk) + its menus: right click (3.4), 📁 groups (3.7), "…" service names (3.1). */
 import { memo, useState } from "react";
-import { Globe, Loader2, MoreHorizontal, Pencil, Folder, Compass, Settings2 } from "lucide-react";
+import { Globe, Link2, Loader2, MoreHorizontal, Pencil, Folder, Compass, Settings2 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
@@ -65,8 +65,66 @@ interface CardProps {
   drag?: { draggable: boolean; onDragStart: () => void; onDragOver: (e: React.DragEvent) => void; onDrop: () => void; onDragEnd: () => void; over: boolean; dragging: boolean };
 }
 
+/** Read-only card for a Chain marked as Telegram Proxy in Overview -> TelegramProxy service group.
+ * No node context menu, drag, select checkbox, order/rename/toggle/groups/sid/chrome/proxies/globe actions. */
+const ChainTelegramCard = memo(function ChainTelegramCard({ r }: { r: CardRow }) {
+  const cid = r.chain_id || (r.sid.startsWith("chain:") ? r.sid.slice(6) : r.sid);
+  const badges = r.badges?.length
+    ? r.badges
+    : [
+        { text: "⛓ Цепочка", color: "blue", kind: "chain", click: { kind: "chain" as const, chain: cid } },
+        { text: "✈ TelegramProxy", color: "peach", kind: "telegram" },
+      ];
+  return (
+    <div
+      data-testid={`ov-chain-card-${cid}`}
+      data-chain={cid}
+      data-is-chain="1"
+      data-section={r.section}
+      data-running={r.running || undefined}
+      className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border bg-card px-3 py-2 shadow-xs transition-colors"
+    >
+      <div className="flex min-w-0 flex-1 basis-[420px] flex-col gap-1">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className={cn("size-2.5 shrink-0 rounded-full", DOT_CLS[r.dot])} data-state={r.dot} />
+          <span aria-hidden className="text-xs text-muted-foreground">⛓</span>
+          <span className="truncate font-medium">{r.name}</span>
+          {badges.map((b, i) => (
+            <span
+              key={i}
+              onClick={b.click?.kind === "chain" ? () => openChain(b.click?.chain || cid) : undefined}
+              className={cn(
+                "rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap",
+                badgeCls(b.color),
+                b.click?.kind === "chain" && "cursor-pointer hover:underline",
+              )}
+            >
+              {b.text}
+            </span>
+          ))}
+        </div>
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs">
+          {r.ports && <span className="text-muted-foreground">{r.ports}</span>}
+          {r.geo ? <span className={colorCls(r.geo_color)}>{r.geo}</span>
+            : r.ip ? <span className="font-mono text-muted-foreground">{r.ip}</span> : null}
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-1">
+        <Button size="xs" variant="outline" data-testid={`ov-chain-open-${cid}`} onClick={() => openChain(cid)}>
+          <Link2 />Открыть цепочку
+        </Button>
+      </div>
+    </div>
+  );
+});
+
 /** 19.11.2026 (CPU): memo - with stable props from the page only the card whose row changed re-renders */
-export const ProxyCard = memo(function ProxyCard({ r, selectMode, selected, onSelect, drag }: CardProps) {
+export const ProxyCard = memo(function ProxyCard(props: CardProps) {
+  if (props.r.is_chain) return <ChainTelegramCard r={props.r} />;
+  return <NodeProxyCard {...props} />;
+});
+
+const NodeProxyCard = memo(function NodeProxyCard({ r, selectMode, selected, onSelect, drag }: CardProps) {
   const refresh = useRefresh();
   const run = useRun();
   const go = useShell((st) => st.go);

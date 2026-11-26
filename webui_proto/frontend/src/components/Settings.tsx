@@ -225,13 +225,16 @@ function ParallelDefaultSection({ state }: { state: AppState }) {
   );
 }
 
-/** ⚙ "Главный узел — TUN на всю систему": settings "system_tun" (enabled, port; tun_name - shown only). */
+/** ⚙ "Главный узел — TUN на всю систему": settings "system_tun" (enabled, port; tun_name - shown only; + Main Node 2 & roles). */
 function SystemTunSection({ state }: { state: AppState }) {
   const act = useAct();
   const st = state.system_tun;
   const [port, setPort] = useState(String(st?.port ?? ""));
   const [err, setErr] = useState<string | null>(null);
+  const [port2, setPort2] = useState(String(st?.port2 ?? 1889));
+  const [err2, setErr2] = useState<string | null>(null);
   useEffect(() => { setPort(String(st?.port ?? "")); setErr(null); }, [st?.port]);
+  useEffect(() => { setPort2(String(st?.port2 ?? 1889)); setErr2(null); }, [st?.port2]);
   if (!st) return null;
   const lo = st.port_min ?? 1024, hi = st.port_max ?? 55535;
   const bad = T.systun_port_bad(lo, hi);
@@ -248,6 +251,26 @@ function SystemTunSection({ state }: { state: AppState }) {
       setErr((e as Error).message);
     }
   };
+  const main2On = !!st.main2_enabled;
+  const curPort2 = st.port2 ?? 1889;
+  const n2 = Number(port2.trim());
+  const inRange2 = /^\d+$/.test(port2.trim()) && n2 >= lo && n2 <= hi;
+  const samePort2 = inRange2 && n2 === st.port;
+  const valid2 = inRange2 && !samePort2;
+  const dirty2 = valid2 && n2 !== curPort2;
+  const bad2 = !inRange2 ? bad : samePort2 ? T.systun2_port_same : "";
+  const savePort2 = async () => {
+    if (!valid2) { setErr2(bad2 || bad); return; }
+    setErr2(null);
+    try {
+      await api.putSystemTun({ port2: n2 });
+      void act(async () => undefined, T.systun2_port_saved(n2));
+    } catch (e) {
+      setErr2((e as Error).message);
+    }
+  };
+  const tunSlot: 1 | 2 = st.tun_slot === 2 ? 2 : 1;
+  const chainsSlot: 1 | 2 = st.chains_slot === 2 ? 2 : 1;
   return (
     <section data-testid="systun-section" data-enabled={st.enabled ? "1" : "0"} className="flex flex-col gap-2 rounded-xl border bg-card p-4">
       <label className="flex cursor-pointer items-center gap-2">
@@ -279,6 +302,95 @@ function SystemTunSection({ state }: { state: AppState }) {
       {(err || (port.trim() !== "" && !valid)) && (
         <p data-testid="systun-port-error" role="alert" className="text-xs text-destructive">{err ?? bad}</p>
       )}
+      {/* Dual Main Node ("Главный узел 2") & independent TUN / Chains role selection */}
+      <div data-testid="systun-main2-section" data-enabled={main2On ? "1" : "0"} className="mt-1 flex flex-col gap-2 border-t pt-2">
+        <label className="flex cursor-pointer items-center gap-2">
+          <Globe2 className="size-4 shrink-0 text-primary" />
+          <span className="flex-1 text-[13px] font-semibold">{T.systun2_head}</span>
+          <Switch
+            data-testid="systun-main2-switch"
+            checked={main2On}
+            onCheckedChange={(v) => void act(() => api.putSystemTun({ main2_enabled: v }), v ? T.systun2_on : T.systun2_off)}
+          />
+        </label>
+        <p className="text-xs text-muted-foreground">{T.systun2_hint}</p>
+        {main2On && (
+          <div className="flex flex-col gap-2.5 pt-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[13px]">{T.systun2_port}</span>
+              <Input
+                data-testid="systun-port2"
+                inputMode="numeric"
+                className="h-8 w-24 font-mono"
+                value={port2}
+                aria-invalid={!!err2 || (port2.trim() !== "" && !valid2)}
+                onChange={(e) => { setPort2(e.target.value); setErr2(null); }}
+                onKeyDown={(e) => { if (e.key === "Enter") void savePort2(); }}
+              />
+              <Button size="sm" variant="outline" data-testid="systun-port2-save" disabled={!dirty2} onClick={() => void savePort2()}>{T.save}</Button>
+            </div>
+            {(err2 || (port2.trim() !== "" && !valid2)) && (
+              <p data-testid="systun-port2-error" role="alert" className="text-xs text-destructive">{err2 ?? bad2}</p>
+            )}
+            <div data-testid="systun-tun-slot" data-slot={String(tunSlot)} className="flex flex-col gap-1">
+              <span className="text-xs font-medium text-muted-foreground">
+                {T.systun_role_tun_head} ({st.tun_name})
+              </span>
+              <div className="grid grid-cols-2 gap-1.5">
+                <Button
+                  size="sm"
+                  type="button"
+                  variant={tunSlot === 1 ? "default" : "outline"}
+                  data-testid="systun-tun-slot-1"
+                  data-active={tunSlot === 1 ? "1" : "0"}
+                  aria-pressed={tunSlot === 1}
+                  onClick={() => { if (tunSlot !== 1) void act(() => api.putSystemTun({ tun_slot: 1 }), T.systun_role_tun_set(1)); }}
+                >
+                  Главный узел (:{st.port})
+                </Button>
+                <Button
+                  size="sm"
+                  type="button"
+                  variant={tunSlot === 2 ? "default" : "outline"}
+                  data-testid="systun-tun-slot-2"
+                  data-active={tunSlot === 2 ? "1" : "0"}
+                  aria-pressed={tunSlot === 2}
+                  onClick={() => { if (tunSlot !== 2) void act(() => api.putSystemTun({ tun_slot: 2 }), T.systun_role_tun_set(2)); }}
+                >
+                  Главный узел 2 (:{curPort2})
+                </Button>
+              </div>
+            </div>
+            <div data-testid="systun-chains-slot" data-slot={String(chainsSlot)} className="flex flex-col gap-1">
+              <span className="text-xs font-medium text-muted-foreground">{T.systun_role_chains_head}</span>
+              <div className="grid grid-cols-2 gap-1.5">
+                <Button
+                  size="sm"
+                  type="button"
+                  variant={chainsSlot === 1 ? "default" : "outline"}
+                  data-testid="systun-chains-slot-1"
+                  data-active={chainsSlot === 1 ? "1" : "0"}
+                  aria-pressed={chainsSlot === 1}
+                  onClick={() => { if (chainsSlot !== 1) void act(() => api.putSystemTun({ chains_slot: 1 }), T.systun_role_chains_set(1)); }}
+                >
+                  Главный узел (:{st.port})
+                </Button>
+                <Button
+                  size="sm"
+                  type="button"
+                  variant={chainsSlot === 2 ? "default" : "outline"}
+                  data-testid="systun-chains-slot-2"
+                  data-active={chainsSlot === 2 ? "1" : "0"}
+                  aria-pressed={chainsSlot === 2}
+                  onClick={() => { if (chainsSlot !== 2) void act(() => api.putSystemTun({ chains_slot: 2 }), T.systun_role_chains_set(2)); }}
+                >
+                  Главный узел 2 (:{curPort2})
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
       <DirectSetBlock st={st} />
       <div data-testid="systun-direct" className="mt-1 flex flex-col gap-1 border-t pt-2">
         <h4 className="text-[13px] font-semibold">↗ {T.direct_head}</h4>

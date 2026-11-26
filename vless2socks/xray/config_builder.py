@@ -525,6 +525,9 @@ def _wireguard_outbound(server: WireGuardServer) -> dict[str, Any]:
         peer["preSharedKey"] = server.preshared_key
     if getattr(server, "allowed_ips", None):
         peer["allowedIPs"] = list(server.allowed_ips)
+    keepalive = int(getattr(server, "keep_alive", 0) or 0)
+    if keepalive > 0:
+        peer["keepAlive"] = keepalive
 
     wg_settings: dict[str, Any] = {
         "secretKey": server.secret_key,

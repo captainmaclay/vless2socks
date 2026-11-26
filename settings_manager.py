@@ -386,7 +386,9 @@ def set_telegram_proxy_port(port: int) -> None:
 #: front of the chain service="system_tun": SOCKS5 + UDP on 127.0.0.1:<port>, HTTP on port + 10000 as every chain);
 #: reserved for the main node: no proxy / chain / bridge / TelegramProxy may take it (reserved_service_ports).
 SYSTEM_TUN_KEY = "system_tun"
+SYSTEM_TUN_2_KEY = "system_tun_2"
 DEFAULT_SYSTEM_TUN_PORT = 1888
+DEFAULT_SYSTEM_TUN_PORT2 = 1889
 DEFAULT_SYSTEM_TUN_NAME = "v2s-system"
 SYSTEM_TUN_PORT_MIN = 1024
 #: the chain front also listens on port + 10000 (HTTP), so the SOCKS port is at most 65535 - 10000
@@ -394,8 +396,15 @@ SYSTEM_TUN_PORT_MAX = 65535 - 10000
 SERVICE_HTTP_OFFSET = 10000
 #: the VPN client name of the System TUN adapter for app_tun.vpn_clients (get_setting "app_tun_vpn_clients")
 SYSTEM_TUN_CLIENT = "vless2socks System TUN"
-DEFAULT_SETTINGS[SYSTEM_TUN_KEY] = {"enabled": False, "port": DEFAULT_SYSTEM_TUN_PORT,
-                                    "tun_name": DEFAULT_SYSTEM_TUN_NAME}
+DEFAULT_SETTINGS[SYSTEM_TUN_KEY] = {
+    "enabled": False,
+    "port": DEFAULT_SYSTEM_TUN_PORT,
+    "tun_name": DEFAULT_SYSTEM_TUN_NAME,
+    "main2_enabled": False,
+    "port2": DEFAULT_SYSTEM_TUN_PORT2,
+    "tun_slot": 1,
+    "chains_slot": 1,
+}
 
 
 def _port_or(value: Any, default: int) -> int:
@@ -414,12 +423,34 @@ def _tun_name_or(value: Any) -> str:
     return name if ok else DEFAULT_SYSTEM_TUN_NAME
 
 
+def _bump_port2(port: int) -> int:
+    cand = port + 1
+    if SYSTEM_TUN_PORT_MIN <= cand <= SYSTEM_TUN_PORT_MAX:
+        return cand
+    return DEFAULT_SYSTEM_TUN_PORT2 if DEFAULT_SYSTEM_TUN_PORT2 != port else port - 1
+
+
 def normalize_system_tun(raw: Any) -> dict[str, Any]:
-    """Any stored value -> {"enabled": bool, "port": int, "tun_name": str} (defaults for anything broken)."""
+    """Any stored value -> normalized system_tun dict with slot 1 & slot 2 fields (defaults for anything broken)."""
     raw = raw if isinstance(raw, dict) else {}
-    return {"enabled": raw.get("enabled") is True,
-            "port": _port_or(raw.get("port"), DEFAULT_SYSTEM_TUN_PORT),
-            "tun_name": _tun_name_or(raw.get("tun_name"))}
+    port = _port_or(raw.get("port"), DEFAULT_SYSTEM_TUN_PORT)
+    main2_enabled = raw.get("main2_enabled") is True
+    port2 = _port_or(raw.get("port2"), DEFAULT_SYSTEM_TUN_PORT2)
+    if port2 == port:
+        port2 = _bump_port2(port)
+    raw_tun_slot = raw.get("tun_slot")
+    raw_chains_slot = raw.get("chains_slot")
+    tun_slot = 2 if (main2_enabled and not isinstance(raw_tun_slot, bool) and raw_tun_slot == 2) else 1
+    chains_slot = 2 if (main2_enabled and not isinstance(raw_chains_slot, bool) and raw_chains_slot == 2) else 1
+    return {
+        "enabled": raw.get("enabled") is True,
+        "port": port,
+        "tun_name": _tun_name_or(raw.get("tun_name")),
+        "main2_enabled": main2_enabled,
+        "port2": port2,
+        "tun_slot": tun_slot,
+        "chains_slot": chains_slot,
+    }
 
 
 def get_system_tun() -> dict[str, Any]:
@@ -457,20 +488,24 @@ def _instances_ports() -> set[int]:
 
 def reserved_service_ports(settings: dict[str, Any] | None = None) -> set[int]:
     """Ports no proxy / chain / bridge may take: the socket of the main node (SOCKS and its HTTP port), whether the
-    option is on or off (the port stays the main node's). The allocators of proxies (subscriptions.allocate_ports),
-    chains and bridge ports (chains_model.allocate_port / allocate_bridge_port) skip them."""
+    option is on or off (the port stays the main node's), plus slot 2's ports while main2_enabled is True. The
+    allocators of proxies (subscriptions.allocate_ports), chains and bridge ports (chains_model.allocate_port /
+    allocate_bridge_port) skip them."""
     cfg = settings if settings is not None else _snapshot()
     st = normalize_system_tun(cfg.get(SYSTEM_TUN_KEY))
-    return {st["port"], st["port"] + SERVICE_HTTP_OFFSET}
+    out = {st["port"], st["port"] + SERVICE_HTTP_OFFSET}
+    if st["main2_enabled"]:
+        out.update({st["port2"], st["port2"] + SERVICE_HTTP_OFFSET})
+    return out
 
 
 def system_tun_port_problem(port: Any, *, node_ports: Any = None, chains: Any = None,
                             settings: dict[str, Any] | None = None, is_free: Any = None,
-                            current: int | None = None) -> str:
+                            current: int | None = None, slot: int = 1) -> str:
     """Why `port` cannot be the socket of the main node ("" - it can). Checked like the other service ports:
     the range, TelegramProxy, System / Work Proxy, every proxy (SOCKS and HTTP = +10000), every chain front and
-    bridge port (except the main node chain itself), and - unless it is the port in use now (`current`) - that the
-    port and its HTTP port are free right now (`is_free(port) -> bool`; None - not checked).
+    bridge port (except the main node chain of the same slot itself), and - unless it is the port in use now
+    (`current`) - that the port and its HTTP port are free right now (`is_free(port) -> bool`; None - not checked).
     `node_ports` - the SOCKS ports of the proxies (None: instances.json); `chains` - settings "chains" (None: the
     settings)."""
     txt = f"Введите порт {SYSTEM_TUN_PORT_MIN}–{SYSTEM_TUN_PORT_MAX}"
@@ -502,14 +537,23 @@ def system_tun_port_problem(port: Any, *, node_ports: Any = None, chains: Any = 
         if np and pair & {np, np + SERVICE_HTTP_OFFSET}:
             return f"Порт {p} занят прокси :{np}"
     raw = cfg.get("chains") if chains is None else chains
+    own_service = SYSTEM_TUN_2_KEY if int(slot or 1) == 2 else SYSTEM_TUN_KEY
+    st_now = normalize_system_tun(cfg.get(SYSTEM_TUN_KEY))
     for c in (raw.get("chains") if isinstance(raw, dict) else None) or []:
-        if not isinstance(c, dict) or c.get("service") == SYSTEM_TUN_KEY:
+        if not isinstance(c, dict):
+            continue
+        svc = c.get("service")
+        if svc == own_service:
+            continue
+        if svc == SYSTEM_TUN_2_KEY and not st_now["main2_enabled"]:
             continue
         name = str(c.get("name") or c.get("id") or "")
         try:
             cp = int(c.get("port") or 0)
             bp = int(c.get("bridge_port") or 0)
         except (TypeError, ValueError):
+            continue
+        if svc in (SYSTEM_TUN_KEY, SYSTEM_TUN_2_KEY) and current is not None and cp == int(current):
             continue
         if cp and pair & {cp, cp + SERVICE_HTTP_OFFSET}:
             return f"Порт {p} занят цепочкой {name}"
@@ -526,10 +570,11 @@ def system_tun_port_problem(port: Any, *, node_ports: Any = None, chains: Any = 
     return ""
 
 
-def set_system_tun(enabled: Any = None, port: Any = None, tun_name: Any = None, *,
-                   is_free: Any = None, node_ports: Any = None) -> dict[str, Any]:
-    """Change the System TUN setting (only the given fields); a new port is checked (system_tun_port_problem,
-    ValueError with the reason in Russian). Returns the stored setting."""
+def set_system_tun(enabled: Any = None, port: Any = None, tun_name: Any = None,
+                   main2_enabled: Any = None, port2: Any = None, tun_slot: Any = None,
+                   chains_slot: Any = None, *, is_free: Any = None, node_ports: Any = None) -> dict[str, Any]:
+    """Change the System TUN setting (only the given fields); new ports and slots are validated
+    (ValueError with the reason in Russian). Returns the stored setting."""
     cfg = load_settings()
     cur = normalize_system_tun(cfg.get(SYSTEM_TUN_KEY))
     new = dict(cur)
@@ -537,17 +582,62 @@ def set_system_tun(enabled: Any = None, port: Any = None, tun_name: Any = None, 
         if not isinstance(enabled, bool):
             raise ValueError("enabled: нужно true/false")
         new["enabled"] = enabled
+    if main2_enabled is not None:
+        if not isinstance(main2_enabled, bool):
+            raise ValueError("main2_enabled: нужно true/false")
+        new["main2_enabled"] = main2_enabled
+        if not main2_enabled:
+            new["tun_slot"] = 1
+            new["chains_slot"] = 1
     if port is not None:
+        if isinstance(port, bool):
+            raise ValueError(f"Введите порт {SYSTEM_TUN_PORT_MIN}–{SYSTEM_TUN_PORT_MAX}")
+        try:
+            p1 = int(port)
+        except (TypeError, ValueError):
+            raise ValueError(f"Введите порт {SYSTEM_TUN_PORT_MIN}–{SYSTEM_TUN_PORT_MAX}")
+        if new["main2_enabled"] and port2 is None and p1 == int(new["port2"]):
+            raise ValueError("Порт Главного узла 2 совпадает с портом Главного узла 1")
         why = system_tun_port_problem(port, node_ports=node_ports, settings=cfg, is_free=is_free,
-                                      current=cur["port"])
+                                      current=cur["port"], slot=1)
         if why:
             raise ValueError(why)
-        new["port"] = int(port)
+        new["port"] = p1
+    if port2 is not None:
+        if isinstance(port2, bool):
+            raise ValueError(f"Введите порт {SYSTEM_TUN_PORT_MIN}–{SYSTEM_TUN_PORT_MAX}")
+        try:
+            p2 = int(port2)
+        except (TypeError, ValueError):
+            raise ValueError(f"Введите порт {SYSTEM_TUN_PORT_MIN}–{SYSTEM_TUN_PORT_MAX}")
+        if p2 == int(new["port"]):
+            raise ValueError("Порт Главного узла 2 совпадает с портом Главного узла 1")
+        why = system_tun_port_problem(port2, node_ports=node_ports, settings=cfg, is_free=is_free,
+                                      current=cur["port2"], slot=2)
+        if why:
+            raise ValueError(why)
+        new["port2"] = p2
+    if int(new["port2"]) == int(new["port"]):
+        if new["main2_enabled"]:
+            raise ValueError("Порт Главного узла 2 совпадает с портом Главного узла 1")
+        new["port2"] = _bump_port2(int(new["port"]))
     if tun_name is not None:
         name = str(tun_name or "").strip()
         if _tun_name_or(name) != name:
             raise ValueError("Имя адаптера: латиница, цифры, - _ . (до 32 символов)")
         new["tun_name"] = name
+    if tun_slot is not None:
+        if isinstance(tun_slot, bool) or tun_slot not in (1, 2):
+            raise ValueError("tun_slot: нужно 1 или 2")
+        if tun_slot == 2 and not new["main2_enabled"]:
+            raise ValueError("Сначала включите Главный узел 2")
+        new["tun_slot"] = int(tun_slot)
+    if chains_slot is not None:
+        if isinstance(chains_slot, bool) or chains_slot not in (1, 2):
+            raise ValueError("chains_slot: нужно 1 или 2")
+        if chains_slot == 2 and not new["main2_enabled"]:
+            raise ValueError("Сначала включите Главный узел 2")
+        new["chains_slot"] = int(chains_slot)
     cfg[SYSTEM_TUN_KEY] = new
     save_settings(cfg)
     return new

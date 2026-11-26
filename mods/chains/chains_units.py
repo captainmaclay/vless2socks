@@ -184,6 +184,16 @@ class _Claim:
         self.cid, self.uid, self.who, self.rank, self.since, self.shared = cid, uid, who, rank, since, bool(shared)
 
 
+def _rank_tier(rank: Optional[tuple]) -> int:
+    """Priority tier from a BridgeClaims rank tuple: 0 = Main (System TUN), 1 = ordinary (default), 2 = Reserve."""
+    if isinstance(rank, (tuple, list)) and rank:
+        try:
+            return int(rank[0])
+        except (TypeError, ValueError):
+            return 1
+    return 1
+
+
 class BridgeClaims:
     """Exclusive bridges at run time (decision of the user 17.11.2026: chains took bridges from each other - :1017 of
     chain-22/unit-4 and chain-26/unit-2 at once, chain-14 unit-1 and unit-3 on Proxy-215, chain-17 on Proxy-156 of
@@ -225,10 +235,14 @@ class BridgeClaims:
         return lst[0] if lst else None
 
     def reserve(self, sids: list, cid: str, uid: str = "", who: str = "", ttl: float = RESERVE_S,
-                shared: bool = False, shared_sids: Optional[set] = None) -> list:
+                shared: bool = False, shared_sids: Optional[set] = None,
+                rank: Optional[tuple] = None) -> list:
         """A re-pick sweep of (cid, uid) takes the bridges of `sids` that nobody else holds or reserves - for the
-        probes of its sweep (no other pick may take them meanwhile). Returns those it reserved (order kept)."""
+        probes of its sweep (no other pick may take them meanwhile). Main (tier 0) ignores Reserve (tier 2) claims
+        and sweep reservations so Reserve never starves Main. Returns those it reserved (order kept)."""
         out = []
+        r_tuple = tuple(rank or ())
+        caller_main = _rank_tier(r_tuple) == 0
         with self._lock:
             until = self.clock() + float(ttl)
             for sid in sids:
@@ -237,15 +251,17 @@ class BridgeClaims:
                     continue
                 is_sh = bool(shared or (shared_sids and sid in shared_sids))
                 cur = self._by_sid.get(sid) or []
-                others = [c for c in cur if (c.cid, c.uid) != (cid, uid)]
+                others = [c for c in cur if (c.cid, c.uid) != (cid, uid)
+                          and not (caller_main and _rank_tier(c.rank) == 2)]
                 if others and not (is_sh and all(c.shared and c.cid != cid for c in others)):
                     continue
                 rlist = self._resv_list(sid)
-                rothers = [r for r in rlist if (r.cid, r.uid) != (cid, uid)]
+                rothers = [r for r in rlist if (r.cid, r.uid) != (cid, uid)
+                           and not (caller_main and _rank_tier(r.rank) == 2)]
                 if rothers and not (is_sh and all(r.shared and r.cid != cid for r in rothers)):
                     continue
                 kept = [r for r in rothers if is_sh and r.shared and r.cid != cid]
-                self._resv[sid] = kept + [_Claim(cid, uid, who or f"{cid}/{uid or 'hop 1'}", (), until, shared=is_sh)]
+                self._resv[sid] = kept + [_Claim(cid, uid, who or f"{cid}/{uid or 'hop 1'}", r_tuple, until, shared=is_sh)]
                 out.append(sid)
         return out
 
@@ -258,13 +274,17 @@ class BridgeClaims:
                 else:
                     del self._resv[s]
 
-    def reserved_by_others(self, cid: str, uid: str = "", shared_sids: Optional[set] = None) -> set:
+    def reserved_by_others(self, cid: str, uid: str = "", shared_sids: Optional[set] = None,
+                           rank: Optional[tuple] = None) -> set:
+        caller_main = _rank_tier(rank) == 0
         with self._lock:
             out: set = set()
             for s in list(self._resv):
                 is_sh = bool(shared_sids and s in shared_sids)
                 for r in self._resv_list(s):
                     if (r.cid, r.uid) == (cid, uid):
+                        continue
+                    if caller_main and _rank_tier(r.rank) == 2:
                         continue
                     if is_sh and r.shared and r.cid != cid:
                         continue
@@ -289,12 +309,23 @@ class BridgeClaims:
                     return s
             return ""
 
-    def busy(self, sid: str, cid: str, uid: str = "", shared: bool = False) -> str:
+    def owned_by_cids(self, cids: set) -> set[str]:
+        """All bridge sids currently held by any chain in `cids` (including co-held shared claims)."""
+        want = {str(c) for c in (cids or ()) if c}
+        if not want:
+            return set()
+        with self._lock:
+            return {s for s, lst in self._by_sid.items() if any(c.cid in want for c in lst)}
+
+    def busy(self, sid: str, cid: str, uid: str = "", shared: bool = False,
+             rank: Optional[tuple] = None) -> str:
         """Why (cid, uid) may not take `sid` ("" - free or its own / co-holdable): "мост занят: <who>"."""
         sid = str(sid or "")
+        caller_main = _rank_tier(rank) == 0
         with self._lock:
             cur = self._by_sid.get(sid) or []
-            others = [c for c in cur if (c.cid, c.uid) != (cid, uid)]
+            others = [c for c in cur if (c.cid, c.uid) != (cid, uid)
+                      and not (caller_main and _rank_tier(c.rank) == 2)]
             if others:
                 blockers = [c for c in others if not (shared and c.shared and c.cid != cid)]
                 if blockers:
@@ -302,13 +333,17 @@ class BridgeClaims:
             mine = any((c.cid, c.uid) == (cid, uid) for c in cur)
             if not mine:
                 rothers = [r for r in self._resv_list(sid)
-                           if (r.cid, r.uid) != (cid, uid) and not (shared and r.shared and r.cid != cid)]
+                           if (r.cid, r.uid) != (cid, uid) and not (shared and r.shared and r.cid != cid)
+                           and not (caller_main and _rank_tier(r.rank) == 2)]
                 if rothers:
                     return f"мост проверяет: {rothers[0].who}"
             return ""
 
-    def busy_set(self, cid: str, uid: str = "", shared_sids: Optional[set] = None) -> set:
-        """Every bridge held by another owner than (cid, uid), or reserved by another owner's re-pick sweep."""
+    def busy_set(self, cid: str, uid: str = "", shared_sids: Optional[set] = None,
+                 rank: Optional[tuple] = None) -> set:
+        """Every bridge held by another owner than (cid, uid), or reserved by another owner's re-pick sweep.
+        When caller is Main (tier 0), Reserve (tier 2) claims and sweep reservations are ignored."""
+        caller_main = _rank_tier(rank) == 0
         with self._lock:
             out: set = set()
             for s, lst in self._by_sid.items():
@@ -316,11 +351,13 @@ class BridgeClaims:
                 for c in lst:
                     if (c.cid, c.uid) == (cid, uid):
                         continue
+                    if caller_main and _rank_tier(c.rank) == 2:
+                        continue
                     if is_sh and c.shared and c.cid != cid:
                         continue
                     out.add(s)
                     break
-            return out | self.reserved_by_others(cid, uid, shared_sids=shared_sids)
+            return out | self.reserved_by_others(cid, uid, shared_sids=shared_sids, rank=rank)
 
     def _drop_owner(self, cid: str, uid: str, keep_sid: str = "") -> None:
         for s in list(self._by_sid):
@@ -337,11 +374,13 @@ class BridgeClaims:
         """(cid, uid) takes `sid` (its old bridge is released): (True, None) - it was free / its own / co-held;
         (True, the evicted claim) - held by another owner of a worse rank (a conflict that was there - the stored ref
         of the claimant is that bridge: the claimant wins); (False, the holder) - held by another owner (an equal or
-        better rank: the holder keeps it). `steal` False (a pick of a NEW bridge): never from another owner.
-        `shared` True: may co-hold with other chains' `shared=True` claims without evicting them."""
+        better rank: the holder keeps it). `steal` False (a pick of a NEW bridge): never from an equal/ordinary owner,
+        EXCEPT Main (tier 0) ALWAYS preempts Reserve (tier 2) even when `steal=False`; Reserve (tier 2) NEVER evicts
+        Main (tier 0) even when `steal=True`. `shared` True: may co-hold with other chains' `shared=True` claims."""
         sid = str(sid or "")
         if not sid:
             return False, None
+        caller_tier = _rank_tier(rank)
         with self._lock:
             cur = list(self._by_sid.get(sid) or [])
             mine = next((c for c in cur if (c.cid, c.uid) == (cid, uid)), None)
@@ -349,16 +388,27 @@ class BridgeClaims:
             keep = [c for c in others if (shared and c.shared and c.cid != cid)]
             blockers = [c for c in others if not (shared and c.shared and c.cid != cid)]
             if blockers:
+                if caller_tier == 2 and any(_rank_tier(c.rank) == 0 for c in blockers):
+                    return False, next(c for c in blockers if _rank_tier(c.rank) == 0)
                 if not steal:
-                    return False, blockers[0]
-                loser = next((c for c in blockers if not tuple(rank) < tuple(c.rank)), None)
-                if loser is not None:
-                    return False, loser
+                    if not (caller_tier == 0 and all(_rank_tier(c.rank) == 2 for c in blockers)):
+                        return False, blockers[0]
+                else:
+                    loser = next((c for c in blockers if not tuple(rank) < tuple(c.rank)), None)
+                    if loser is not None:
+                        return False, loser
             if not mine and not steal:
                 rothers = [r for r in self._resv_list(sid)
-                           if (r.cid, r.uid) != (cid, uid) and not (shared and r.shared and r.cid != cid)]
+                           if (r.cid, r.uid) != (cid, uid) and not (shared and r.shared and r.cid != cid)
+                           and not (caller_tier == 0 and _rank_tier(r.rank) == 2)]
                 if rothers:
                     return False, rothers[0]             # another sweep probes it now: a new pick never takes it
+            if caller_tier == 0 and not shared:
+                rkept = [r for r in self._resv_list(sid) if _rank_tier(r.rank) != 2]
+                if rkept:
+                    self._resv[sid] = rkept
+                else:
+                    self._resv.pop(sid, None)
             self._drop_owner(cid, uid, keep_sid=sid)
             new_claim = _Claim(cid, uid, who or f"{cid}/{uid or 'hop 1'}", tuple(rank),
                                mine.since if mine is not None else self.clock(), shared=bool(shared))
@@ -385,8 +435,10 @@ class BridgeClaims:
 
 
 def claim_rank(chain: Optional[dict], hop: Optional[dict], active: bool) -> tuple:
-    """BridgeClaims rank of an owner (smaller wins a conflict): the main node, a manual / locked hop 1, active."""
-    return (0 if chains_model.is_system_tun(chain) else 1, 0 if manual_hop(hop) else 1, 0 if active else 1)
+    """BridgeClaims rank of an owner (smaller wins a conflict): Main (0) < ordinary (1) < Reserve (2),
+    then manual / locked hop 1, then active."""
+    tier = 0 if chains_model.is_system_tun(chain) else 2 if chains_model.is_reserve_chain(chain) else 1
+    return (tier, 0 if manual_hop(hop) else 1, 0 if active else 1)
 
 
 def manual_hop(hop: Optional[dict]) -> bool:
@@ -536,6 +588,7 @@ class _Run:
         self.repicking: set[str] = set()
         self.bad: dict[str, dict[str, float]] = {}   # uid -> {bridge sid: clock}
         self.node_watch: Optional[float] = None
+        self.node_repick_wake = ""                # last node sid we woke Watcher to repick (avoid wake spam)
         self.stop = threading.Event()
         self.kick = threading.Event()             # wakes the loop at once (an xray exited, a failure, stop)
         self.repick_wake = threading.Event()      # wakes sleeping repick workers (e.g. reserve_stable_signal)
@@ -1015,11 +1068,15 @@ class Units:
         dialled = list(enumerate(chain["hops"]))[1:]
         run.node, run.target = None, ("probe", n - 1)
         if ni:
-            got = w._exit_node(data, chain, nodes)
+            got = w._exit_node(data, chain, nodes, apps=apps)
             if isinstance(got, str):
                 return self._fail(run, got)
             exit_p, bridge = got
+            chain = chains_model.find(data, cid) or chain
+            ni = chains_model.node_index(chain) or ni
             sid = str(chain["hops"][ni].get("ref") or "")
+            if run.node_repick_wake and run.node_repick_wake != sid:
+                run.node_repick_wake = ""
             conf = w.host.node_conf(sid)
             nurl = (conf or {}).get("url") if (conf or {}).get("ok") else None
             rt = _rt_pure()
@@ -1183,9 +1240,12 @@ class Units:
                 h.error = f"killswitch: {taken}"
                 self._killswitch(run, ur, h, taken, diag=(R_BRIDGE_TAKEN, taken, False))
                 continue
-            if not via and not h.kill and holds[uid] and self._donor_open(cid, uid):
-                # opened by the donor of hop 1 (no unit eligible) while its own bridge is held by the Watcher: the
-                # donor carries it - not closed again (19.11.2026: closed on every keep, each donor blamed in turn)
+            if not via and not h.kill and self._donor_open(cid, uid):
+                # opened by the donor of hop 1 (no unit eligible) while its own bridge has no via (held by the Watcher,
+                # geo-blocked, stopped or out of pool): the donor carries it - keep the unit running open (never close
+                # it back into killswitch, otherwise the chain flaps up/down every keep and blames every donor in turn)
+                if ur.via:
+                    self._start_unit(run, ur, False)
                 continue
             if not via and not h.kill:                           # its bridge left the pool / is not running
                 why_rejected = ""
@@ -1780,6 +1840,24 @@ class Units:
         if run is None:
             return
         with run.lock:
+            # Node hop occupied by another chain or put on Watcher pause/stoplist: wake Watcher at once to repick
+            # a free node from the hop's pool instead of letting units thrash on a dead/stolen exit node.
+            if run.node:
+                nsid = str(run.node[0] or "")
+                ni = chains_model.node_index(run.chain or {})
+                nh = (run.chain.get("hops") or [])[ni] if ni and ni < len(run.chain.get("hops") or []) else {}
+                can_rp = bool(ni) and chains_model._picks_itself(nh) and not chains_model._is_service_exit(run.chain, ni)
+                if nsid and can_rp:
+                    nobj = next((x for x in (run.nodes or []) if str(x.get("sid") or "") == nsid), None)
+                    cb = chains_model.chain_bridge_of(nobj) if nobj is not None else None
+                    cb_other = bool(cb and cb.get("chain") != cid and str(cb.get("chain")) not in self.w.held)
+                    nh_hold = bool(chains_model.watcher_hold(nsid))
+                    if (cb_other or nh_hold) and run.node_repick_wake != nsid:
+                        run.node_repick_wake = nsid
+                        self.w._retry_at.pop(cid, None)
+                        with self.w._lock:
+                            self.w._force.add(cid)
+                        self.w.wake()
             for ur in list(run.units.values()):         # its bridge went to an owner that outranks it: re-pick
                 h = run.health.get(ur.uid)
                 other = self._lost(run, ur) if h is not None and not h.kill else None
@@ -2340,9 +2418,11 @@ class Units:
             now = self.w.clock()
             bad = {s for s, at in (run.bad.get(uid) or {}).items() if now - at < BAD_S}
             # the bridges every other unit / chain holds (its own units too, in killswitch as well): never taken
-            # (BridgeClaims, decision of the user 17.11.2026); Main/Reserve may share VLESS proxies when enabled
+            # (BridgeClaims, decision of the user 17.11.2026); Main/Reserve may share VLESS proxies when enabled;
+            # Main (tier 0) ignores Reserve (tier 2) claims and sweep reservations
             shared_sids = _shared_vless_sids(chain, nodes)
-            busy = self.claims.busy_set(cid, uid, shared_sids=shared_sids) if _claims_on(chain) else set()
+            ur_rank = claim_rank(chain, _unit_hop(chain, uid), run.active == uid)
+            busy = self.claims.busy_set(cid, uid, shared_sids=shared_sids, rank=ur_rank) if _claims_on(chain) else set()
             mine = ur.ref if self._held(cid, uid, ur.ref)[0] else ""
             hold = _unit_hold(chain, uid)            # its own bridge held by the Watcher: out of its pool (19.11.2026)
         held: list = []
@@ -2415,7 +2495,7 @@ class Units:
             # the free bridges are reserved for this sweep: no other unit / chain probes or takes them meanwhile
             if _claims_on(chain):
                 mine_now = set(self.claims.reserve([c["sid"] for c in pool], cid, uid, self._who(run, uid),
-                                                   shared_sids=shared_sids))
+                                                   shared_sids=shared_sids, rank=ur_rank))
                 others = len(pool) - len(mine_now)
                 pool = [c for c in pool if c["sid"] in mine_now]
                 if not pool:

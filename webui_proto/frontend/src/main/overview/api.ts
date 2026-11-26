@@ -14,6 +14,9 @@ export interface CardRow {
   transitioning: boolean; reserved: string; system_proxy: boolean;
   /** "Напрямую, мимо TUN" (instances.json "tun_bypass") - the ↗ mark */
   tun_bypass?: boolean;
+  /** Chain card marked as Telegram Proxy (read-only in Overview -> sys:telegram) */
+  is_chain?: boolean;
+  chain_id?: string;
   healthy?: boolean;
   unhealthy?: boolean;
   upstream_reason?: string;
@@ -106,7 +109,7 @@ export function useOverviewEvents() {
     qc.setQueriesData<OvState>({ queryKey: [...OV_KEY, "state"] }, (old) => old && {
       ...old,
       rows: old.rows.map((r) => {
-        if (r.kind !== "card") return r;
+        if (r.kind !== "card" || r.is_chain) return r;
         const s = by.get(r.sid);
         if (!s) return r;
         const state = s.transitioning ? "busy" : s.running ? "stop" : "start";

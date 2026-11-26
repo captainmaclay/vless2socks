@@ -130,10 +130,10 @@ class ProblemTest(unittest.TestCase):
         self.assertEqual(cm.sets_problem(c, 1, [], d, NODES), "")
         self.assertEqual(cm.sets_problem(c, 1, ["set-99"], d, NODES), "нет такого набора")
         self.assertEqual(cm.sets_problem(c, 5, [a["id"]], d, NODES), "нет такого звена")
-        self.assertIn("смешивать типы: VLESS + WireGuard", cm.sets_problem(c, 1, [a["id"], w["id"]], d, NODES))
+        self.assertEqual(cm.sets_problem(c, 1, [a["id"], w["id"]], d, NODES), "")             # VLESS + WG allowed
         self.assertIn("только первым звеном", cm.sets_problem(c, 1, [o["id"]], d, NODES))  # type_problem
         self.assertEqual(cm.sets_problem(c, 0, [o["id"]], d, NODES), "")                     # bridge1: any type
-        self.assertIn("смешивать", cm.sets_problem(c, 0, [w["id"], "all:amneziawg"], d, NODES))   # hop 1: no reserve
+        self.assertEqual(cm.sets_problem(c, 0, [w["id"], "all:amneziawg"], d, NODES), "")    # hop 1: any mix
         # hops 2..N of an ordinary chain: WireGuard + AmneziaWG may be mixed (a reserve to be turned on)
         self.assertEqual(cm.sets_problem(c, 1, [w["id"], "all:amneziawg"], d, NODES), "")
         self.assertEqual(cm.sets_problem(c, 1, [m["id"]], d, NODES), "")
@@ -160,7 +160,7 @@ class ProblemTest(unittest.TestCase):
         self.assertEqual(cm.sets_problem(c, 1, [a["id"], mixed["id"]], d, NODES), "")   # every set has VLESS
         h = cm.bind_sets(d, c, 1, [a["id"], mixed["id"]], NODES)
         self.assertNotIn("type", h)                                    # the sets are mixed: no stored type
-        self.assertEqual((cm.hop_type(h, NODES), h["pool"]), ("vless", ["Proxy-3", "Proxy-2", "Proxy-1"]))
+        self.assertEqual((cm.hop_type(h, NODES), h["pool"]), ("vless", ["Proxy-3", "Proxy-2", "Proxy-1", "Proxy-240"]))
         self.assertFalse(cm.sync_sets(d, NODES))
 
     def test_need_reserve(self):
@@ -208,16 +208,19 @@ class BindTest(unittest.TestCase):
     def test_refused_and_mixed_type(self):
         d, a, b, w, m, o = data_with_sets()
         c = cm.new_chain(d, [dict(P1), dict(WG)], nodes=NODES)
-        with self.assertRaises(ValueError) as e:
-            cm.bind_sets(d, c, 1, [a["id"], w["id"]], NODES)
-        self.assertIn("смешивать", str(e.exception))
+        h_mix = cm.bind_sets(d, c, 1, [a["id"], w["id"]], NODES)          # VLESS + WireGuard allowed
+        self.assertNotIn("type", h_mix)
+        self.assertEqual(h_mix["pool"], ["Proxy-2", "Proxy-3", "Proxy-241"])
+        c["hops"][1] = dict(WG)                                            # restore Proxy-240 for reserve check below
+        with self.assertRaises(ValueError):
+            cm.bind_sets(d, c, 1, [o["id"]], NODES)                       # OpenVPN not allowed on hop 2
         with self.assertRaises(ValueError):
             cm.bind_sets(d, c, 1, ["set-99"], NODES)
         with self.assertRaises(IndexError):
             cm.bind_sets(d, c, 9, [a["id"]], NODES)
         h = cm.bind_sets(d, c, 1, [w["id"], m["id"]], NODES)             # mixed sets: no stored type
         self.assertNotIn("type", h)
-        self.assertEqual(h["pool"], ["Proxy-240", "Proxy-241"])          # no reserve: the hop's own type only
+        self.assertEqual(h["pool"], ["Proxy-240", "Proxy-241", "Proxy-5"])
         self.assertTrue(cm.sets_need_reserve(c, 1, [w["id"], m["id"]], d, NODES))
         cm.set_hop_reserve(c, 1, True, NODES)
         h = cm.bind_sets(d, c, 1, [w["id"], m["id"]], NODES)

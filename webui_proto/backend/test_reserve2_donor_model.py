@@ -266,7 +266,8 @@ class Reserve2SlotsTest(unittest.TestCase):
         # ... nor through R1 -> R2 -> main
         _ch(d2, "chain-2")["hops"][0]["parallel"] = ["@reserve2"]
         self.assertEqual(_cm.pool_levels(_ch(d2, "chain-1"), (), None, _ON2, enabled=True, data=d2), {})
-        got, pooled = _cm.level_parallel(ordinary, 1, pool=_ON2, data=d)
+        with mock.patch.object(_cm, "parallel_nodes_enabled", return_value=True):
+            got, pooled = _cm.level_parallel(ordinary, 1, pool=_ON2, data=d)
         self.assertEqual((got, pooled), (["@reserve", "@reserve2"], True))
 
 
@@ -379,6 +380,160 @@ class DonorModelTest(unittest.TestCase):
             self.assertEqual(_cm.donor_problem(main, 1, "B1", _NODES, None, d), "")
         with mock.patch.object(_cm, "watcher_hold", lambda sid, now=None: "held"):
             self.assertEqual(_cm.donor_problem(main, 1, "B1", _NODES, None, d), "held")
+
+    def test_main_protected_sids_and_reserve_never_borrows_from_main(self):
+        """Main 1 & Main 2 proxies (hops, units, parallels) are protected even when Main is dead/killswitch;
+        Reserve (R1/R2) never borrows from Main 1/2, donor_problem returns DONOR_MAIN_PROTECTED, and
+        _outranks / bridge_holders / tun_held_sids enforce strict Main-over-Reserve priority."""
+        d = {"chains": [
+            {"id": "chain-1", "name": "Главный узел", "service": "system_tun", "hops": [
+                _px("M0", parallel=["@reserve", "MP1"]),
+                _px("M1", parallel=["MP2"]),
+            ], "unit": {"id": "unit-1"}, "subs": [
+                {"id": "unit-2", "ref": "MU2", "hop": _px("MU2", parallel=["@reserve2", "MUP2"])},
+            ]},
+            {"id": "chain-m2", "name": "Главный узел 2", "service": "system_tun_2", "hops": [
+                _px("M2_0", parallel=["M2P1"]),
+            ]},
+            {"id": "chain-2", "name": "Резервный узел", "reserve_node": True, "tun_bypass": False,
+             "hops": [_px("R1a")]},
+            {"id": "chain-3", "name": "Резервный узел 2", "reserve_node": 2, "tun_bypass": False,
+             "hops": [_px("R2a")]},
+            {"id": "chain-5", "name": "Обычная", "hops": [_px("M0"), _px("A1")]},
+        ]}
+        # 1. main_protected_sids collects all hop refs, unit refs, and parallel members across BOTH Main 1 & Main 2
+        prot = _cm.main_protected_sids(d)
+        self.assertEqual(prot, {"M0", "M1", "MP1", "MP2", "MU2", "MUP2", "M2_0", "M2P1"})
+        self.assertNotIn("@reserve", prot)
+        self.assertNotIn("@reserve2", prot)
+
+        nodes = _NODES + [
+            {"sid": "M2_0", "proto": "vless", "port": 1090, "running": True, "country": "Германия"},
+            {"sid": "R1a", "proto": "vless", "port": 1091, "running": True, "country": "Германия"},
+            {"sid": "R2a", "proto": "vless", "port": 1092, "running": True, "country": "Германия"},
+            {"sid": "MP1", "proto": "vless", "port": 1093, "running": True, "country": "Германия"},
+            {"sid": "MU2", "proto": "vless", "port": 1094, "running": True, "country": "Германия"},
+        ]
+        # 2. donor_sources(..., exclude_main=True) excludes Main 1 and Main 2
+        states = {
+            "chain-1": {"running": True, "ok": True, "hops": [True, True], "par": {}, "cands": {}},
+            "chain-m2": {"running": True, "ok": True, "hops": [True], "par": {}, "cands": {}},
+            "chain-5": {"running": True, "ok": True, "hops": [True, True], "par": {}, "cands": {}},
+        }
+        all_cids = {r["cid"] for r in _cm.donor_sources(d, states, nodes, exclude_main=False)}
+        no_main_cids = {r["cid"] for r in _cm.donor_sources(d, states, nodes, exclude_main=True)}
+        self.assertIn("chain-1", all_cids)
+        self.assertIn("chain-m2", all_cids)
+        self.assertNotIn("chain-1", no_main_cids)
+        self.assertNotIn("chain-m2", no_main_cids)
+        self.assertIn("chain-5", no_main_cids)
+
+        # 3. donor_problem returns DONOR_MAIN_PROTECTED when Reserve tries ANY Main-protected sid
+        # (even if that sid is also on an ordinary chain and even if Main is dead/stopped!)
+        r1, r2, main1, main2 = (_ch(d, cid) for cid in ("chain-2", "chain-3", "chain-1", "chain-m2"))
+        for sid in ("M0", "M1", "MP1", "MU2", "M2_0"):
+            self.assertEqual(_cm.donor_problem(r1, 0, sid, nodes, None, d), _cm.DONOR_MAIN_PROTECTED, sid)
+            self.assertEqual(_cm.donor_problem(r2, 0, sid, nodes, None, d), _cm.DONOR_MAIN_PROTECTED, sid)
+        # Ordinary proxy A1 is still allowed for Reserve on hop 1
+        r1_two = dict(r1, hops=[_px("R1a"), _px("R2a")])
+        self.assertEqual(_cm.donor_problem(r1_two, 1, "A1", nodes, None, d), "")
+
+        # 4. donor_pick for R1 and R2 NEVER picks from Main 1 or Main 2 even when Main 1/2 are the ONLY live chains
+        only_main_states = {
+            "chain-1": {"running": True, "ok": True, "hops": [True, True], "par": {}, "cands": {}},
+            "chain-m2": {"running": True, "ok": True, "hops": [True], "par": {}, "cands": {}},
+        }
+        self.assertIsNone(_cm.donor_pick(d, r1, 0, nodes, None, only_main_states))
+        self.assertIsNone(_cm.donor_pick(d, r2, 0, nodes, None, only_main_states))
+        # Even if ordinary chain-5 is up on M0 (which is Main 1's hop 0), R1/R2 must NOT pick M0!
+        ord_shares_m0 = {
+            "chain-1": {"running": False, "ok": False, "hops": [False, False], "par": {}, "cands": {}},
+            "chain-5": {"running": True, "ok": True, "hops": [True, True], "par": {}, "cands": {}},
+        }
+        self.assertIsNone(_cm.donor_pick(d, r1, 0, nodes, None, ord_shares_m0))
+
+        # 5. _outranks, bridge_holders, and tun_held_sids enforce strict Main-over-Reserve priority
+        # Reserve has manual (non-favorites) hop 1 -> STILL never outranks Main 1 or Main 2!
+        self.assertFalse(_cm._outranks(d, r1, main1))
+        self.assertFalse(_cm._outranks(d, r2, main2))
+        self.assertTrue(_cm._outranks(d, main1, r1))
+        self.assertTrue(_cm._outranks(d, main2, r2))
+        # bridge_holders for Main excludes Reserve chains R1 and R2 (even with shared_vless=False)
+        h_main1 = _cm.bridge_holders(d, main1, nodes=nodes, shared_vless=False)
+        self.assertNotIn("R1a", h_main1)
+        self.assertNotIn("R2a", h_main1)
+        # bridge_holders for Reserve still includes Main 1 and Main 2 when shared_vless=False
+        h_r1 = _cm.bridge_holders(d, r1, nodes=nodes, shared_vless=False)
+        self.assertIn("M0", h_r1)
+        self.assertIn("M2_0", h_r1)
+        # tun_held_sids ignores Reserve chains even when tun_bypass=False
+        held = _cm.tun_held_sids(d)
+        self.assertNotIn("R1a", held)
+        self.assertNotIn("R2a", held)
+        self.assertIn("M0", held)  # ordinary chain-5 holds M0 (tun_bypass not set)
+
+    def test_node_hop_pool_candidates_holders_bind_sets_and_next(self):
+        """Auto node_hop (AmneziaWG exit): pool_candidates allows NODE_HOP_PROTOS on index==node_index(chain),
+        rejects chain_bridge/node_hop_holders/watcher_hold/no-port, bind_sets picks the first free proxy instead of
+        colliding on union[0], and next_set_node advances to the next free proxy."""
+        import unittest.mock as _mock
+        def _mk(sid, proto, port, running=True):
+            return {"sid": sid, "name": sid, "proto": proto, "port": port, "running": running}
+        nodes = [
+            _mk("M0", "amneziawg", 1350),
+            _mk("M2_0", "amneziawg", 1351),
+            _mk("R1_0", "vless", 1101),
+            _mk("R2_0", "vless", 1102),
+            _mk("AWG1", "amneziawg", 1371),
+            _mk("AWG2", "amneziawg", 1372),
+            _mk("AWG3", "amneziawg", 1373),
+            _mk("AWG4", "amneziawg", 1374),
+            _mk("AWG_NOPORT", "amneziawg", 0, False),
+        ]
+        # AWG1 is riding Main 1 (chain-1) via chain_bridge; AWG2 is paused by Watcher
+        nodes[4]["chain_bridge"] = {"chain": "chain-1", "name": "Главный узел", "port": 2023}
+        d = {
+            "sets": [{"id": "set-14", "name": "awg_exit", "types": ["amneziawg"],
+                      "proxies": ["AWG1", "AWG2", "AWG3", "AWG4", "AWG_NOPORT"]}],
+            "chains": [
+                {"id": "chain-1", "name": "Главный узел", "service": "system_tun", "exit_node": True, "node_hop": 1,
+                 "hops": [_px("M0"), {"kind": "proxy", "ref": "AWG1", "auto": True, "sets": ["set-14"],
+                                      "pool": ["AWG1", "AWG2", "AWG3", "AWG4", "AWG_NOPORT"]}]},
+                {"id": "chain-m2", "name": "Главный узел 2", "service": "system_tun", "main_slot": 2,
+                 "exit_node": True, "node_hop": 1,
+                 "hops": [_px("M2_0"), {"kind": "proxy", "ref": "AWG1", "auto": True, "sets": ["set-14"],
+                                        "pool": ["AWG1", "AWG2", "AWG3", "AWG4", "AWG_NOPORT"]}]},
+                {"id": "chain-r1", "name": "Резервный узел", "reserve_node": True, "exit_node": True, "node_hop": 1,
+                 "hops": [_px("R1_0"), {"kind": "proxy", "ref": "AWG4", "auto": True, "sets": ["set-14"],
+                                        "pool": ["AWG4", "AWG3"]}]},
+            ],
+        }
+        main1, main2, r1 = (_ch(d, cid) for cid in ("chain-1", "chain-m2", "chain-r1"))
+        with _mock.patch.object(_cm, "watcher_hold", side_effect=lambda sid, now=None: "узел на паузе Watcher" if sid == "AWG2" else ""), \
+             _mock.patch.object(_cm, "main2_enabled", return_value=True):
+            # On Main 2's node_hop (index == 1 == node_index): AWG3 is free, AWG1 rides Main 1, AWG2 on Watcher hold,
+            # AWG4 held by Reserve 1 (not picked when free AWG3 exists), AWG_NOPORT has no port.
+            cands = {c["sid"]: c["why"] for c in _cm.pool_candidates(main2, 1, nodes=nodes, data=d)}
+            self.assertEqual(cands["AWG3"], "")
+            self.assertIn("узел уже едет по цепочке", cands["AWG1"])
+            self.assertIn("Watcher", cands["AWG2"])
+            self.assertIn("узел уже занят цепочкой", cands["AWG4"])
+            self.assertEqual(cands["AWG_NOPORT"], "у узла нет порта")
+
+            # Ordinary non-node-hop still rejects AmneziaWG with "автоподбором не берётся"
+            plain = {"id": "chain-ord", "hops": [_px("R1_0"), _px("R2_0")]}
+            cands_ord = {c["sid"]: c["why"] for c in _cm.pool_candidates(plain, 1, sids=["AWG3"], nodes=nodes, data=d)}
+            self.assertIn("автоподбором не берётся", cands_ord["AWG3"])
+
+            # next_set_node on Main 2's node_hop advances straight to free AWG3 (skipping AWG1, AWG2, AWG4)
+            self.assertEqual(_cm.next_set_node(d, main2, 1, nodes=nodes), "AWG3")
+
+            # bind_sets on a new chain's AmneziaWG exit picks free AWG3 instead of colliding on union[0] (AWG1)
+            r2 = {"id": "chain-r2", "name": "Резервный узел 2", "reserve_node": 2, "exit_node": True, "node_hop": 1,
+                  "hops": [_px("R2_0"), _px("M0")]}
+            d["chains"].append(r2)
+            _cm.bind_sets(d, r2, 1, ["set-14"], nodes=nodes)
+            self.assertEqual(r2["hops"][1]["ref"], "AWG3")
 
 
 if __name__ == "__main__":

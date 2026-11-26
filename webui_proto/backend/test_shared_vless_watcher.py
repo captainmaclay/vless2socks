@@ -441,18 +441,36 @@ def test_sv_donor_sharing_fallback_and_distinct_donors(sv_world):
     assert w._donor_of("chain-1", "1")["sid"] == "D1"
     assert w._donor_of("chain-3", "1")["sid"] == "E1"
 
-    # Reset donors for Case B: ONLY 1 VLESS donor proxy (chain-4 hop 2 -> D1) is up -> shared fallback!
+    # Case B: ONLY 1 VLESS donor proxy (chain-4 hop 2 -> D1) is up:
+    # Main gets D1 and Reserve NEVER shares Main's donor (gets None);
+    # if Reserve holds D1 first and Main needs a donor, Main preempts D1 from Reserve!
     w._donor_drop("chain-1", restart=False)
     w._donor_drop("chain-3", restart=False)
     w.chain_state.pop("chain-5", None)
     w.chain_state["chain-4"]["hops"] = [None, True]
-    for cid in ("chain-1", "chain-3"):
-        probe_dead(cid)
+    probe_dead("chain-1")
     world.clock.tick(_HOLD + 0.5)
-    for cid in ("chain-1", "chain-3"):
-        probe_dead(cid)
+    probe_dead("chain-1")
     assert w._donor_of("chain-1", "1")["sid"] == "D1"
+    probe_dead("chain-3")
+    world.clock.tick(_HOLD + 0.5)
+    probe_dead("chain-3")
+    assert w._donor_of("chain-3", "1") is None
+
+    # Reverse order: Reserve holds D1 first -> Main needs donor -> Main preempts D1 from Reserve!
+    w._donor_drop("chain-1", restart=False)
+    w._donor_drop("chain-3", restart=False)
+    w._dead_since.clear()
+    probe_dead("chain-3")
+    world.clock.tick(_HOLD + 0.5)
+    probe_dead("chain-3")
     assert w._donor_of("chain-3", "1")["sid"] == "D1"
+    probe_dead("chain-1")
+    world.clock.tick(_HOLD + 0.5)
+    probe_dead("chain-1")
+    assert w._donor_of("chain-1", "1")["sid"] == "D1"
+    assert w._donor_of("chain-3", "1") is None
+    assert world.log_has("reason=donor_preempted")
 
     # Case C: Sole donor is WireGuard -> NEVER shared!
     w._donor_drop("chain-1", restart=False)
@@ -1027,6 +1045,54 @@ def test_sv_p1_claim_reservation_and_stale_armed_and_clear_all(sv_world):
     w._restart_why["chain-1"] = "reason=shared_vless_converge: hop 1 V1 -> V4"
     w._donor_restart("chain-1", "reason=donor_drop: hop 1 D0 (звенья цепочки изменились)")
     assert w._restart_why["chain-1"].startswith("reason=shared_vless_converge")
+
+
+def test_sv_reserve_never_blocks_main_or_converges_onto_main_donor(sv_world):
+    """Main (is_main=True) is never blocked by Reserve in_flight or Reserve stagger_wait (while R1<->R2 stagger
+    stays intact); Reserve never converges onto a proxy currently active as Main's donor (from_donor=True)."""
+    world = sv_world
+    w = world.w
+    sv = w._sv()
+
+    # 1. Reserve in_flight does NOT block Main (is_main=True), while still blocking another Reserve (is_main=False)
+    sv.begin_switch("chain-2", "V4", world.clock(), reason="r1_test", is_main=False)
+    ok_r2, why_r2 = sv.can_start_switch("chain-3", "V4", world.clock() + 1.0, chain_e2e_ok=True,
+                                        target_e2e_since=world.clock() - 30.0, is_main=False)
+    assert ok_r2 is False and why_r2 == "in_flight:chain-2"
+    ok_main, why_main = sv.can_start_switch("chain-1", "V4", world.clock() + 1.0, chain_e2e_ok=True,
+                                            target_e2e_since=world.clock() - 30.0, is_main=True)
+    assert ok_main is True and why_main == ""
+
+    # 2. Reserve stagger_wait after Reserve completes does NOT block Main, while still blocking R2
+    assert sv.confirm_switch("chain-2", True, world.clock() + 2.0) is True
+    ok_r2_st, why_r2_st = sv.can_start_switch("chain-3", "V4", world.clock() + 3.0, chain_e2e_ok=True,
+                                              target_e2e_since=world.clock() - 30.0, is_main=False)
+    assert ok_r2_st is False and why_r2_st == "stagger_wait"
+    ok_main_st, why_main_st = sv.can_start_switch("chain-1", "V4", world.clock() + 3.0, chain_e2e_ok=True,
+                                                  target_e2e_since=world.clock() - 30.0, is_main=True)
+    assert ok_main_st is True and why_main_st == ""
+
+    # 3. Reserve NEVER converges onto Main's active donor (D0) even when armed past hold
+    sv.clear_all()
+    world.donor_up("chain-4")
+    d = w._donor_assign("chain-1", "0", 0, None, _HOLD + 1, "via", data=world.data, nodes=w.nodes, apps={})
+    assert d is not None and d["sid"] == "D0"
+    w.chain_state["chain-1"] = {
+        "running": True, "ok": True, "hops": [True], "ping_ms": 25,
+        "donor": {"0": {"sid": "D0", "from": "chain-4", "ok": True, "active": True, "ms": 25}},
+    }
+    w.chain_state["chain-2"] = {"running": True, "ok": True, "hops": [True], "ping_ms": 40}
+    w.chain_state["chain-3"] = {"running": True, "ok": True, "hops": [True], "ping_ms": 45}
+    sv.note_donor_ready("chain-1", "D0", 0, None, now=world.clock() - _CONV_HOLD - 5.0)
+    # Lock Main hop 0 so Main itself doesn't self-adopt D0; Reserve R1/R2 must NOT converge onto D0!
+    world.edit("chain-1", lambda c: c["hops"][0].__setitem__("lock", True))
+    w._probe = lambda port, timeout=None, hosts=(): (True, 20)
+    assert w._shared_vless_converge(world.data, w.nodes, {}) is None
+    assert world.chain("chain-2")["hops"][0]["ref"] == "V2"
+    assert world.chain("chain-3")["hops"][0]["ref"] == "V3"
+    # Model-level check: shared_vless_target for Reserve excludes Main's active donor D0
+    assert _cm.shared_vless_target(world.data, world.chain("chain-2"), 0, w.chain_state, nodes=w.nodes,
+                                   only_sids=["D0"]) is None
 
 
 __all__ = [n for n in list(globals()) if n.startswith("test_sv_") or n == "sv_world"]

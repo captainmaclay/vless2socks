@@ -365,6 +365,8 @@ def view_of(chain: dict, state: Optional[dict], nodes=(), apps_data=None, data=N
         ref = str(hop.get("ref") or "")
         if hop.get("kind") == "group":
             known = chains_model._group_sub(apps_data, ref)[1] is not None
+        elif chains_model.is_carrier_ref(ref):
+            known = True
         else:
             known = any(str(n.get("sid") or "") == ref for n in nodes)
         exit_mode = i > 0 and i == chains_model.node_index(chain)      # node mode: this hop is the node itself

@@ -116,11 +116,41 @@ class NodeConfigTest(unittest.TestCase):
         (self.tmp / "xray-config-41033.json").write_text("{bad", encoding="utf-8")
         self.assertEqual(cr.node_split_targets(41033), [])
 
+    def test_transient_unlink_or_partial_write_keeps_cached_split_targets(self):
+        # XrayProcess.stop() unlinks xray-config-<port>.json during NODE_RESTART: node_split_targets must keep
+        # returning the cached split targets instead of [] (which made probe() fall back to the internet probe
+        # through the node's fallback outbound and falsely report a dead WireGuard tunnel as ok=True).
+        path = self.tmp / "xray-config-41034.json"
+        self.write(41034, node_config(ROUTES))
+        want = cr.split_targets(ROUTES)
+        self.assertEqual(cr.node_split_targets(41034), want)
+
+        # Transient unlink during restart
+        path.unlink()
+        self.assertEqual(cr.node_split_targets(41034), want)
+
+        # Truncated/invalid JSON mid-write (bump mtime so cache re-reads)
+        path.write_text("{truncated", encoding="utf-8")
+        st = path.stat()
+        import os
+        os.utime(path, (st.st_atime + 5, st.st_mtime + 5))
+        self.assertEqual(cr.node_split_targets(41034), want)
+
+        # Genuine config change to a full-tunnel node clears split targets
+        self.write(41034, node_config(["0.0.0.0/0"]))
+        st2 = path.stat()
+        os.utime(path, (st2.st_atime + 10, st2.st_mtime + 10))
+        self.assertEqual(cr.node_split_targets(41034), [])
+
 
 class ExitNodeNoteTest(unittest.TestCase):
     def setUp(self):
         saved = dict(cr._exit_nodes)
-        self.addCleanup(lambda: (cr._exit_nodes.clear(), cr._exit_nodes.update(saved)))
+        saved_split = set(cr._split_exit_ports)
+        self.addCleanup(lambda: (
+            cr._exit_nodes.clear(), cr._exit_nodes.update(saved),
+            cr._split_exit_ports.clear(), cr._split_exit_ports.update(saved_split),
+        ))
 
     def test_exit_node_chain(self):
         c = {"id": "chain-24", "port": 31910, "hops": [{"kind": "proxy", "ref": "Proxy-121"},
@@ -175,6 +205,40 @@ class SplitProbeTest(unittest.TestCase):
 
     def test_ordinary_chain_keeps_the_internet_probe(self):
         self.assertIsNone(cr._split_probe_of(cr.free_port()))
+
+    def test_split_exit_without_config_fails_closed_never_falls_back_to_internet(self):
+        # Cold start / NODE_RESTART before xray-config-<port>.json has ever been read: a split-tunnel exit chain
+        # (bridge_dests ANY_DEST) must NEVER fall back to ordinary internet probing of its fallback outbound.
+        saved = dict(cr._exit_nodes)
+        saved_split = set(cr._split_exit_ports)
+        self.addCleanup(lambda: (
+            cr._exit_nodes.clear(), cr._exit_nodes.update(saved),
+            cr._split_exit_ports.clear(), cr._split_exit_ports.update(saved_split),
+        ))
+        srv = SplitSocks5(answer={(h, 80) for h, *_ in cr.PROBE_TARGETS})
+        self.addCleanup(srv.close)
+        # build_chain_config requires chain port <= 65535 - HTTP_OFFSET (55535); pick a low chain port to test
+        # build_chain_config pinning, and also verify fail-closed probe() on srv.port.
+        c = {"id": "chain-26", "port": 31920, "hops": [{"kind": "proxy", "ref": "@main"},
+                                                       {"kind": "proxy", "ref": "Proxy-7"}]}
+        p1, p2 = cr.free_port(), cr.free_port()
+        missing_node_port = cr.free_port()
+        cr.build_chain_config(c, 1888, [], [p1, p2], exit_port=missing_node_port, bridge_port=cr.free_port(),
+                              bridge_dests={1: [cr.ANY_DEST]})
+        self.assertEqual(cr._split_probe_of(31920), (missing_node_port, []))
+        self.assertEqual(cr._split_probe_of(p2), (missing_node_port, []))
+        self.assertIsNone(cr._split_probe_of(p1))
+
+        # Pin srv.port the same way and verify probe() returns (False, None) without touching PROBE_TARGETS
+        cr._note_exit_node([srv.port], [srv.port], missing_node_port, split_exit=True)
+        ok, ms = cr.probe(srv.port, timeout=1.5)
+        self.assertEqual((ok, ms), (False, None))
+        self.assertEqual(srv.targets, [])                # never touched gstatic / msft / apple / github
+
+        # Rebuilding as a regular VLESS chain clears the split-exit pin
+        cr.build_chain_config(c, 1888, [VLESS], [p1, p2])
+        self.assertIsNone(cr._split_probe_of(31920))
+        self.assertIsNone(cr._split_probe_of(p2))
 
 
 if __name__ == "__main__":

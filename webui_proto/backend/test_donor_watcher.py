@@ -841,4 +841,403 @@ def test_dw_ladder_donor_last_and_cap():
                                 parallel={1: {"probe": 30, "members": nine + [(u, 49)]}})
 
 
+def test_dw_donor_open_survives_geoblocked_bridge(donor_world):
+    """Regression (25.11.2026): when a reserve chain's own bridge has no `via` (e.g. geo-blocked IP Russia, NOT
+    Watcher hold) while its main unit was opened by a donor (`_donor_open`), `Units.keep()` must NOT close the unit
+    back into killswitch and must keep it running open with the donor."""
+    world = donor_world
+    w, cid = world.w, "chain-3"
+    world.donor_up("chain-4")
+    # Reserve chain 2 with a sub-chain -> runs via Units; mark its own hop-1 bridge R2a as Russia (geo-blocked)
+    world.edit(cid, lambda c: c.update(unit={"id": "unit-1"}, subs=[{"id": "unit-2", "ref": "U2", "port": 1932,
+                                                                      "bridge_port": 0, "hop": _px("U2")}]))
+    nodes = copy.deepcopy(world.host.node_list())
+    for n in nodes:
+        if n["sid"] == "R2a":
+            n["flag"], n["country"] = "🇷🇺", "Russia"
+    world.host.nodes = nodes
+    # Seed a running unit-1 with ur.via (as it had before geo-block) and assign a donor via _donor_tick
+    u = w.units
+    chain = world.chain(cid)
+    run = _cu._Run(cid)
+    run.chain, run.port, run.nodes, run.data = chain, int(chain["port"]), nodes, world.data
+    run.order = ["unit-1", "unit-2"]
+    ur1 = _cu._Unit("unit-1")
+    ur1.ref, ur1.port, ur1.via, ur1.kill = "R2a", 1931, _DW_PORT["R2a"], True
+    ur2 = _cu._Unit("unit-2")
+    ur2.ref, ur2.port, ur2.via, ur2.kill = "U2", 1932, _DW_PORT["U2"], True
+    run.units = {"unit-1": ur1, "unit-2": ur2}
+    run.health = {"unit-1": _cf.UnitHealth("unit-1"), "unit-2": _cf.UnitHealth("unit-2")}
+    run.health["unit-1"].kill = True
+    run.health["unit-2"].kill = True
+    u.runs[cid] = run
+    # First _donor_tick starts dead timer; after DONOR_HOLD_S assigns donor and lifts killswitch on unit-1
+    u._donor_tick(run)
+    world.clock.tick(_HOLD + 0.5)
+    u._donor_tick(run)
+    assert w._donor_of(cid, "u:unit-1") is not None
+    assert run.health["unit-1"].kill is False
+    # Now keep() runs while R2a is geo-blocked (via == 0, holds["unit-1"] == "")
+    started: list[tuple[str, bool]] = []
+    u._start_unit = lambda r, ur, kill: started.append((ur.uid, kill)) or True
+    u._ensure_front = lambda r: False
+    u._probe_parallel = lambda r: None
+    u._start_repick = lambda r, uid: None
+    u.keep(world.data, chain, nodes, None)
+    assert run.health["unit-1"].kill is False
+    assert ("unit-1", False) in started
+
+
+def _add_main2(world, ref0="X1", ref1="U2"):
+    d = copy.deepcopy(world.box["data"])
+    d["chains"].insert(1, {
+        "id": "chain-m2", "name": "Главный узел 2", "service": "system_tun_2",
+        "auto": True, "port": 1889, "hops": [_px(ref0), _px(ref1)],
+    })
+    world.box["data"] = d
+    world.w._step_data = d
+    return d
+
+
+def test_dw_reserve_never_borrows_from_main_1_or_2(donor_world):
+    """R1 and R2 NEVER borrow any proxy from Main 1 or Main 2 even when Main 1 & Main 2 are the ONLY live chains."""
+    world = donor_world
+    w = world.w
+    _add_main2(world)
+    world.edit("chain-2", lambda c: c["hops"].append(_px("F0")))
+    world.edit("chain-3", lambda c: c["hops"].append(_px("F1")))
+    w._step_data = world.data
+    # Only Main 1 and Main 2 are up (no ordinary chain up)
+    world.donor_up("chain-1", "chain-m2")
+    for rid in ("chain-2", "chain-3"):
+        _probe_level(world, rid, ["F0"], (False,))
+        world.clock.tick(_HOLD + 0.5)
+        _probe_level(world, rid, ["F0"], (False,))
+        assert w._donor_of(rid, "1") is None
+        assert w._donor_assign(rid, "0", 0, None, _HOLD + 1, "via", data=world.data, nodes=w.nodes, apps={}) is None
+
+
+def test_dw_main_preempts_reserve_donor(donor_world):
+    """Main 1 and Main 2 preempt an ordinary donor held by R1/R2 (reason=donor_preempted); R1/R2 drops it."""
+    world = donor_world
+    w = world.w
+    _add_main2(world)
+    world.edit("chain-2", lambda c: c["hops"].append(_px("F0")))
+    world.edit("chain-3", lambda c: c["hops"].append(_px("F1")))
+    w._step_data = world.data
+    # Only one ordinary donor proxy D1 is up
+    world.donor_up("chain-4")
+    w.chain_state["chain-4"]["hops"] = [None, True]
+
+    # R1 takes D1 first
+    d_r1 = w._donor_assign("chain-2", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={})
+    assert d_r1 is not None and d_r1["sid"] == "D1"
+    assert w._donor_of("chain-2", "1")["sid"] == "D1"
+
+    # Main 1 needs a donor -> preempts D1 from R1!
+    d_m1 = w._donor_assign("chain-1", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={})
+    assert d_m1 is not None and d_m1["sid"] == "D1"
+    assert w._donor_of("chain-1", "1")["sid"] == "D1"
+    assert w._donor_of("chain-2", "1") is None
+    assert world.log_has("reason=donor_preempted")
+    assert world.log_has("донор передан Главному узлу")
+
+    # Main 1 releases D1, R2 takes D1 -> Main 2 preempts D1 from R2!
+    w._donor_drop("chain-1", restart=False)
+    d_r2 = w._donor_assign("chain-3", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={})
+    assert d_r2 is not None and d_r2["sid"] == "D1"
+    d_m2 = w._donor_assign("chain-m2", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={})
+    assert d_m2 is not None and d_m2["sid"] == "D1"
+    assert w._donor_of("chain-m2", "1")["sid"] == "D1"
+    assert w._donor_of("chain-3", "1") is None
+
+
+def test_dw_reserve_defers_while_main_donor_pending_and_does_not_starve(donor_world):
+    """R1/R2 defers _donor_assign() while _main_donor_pending(data) is True, and does NOT starve once Main
+    obtains a donor or fails selection (records _donor_none_at)."""
+    world = donor_world
+    w = world.w
+    world.edit("chain-2", lambda c: c["hops"].append(_px("F0")))
+    w._step_data = world.data
+    world.donor_up("chain-4", "chain-5")
+    for cid in ("chain-4", "chain-5"):
+        w.chain_state[cid]["hops"] = [None, True]
+
+    # Main 1 has an unresolved _dead_since -> _main_donor_pending is True -> R1 defers!
+    w._dead_since[("chain-1", "1")] = world.clock()
+    assert w._main_donor_pending(world.data) is True
+    assert w._donor_assign("chain-2", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={}) is None
+
+    # Main 1 gets D1 -> _main_donor_pending becomes False -> R1 takes remaining E1 without starving!
+    d_m1 = w._donor_assign("chain-1", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={})
+    assert d_m1 is not None and d_m1["sid"] == "D1"
+    assert w._main_donor_pending(world.data) is False
+    d_r1 = w._donor_assign("chain-2", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={})
+    assert d_r1 is not None and d_r1["sid"] == "E1"
+
+    # Also verify non-starvation when Main fails selection repeatedly within 60s (_donor_tried_at updated every time)
+    w._donor_drop("chain-1", restart=False)
+    w._donor_drop("chain-2", restart=False)
+    w._dead_since.clear()
+    w._dead_since[("chain-1", "0")] = world.clock()
+    w._dd("_donor_bad")[("chain-1", "0")] = {"D1": world.clock(), "E1": world.clock()}
+    assert w._main_donor_pending(world.data) is True
+    assert w._donor_assign("chain-1", "0", 0, None, _HOLD + 1, "via", data=world.data, nodes=w.nodes, apps={}) is None
+    assert ("chain-1", "0") in w._dd("_donor_tried_at")
+    assert w._main_donor_pending(world.data) is False
+    # Second failure 15s later (< 60s log throttle): _donor_tried_at still updates so Reserve is not starved!
+    world.clock.tick(15)
+    w._dead_since[("chain-1", "0")] = world.clock()
+    assert w._main_donor_pending(world.data) is True
+    assert w._donor_assign("chain-1", "0", 0, None, _HOLD + 1, "via", data=world.data, nodes=w.nodes, apps={}) is None
+    assert w._main_donor_pending(world.data) is False
+    d_r1_after = w._donor_assign("chain-2", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={})
+    assert d_r1_after is not None
+
+    # Stopped Main (_donor_drop with no active donor) and held Main (w.held) never starve Reserve
+    w._dead_since[("chain-1", "0")] = world.clock() + 1
+    assert w._main_donor_pending(world.data) is True
+    w._donor_drop("chain-1", restart=False)
+    assert ("chain-1", "0") not in w._dead_since
+    assert w._main_donor_pending(world.data) is False
+    w._dead_since[("chain-1", "0")] = world.clock() + 2
+    w.held.add("chain-1")
+    assert w._main_donor_pending(world.data) is False
+    w.held.discard("chain-1")
+
+
+def test_dw_donor_step_sync_and_problem_evict_colliding_reserve_donor(donor_world):
+    """_donor_step() / _donor_sync() / _donor_problem() immediately evict/reject a Reserve donor if its `from`
+    is a Main chain or its `sid` enters _main_active_sids(data)."""
+    world = donor_world
+    w = world.w
+    world.edit("chain-2", lambda c: c["hops"].append(_px("F0")))
+    w._step_data = world.data
+    world.donor_up("chain-4")
+    w.chain_state["chain-4"]["hops"] = [None, True]
+
+    # 1. Seed a Reserve donor whose `from` is Main 1 -> _donor_step evicts it immediately
+    w._dd("_donors")["chain-2"] = {
+        "1": {"sid": "M1", "from": "chain-1", "from_name": "Главный узел", "from_hop": 1,
+              "mode": "member", "since": "2026-11-25T12:00:00", "ok": True, "ms": 20, "active": True,
+              "index": 1, "unit": None},
+    }
+    w._donor_step(world.data)
+    assert w._donor_of("chain-2", "1") is None
+
+    # 2. R1 holds ordinary D1 -> Main 1 acquires D1 via _fb_sid -> _donor_sync evicts R1's donor!
+    d_r1 = w._donor_assign("chain-2", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={})
+    assert d_r1 is not None and d_r1["sid"] == "D1"
+    w._fb_sid["chain-1"] = "D1"
+    assert "D1" in w._main_active_sids(world.data)
+    assert w._donor_problem(world.chain("chain-2"), 1, {"sid": "D1", "from": "chain-4"}, w.nodes, {}, world.data) == _cm.DONOR_MAIN_PROTECTED
+    w._donor_sync("chain-2", world.chain("chain-2"))
+    assert w._donor_of("chain-2", "1") is None
+    w._fb_sid.pop("chain-1", None)
+
+    # 3. R1 holds ordinary D1 -> Main 1 takes D1 in BridgeClaims -> _donor_step evicts R1's donor!
+    d_r1 = w._donor_assign("chain-2", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={})
+    assert d_r1 is not None and d_r1["sid"] == "D1"
+    w.bridges.claim("D1", "chain-1", "", "Main", _cu.claim_rank(world.chain("chain-1"), world.chain("chain-1")["hops"][0], True))
+    w._donor_step(world.data)
+    assert w._donor_of("chain-2", "1") is None
+
+
+def test_dw_dual_main_and_reserves_simultaneous_failover(donor_world):
+    """Main 1 + Main 2 + R1 + R2 all dead with only 2 ordinary donors (D1, E1): both Mains get priority and
+    receive donors; R1 and R2 get None and never steal or block either Main."""
+    world = donor_world
+    w = world.w
+    _add_main2(world)
+    world.edit("chain-2", lambda c: c["hops"].append(_px("F0")))
+    world.edit("chain-3", lambda c: c["hops"].append(_px("F1")))
+    w._step_data = world.data
+    world.donor_up("chain-4", "chain-5")
+    for cid in ("chain-4", "chain-5"):
+        w.chain_state[cid]["hops"] = [None, True]
+
+    # Even if R1 & R2 grab D1 & E1 first, Main 1 & Main 2 preempt both!
+    assert w._donor_assign("chain-2", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={})["sid"] in ("D1", "E1")
+    assert w._donor_assign("chain-3", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={})["sid"] in ("D1", "E1")
+
+    m1 = w._donor_assign("chain-1", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={})
+    m2 = w._donor_assign("chain-m2", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={})
+    assert m1 is not None and m2 is not None
+    assert {m1["sid"], m2["sid"]} == {"D1", "E1"}
+    assert w._donor_of("chain-2", "1") is None
+    assert w._donor_of("chain-3", "1") is None
+    # R1/R2 trying again while both Mains hold D1/E1 -> None
+    assert w._donor_assign("chain-2", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={}) is None
+    assert w._donor_assign("chain-3", "1", 1, None, _HOLD + 1, "member", data=world.data, nodes=w.nodes, apps={}) is None
+
+
+def test_dw_bridge_claims_three_tier_main_over_reserve(donor_world):
+    """BridgeClaims 3-tier rank (0 Main < 1 ordinary < 2 Reserve): Main ignores Reserve claims and sweep
+    reservations in busy/busy_set and preempts Reserve even when steal=False; Reserve never evicts Main even
+    when steal=True."""
+    world = donor_world
+    bc = _cu.BridgeClaims(world.clock)
+    r_main = _cu.claim_rank(world.chain("chain-1"), world.chain("chain-1")["hops"][0], True)
+    r_ord = _cu.claim_rank(world.chain("chain-6"), world.chain("chain-6")["hops"][0], True)
+    r_rsv1 = _cu.claim_rank(world.chain("chain-2"), world.chain("chain-2")["hops"][0], True)
+    r_rsv2 = _cu.claim_rank(world.chain("chain-3"), world.chain("chain-3")["hops"][0], True)
+    assert r_main[0] == 0 and r_ord[0] == 1 and r_rsv1[0] == 2 and r_rsv2[0] == 2
+
+    # Reserve holds D0 and sweeps-reserves E0
+    assert bc.claim("D0", "chain-2", "", "R1", r_rsv1) == (True, None)
+    assert bc.reserve(["E0"], "chain-3", "u1", "R2/u1", rank=r_rsv2) == ["E0"]
+
+    # Main ignores Reserve claims & sweep reservations in busy() / busy_set() / reserved_by_others()
+    assert bc.busy("D0", "chain-1", "", rank=r_main) == ""
+    assert "D0" not in bc.busy_set("chain-1", "", rank=r_main)
+    assert "E0" not in bc.reserved_by_others("chain-1", "", rank=r_main)
+
+    # Main preempts Reserve claim on D0 AND Reserve sweep reservation on E0 even when steal=False!
+    got, evicted = bc.claim("D0", "chain-1", "", "Main", r_main, steal=False)
+    assert got is True and evicted is not None and evicted.cid == "chain-2"
+    assert bc.owned("chain-1", "") == "D0" and bc.owned("chain-2", "") == ""
+    got_e, _ = bc.claim("E0", "chain-1", "u2", "Main/u2", r_main, steal=False)
+    assert got_e is True and bc.owned("chain-1", "u2") == "E0"
+
+    # Reserve NEVER evicts Main even when steal=True!
+    got_r, holder = bc.claim("D0", "chain-2", "", "R1", r_rsv1, steal=True)
+    assert got_r is False and holder is not None and holder.cid == "chain-1"
+    assert bc.busy("D0", "chain-2", "", rank=r_rsv1).startswith("мост занят:")
+
+
+def test_dw_on_demand_busy_reasons_protects_active_donors(donor_world):
+    """chains_on_demand.busy_reasons() marks active donor sids in both state[cid]['donor'] and watcher._donors
+    so on_demand.sweep() never stops an active donor node."""
+    import chains_on_demand as _cod
+    world = donor_world
+    w = world.w
+    state = {
+        "chain-1": {"running": True, "ok": True, "donor": {"0": {"sid": "D0", "from": "chain-4"}}},
+    }
+    w._dd("_donors")["chain-1"] = {
+        "1": {"sid": "E1", "from": "chain-5", "mode": "member"},
+    }
+    busy = _cod.busy_reasons(data={"chains": []}, nodes=[], apps={}, state=state, watcher=w, rotation=())
+    assert "D0" in busy and "donor of chain-1/0" in busy["D0"]
+    assert "E1" in busy and "donor of chain-1/1" in busy["E1"]
+
+
+def test_dw_node_hop_auto_repick_on_occupied_or_watcher_hold(donor_world, monkeypatch):
+    """Auto node_hop (AmneziaWG exit) occupied by another chain (e.g. Main 2 colliding with Main 1, or R2 with R1)
+    or paused/stoplisted by Watcher (watcher_hold) MUST immediately repick the next free proxy from its pool
+    inside _exit_node() instead of returning an error/backoff or starting the occupied/held node."""
+    world = donor_world
+    w = world.w
+    nodes = [
+        {"sid": "B1", "name": "B1", "proto": "amneziawg", "port": 1350, "running": True},
+        {"sid": "B2", "name": "B2", "proto": "amneziawg", "port": 1351, "running": True},
+        {"sid": "AWG1", "name": "lk_k1", "proto": "amneziawg", "port": 1371, "running": True,
+         "chain_bridge": {"chain": "chain-1", "name": "Главный узел", "port": 2023}},
+        {"sid": "AWG2", "name": "lk_k2", "proto": "amneziawg", "port": 1372, "running": True},
+        {"sid": "AWG3", "name": "lk_k3", "proto": "amneziawg", "port": 1373, "running": True},
+    ]
+    w.nodes = nodes
+    world.data["sets"] = [{"id": "set-awg", "name": "awg", "types": ["amneziawg"], "proxies": ["AWG1", "AWG2", "AWG3"]}]
+    world.data["chains"] = [
+        {"id": "chain-1", "name": "Главный узел", "service": "system_tun", "exit_node": True, "node_hop": 1,
+         "port": 1888, "bridge_port": 2023,
+         "hops": [{"kind": "proxy", "ref": "B1"},
+                  {"kind": "proxy", "ref": "AWG1", "auto": True, "sets": ["set-awg"],
+                   "pool": ["AWG1", "AWG2", "AWG3"]}]},
+        {"id": "chain-m2", "name": "Главный узел 2", "service": "system_tun", "main_slot": 2,
+         "exit_node": True, "node_hop": 1, "port": 1889, "bridge_port": 2022,
+         "hops": [{"kind": "proxy", "ref": "B2"},
+                  {"kind": "proxy", "ref": "AWG1", "auto": True, "sets": ["set-awg"],
+                   "pool": ["AWG1", "AWG2", "AWG3"]}]},
+    ]
+    w.save(world.data)
+    w._remember(world.data)
+    monkeypatch.setattr(_cm, "main2_enabled", lambda get=None: True)
+
+    bridge_calls = []
+    clear_calls = []
+    start_calls = []
+    monkeypatch.setattr(w.host, "node_chain_bridge",
+                        lambda sid, cid, port: (bridge_calls.append((sid, cid, port)), {"ok": True})[1])
+    monkeypatch.setattr(w.host, "clear_chain_bridge",
+                        lambda sid: (clear_calls.append(sid), {"ok": True})[1])
+    monkeypatch.setattr(w.host, "node_start", lambda port: start_calls.append(port))
+
+    # Case 1: Main 2 has AWG1 (owned by Main 1 via chain_bridge), and AWG2 is on Watcher pause ->
+    # Main 2 immediately repicks AWG3 (never touches AWG1, never starts AWG1 or AWG2)!
+    held_sids = {"AWG2"}
+    monkeypatch.setattr(_cm, "watcher_hold", lambda sid, now=None: "узел на паузе Watcher" if sid in held_sids else "")
+    w._retry_at["chain-m2"] = world.clock() + 300.0
+    got = w._exit_node(world.data, world.chain("chain-m2"), nodes)
+    assert isinstance(got, tuple) and got[0] == 1373, f"expected repick to AWG3 :1373, got {got!r}"
+    assert world.chain("chain-m2")["hops"][1]["ref"] == "AWG3"
+    assert ("AWG3", "chain-m2", 2022) in bridge_calls
+    assert "AWG1" not in clear_calls  # NEVER clear Main 1's bridge!
+    assert 1371 not in start_calls and 1372 not in start_calls
+    assert "chain-m2" not in w._retry_at
+
+    # Case 2: Main 1's own AWG1 gets put on Watcher pause, while AWG2 recovers from pause ->
+    # Main 1 immediately leaves AWG1, clears its own AWG1 chain_bridge, and switches to AWG2!
+    nodes[4]["chain_bridge"] = {"chain": "chain-m2", "name": "Главный узел 2", "port": 2022}
+    held_sids.clear()
+    held_sids.add("AWG1")
+    bridge_calls.clear()
+    clear_calls.clear()
+    got1 = w._exit_node(world.data, world.chain("chain-1"), nodes)
+    assert isinstance(got1, tuple) and got1[0] == 1372, f"expected Main 1 repick to AWG2 :1372, got {got1!r}"
+    assert world.chain("chain-1")["hops"][1]["ref"] == "AWG2"
+    assert ("AWG2", "chain-1", 2023) in bridge_calls
+    assert "AWG1" in clear_calls  # Cleared our OWN old bridge on AWG1
+
+    # Case 3: Locked (manual) node_hop does NOT silently repick — returns the conflict error as before
+    world.chain("chain-m2")["hops"][1]["ref"] = "AWG2"
+    world.chain("chain-m2")["hops"][1]["lock"] = True
+    nodes[3]["chain_bridge"] = {"chain": "chain-1", "name": "Главный узел", "port": 2023}
+    w.save(world.data)
+    w._remember(world.data)
+    got_locked = w._exit_node(world.data, world.chain("chain-m2"), nodes)
+    assert isinstance(got_locked, str) and "узел уже едет по цепочке Главный узел" in got_locked
+    assert world.chain("chain-m2")["hops"][1]["ref"] == "AWG2"
+
+    # Case 4: No other free node in pool (AWG1 held by Watcher, AWG2 owned by Main 1, AWG3 held by Watcher) ->
+    # returns clear error and NEVER calls node_start on occupied/held node
+    world.chain("chain-m2")["hops"][1].pop("lock", None)
+    held_sids.add("AWG3")
+    w.save(world.data)
+    w._remember(world.data)
+    start_calls.clear()
+    got_none = w._exit_node(world.data, world.chain("chain-m2"), nodes)
+    assert isinstance(got_none, str) and "нет другого свободного узла в пуле" in got_none
+    assert start_calls == []
+
+
+def test_dw_units_tick_wakes_watcher_when_node_hop_held_or_occupied(donor_world, monkeypatch):
+    """Units.tick() wakes Watcher immediately (clearing _retry_at and setting _force) when run.node's auto
+    node_hop enters watcher_hold or gets bound to another chain's chain_bridge."""
+    world = donor_world
+    w = world.w
+    u = _cu.Units(w, threads=False)
+    cid = "chain-m2"
+    run = _cu._Run(cid)
+    run.chain = {
+        "id": cid, "name": "Главный узел 2", "service": "system_tun", "main_slot": 2,
+        "exit_node": True, "node_hop": 1,
+        "hops": [{"kind": "proxy", "ref": "B2"},
+                 {"kind": "proxy", "ref": "AWG1", "auto": True, "pool": ["AWG1", "AWG2"]}],
+    }
+    run.node = ("AWG1", 1371, "amneziawg")
+    run.nodes = [{"sid": "AWG1", "name": "lk_k1", "proto": "amneziawg", "port": 1371, "running": True}]
+    u.runs[cid] = run
+
+    woken = []
+    monkeypatch.setattr(w, "wake", lambda: woken.append(1))
+    monkeypatch.setattr(_cm, "watcher_hold", lambda sid, now=None: "узел на паузе Watcher" if sid == "AWG1" else "")
+    w._retry_at[cid] = world.clock() + 300.0
+    u.tick(cid)
+    assert len(woken) == 1
+    assert cid in w._force
+    assert cid not in w._retry_at
+    assert run.node_repick_wake == "AWG1"
+
+
 __all__ = [n for n in list(globals()) if n.startswith("test_dw_") or n == "donor_world"]

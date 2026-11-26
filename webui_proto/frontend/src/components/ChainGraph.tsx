@@ -17,6 +17,7 @@ import type { Chain, DonorRow, Hop, HopStatus, ParallelNode, RouteBridge, ViaMai
 import { CountryChip, hasExitNode, HopFlags, hs, nestedOf, PingBadge } from "./bits";
 import { useGlobe } from "./globe";
 import { HopContextMenu, HopPanel, NextSetNodeButton } from "./HopMenu";
+import { isCarrierRef } from "./Bridge";
 import { isRsvSid, rcText, sidSlot, slotAlias, useReserveChain } from "./ReserveChain";
 import { edgeTypes, type FlowRole } from "./FlowEdge";
 
@@ -25,6 +26,8 @@ const HOP_H = 96;
 const END_W = 104;
 const END_H = 64;
 const PLUS = 26;
+const BETWEEN_PLUS = 24;
+const BETWEEN_GAP = 16;
 const GAP = 26;
 /** "Главный ∥ мост": the vertical gap of the stacked column (main node over the bridge) - the "∥" badge sits in it */
 const VGAP = 26;
@@ -46,6 +49,7 @@ const EDGE_COLOR: Record<HopStatus, string> = { ok: "var(--ok)", slow: "var(--sl
 type HopData = { chain: Chain; hop: Hop };
 type EndData = { kind: "pc" | "net"; chain: Chain };
 type PlusData = { side: "left" | "right"; chain: Chain };
+type BetweenPlusData = { chain: Chain; index: number; prevIndex: number; nextIndex: number };
 type RsvData = { chain: Chain; hop: Hop; node: ParallelNode };
 /** "Донор прокси вне очереди": the borrowed proxy - the last card of the level's ladder */
 type DonorData = { chain: Chain; hop: Hop; donor: DonorRow };
@@ -92,6 +96,9 @@ const HopNode = memo(function HopNode({ data }: NodeProps<Node<HopData>>) {
   const globe = useGlobe(chain, hop.index, role);
   const nested = nestedOf(hop);
   const service = chain.service && hop.index === 0;
+  const carrierRef = hop.carrier || (isCarrierRef(hop.ref) ? hop.ref : null);
+  const isCarrier = !!carrierRef;
+  const status = hs(hop.status);
   return (
     <ContextMenu>
       <Popover open={open} onOpenChange={setOpen}>
@@ -102,23 +109,37 @@ const HopNode = memo(function HopNode({ data }: NodeProps<Node<HopData>>) {
               tabIndex={0}
               data-testid="hop-card"
               data-hop={hop.index}
-              data-status={hs(hop.status)}
+              data-status={status}
+              data-carrier={carrierRef ?? undefined}
               style={{ width: HOP_W, height: HOP_H }}
               className={cn(
                 "nodrag nopan group relative flex cursor-pointer flex-col overflow-hidden rounded-lg border bg-card px-3 pt-2 pb-1.5 text-left shadow-sm transition-[border-color,box-shadow] outline-none hover:border-primary/60 hover:shadow-md focus-visible:ring-2 focus-visible:ring-ring/40",
                 "before:absolute before:inset-y-0 before:left-0 before:w-[3px] before:transition-colors",
-                STATUS_RING[hs(hop.status)],
+                STATUS_RING[status],
+                isCarrier && "border-dashed border-primary/50 bg-primary/5 hover:border-primary",
+                isCarrier && status === "dead" && "border-dead/70 bg-dead/5",
                 open && "border-primary ring-2 ring-primary/25",
                 hop.error && "border-dead/60",
               )}
             >
               {handles}
-              {hopGlow(chain, hop) && <Glow status={hs(hop.status)} />}
+              {hopGlow(chain, hop) && <Glow status={status} />}
               <div className="flex items-center gap-1.5">
-                <span className={cn("shrink-0 rounded px-1.5 py-px text-[10px] leading-4 font-bold", exit ? "bg-peach text-background" : "bg-primary text-primary-foreground")}>
-                  {role}
-                </span>
-                <span className="truncate text-[11px] font-medium text-purple">{service ? "🌉 мост" : protoTitle(hop.type ?? "")}</span>
+                {isCarrier ? (
+                  <>
+                    <span className="flex shrink-0 items-center gap-0.5 rounded bg-primary/15 px-1.5 py-px text-[10px] leading-4 font-bold text-primary">
+                      {carrierRef === "@main" ? <><ShieldCheck className="size-3" />{T.via_badge}</> : carrierRef === "@reserve2" ? "‖ Резерв 2" : "‖ Резерв"}
+                    </span>
+                    <span className="truncate text-[11px] font-medium text-primary/80">{T.bridgeless_badge}</span>
+                  </>
+                ) : (
+                  <>
+                    <span className={cn("shrink-0 rounded px-1.5 py-px text-[10px] leading-4 font-bold", exit ? "bg-peach text-background" : "bg-primary text-primary-foreground")}>
+                      {role}
+                    </span>
+                    <span className="truncate text-[11px] font-medium text-purple">{service ? "🌉 мост" : protoTitle(hop.type ?? "")}</span>
+                  </>
+                )}
                 <span className="ml-auto flex shrink-0 items-center gap-0.5">
                   <Tip text={T.globe_tip}>
                     <button
@@ -136,7 +157,7 @@ const HopNode = memo(function HopNode({ data }: NodeProps<Node<HopData>>) {
               <div className="mt-1 line-clamp-2 text-[12.5px] leading-[16px] font-semibold break-words" title={hop.label}>{hop.label}</div>
               <div className="mt-auto flex items-center gap-1.5 text-[11px] text-muted-foreground">
                 <CountryChip cc={hop.country} />
-                {hop.socket && hop.port ? <span className="font-mono">:{hop.port}</span> : null}
+                {(hop.socket || isCarrier) && hop.port ? <span className="font-mono">:{hop.port}</span> : null}
                 {nested ? (
                   <Tip text={T.nested_tip(nested.name, nested.text)}>
                     <button
@@ -283,6 +304,28 @@ const PlusNode = memo(function PlusNode({ data }: NodeProps<Node<PlusData>>) {
   );
 });
 
+/** Inline "+" button centered between adjacent hops i and i + 1 (inserts an intermediate hop at index i + 1). */
+const BetweenPlusNode = memo(function BetweenPlusNode({ data }: NodeProps<Node<BetweenPlusData>>) {
+  const openPicker = useUi((s) => s.openPicker);
+  return (
+    <Tip text={T.insert_between_tip}>
+      <button
+        type="button"
+        data-testid="btn-insert-between"
+        data-index={data.index}
+        aria-label={T.insert_between_tip}
+        onClick={(e) => { e.stopPropagation(); openPicker({ mode: "insert", cid: data.chain.id, index: data.index }); }}
+        onPointerDown={(e) => e.stopPropagation()}
+        style={{ width: BETWEEN_PLUS, height: BETWEEN_PLUS }}
+        className="nodrag nopan flex cursor-pointer items-center justify-center rounded-full border border-dashed border-muted-foreground/50 bg-card text-muted-foreground shadow-xs transition-colors hover:border-primary hover:bg-primary/10 hover:text-primary"
+      >
+        {handles}
+        <Plus className="size-3.5" />
+      </button>
+    </Tip>
+  );
+});
+
 /** "Резервный узел" in parallel with a hop: its own card under the hop (its own health, × removes it). */
 const RsvNode = memo(function RsvNode(props: NodeProps<Node<RsvData>>) {
   if (isRsvSid(props.data.node.sid)) return <RsvChainNode data={props.data} />;
@@ -371,8 +414,11 @@ const RsvNodeCard = memo(function RsvNodeCard({ data }: { data: RsvData }) {
   const role = roleOf(hop.index, chain.hops.length);
   const inactive = node.active === false;
   const status = hs(node.status);
+  const setsLabel = node.sets?.length
+    ? (node.set_names?.length ? node.set_names.join(" + ") : `набор · ${node.sets.length}`)
+    : "";
   const tip = inactive ? T.rsv_inactive(hop.parallel_problem ?? "")
-    : `${node.pool ? T.rsv_pool_tip(node.label) : T.rsv_tip(node.label, role)}${status === "dead" ? `. ⚠ ${T.rsv_dead}` : ""}`;
+    : `${node.pool ? T.rsv_pool_tip(node.label) : T.rsv_tip(node.label, role)}${setsLabel ? `. ${T.rsv_sets_tip(setsLabel)}` : ""}${status === "dead" ? `. ⚠ ${T.rsv_dead}` : ""}`;
   return (
     <Tip text={tip}>
       <div
@@ -385,7 +431,8 @@ const RsvNodeCard = memo(function RsvNodeCard({ data }: { data: RsvData }) {
         data-pool={node.pool ? "1" : undefined}
         style={{ width: HOP_W, height: RSV_H }}
         className={cn(
-          "nodrag nopan relative flex flex-col overflow-hidden rounded-lg border border-dashed bg-card/90 px-3 pt-1.5 pb-1 text-left shadow-sm",
+          "nodrag nopan relative flex flex-col overflow-hidden rounded-lg border border-dashed bg-card/90 px-3 text-left shadow-sm",
+          setsLabel ? "pt-1 pb-1" : "pt-1.5 pb-1",
           "before:absolute before:inset-y-0 before:left-0 before:w-[3px]",
           STATUS_RING[status],
           inactive && "opacity-55",
@@ -430,6 +477,11 @@ const RsvNodeCard = memo(function RsvNodeCard({ data }: { data: RsvData }) {
             </Tip>
           )}
         </div>
+        {setsLabel && (
+          <div className="flex min-w-0 items-center">
+            <span data-testid="rsv-sets" className="truncate text-[10px] leading-[14px] text-slow" title={setsLabel}>⭐ {setsLabel}</span>
+          </div>
+        )}
       </div>
     </Tip>
   );
@@ -596,7 +648,7 @@ const BadgeNode = memo(function BadgeNode() {
   );
 });
 
-const nodeTypes = { hop: HopNode, end: EndNode, plus: PlusNode, main: MainNode, badge: BadgeNode, rsv: RsvNode, rsvplus: RsvPlusNode, route: RouteNode, donor: DonorNode };
+const nodeTypes = { hop: HopNode, end: EndNode, plus: PlusNode, between: BetweenPlusNode, main: MainNode, badge: BadgeNode, rsv: RsvNode, rsvplus: RsvPlusNode, route: RouteNode, donor: DonorNode };
 
 /** the stored reserves of a level (a donor row the backend may put in the list is drawn by Hop.donor, last) */
 const ladderOf = (hop: Hop) => (hop.parallel ?? []).filter((p) => !p.donor);
@@ -705,12 +757,37 @@ function buildParallel(chain: Chain, via: ViaMain, rsv: RsvOpts): { nodes: Node[
   if (route) at({ id: "h0", type: "route", data: route }, colX, mid + VGAP / 2);
   else at({ id: "h0", type: "hop", data: { chain, hop: h0 } }, colX, mid + VGAP / 2);
   at({ id: "par", type: "badge", data: {} }, colX + (HOP_W - BADGE_W) / 2, mid - BADGE_H / 2);
+  const canBetween = chain.hops.length >= 2 && chain.hops.length < 8 && !chain.unit;
   const level: Record<number, string[]> = { 0: route ? ["h0"] : stack(nodes, chain, h0, colX, mid + VGAP / 2, rsv) };
+  if (canBetween) {
+    nodes.push({
+      id: "ins1",
+      type: "between",
+      data: { chain, index: 1, prevIndex: 0, nextIndex: 1 },
+      position: { x: colX + HOP_W + (GAP * 2 - BETWEEN_PLUS) / 2, y: mid - BETWEEN_PLUS / 2 },
+      draggable: false,
+      selectable: false,
+      zIndex: 10,
+    } as Node);
+  }
   x += HOP_W + GAP * 2;
   chain.hops.slice(1).forEach((hop) => {
     at({ id: `h${hop.index}`, type: "hop", data: { chain, hop } }, x, mid - HOP_H / 2);
     level[hop.index] = stack(nodes, chain, hop, x, mid - HOP_H / 2, rsv);
-    x += HOP_W + GAP;
+    if (canBetween && hop.index < chain.hops.length - 1) {
+      nodes.push({
+        id: `ins${hop.index + 1}`,
+        type: "between",
+        data: { chain, index: hop.index + 1, prevIndex: hop.index, nextIndex: hop.index + 1 },
+        position: { x: x + HOP_W + BETWEEN_GAP, y: mid - BETWEEN_PLUS / 2 },
+        draggable: false,
+        selectable: false,
+        zIndex: 10,
+      } as Node);
+      x += HOP_W + BETWEEN_GAP * 2 + BETWEEN_PLUS;
+    } else {
+      x += HOP_W + GAP;
+    }
   });
   at({ id: "addR", type: "plus", data: { side: "right", chain } }, x, mid - PLUS / 2);
   x += PLUS + GAP;
@@ -787,10 +864,29 @@ function build(chain: Chain, via: ViaMain | null, rsv: RsvOpts): { nodes: Node[]
   const levels: string[][] = [];
   const extra: Node[] = [];                   // the reserve nodes / "＋" of every level (after the main row)
   const route = routeOf(chain);
-  chain.hops.forEach((hop) => {
-    if (hop.index === 0 && route) { levels.push(["h0"]); push({ id: "h0", type: "route", data: route }, HOP_W, HOP_H); return; }
-    levels.push(stack(extra, chain, hop, x, 0, rsv));
-    push({ id: `h${hop.index}`, type: "hop", data: { chain, hop } }, HOP_W, HOP_H);
+  const canBetween = chain.hops.length >= 2 && chain.hops.length < 8 && !chain.unit;
+  chain.hops.forEach((hop, idx) => {
+    const gapAfter = canBetween && idx < chain.hops.length - 1 ? BETWEEN_GAP : GAP;
+    if (hop.index === 0 && route) {
+      levels.push(["h0"]);
+      nodes.push({ id: "h0", type: "route", data: route, position: { x, y: mid - HOP_H / 2 }, draggable: false, selectable: false } as Node);
+      x += HOP_W + gapAfter;
+    } else {
+      levels.push(stack(extra, chain, hop, x, 0, rsv));
+      nodes.push({ id: `h${hop.index}`, type: "hop", data: { chain, hop }, position: { x, y: mid - HOP_H / 2 }, draggable: false, selectable: false } as Node);
+      x += HOP_W + gapAfter;
+    }
+    if (canBetween && idx < chain.hops.length - 1) {
+      nodes.push({
+        id: `ins${idx + 1}`,
+        type: "between",
+        data: { chain, index: idx + 1, prevIndex: idx, nextIndex: idx + 1 },
+        position: { x, y: mid - BETWEEN_PLUS / 2 },
+        draggable: false,
+        selectable: false,
+      } as Node);
+      x += BETWEEN_PLUS + BETWEEN_GAP;
+    }
   });
   push({ id: "addR", type: "plus", data: { side: "right", chain } }, PLUS, PLUS);
   push({ id: "net", type: "end", data: { kind: "net", chain } }, END_W, END_H);
@@ -824,12 +920,18 @@ function build(chain: Chain, via: ViaMain | null, rsv: RsvOpts): { nodes: Node[]
     const a = row[i], b = row[i + 1];
     const hopB = b.type === "hop" ? (b.data as HopData).hop : null;
     const hopA = a.type === "hop" ? (a.data as HopData).hop : null;
+    const betA = a.type === "between" ? (a.data as BetweenPlusData) : null;
+    const betB = b.type === "between" ? (b.data as BetweenPlusData) : null;
     const st: HopStatus = b.type === "main" ? viaStatus((b.data as MainData).via)
       : b.type === "route" ? hs((b.data as RouteData).bridge.status)
+      : betB ? hs(chain.hops[betB.nextIndex]?.status)
       : hopB?.status ?? (b.id === "addL" ? (via ? viaStatus(via) : route ? hs(route.bridge.status) : chain.hops[0]?.status) : chain.hops.at(-1)?.status) ?? "unknown";
     const color = up ? EDGE_COLOR[st] : "var(--unknown)";
-    const toPlus = b.type === "plus";
-    const role = flowRole(up, st, nodes, a.id, b.id, !!(hopA && hopA.status === "dead"));
+    const toPlus = b.type === "plus" || b.type === "between";
+    const srcId = betA ? `h${betA.prevIndex}` : a.id;
+    const dstId = betB ? `h${betB.nextIndex}` : b.id;
+    const prevHop = betA ? chain.hops[betA.prevIndex] : hopA;
+    const role = flowRole(up, st, nodes, srcId, dstId, !!(prevHop && prevHop.status === "dead"));
     edges.push({
       id: `e${i}`,
       source: a.id,
@@ -858,9 +960,13 @@ function useVia(chain: Chain): ViaMain | null {
 }
 
 /** "Параллельный Главный узел": works on any chain (1-hop, ordinary multi-hop, On-Bridge); for a socket-exit chain
- * riding another chain (par_route), that On-Bridge chain must have parallel_main on too. */
+ * riding another chain (par_route), that On-Bridge chain must have parallel_main on too.
+ * Disabled when bridgeless On-Bridge already has "@main" as hop 0 (no duplicate Main Node next to itself). */
+const isBridgelessMain = (chain: Chain) =>
+  !!chain.bridgeless && (chain.hops[0]?.ref === "@main" || chain.hops[0]?.carrier === "@main");
+
 const isParallel = (chain: Chain) =>
-  !!chain.parallel_main && chain.hops.length >= 1 && (!chain.par_route || chain.par_route.parallel);
+  !!chain.parallel_main && !isBridgelessMain(chain) && chain.hops.length >= 1 && (!chain.par_route || chain.par_route.parallel);
 
 /** The main node for "Параллельный Главный узел": Chain.via_main when the backend gives it, else made from the main
  * node chain (GET /api/state "system_tun" + the chain list); null - no main node (the column is not drawn). */
@@ -871,15 +977,21 @@ function useParMain(chain: Chain, via: ViaMain | null): ViaMain | null {
     if (!on) return null;
     if (via) return via;
     const st = data?.system_tun;
-    const m = data?.chains?.find((c) => (st?.chain ? c.id === st.chain : c.system_tun));
+    const targetId = st?.chains_chain ?? st?.chain;
+    const m = data?.chains?.find((c) => (targetId ? c.id === targetId : c.system_tun));
     if (!m) return null;
     const last = chain.hops[chain.hops.length - 1];
     if (!last) return null;
     const h = m.hops[0];
+    const isMain2 = m.main_slot === 2 || (!!st?.chain2 && m.id === st.chain2);
+    const port = isMain2 ? (st?.port2 ?? m.local_socks ?? 1889) : (st?.port ?? m.local_socks ?? 0);
+    const current = isMain2
+      ? (st?.current2 ?? (h ? { sid: h.ref, name: h.label } : null))
+      : (st?.current ?? (h ? { sid: h.ref, name: h.label } : null));
     return {
-      chain: m.id, name: m.name, port: st?.port ?? m.local_socks ?? 0, state: m.state, exit_ip: m.exit_ip, exit_country: m.exit_country,
+      chain: m.id, name: m.name, port, state: m.state, exit_ip: m.exit_ip, exit_country: m.exit_country,
       ping_ms: m.ping_ms ?? h?.ping_ms ?? null, error: m.error ?? null, tun: "running",
-      current: st?.current ?? (h ? { sid: h.ref, name: h.label } : null),
+      current,
       entry: { sid: last.ref, name: last.label }, through: null,
     };
   }, [on, via, data, chain.hops]);
@@ -888,7 +1000,7 @@ function useParMain(chain: Chain, via: ViaMain | null): ViaMain | null {
 function Graph({ chain, height, boxRef }: { chain: Chain; height: number; boxRef: RefObject<HTMLDivElement | null> }) {
   const via0 = useVia(chain);
   const parVia = useParMain(chain, via0);
-  const via = isParallel(chain) ? null : via0;
+  const via = isParallel(chain) || isBridgelessMain(chain) ? null : via0;
   const rsvOn = useAppState().data?.parallel_nodes !== false;
   const pick = useUi((s) => s.rsvPick) === chain.id;
   const rf = useReactFlow();
@@ -904,7 +1016,7 @@ function Graph({ chain, height, boxRef }: { chain: Chain; height: number; boxRef
     }
     return g;
   }, [chain, via, parVia, rsvOn, pick, rf]);
-  const shape = `${chain.id}:${chain.unit ?? ""}:${height}:${chain.hops.length}:${via ? 1 : 0}:${parVia ? 1 : 0}:${rsvOn ? 1 : 0}:${chain.par_route?.bridge ? 1 : 0}:${chain.hops.map((h) => `${(h.parallel ?? []).length}${donorOf(chain, h) ? "d" : ""}`).join(",")}`;
+  const shape = `${chain.id}:${chain.unit ?? ""}:${height}:${chain.hops.length}:${chain.bridgeless ? 1 : 0}:${via ? 1 : 0}:${parVia ? 1 : 0}:${rsvOn ? 1 : 0}:${chain.par_route?.bridge ? 1 : 0}:${chain.hops.map((h) => `${(h.parallel ?? []).length}${donorOf(chain, h) ? "d" : ""}`).join(",")}`;
   useEffect(() => {
     let t2 = 0;
     const t1 = requestAnimationFrame(() => {

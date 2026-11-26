@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowLeft, ArrowRight, Cable, CircleDot, Copy, Globe, Link2, Loader2, Lock, LockOpen, Plus, Power, RefreshCw, Replace, Shield,
-  SkipForward, Star, Trash2, Zap,
+  ArrowLeft, ArrowRight, Cable, Check, CircleDot, Copy, Globe, Link2, Loader2, Lock, LockOpen, Plus, Power, RefreshCw, Replace, Shield,
+  SkipForward, Star, Trash2, Undo2, Zap,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Switch } from "@/components/ui/switch";
@@ -16,7 +16,7 @@ import { useUi } from "@/store";
 import { HOP_TYPES, protoTitle, roleOf, T } from "@/texts";
 import type { Chain, Hop, HopFlag, HopMenuState } from "@/types";
 import { CountryChip, nestedOf, PingBadge, statusText } from "./bits";
-import { BridgePanel } from "./Bridge";
+import { BridgePanel, CARRIER_OPTIONS, isCarrierHop, isCarrierRef } from "./Bridge";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { useGlobe } from "./globe";
 
@@ -37,7 +37,11 @@ export function useHopActions(chain: Chain, hop: Hop) {
   const n = chain.hops.length;
   const role = roleOf(hop.index, n);
   const globe = useGlobe(chain, hop.index, role);
-  const locked = chain.service ? T.service_locked : null;
+  // On a service On-Bridge chain, only the exit hop (index === n - 1) is service-locked; intermediate hops (1..n-2) are editable
+  const serviceExit = !!chain.service && hop.index === n - 1;
+  const locked = serviceExit ? T.service_locked : null;
+  const minIdx = chain.service ? 1 : 0;
+  const maxIdx = chain.service ? n - 2 : n - 1;
   // a sub-chain view (Chain.unit): hop 1 is that unit's own (?unit=), its place does not move / go away
   const cid = scoped(chain, hop.index);
   const unitHop = !!chain.unit && hop.index === 0;
@@ -81,8 +85,8 @@ export function useHopActions(chain: Chain, hop: Hop) {
         : ui.openPicker({ mode: "replace", cid: chain.id, index: hop.index })),
     insertLeft: () => (chain.unit ? toast.error(T.unit_hops_shared) : ui.openPicker({ mode: "insert", cid: chain.id, index: hop.index })),
     insertRight: () => (chain.unit ? toast.error(T.unit_hops_shared) : ui.openPicker({ mode: "insert", cid: chain.id, index: hop.index + 1 })),
-    moveLeft: hop.index > 0 && !locked && !chain.unit ? () => move(-1) : undefined,
-    moveRight: hop.index < n - 1 && !locked && !chain.unit ? () => move(1) : undefined,
+    moveLeft: hop.index > minIdx && !locked && !chain.unit ? () => move(-1) : undefined,
+    moveRight: hop.index < maxIdx && !locked && !chain.unit ? () => move(1) : undefined,
     remove,
     copyId,
     auto: () => act(() => api.setAuto(cid, hop.index, !hop.auto), hop.auto ? "Автоподбор выключен" : "Автоподбор включён"),
@@ -94,13 +98,28 @@ export function useHopActions(chain: Chain, hop: Hop) {
         title: T.sets_pick_title(role),
         hint: T.sets_pick_hint,
         initial: hop.sets ?? [],
-        allowed,
+        allowed: hop.kind === "proxy" && (hop.index === 0 || hop.socket) ? undefined : allowed,
         why: "не подходит на это место",
         min: 1,
         ok: "Поставить",
         onOk: (ids) => act(() => api.bindSets(cid, hop.index, ids), T.sets_bound(hop.index + 1, setNames(ids), ids.length)),
       }),
     stopNode: (port: number) => act(() => api.stopNode(port), T.node_stopped(port)),
+    removeBridge: () =>
+      act(
+        () => api.deleteHop(chain.id, 0),
+        (r) => T.bridge_removed((r as Chain)?.hops?.[0]?.label ?? "Главный / Резерв"),
+      ),
+    restoreBridge: (ref?: string) =>
+      act(
+        () => api.restoreBridge(chain.id, ref),
+        (r) => T.bridge_restored((r as Chain)?.hops?.[0]?.label ?? ""),
+      ),
+    setCarrier: (ref: string) =>
+      act(
+        () => api.replaceHop(chain.id, 0, { kind: "proxy", ref }),
+        (r) => T.bridge_carrier_switched((r as Chain)?.hops?.[0]?.label ?? ref),
+      ),
   };
 }
 
@@ -260,8 +279,8 @@ function HopPanelBody({ chain, hop, onDone }: { chain: Chain; hop: Hop; onDone?:
         <div className="grid grid-cols-2 gap-1.5">
           <Button size="xs" variant="secondary" data-testid="btn-hop-replace" onClick={run(a.replace)}><Replace />{T.menu_replace}</Button>
           <Button size="xs" variant="secondary" disabled={!!m?.auto && !hop.auto} title={m?.auto ?? undefined} onClick={run(a.auto)}><RefreshCw />{hop.auto ? "Автоподбор (вкл)" : "Автоподбор…"}</Button>
-          <Button size="xs" variant="secondary" disabled={(!!chain.can_add_left && hop.index === 0) || !!chain.unit} onClick={run(a.insertLeft)}><Plus />Звено слева</Button>
-          <Button size="xs" variant="secondary" disabled={!!chain.unit} onClick={run(a.insertRight)}><Plus />Звено справа</Button>
+          <Button size="xs" variant="secondary" disabled={(!!chain.can_add_left && hop.index === 0) || !!chain.unit || (!!chain.service && hop.index === 0)} onClick={run(a.insertLeft)}><Plus />Звено слева</Button>
+          <Button size="xs" variant="secondary" disabled={!!chain.unit || (!!chain.service && hop.index >= chain.hops.length - 1)} onClick={run(a.insertRight)}><Plus />Звено справа</Button>
           <Button size="xs" variant="secondary" disabled={!a.moveLeft} onClick={run(a.moveLeft)}><ArrowLeft />Влево</Button>
           <Button size="xs" variant="secondary" disabled={!a.moveRight} onClick={run(a.moveRight)}>Вправо<ArrowRight /></Button>
         </div>
@@ -278,13 +297,62 @@ function HopPanelBody({ chain, hop, onDone }: { chain: Chain; hop: Hop; onDone?:
 
 /** Right-click menu: the same items as the Tk menu. */
 export function HopContextMenu({ chain, hop }: { chain: Chain; hop: Hop }) {
+  const act = useAct();
+  const qc = useQueryClient();
+  const a = useHopActions(chain, hop);
+  const serviceHop0 = !!chain.service && hop.index === 0;
+  const bridgeless = !!chain.bridgeless || isCarrierHop(hop);
+  const carrierRef = hop.carrier || (isCarrierRef(hop.ref) ? hop.ref : null);
+  const toggleTg = (next: boolean) =>
+    void act(
+      () => api.setTelegramProxy(chain.id, next).then((res) => { void qc.invalidateQueries({ queryKey: ["main", "overview"] }); return res; }),
+      next ? T.tg_proxy_on(chain.name) : T.tg_proxy_off(chain.name),
+    );
   return (
     <ContextMenuContent className="w-80">
-      {chain.service && hop.index === 0 ? (
-        <div className="p-2"><ErrorBoundary scope="panel" resetKey={chain.id}><BridgePanel chain={chain} hop={hop} /></ErrorBoundary></div>
+      {serviceHop0 ? (
+        bridgeless ? (
+          <>
+            <ContextMenuLabel className="truncate">{T.bridge_carrier_head}: {hop.label}</ContextMenuLabel>
+            {CARRIER_OPTIONS.map((opt) => {
+              const active = carrierRef === opt.ref;
+              return (
+                <ContextMenuItem
+                  key={opt.ref}
+                  data-testid={`hop-ctx-carrier-${opt.ref.slice(1)}`}
+                  disabled={active}
+                  onSelect={() => void a.setCarrier(opt.ref)}
+                >
+                  {active ? <Check className="text-primary" /> : <CircleDot className="opacity-50" />}
+                  <span className="flex-1 truncate">{opt.label}</span>
+                </ContextMenuItem>
+              );
+            })}
+            <ContextMenuSeparator />
+            <ContextMenuItem data-testid="hop-ctx-restore-bridge" onSelect={() => void a.restoreBridge()}>
+              <Undo2 />{T.bridge_restore}
+            </ContextMenuItem>
+          </>
+        ) : (
+          <>
+            <div className="p-2"><ErrorBoundary scope="panel" resetKey={chain.id}><BridgePanel chain={chain} hop={hop} inContextMenu /></ErrorBoundary></div>
+            <ContextMenuSeparator />
+            <ContextMenuItem data-testid="hop-ctx-remove-bridge" onSelect={() => void a.removeBridge()}>
+              <Trash2 />{T.bridge_remove}
+            </ContextMenuItem>
+          </>
+        )
       ) : (
         <HopContextItems chain={chain} hop={hop} />
       )}
+      <ContextMenuSeparator />
+      <ContextMenuCheckboxItem
+        data-testid="hop-ctx-telegram-proxy"
+        checked={!!chain.telegram_proxy}
+        onCheckedChange={(v) => toggleTg(!!v)}
+      >
+        {T.tg_proxy_menu}
+      </ContextMenuCheckboxItem>
     </ContextMenuContent>
   );
 }

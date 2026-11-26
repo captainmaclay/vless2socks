@@ -9796,7 +9796,9 @@ class VlessApp(tk.Tk):
                 except Exception:
                     pass
             self.start_proxies_throttled(due)
-        if self.watcher_enabled and any(i.is_telegram_proxy() and self.watcher_allows(i) for i in self.instances):
+        if self.watcher_enabled and (
+                any(i.is_telegram_proxy() and self.watcher_allows(i) for i in self.instances)
+                or bool(self._telegram_chain_entries(probe=False))):
             try:
                 from vless2socks import telegram_proxy
                 if not telegram_proxy.get_tg_dispatcher().is_running():
@@ -10102,6 +10104,16 @@ class VlessApp(tk.Tk):
         except tk.TclError:
             return
         pills = proxy_watcher.pills(self.instances, self.watcher_targets, proxy_groups.load_groups())
+        ws_scope = proxy_watcher.scope_ws()
+        tg_pool = workspaces.members(ws_scope, self.instances) if ws_scope is not None else list(self.instances)
+        tg_nodes = [i for i in tg_pool if i.is_telegram_proxy() and proxy_watcher.has_url(i.cfg)]
+        tg_chains = self._telegram_chain_entries() if hasattr(self, "_telegram_chain_entries") else []
+        tg_up = sum(1 for i in tg_nodes if i.running) + sum(1 for c in tg_chains if c.get("running"))
+        tg_total = len(tg_nodes) + len(tg_chains)
+        pills = [
+            proxy_watcher.Pill(p.key, p.label, tg_up, tg_total) if p.key == proxy_watcher.FLAG_TELEGRAM else p
+            for p in pills
+        ]
         keys = [p.key for p in pills]
         if keys != list(self._watcher_pills):
             for w in frame.winfo_children():       # old pills and the old Flow's line frames
@@ -11752,6 +11764,12 @@ class VlessApp(tk.Tk):
                 disp.set_health(host or "127.0.0.1", int(port), bool(inst.running and inst.healthy))
             except Exception:
                 pass
+        for ce in self._telegram_chain_entries(probe=True):
+            try:
+                disp.set_health(ce["host"], int(ce["port"]),
+                                bool(ce.get("running") and ce.get("healthy", True) is not False))
+            except Exception:
+                pass
 
     def _open_group_menu(self, inst: ProxyInstance, anchor: tk.Widget):
         """Popup on a card's 📁 button: tick the groups this proxy belongs to (several allowed)."""
@@ -12020,17 +12038,80 @@ class VlessApp(tk.Tk):
             self._log(f"⚠️ [TelegramProxy] self-check failed ({detail}): rotated, dead tunnels dropped")
         return ok
 
+    def _telegram_chain_entries(self, probe: bool = False) -> list:
+        """Pool entries for chains marked ``telegram_proxy: True`` with a valid SOCKS port.
+
+        On the GUI thread (`probe=False`) uses cached chains state (`runtime/mods/chains/state.json`)
+        and the last probed status so it never blocks; in worker threads (`probe=True`, e.g.
+        `_sync_telegram_dispatcher` / `_report_telegram_health`) probes `127.0.0.1:<port>` with a
+        short timeout."""
+        try:
+            import chains_model
+            loader = getattr(chains_model, "load_cached", None) or chains_model.load
+            data = loader()
+            chains = chains_model.telegram_proxy_chains(data)
+        except Exception:
+            return []
+        if not chains:
+            return []
+        try:
+            st_map = chains_model.load_state() or {}
+        except Exception:
+            st_map = {}
+        cached_up = getattr(self, "_tg_chain_up", None)
+        if not isinstance(cached_up, dict):
+            cached_up = {}
+            self._tg_chain_up = cached_up
+        entries = []
+        for c in chains:
+            try:
+                port = int(c.get("port") or 0)
+            except (TypeError, ValueError):
+                port = 0
+            if port <= 0:
+                continue
+            cid = str(c.get("id") or "")
+            entry = {
+                "host": "127.0.0.1",
+                "port": port,
+                "name": f"⛓ {c.get('name') or cid}",
+                "telegram_proxy": True,
+                "chain_id": cid,
+            }
+            st = st_map.get(cid) if isinstance(st_map, dict) else None
+            if probe:
+                try:
+                    from vless2socks import telegram_proxy
+                    up = bool(telegram_proxy.is_endpoint_reachable("127.0.0.1", port, timeout=0.05))
+                except Exception:
+                    up = False
+                cached_up[port] = up
+                entry["running"] = up
+                entry["healthy"] = up and (st.get("ok") is not False if isinstance(st, dict) and st.get("running") else True)
+            elif isinstance(st, dict) and "running" in st:
+                running = bool(st.get("running"))
+                entry["running"] = running
+                entry["healthy"] = running and st.get("ok", True) is not False
+            elif port in cached_up:
+                up = bool(cached_up[port])
+                entry["running"] = up
+                entry["healthy"] = up
+            entries.append(entry)
+        return entries
+
     def _update_telegram_dispatcher_pool(self):
         try:
             from vless2socks import telegram_proxy
             telegram_proxy.enable_file_log()     # runtime/telegram_proxy.log
             disp = telegram_proxy.get_tg_dispatcher()
-            disp.set_pool(self.instances)
+            chain_entries = self._telegram_chain_entries(probe=False)
+            disp.set_pool(list(self.instances) + chain_entries)
             tg_insts = [i for i in getattr(self, "instances", []) if i.is_telegram_proxy()]
-            if tg_insts and not disp.is_running():
+            has_tg = bool(tg_insts or chain_entries)
+            if has_tg and not disp.is_running():
                 # start() waits for the listener to come up; keep that wait off the GUI thread
                 threading.Thread(target=disp.start, daemon=True).start()
-            elif not tg_insts and disp.is_running():
+            elif not has_tg and disp.is_running():
                 disp.stop()
         except Exception as err:
             self._log(f"⚠️ [TelegramProxy] dispatcher pool update failed: {err}")
@@ -12047,6 +12128,11 @@ class VlessApp(tk.Tk):
                     h, p = inst.get_listen()
                     if str(p).isdigit():
                         flagged.append((f"{h or '127.0.0.1'}:{int(p)}", bool(inst.running)))
+            except Exception:
+                pass
+        for ce in self._telegram_chain_entries(probe=False):
+            try:
+                flagged.append((f"{ce['host']}:{int(ce['port'])}", bool(ce.get("running", False))))
             except Exception:
                 pass
         if not flagged:
@@ -12080,7 +12166,8 @@ class VlessApp(tk.Tk):
         """RestartServices row: the dispatcher's port from the settings and the live upstream."""
         port = settings_manager.get_telegram_proxy_port()
         upstream = self._get_active_telegram_proxy_socket()
-        total = sum(1 for i in getattr(self, "instances", []) if i.is_telegram_proxy())
+        total = (sum(1 for i in getattr(self, "instances", []) if i.is_telegram_proxy())
+                 + len(self._telegram_chain_entries(probe=False)))
         if not total:
             return f"✈️  TelegramProxy :{port} ({upstream})"
         more = f" (+{total - 1})" if total > 1 else ""
@@ -12093,7 +12180,7 @@ class VlessApp(tk.Tk):
         call it from a worker thread."""
         from vless2socks import telegram_proxy
         disp = telegram_proxy.get_tg_dispatcher()
-        disp.set_pool(self.instances)
+        disp.set_pool(list(self.instances) + self._telegram_chain_entries(probe=True))
         port = settings_manager.get_telegram_proxy_port()
         if disp.listen_port != port:
             disp.set_listen_port(port)
@@ -14260,7 +14347,8 @@ class VlessApp(tk.Tk):
         if tg_p:
             try:
                 from vless2socks import telegram_proxy
-                telegram_proxy.get_tg_dispatcher().set_pool(self.instances)
+                telegram_proxy.get_tg_dispatcher().set_pool(
+                    list(self.instances) + self._telegram_chain_entries(probe=False))
             except Exception as err:
                 self._log(f"⚠️ [RestartServices] TelegramProxy pool update warning: {err}")
 
@@ -15238,6 +15326,7 @@ class VlessApp(tk.Tk):
         from vless2socks.xray import config_builder
         setting = settings_manager.get_system_tun()
         on = bool(setting["enabled"])
+        main2_on = bool(setting.get("main2_enabled"))
         teth = settings_manager.get_setting("tun_allow_tethering_adapters", False) is True
         prev_teth = getattr(self, "_system_tun_allow_teth", None)
         if teth != prev_teth:
@@ -15253,25 +15342,40 @@ class VlessApp(tk.Tk):
                     self._system_tun_check_at = -1e9
         if on:
             self._system_tun_ever_on = True
-        elif (not getattr(self, "_system_tun_ever_on", False)
+        elif (not main2_on
+              and not getattr(self, "_system_tun_ever_on", False)
               and getattr(self, "_system_tun_sig", None) is not None
               and getattr(self, "_system_tun_state_key", None) is not None):
             self._system_tun_view = (False, frozenset())
+            self._sync_tg_chains_sig(chains_model)
             return                            # off and never on in this run: nothing to do (cheap)
         nodes = self._system_tun_nodes()
         # re-read + normalize only when settings.json / a chains save changed (data_version); a deep copy - may change
         loader = getattr(chains_model, "load_cached", None) or chains_model.load
         data = loader()
+        self._sync_tg_chains_sig(chains_model, data)
         problem = ""
-        if on:
+        if on or main2_on:
             base = json.loads(json.dumps(data))
-            _chain, changed = chains_model.ensure_system_tun_chain(data, nodes, port=setting["port"], enabled=True)
-            if changed:
+            _chain = None
+            _chain2 = None
+            ch1 = False
+            ch2 = False
+            if on:
+                _chain, ch1 = chains_model.ensure_system_tun_chain(data, nodes, port=setting["port"], enabled=True)
+            if main2_on:
+                _chain2, ch2 = chains_model.ensure_system_tun_chain(
+                    data, nodes, port=setting["port2"], enabled=True, slot=2)
+            if ch1 or ch2:
                 data = chains_model.save_merged(base, data)
-                if _chain is not None:
+                if ch1 and _chain is not None:
                     self._log("🛡 [System TUN] главный узел: "
                               f"{chains_model.system_tun_label(_chain, setting['port'])}")
+                if ch2 and _chain2 is not None:
+                    self._log("🛡 [System TUN] главный узел 2: "
+                              f"{chains_model.system_tun_label(_chain2, setting['port2'])}")
                 self._system_tun_notify_mods()
+        if on:
             # the direct set "Главный узел - прямые": probed in the background (first time, every 30 min, another
             # physical IP / gateway, a request); an empty set - no main node, no TUN, the nodes as with the option off
             probe_tick = getattr(type(self), "_system_tun_probe_tick", None)
@@ -15297,6 +15401,22 @@ class VlessApp(tk.Tk):
         self._system_tun_rebind(on, direct, config_builder, urgent)
         self._system_tun_supervise(setting, data, direct)
         self._system_tun_state(setting, data, nodes)
+
+    def _sync_tg_chains_sig(self, chains_model, data=None) -> None:
+        """Detect changes to telegram_proxy chains on the 4 s tick and refresh the live dispatcher pool."""
+        try:
+            if data is None:
+                loader = getattr(chains_model, "load_cached", None) or chains_model.load
+                data = loader()
+            tg_sig = tuple((c.get("id"), c.get("port"), c.get("name"))
+                           for c in chains_model.telegram_proxy_chains(data))
+            prev = getattr(self, "_tg_chains_sig", None)
+            if tg_sig != prev:
+                self._tg_chains_sig = tg_sig
+                if prev is not None or tg_sig:
+                    self._update_telegram_dispatcher_pool()
+        except Exception:
+            pass
 
     def _system_tun_notify_mods(self) -> None:
         """REFRESH to the mods after the host changed settings "chains" (in a background thread)."""
@@ -15369,6 +15489,10 @@ class VlessApp(tk.Tk):
         setting = settings_manager.get_system_tun()
         _chain, changed = chains_model.ensure_system_tun_chain(data, nodes, port=setting["port"],
                                                                enabled=bool(setting["enabled"]))
+        if setting.get("main2_enabled"):
+            _chain2, ch2 = chains_model.ensure_system_tun_chain(data, nodes, port=setting["port2"],
+                                                                enabled=True, slot=2)
+            changed = changed or ch2
         if info["changed"] or changed:
             data = chains_model.save_merged(base, data)
             self._system_tun_notify_mods()
@@ -15443,6 +15567,12 @@ class VlessApp(tk.Tk):
             inst._safe_log(f"🛡 [System TUN] привязка выхода: {have or 'off'} -> {want}, перезапуск")
             inst.restart_async()
 
+    @staticmethod
+    def _system_tun_active_port(setting: dict) -> int:
+        if setting.get("main2_enabled") and setting.get("tun_slot") == 2:
+            return int(setting.get("port2") or settings_manager.DEFAULT_SYSTEM_TUN_PORT2)
+        return int(setting.get("port") or settings_manager.DEFAULT_SYSTEM_TUN_PORT)
+
     def _system_tun_spec(self, setting: dict, data: dict, direct: frozenset):
         mod = self._system_tun_module()
         hosts = []
@@ -15496,7 +15626,8 @@ class VlessApp(tk.Tk):
                     break
         except Exception:
             pass
-        kw = dict(socks_port=int(setting["port"]), tun_name=str(setting["tun_name"]),
+        active_port = self._system_tun_active_port(setting)
+        kw = dict(socks_port=active_port, tun_name=str(setting["tun_name"]),
                   direct_programs=direct_programs, egress="", direct_domains=hosts)
         try:
             import dataclasses
@@ -15555,7 +15686,7 @@ class VlessApp(tk.Tk):
         SYSTEM_TUN_IPS_WAIT_S passed since the start was first wanted. Waiting is not a start attempt."""
         import chains_model
         from vless2socks import chain_runtime
-        chain = chains_model.system_tun_chain(data)
+        chain = chains_model.tun_main_chain(data) or chains_model.system_tun_chain(data)
         ref = str(((chain or {}).get("hops") or [{}])[0].get("ref") or "") if chain else ""
         host = ""
         for inst in list(self.instances) if ref else []:
@@ -15697,7 +15828,8 @@ class VlessApp(tk.Tk):
         mod = self._system_tun_module()
         if mod is None:
             return
-        sig = (bool(setting["enabled"]), int(setting["port"]), str(setting["tun_name"]))
+        active_port = self._system_tun_active_port(setting)
+        sig = (bool(setting["enabled"]), active_port, str(setting["tun_name"]))
         # what the USER set (the option, not "the main node is up"): a change = a new run of start attempts
         user = (bool(setting["enabled"] or setting.get("wanted")), sig[1], sig[2])
         if user != getattr(self, "_system_tun_user", None):
@@ -15813,7 +15945,7 @@ class VlessApp(tk.Tk):
                 servers[sid] = _server_dest_cached(str(inst.cfg.get("url") or ""))
             except Exception:
                 continue
-        chain = chains_model.system_tun_chain(data)
+        chain = chains_model.tun_main_chain(data) or chains_model.system_tun_chain(data)
         cur = str(((chain or {}).get("hops") or [{}])[0].get("ref") or "") if chain else ""
         flags = [n["sid"] for n in nodes if n.get("tun_bypass")]
         plan = chains_model.tun_direct_plan(data, nodes, flags)

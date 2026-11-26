@@ -70,8 +70,11 @@ def _nodes(state) -> list:
 
 
 def _find(state, sid) -> dict:
+    sid_s = str(sid)
+    if sid_s.startswith("chain:"):
+        raise HostError("цепочка управляется на вкладке «Цепочки»", "bad_args")
     for n in _nodes(state):
-        if n["sid"] == sid:
+        if n["sid"] == sid_s:
             return n
     raise HostError(f"нет узла {sid}", "not_found")
 
@@ -80,7 +83,10 @@ def _sids(state, args) -> list:
     sids = args.get("sids")
     if not isinstance(sids, list) or not sids:
         raise HostError("не выбраны прокси", "bad_args")
-    return [_find(state, str(s)) for s in sids]
+    plain = [str(s) for s in sids if not str(s).startswith("chain:")]
+    if not plain:
+        raise HostError("не выбраны прокси", "bad_args")
+    return [_find(state, s) for s in plain]
 
 
 def _bump(state) -> None:
@@ -424,6 +430,68 @@ def _pool(state, v):
     return ws, pool, base
 
 
+def _tg_chain_cards(section: str) -> list[dict]:
+    """Read-only CardRow entries for chains marked `telegram_proxy: True` in the sandbox chains store.
+    Reads SANDBOX without acquiring `server._lock` to avoid ABBA deadlock with `server._bypass_nodes()`."""
+    try:
+        import server
+        if server.B.get is server.sb_get:
+            data = (server._read_json(server.SANDBOX, {}) or {}).get("chains")
+        else:
+            data = server.B.get("chains", {})
+        chains = data.get("chains") if isinstance(data, dict) else (data if isinstance(data, list) else None)
+        if not isinstance(chains, list):
+            return []
+        out: list[dict] = []
+        for c in chains:
+            if not isinstance(c, dict) or c.get("telegram_proxy") is not True:
+                continue
+            cid = str(c.get("id") or "")
+            if not cid:
+                continue
+            rm = (getattr(server.B.rt, "m", None) or {}).get(cid) or {}
+            state_s = str(rm.get("state") or ("up" if c.get("auto") else "down"))
+            running = state_s in ("up", "starting")
+            port = int(c.get("port") or 0)
+            name = str(c.get("name") or cid)
+            exit_ip = str(rm.get("ip") or "") if running else ""
+            geo_text = exit_ip
+            out.append({
+                "kind": "card",
+                "is_chain": True,
+                "chain_id": cid,
+                "sid": f"chain:{cid}",
+                "section": section,
+                "port": port,
+                "dot": "up" if state_s == "up" else "starting" if state_s == "starting" else "down",
+                "order": 999999,
+                "order_text": "⛓",
+                "name": name,
+                "ports": (f"SOCKS :{port} · HTTP :{port + 10000}" if port else "Порт не назначен"),
+                "geo": geo_text,
+                "geo_color": None,
+                "ip": exit_ip,
+                "ip_today": False,
+                "globe": "green" if state_s == "up" else "gray",
+                "globe_state": "idle",
+                "bridge": None,
+                "bridge_text": "",
+                "bridge_click": None,
+                "badges": [
+                    {"text": "⛓ Цепочка", "color": "blue", "kind": "chain", "click": {"kind": "chain", "chain": cid}},
+                    {"text": "✈ TelegramProxy", "color": "peach", "kind": "telegram"},
+                ],
+                "toggle": {"label": "Стоп" if running else "Старт", "state": "stop" if running else "start"},
+                "running": running,
+                "transitioning": False,
+                "reserved": "",
+                "system_proxy": False,
+            })
+        return out
+    except Exception:
+        return []
+
+
 def build_rows(state, v, reveal=False):
     s = _s(state)
     ws, pool, base = _pool(state, v)
@@ -452,11 +520,20 @@ def build_rows(state, v, reveal=False):
             rows.append(_hint("Добавьте приложение в моде «Приложения»"))
     elif cat is not None:
         members = [n for n in pool if _in_cat(state, gid, n)]
-        rows.append(_header(gid, cat["icon"], cat["name"], members, system=True))
-        if not members:
+        chain_cards = _tg_chain_cards(f"sec:{gid}") if gid == "sys:telegram" else []
+        hdr = _header(gid, cat["icon"], cat["name"], members, system=True)
+        if chain_cards:
+            total = len(members) + len(chain_cards)
+            running_n = sum(1 for n in members if n["running"]) + sum(1 for c in chain_cards if c.get("running"))
+            hdr["count"] = total
+            hdr["count_text"] = f"({running_n}/{total})" if running_n else f"({total})"
+        rows.append(hdr)
+        if not members and not chain_cards:
             rows.append(_hint("Прокси с этим флагом пока нет — отметьте его в меню правой кнопки на карточке прокси "
                               "или в его настройках."))
         cards(members, f"sec:{gid}")
+        if chain_cards:
+            rows.extend(chain_cards)
     elif tab_group is not None:
         members = [n for n in pool if gid in _gids(state, n)]
         rows.append(_header(gid, "📁", tab_group["name"], members, renamable=True, menu="group"))
@@ -518,11 +595,17 @@ def _watcher(state) -> dict:
         st = "none" if not total else ("ok" if up == total else ("partial" if up else "down"))
         return {"key": key, "label": label, "up": up, "total": total, "state": st,
                 "icon": PILL_ICONS.get(key, "🗂" if key.startswith("workspace:") else "📁")}
-    pills = [pill("flag:telegram", "TelegramProxy", [n for n in nodes if n.get("telegram_proxy")]),
+    scoped = [n for n in nodes if _ws_contains(ws, n)] if ws else nodes
+    tg_cards = _tg_chain_cards("")
+    tg_nodes = [n for n in scoped if n.get("telegram_proxy")]
+    tg_up = sum(1 for n in tg_nodes if n["running"]) + sum(1 for c in tg_cards if c.get("running"))
+    tg_total = len(tg_nodes) + len(tg_cards)
+    tg_state = "none" if not tg_total else ("ok" if tg_up == tg_total else ("partial" if tg_up else "down"))
+    pills = [{"key": "flag:telegram", "label": "TelegramProxy", "up": tg_up, "total": tg_total,
+              "state": tg_state, "icon": PILL_ICONS["flag:telegram"]},
              pill("flag:system", "SystemProxy", [n for n in nodes if n.get("system_proxy")]),
              pill("flag:work", "WorkProxy", [n for n in nodes if n.get("work_proxy")]),
              pill("flag:bridge", "Bridge", [n for n in nodes if n.get("bridge")])]
-    scoped = [n for n in nodes if _ws_contains(ws, n)] if ws else nodes
     if w["ar"]:
         mem = _ar_members(state)
         pills.append(pill("auto_rotation", "Auto-Rotation", [n for n in nodes if n["sid"] in mem]))
@@ -586,8 +669,10 @@ def _options(state) -> list:
 
 def _rev(state) -> str:
     _tick(state)
+    tg_chains = [(c["chain_id"], c["dot"], c["name"]) for c in _tg_chain_cards("sec:sys:telegram")]
     data = {"nodes": _nodes(state), "ov": {k: v for k, v in _s(state).items() if k not in ("mod_actions", "chrome")},
-            "app": (state.get("app") or {}).get("workspace"), "ws": _workspaces(state)}
+            "app": (state.get("app") or {}).get("workspace"), "ws": _workspaces(state),
+            "tg_chains": tg_chains}
     return hashlib.sha1(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
@@ -672,6 +757,8 @@ def op_tab_picker(state, args):
     system, types = [], []
     for c in SYSTEM:
         count = 2 if c["id"] == "sys:profile" else sum(1 for n in _nodes(state) if _in_cat(state, c["id"], n))
+        if c["id"] == "sys:telegram":
+            count += len(_tg_chain_cards("sec:sys:telegram"))
         row = {"id": c["id"], "title": c["name"], "icon": c["icon"], "count": count, "open": c["id"] in v["tabs"]}
         (types if c.get("proto") else system).append(row)
     return {"system": system, "types": types,
@@ -971,7 +1058,7 @@ def op_chrome(state, args):
 
 @sb_op("overview.reorder")
 def op_reorder(state, args):
-    keys = [_find(state, str(s)) for s in args.get("keys") or []]
+    keys = [_find(state, str(s)) for s in (args.get("keys") or []) if not str(s).startswith("chain:")]
     if not keys:
         raise HostError("пустой порядок", "bad_args")
     s = _s(state)

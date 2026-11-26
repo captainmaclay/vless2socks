@@ -52,6 +52,7 @@ class SharedVlessCoordinator:
         self._lock = threading.RLock()
         self._in_flight: Optional[dict[str, Any]] = None
         self._last_switch_at: Optional[float] = None
+        self._last_switch_is_main: bool = False
         self._e2e_ready: dict[tuple[str, str], float] = {}
         # Armed convergence sources:
         #   key = (cid, kind, hop, unit) -> {kind, cid, sid, hop, unit, since, updated_at}
@@ -146,6 +147,7 @@ class SharedVlessCoordinator:
         e2e_hold_s: Optional[float] = None,
         stagger_s: Optional[float] = None,
         switch_timeout_s: Optional[float] = None,
+        is_main: bool = False,
     ) -> tuple[bool, str]:
         hold_s = _const("SHARED_VLESS_CONVERGE_HOLD_S", DEFAULT_CONVERGE_HOLD_S) if e2e_hold_s is None else float(e2e_hold_s)
         stag_s = _const("SHARED_VLESS_STAGGER_S", DEFAULT_STAGGER_S) if stagger_s is None else float(stagger_s)
@@ -161,16 +163,22 @@ class SharedVlessCoordinator:
         if self._in_flight is not None:
             other_cid = str(self._in_flight.get("cid") or "")
             started_at = float(self._in_flight.get("started_at") or 0.0)
+            other_is_main = bool(self._in_flight.get("is_main"))
             if other_cid == cid:
                 return False, f"in_flight:{cid}"
-            if (t - started_at) >= to_s:
+            if is_main and not other_is_main:
+                # A Reserve in-flight switch must NEVER block a Main node from converging
+                pass
+            elif (t - started_at) >= to_s:
                 self._in_flight = None
                 self._last_switch_at = t
+                self._last_switch_is_main = other_is_main
             else:
                 return False, f"in_flight:{other_cid}"
 
         if self._last_switch_at is not None and (t - self._last_switch_at) < stag_s:
-            return False, "stagger_wait"
+            if not (is_main and not self._last_switch_is_main):
+                return False, "stagger_wait"
         return True, ""
 
     def can_start_switch(
@@ -185,6 +193,7 @@ class SharedVlessCoordinator:
         e2e_hold_s: Optional[float] = None,
         stagger_s: Optional[float] = None,
         switch_timeout_s: Optional[float] = None,
+        is_main: bool = False,
     ) -> tuple[bool, str]:
         """Gate for starting a gradual convergence switch of Main/Reserve chain `cid` onto `target_sid`.
         Never blindly auto-confirms an in-flight switch from stale `states[other_cid]['ok']`; an in-flight
@@ -196,6 +205,7 @@ class SharedVlessCoordinator:
                 str(cid or ""), str(target_sid or ""), t,
                 chain_e2e_ok=chain_e2e_ok, target_e2e_since=target_e2e_since,
                 e2e_hold_s=e2e_hold_s, stagger_s=stagger_s, switch_timeout_s=switch_timeout_s,
+                is_main=is_main,
             )
 
     def try_begin_switch(
@@ -211,6 +221,7 @@ class SharedVlessCoordinator:
         e2e_hold_s: Optional[float] = None,
         stagger_s: Optional[float] = None,
         switch_timeout_s: Optional[float] = None,
+        is_main: bool = False,
     ) -> tuple[bool, str]:
         """Atomically check the gradual switch gate and mark `cid` in-flight under a single lock."""
         del states
@@ -221,6 +232,7 @@ class SharedVlessCoordinator:
                 cid_s, sid_s, t,
                 chain_e2e_ok=chain_e2e_ok, target_e2e_since=target_e2e_since,
                 e2e_hold_s=e2e_hold_s, stagger_s=stagger_s, switch_timeout_s=switch_timeout_s,
+                is_main=is_main,
             )
             if not ok:
                 return False, why
@@ -229,11 +241,12 @@ class SharedVlessCoordinator:
                 "target_sid": sid_s,
                 "started_at": t,
                 "reason": str(reason or ""),
+                "is_main": bool(is_main),
             }
             return True, ""
 
     def begin_switch(self, cid: str, target_sid: str, now: Optional[float] = None,
-                     reason: str = "") -> dict[str, Any]:
+                     reason: str = "", is_main: bool = False) -> dict[str, Any]:
         """Mark `cid` as currently performing a gradual convergence switch to `target_sid`."""
         t = self.clock() if now is None else float(now)
         with self._lock:
@@ -242,6 +255,7 @@ class SharedVlessCoordinator:
                 "target_sid": str(target_sid),
                 "started_at": t,
                 "reason": str(reason or ""),
+                "is_main": bool(is_main),
             }
             return dict(self._in_flight)
 
@@ -252,8 +266,10 @@ class SharedVlessCoordinator:
             if self._in_flight is None or self._in_flight.get("cid") != str(cid):
                 return False
             target_sid = str(self._in_flight.get("target_sid") or "")
+            was_main = bool(self._in_flight.get("is_main"))
             self._in_flight = None
             self._last_switch_at = t
+            self._last_switch_is_main = was_main
             if ok and target_sid:
                 self._e2e_ready.setdefault((str(cid), target_sid), t)
             return True
@@ -360,6 +376,7 @@ class SharedVlessCoordinator:
             self._signals.clear()
             self._in_flight = None
             self._last_switch_at = None
+            self._last_switch_is_main = False
             return affected
 
     def armed_targets(self, exclude_cid: str = "", now: Optional[float] = None) -> list[dict[str, Any]]:
