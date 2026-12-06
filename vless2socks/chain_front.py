@@ -55,14 +55,15 @@ from . import chain_runtime
 from .chain_runtime import BLOCK_TAG, HTTP_OFFSET, ChainError, _bridge_rules, _socks_in
 from .noconsole import no_window_kwargs
 
-__all__ = ["BAL_CHAIN", "BAL_BRIDGE", "API_TAG", "PROBE_NODE", "API_SERVICES", "unit_tag", "unit_outbounds",
-           "build_front_config", "front_units", "unit_config", "api_bo_args", "api_ado_args", "api_rmo_args",
-           "switch", "add_unit", "remove_unit", "front_signature", "front_dir", "unit_dir", "last_error",
-           "VIA_MAIN", "PAR_PREFIX", "PAR_PROBE_DEST", "par_tag", "par_outbound", "via_main_outbound",
+__all__ = ["BAL_CHAIN", "BAL_BRIDGE", "BAL_BRIDGE_FB", "API_TAG", "PROBE_NODE", "API_SERVICES", "unit_tag",
+           "unit_outbounds", "build_front_config", "front_units", "unit_config", "api_bo_args", "api_ado_args",
+           "api_rmo_args", "switch", "add_unit", "remove_unit", "front_signature", "front_dir", "unit_dir",
+           "last_error", "VIA_MAIN", "PAR_PREFIX", "PAR_PROBE_DEST", "par_tag", "par_outbound", "via_main_outbound",
            "set_par_bridge", "set_via_main", "parallel_of"]
 
 BAL_CHAIN = "bal-chain"
 BAL_BRIDGE = "bal-bridge"
+BAL_BRIDGE_FB = "bal-bridge-fb"                        # parallel mode: fallback to via-main only when par-* is down
 VIA_MAIN = "via-main"                                  # parallel mode: the main node's socket
 PAR_PREFIX = "par-"                                    # parallel mode: the current bridge (par-<unit id>)
 PAR_PROBE_INTERVAL = "10s"                             # burstObservatory: 10 s is the least that works (26.10.21)
@@ -212,8 +213,13 @@ def build_front_config(port: int, units: list, active: Optional[str], api_port: 
             if puid:
                 bp = next(u.get("bridge_port") for u in units if str(u.get("id") or "") == puid)
                 outbounds.append(par_outbound(puid, bp))
-            balancers.append({"tag": BAL_BRIDGE, "selector": [VIA_MAIN, PAR_PREFIX],
-                              "strategy": {"type": "roundRobin"}, "fallbackTag": BLOCK_TAG})
+            outbounds.append({"tag": BAL_BRIDGE_FB, "protocol": "loopback",
+                              "settings": {"inboundTag": BAL_BRIDGE_FB}})
+            rules.append({"type": "field", "inboundTag": [BAL_BRIDGE_FB], "balancerTag": BAL_BRIDGE_FB})
+            balancers.append({"tag": BAL_BRIDGE, "selector": [PAR_PREFIX],
+                              "strategy": {"type": chain_runtime.PAR_STRATEGY}, "fallbackTag": BAL_BRIDGE_FB})
+            balancers.append({"tag": BAL_BRIDGE_FB, "selector": [VIA_MAIN],
+                              "strategy": {"type": chain_runtime.PAR_STRATEGY}, "fallbackTag": BLOCK_TAG})
             observatory = {"subjectSelector": [VIA_MAIN, PAR_PREFIX], "pingConfig": {
                 "destination": chain_runtime.PROBE_URL, "interval": _front_probe_interval(),
                 "sampling": PAR_PROBE_SAMPLING, "timeout": PAR_PROBE_TIMEOUT}}

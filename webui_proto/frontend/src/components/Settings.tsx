@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, Globe2, Loader2, Plus, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal, Trash2, TriangleAlert, X } from "lucide-react";
 import { toast } from "sonner";
 import { ChainSpeedSection } from "@/components/ChainSpeed";
+import { MainTunModeBlock, ReserveModeBlock } from "@/components/MainTunModeBlock";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -153,6 +154,7 @@ function ParallelNodesSection({ state }: { state: AppState }) {
           onCheckedChange={(v) => void act(() => api.putParallelNodes(v), v ? T.rsv_mode_on : T.rsv_mode_off)} />
       </label>
       <p className="text-xs text-muted-foreground">{T.rsv_hint}</p>
+      {on && <ReserveModeBlock state={state} sets={state.sets} slot={1} />}
     </section>
   );
 }
@@ -171,6 +173,7 @@ function Reserve2Section({ state }: { state: AppState }) {
           onCheckedChange={(v) => void act(() => api.putReserve2(v), v ? T.rsv2_mode_on : T.rsv2_mode_off)} />
       </label>
       <p data-testid="rsv2-hint" className={main ? "text-xs text-muted-foreground" : "text-xs text-slow"}>{main ? T.rsv2_hint : T.rc2_need_main}</p>
+      {main && stored && <ReserveModeBlock state={state} sets={state.sets} slot={2} />}
     </section>
   );
 }
@@ -302,6 +305,7 @@ function SystemTunSection({ state }: { state: AppState }) {
       {(err || (port.trim() !== "" && !valid)) && (
         <p data-testid="systun-port-error" role="alert" className="text-xs text-destructive">{err ?? bad}</p>
       )}
+      <MainTunModeBlock st={st} sets={state.sets} slot={1} />
       {/* Dual Main Node ("Главный узел 2") & independent TUN / Chains role selection */}
       <div data-testid="systun-main2-section" data-enabled={main2On ? "1" : "0"} className="mt-1 flex flex-col gap-2 border-t pt-2">
         <label className="flex cursor-pointer items-center gap-2">
@@ -332,6 +336,7 @@ function SystemTunSection({ state }: { state: AppState }) {
             {(err2 || (port2.trim() !== "" && !valid2)) && (
               <p data-testid="systun-port2-error" role="alert" className="text-xs text-destructive">{err2 ?? bad2}</p>
             )}
+            <MainTunModeBlock st={st} sets={state.sets} slot={2} />
             <div data-testid="systun-tun-slot" data-slot={String(tunSlot)} className="flex flex-col gap-1">
               <span className="text-xs font-medium text-muted-foreground">
                 {T.systun_role_tun_head} ({st.tun_name})

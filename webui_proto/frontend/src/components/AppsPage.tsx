@@ -60,7 +60,7 @@ export function AppsPage({ chain }: { chain: Chain }) {
           </Tip>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button size="sm" data-testid="btn-apps-add" disabled={!!chain.service}><Plus />App.exe</Button>
+              <Button size="sm" data-testid="btn-apps-add"><Plus />App.exe</Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               <DropdownMenuItem onSelect={() => file.current?.click()}>{T.capps_file}</DropdownMenuItem>
@@ -81,7 +81,6 @@ export function AppsPage({ chain }: { chain: Chain }) {
           <h2 className="text-xl font-semibold">Приложения цепочки</h2>
           <p className="mt-0.5 text-[13px] break-words whitespace-pre-wrap text-muted-foreground">{T.capps_sub(chain.name, chain.local_socks ?? "—", rows.length)}</p>
         </div>
-        {chain.service && <p className="rounded-md bg-secondary px-3 py-2 text-xs text-muted-foreground">{T.service_locked}</p>}
         {rows.length === 0 ? (
           <div className="rounded-xl border bg-card p-6 text-center">
             <p className="text-sm">К этой цепочке не прикреплено ни одной программы</p>

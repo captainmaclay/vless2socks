@@ -2,7 +2,7 @@ import { ApiError, mockRequest, mockSubscribe } from "./mock";
 import type {
   DonorsInfo, ReserveApplyReply, ReserveInfo, ReserveSlot,
   AppState, AwgPreview, Chain, ChainApp, CheckEvent, GlobeResult, HopMenuState, HopPatch, HopRef, ModEvent, NodeInfo, ReservePreview, SetInfo,
-  DirectSetReply, StatusEvent, SystemTun, ChainsSpeed, SpeedPresetId,
+  DirectSetReply, StatusEvent, SystemTun, SystemTunMode, ChainsSpeed, SpeedPresetId,
 } from "./types";
 
 let mock = new URLSearchParams(location.search).has("mock");
@@ -133,7 +133,15 @@ export const api = {
   /** "Резервный узел" (RESERVE_CHAIN_CONTRACT.md): the reserve service chain, default_all, where "@reserve" stands */
   /** slot n: 1 - "Резервный узел" (the old path, no ?n), 2 - "Резервный узел 2" (?n=2) */
   getReserve: (n: ReserveSlot = 1) => request<ReserveInfo>("GET", `/api/reserve${rq(n)}`),
-  putReserve: (p: { default_all: boolean }, n: ReserveSlot = 1) => request<ReserveInfo>("PUT", `/api/reserve${rq(n)}`, p),
+  putReserve: (
+    p: {
+      default_all?: boolean;
+      chain_mode?: SystemTunMode;
+      entry_sets?: string[];
+      exit_sets?: string[];
+    },
+    n: ReserveSlot = 1,
+  ) => request<ReserveInfo>("PUT", `/api/reserve${rq(n)}`, p),
   /** "@reserve" / "@reserve2" to every hop of the chain (no hop) / to hop `hop` / to hop 1 of sub-chain `unit` */
   applyReserve: (cid: string, hop?: number | null, unit?: string | null, n: ReserveSlot = 1) =>
     request<ReserveApplyReply>("POST", `/api/reserve/apply${rq(n)}`, { cid, ...(hop != null ? { hop } : {}), ...(unit ? { unit } : {}), ...(n !== 1 ? { n } : {}) }),
@@ -156,7 +164,21 @@ export const api = {
   putFailover: (sets: string[]) => request<{ sets: string[] }>("PUT", "/api/settings/failover", { sets }),
   // ⚙ the main node (System TUN)
   getSystemTun: () => request<SystemTun>("GET", "/api/settings/system_tun"),
-  putSystemTun: (p: { enabled?: boolean; port?: number; tun_name?: string; main2_enabled?: boolean; port2?: number; tun_slot?: 1 | 2; chains_slot?: 1 | 2 }) =>
+  putSystemTun: (p: {
+    enabled?: boolean;
+    port?: number;
+    tun_name?: string;
+    main2_enabled?: boolean;
+    port2?: number;
+    tun_slot?: 1 | 2;
+    chains_slot?: 1 | 2;
+    mode?: SystemTunMode;
+    entry_sets?: string[];
+    exit_sets?: string[];
+    mode2?: SystemTunMode;
+    entry_sets2?: string[];
+    exit_sets2?: string[];
+  }) =>
     request<SystemTun>("PUT", "/api/settings/system_tun", p),
   // the direct set of the main node ("Главный узел - прямые")
   directRefresh: () => request<DirectSetReply>("POST", "/api/settings/system_tun/direct/refresh"),

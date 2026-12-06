@@ -256,6 +256,7 @@ class GuiTetheringTickTest(_TempSettings):
         attrs["_system_tun_now"] = staticmethod(lambda: self.clock[0])
         attrs["_log"] = lambda self_, text: None
         attrs["_safe_log_app"] = lambda self_, text: None
+        attrs["_sync_tg_chains_sig"] = lambda self_, *a, **k: None
         attrs["after"] = lambda self_, ms, fn=None: fn() if fn else None
 
         state = Path(self.tmp.name) / "probe.json"

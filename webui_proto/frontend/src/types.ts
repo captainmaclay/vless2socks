@@ -257,12 +257,18 @@ export interface ReserveInfo {
   chain: string | null;
   enabled: boolean;
   default_all: boolean;
+  chain_mode?: SystemTunMode;
+  entry_sets?: string[];
+  exit_sets?: string[];
+  mode_info?: SystemTunModeInfo;
   applied: ReserveApplied[];
   /** the slot (GET /api/reserve?n=) and its sid "@reserve" / "@reserve2" */
   n?: ReserveSlot;
   sid?: string;
   /** donors this reserve chain borrowed now (§2.4) */
   donors?: DonorRow[];
+  /** non-fatal warnings collected while applying mode or restarting chains */
+  apply_warnings?: string[];
 }
 export interface ReserveApplyReply {
   ok?: boolean;
@@ -478,6 +484,31 @@ export interface Meta {
   hop_types?: string[];
 }
 
+export type SystemTunMode = "manual" | "triple_vless_awg" | "triple_awg_awg" | "dual_awg_dual_awg";
+
+export interface SystemTunModeOption {
+  ready: boolean;
+  degraded: boolean;
+  note: string;
+}
+
+export interface SystemTunModeSlotNode {
+  sid: string;
+  name: string;
+  proto: string;
+  running: boolean;
+}
+
+export interface SystemTunModeInfo {
+  mode: SystemTunMode;
+  vless_count: number;
+  awg_count: number;
+  modes: Record<SystemTunMode, SystemTunModeOption>;
+  entries: SystemTunModeSlotNode[];
+  exits: SystemTunModeSlotNode[];
+  warning: string;
+}
+
 /** settings.json "system_tun" + the main node chain (GET/PUT /api/settings/system_tun, GET /api/state "system_tun"). */
 export interface SystemTun {
   enabled: boolean;
@@ -511,6 +542,16 @@ export interface SystemTun {
   current2?: { sid: string; name: string } | null;
   tun_chain?: string | null;
   chains_chain?: string | null;
+  mode?: SystemTunMode;
+  entry_sets?: string[];
+  exit_sets?: string[];
+  mode2?: SystemTunMode;
+  entry_sets2?: string[];
+  exit_sets2?: string[];
+  mode_info?: SystemTunModeInfo;
+  mode_info2?: SystemTunModeInfo;
+  /** non-fatal warnings collected while applying mode or restarting chains */
+  apply_warnings?: string[];
 }
 
 /** One proxy of the direct set + the result of its last direct probe. */
@@ -579,6 +620,7 @@ export interface AppState {
   reserve_chain2?: string | null;
   /** settings "reserve2" (stored) */
   reserve2?: { enabled: boolean; default_all: boolean };
+  reserve_modes?: Record<string, { mode: SystemTunMode; entry_sets: string[]; exit_sets: string[]; mode_info?: SystemTunModeInfo }>;
   /** settings "donor_nodes" ("Донор прокси вне очереди", no key - on) */
   donor_nodes?: boolean;
   /** settings "main_reserve_shared_vless" ("Общие VLESS-прокси Главного и Резервного", no key - on) */

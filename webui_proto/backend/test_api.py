@@ -1786,9 +1786,11 @@ def test_reserve2_card_api_n_and_apply(par_client):
         assert c.put("/api/reserve?n=2", json={"default_all": "yes"}).status_code == 422
         g = c.put("/api/reserve?n=2", json={"default_all": True}).json()
         assert g["n"] == 2 and g["default_all"] is True
-        assert server.B.get(server.RESERVE2_KEY) == {"enabled": True, "default_all": True}
+        r2_saved = server.B.get(server.RESERVE2_KEY)
+        assert r2_saved["enabled"] is True and r2_saved["default_all"] is True
         assert server.B.get(server.RESERVE_POOL_KEY)["default_all"] is False
-        assert _rsv_state(c)["reserve2"] == {"enabled": True, "default_all": True}
+        r2_state = _rsv_state(c)["reserve2"]
+        assert r2_state["enabled"] is True and r2_state["default_all"] is True
         ch = next(x for x in _rsv_state(c)["chains"] if x["id"] == cid)
         assert [[p["sid"] for p in h["parallel"]] for h in ch["hops"]] == [["@reserve2"], ["@reserve2"], ["@reserve"]]
         assert ch["hops"][0]["parallel"][0]["pool"] is True and ch["hops"][0]["parallel"][0]["slot"] == 2
@@ -3173,6 +3175,24 @@ def test_reserve_member_json_reflects_up_state_immediately(client):
     rsv_err = dict(rsv_up, state="error", ping_ms=None)
     dead = server.reserve_member_json({"sid": "@reserve2", "ok": True, "ms": 185}, rsv_err, True, 0, 1, False, slot=2)
     assert dead["status"] == "dead" and dead["ping_ms"] is None
+
+
+def test_service_onbridge_chain_apps_attach_detach(client):
+    """Service On-Bridge chains allow attaching and detaching apps via /api/chains/{cid}/apps."""
+    c, _server = client
+    st = c.get("/api/state").json()
+    svc = next(x["id"] for x in st["chains"] if x.get("service"))
+    r_add = c.post(f"/api/chains/{svc}/apps", json={"exe": "WorkApp.exe"})
+    assert r_add.status_code == 200, r_add.text
+    rows = c.get(f"/api/chains/{svc}/apps").json()
+    match = [r for r in rows if r["exe"].lower() == "workapp.exe"]
+    assert len(match) == 1
+    sys_name = match[0]["sys"]
+    assert any(a["sys"] == sys_name for a in r_add.json()["apps"])
+    r_del = c.delete(f"/api/chains/{svc}/apps/{sys_name}")
+    assert r_del.status_code == 200, r_del.text
+    rows_after = c.get(f"/api/chains/{svc}/apps").json()
+    assert not any(r["sys"] == sys_name for r in rows_after)
 
 
 # the model (part A) and the watcher (part C) tests of RESERVE2_DONOR_CONTRACT.md ride in this run

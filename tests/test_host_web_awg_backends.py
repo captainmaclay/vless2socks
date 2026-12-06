@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -317,13 +318,81 @@ class MihomoHardenedConfigTest(unittest.TestCase):
             p_big = awg.build_mihomo_config(srv_big, 41005)["proxies"][0]
         self.assertEqual(p_big["mtu"], 1420)
 
+    def test_chained_via_mtu_clamped_for_encapsulation_and_padding(self):
+        srv_plain = AmneziaWGServer(address="203.0.113.7", port=51820, secret_key=PRIV, peer_public_key=PUB)
+        self.assertEqual(awg.build_mihomo_config(srv_plain, 41013)["proxies"][0]["mtu"], 1280)
+        self.assertEqual(awg.build_mihomo_config(srv_plain, 41013, via="127.0.0.1:2003")["proxies"][0]["mtu"], 1240)
+
+        srv_big = AmneziaWGServer(address="203.0.113.7", port=51820, secret_key=PRIV, peer_public_key=PUB, mtu=1420)
+        self.assertEqual(awg.build_mihomo_config(srv_big, 41014, via="127.0.0.1:2003")["proxies"][0]["mtu"], 1240)
+
+        srv_small = AmneziaWGServer(address="203.0.113.7", port=51820, secret_key=PRIV, peer_public_key=PUB, mtu=1160)
+        self.assertEqual(awg.build_mihomo_config(srv_small, 41015, via="127.0.0.1:2003")["proxies"][0]["mtu"], 1160)
+
+        for pad_awg in (
+            {"S4": "24"},
+            {"ContentPaddingAddition": "16"},
+            {"RandomTrailers": "true"},
+        ):
+            srv_pad = AmneziaWGServer(
+                address="203.0.113.7", port=51820, secret_key=PRIV, peer_public_key=PUB, awg=pad_awg,
+            )
+            self.assertEqual(awg.build_mihomo_config(srv_pad, 41016)["proxies"][0]["mtu"], 1280)
+            self.assertEqual(awg.build_mihomo_config(srv_pad, 41016, via="127.0.0.1:2003")["proxies"][0]["mtu"], 1200)
+
     def test_hostname_endpoint_adds_top_level_dns(self):
         srv = AmneziaWGServer(address="wg.example.com", port=51820, secret_key=PRIV, peer_public_key=PUB)
         cfg = awg.build_mihomo_config(srv, 41006)
         self.assertEqual(
             cfg["dns"],
-            {"enable": True, "enhanced-mode": "normal", "nameserver": ["1.1.1.1", "8.8.8.8"]},
+            {
+                "enable": True,
+                "enhanced-mode": "normal",
+                "use-hosts": True,
+                "use-system-hosts": True,
+                "nameserver": ["1.1.1.1", "8.8.8.8"],
+            },
         )
+        self.assertNotIn("hosts", cfg)
+
+    def test_hostname_endpoint_with_resolved_ips_emits_hosts_and_filters_bad_entries(self):
+        srv = AmneziaWGServer(address="FI2.Un1corp.Work", port=51820, secret_key=PRIV, peer_public_key=PUB)
+        cfg = awg.build_mihomo_config(
+            srv,
+            41010,
+            resolved_ips=["198.51.100.20", "198.51.100.10", "198.51.100.10", "0.0.0.0", "2001:db8::1", "bad-ip", ""],
+        )
+        self.assertEqual(cfg["hosts"], {"fi2.un1corp.work": ["198.51.100.10", "198.51.100.20"]})
+        self.assertTrue(cfg["dns"]["use-hosts"])
+        self.assertTrue(cfg["dns"]["use-system-hosts"])
+
+        cfg_only_bad = awg.build_mihomo_config(srv, 41011, resolved_ips=["0.0.0.0", "2001:db8::1", "not-an-ip"])
+        self.assertNotIn("hosts", cfg_only_bad)
+
+    def test_ip_literal_endpoint_does_not_emit_hosts(self):
+        srv = AmneziaWGServer(address="203.0.113.7", port=51820, secret_key=PRIV, peer_public_key=PUB)
+        cfg = awg.build_mihomo_config(srv, 41012, resolved_ips=["203.0.113.7"])
+        self.assertNotIn("hosts", cfg)
+        self.assertNotIn("dns", cfg)
+
+    def test_resolve_server_ipv4_deduplicates_sorts_and_handles_errors(self):
+        fake_infos = [
+            (socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("198.51.100.20", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.10", 0)),
+            (socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("198.51.100.10", 0)),
+            (socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("0.0.0.0", 0)),
+            (socket.AF_INET6, socket.SOCK_DGRAM, 17, "", ("2001:db8::1", 0, 0, 0)),
+        ]
+        with mock.patch.object(awg.socket, "getaddrinfo", return_value=fake_infos) as mock_gai:
+            self.assertEqual(awg._resolve_server_ipv4("fi2.un1corp.work"), ["198.51.100.10", "198.51.100.20"])
+            mock_gai.assert_called_once_with("fi2.un1corp.work", None, socket.AF_INET)
+
+        with mock.patch.object(awg.socket, "getaddrinfo", side_effect=socket.gaierror(11001, "failed")):
+            self.assertEqual(awg._resolve_server_ipv4("nonexistent.invalid"), [])
+
+        with mock.patch.object(awg.socket, "getaddrinfo") as mock_gai_empty:
+            self.assertEqual(awg._resolve_server_ipv4("   "), [])
+            mock_gai_empty.assert_not_called()
 
     def test_clean_amnezia_option_and_pure_wg_omission(self):
         # All S=0, H=1..4, no I, no Jc -> empty dict -> omitted in mihomo config
@@ -414,7 +483,7 @@ class MihomoHardenedConfigTest(unittest.TestCase):
             self.skipTest("mihomo не установлен")
         proton = parse_proxy_url(PROTON_CONF)
         proton.address = "wg.example.com"
-        cfg = awg.build_mihomo_config(proton, 41009)
+        cfg = awg.build_mihomo_config(proton, 41009, resolved_ips=["198.51.100.10", "198.51.100.20"])
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "c.yaml"
             p.write_text(json.dumps(cfg), encoding="utf-8")

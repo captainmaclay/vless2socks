@@ -173,7 +173,14 @@ def traffic(console: Any, sys_name: str) -> dict:
     title = t("traffic_title", name=app["name"])
     if not ports:
         return {"title": title, "ports": [], "text": t("traffic_none"), "tcp": 0, "udp": 0, "other": 0, "recent": []}
+    snap = console.watcher.snapshot() if hasattr(console.watcher, "snapshot") else {}
     tun = console.watcher.tun
+    if snap.get("delegated"):
+        try:
+            from vless2socks import system_tun
+            tun = system_tun.manager()
+        except Exception:
+            tun = None
     if tun is None:
         return {"title": title, "ports": ports, "text": t("traffic_empty"), "tcp": 0, "udp": 0, "other": 0,
                 "recent": []}

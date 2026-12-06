@@ -237,6 +237,47 @@ class DualMainModelTest(_TempSettings):
         self.assertIn(c1["id"], need_on)
         self.assertIn(c2["id"], need_on)
 
+    def test_tun_direct_plan_includes_enabled_reserves_unless_through_main(self):
+        nodes = NODES + [
+            {"sid": "R1A", "proto": "vless", "port": 1091, "running": True},
+            {"sid": "R1B", "proto": "vless", "port": 1092, "running": True},
+            {"sid": "R2A", "proto": "vless", "port": 1093, "running": True},
+        ]
+        data, _c1, _c2 = self._setup_two_mains()
+        # Reserve 1 (even without explicit tun_bypass key) and Reserve 2
+        r1 = cm.new_chain(data, [{"kind": "proxy", "ref": "R1A", "parallel": ["R1B"]}], name="Резервный узел")
+        r1[cm.RESERVE_NODE_KEY] = True
+        r1.pop("tun_bypass", None)
+        r2 = cm.new_chain(data, [{"kind": "proxy", "ref": "R2A"}], name="Резервный узел 2")
+        r2[cm.RESERVE_NODE_KEY] = 2
+        r2.pop("tun_bypass", None)
+        self.assertTrue(cm.is_reserve(r1))
+        self.assertTrue(cm.is_reserve(r2))
+
+        # Slot 1 enabled by default (parallel_nodes=True), slot 2 disabled by default
+        self.write(parallel_nodes=True, reserve2={"enabled": False})
+        plan1 = cm.tun_direct_plan(data, nodes)
+        self.assertIn(("chain", r1["id"]), plan1.get("R1A", []))
+        self.assertIn(("chain", r1["id"]), plan1.get("R1B", []))
+        self.assertNotIn("R2A", plan1)
+
+        # Enable slot 2 -> R2A included too
+        self.write(parallel_nodes=True, reserve2={"enabled": True})
+        plan2 = cm.tun_direct_plan(data, nodes)
+        self.assertIn(("chain", r2["id"]), plan2.get("R2A", []))
+
+        # Explicitly enable through_main on Reserve 1 -> excluded from tun_direct_plan
+        cm.set_through_main(data, r1["id"], True)
+        plan3 = cm.tun_direct_plan(data, nodes)
+        self.assertNotIn("R1A", plan3)
+        self.assertNotIn("R1B", plan3)
+        self.assertIn(("chain", r2["id"]), plan3.get("R2A", []))
+
+        # Turn through_main off on Reserve 1 -> direct again
+        cm.set_through_main(data, r1["id"], False)
+        plan4 = cm.tun_direct_plan(data, nodes)
+        self.assertIn(("chain", r1["id"]), plan4.get("R1A", []))
+
 
 class DualMainWatcherTest(_TempSettings):
     def _make_watcher(self, data):
@@ -336,6 +377,35 @@ class DualMainWatcherTest(_TempSettings):
         with self.assertRaises(ValueError):
             cm.set_parallel_main(data, r1["id"], True)
 
+    def test_units_main_port_of_follows_chains_slot(self):
+        import chains_units
+
+        data = cm.empty()
+        cm.apply_direct_probe(data, {"P1": True, "P2": True}, NODES)
+        cm.ensure_system_tun_chain(data, NODES, port=1888, enabled=True, slot=1)
+        cm.ensure_system_tun_chain(data, NODES, port=1889, enabled=True, slot=2)
+        svc_chain = {
+            "id": "chain-14",
+            "name": "On-Bridge · Discord",
+            "service": cm.SERVICE_ONBRIDGE,
+            "node": "W1",
+            "parallel_main": True,
+            "hops": [{"kind": "proxy", "ref": "P3"}, {"kind": "proxy", "ref": "W1"}],
+            "node_hop": 1,
+            "exit_node": True,
+        }
+        data["chains"].append(svc_chain)
+        w = self._make_watcher(data)
+        u = chains_units.Units(w, threads=False)
+
+        self.write(system_tun={"enabled": True, "port": 1888, "main2_enabled": True, "port2": 1889,
+                               "tun_slot": 1, "chains_slot": 2})
+        self.assertEqual(u._main_port_of(data, svc_chain), (1889, ""))
+
+        self.write(system_tun={"enabled": True, "port": 1888, "main2_enabled": True, "port2": 1889,
+                               "tun_slot": 2, "chains_slot": 1})
+        self.assertEqual(u._main_port_of(data, svc_chain), (1888, ""))
+
 
 class DualMainGuiTest(_TempSettings):
     def test_spec_uses_port2_when_tun_slot_is_2(self):
@@ -349,15 +419,21 @@ class DualMainGuiTest(_TempSettings):
         app.instances = []
         data = cm.empty()
 
-        setting1 = sm.normalize_system_tun({"enabled": True, "port": 1888, "main2_enabled": True, "port2": 1889,
-                                            "tun_slot": 1, "chains_slot": 2})
-        spec1 = app._system_tun_spec(setting1, data, frozenset())
-        self.assertEqual(spec1["socks_port"], 1888)
+        from vless2socks.xray import config_builder as cb
 
-        setting2 = sm.normalize_system_tun({"enabled": True, "port": 1888, "main2_enabled": True, "port2": 1889,
-                                            "tun_slot": 2, "chains_slot": 1})
-        spec2 = app._system_tun_spec(setting2, data, frozenset())
-        self.assertEqual(spec2["socks_port"], 1889)
+        fake_dx = Path("C:/fake/xray-direct.exe")
+        with mock.patch.object(cb, "ensure_direct_xray", return_value=fake_dx):
+            setting1 = sm.normalize_system_tun({"enabled": True, "port": 1888, "main2_enabled": True, "port2": 1889,
+                                                "tun_slot": 1, "chains_slot": 2})
+            spec1 = app._system_tun_spec(setting1, data, frozenset())
+            self.assertEqual(spec1["socks_port"], 1888)
+            self.assertIn(str(fake_dx), spec1["direct_programs"])
+
+            setting2 = sm.normalize_system_tun({"enabled": True, "port": 1888, "main2_enabled": True, "port2": 1889,
+                                                "tun_slot": 2, "chains_slot": 1})
+            spec2 = app._system_tun_spec(setting2, data, frozenset())
+            self.assertEqual(spec2["socks_port"], 1889)
+            self.assertIn(str(fake_dx), spec2["direct_programs"])
 
         # leakguard_state reflects active tun_slot=2 chain & port2
         cm.apply_direct_probe(data, {"P1": True, "P2": True}, NODES)

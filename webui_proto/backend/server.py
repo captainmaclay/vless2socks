@@ -17,6 +17,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -26,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import unquote, urlsplit
+
+log = logging.getLogger("webui.server")
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -51,6 +54,24 @@ _STUB.get_setting = lambda key, default=None: sb_get(key, default)
 _STUB.set_setting = lambda key, value: sb_set(key, value)
 
 
+_STUB_SYSTUN_MODES = ("manual", "triple_vless_awg", "triple_awg_awg", "dual_awg_dual_awg")
+
+
+def _stub_clean_sets(v: Any) -> list[str]:
+    if not isinstance(v, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in v:
+        if not isinstance(item, str):
+            continue
+        s = item.strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
 def _stub_norm_systun(raw: Any) -> dict:
     """settings_manager.normalize_system_tun for the sandbox (the model reads "system_tun" through it)."""
     raw = raw if isinstance(raw, dict) else {}
@@ -72,14 +93,22 @@ def _stub_norm_systun(raw: Any) -> dict:
     ts = 2 if (m2 and not isinstance(raw.get("tun_slot"), bool) and raw.get("tun_slot") == 2) else 1
     cs = 2 if (m2 and not isinstance(raw.get("chains_slot"), bool) and raw.get("chains_slot") == 2) else 1
     name = str(raw.get("tun_name") or "").strip()
+    mode = raw.get("mode") if isinstance(raw.get("mode"), str) and raw.get("mode") in _STUB_SYSTUN_MODES else "manual"
+    mode2 = raw.get("mode2") if isinstance(raw.get("mode2"), str) and raw.get("mode2") in _STUB_SYSTUN_MODES else "manual"
     return {"enabled": raw.get("enabled") is True, "port": p,
             "tun_name": name if name and len(name) <= 32 and all(ch.isalnum() or ch in "-_." for ch in name)
             else "v2s-system",
-            "main2_enabled": m2, "port2": p2, "tun_slot": ts, "chains_slot": cs}
+            "main2_enabled": m2, "port2": p2, "tun_slot": ts, "chains_slot": cs,
+            "mode": mode, "entry_sets": _stub_clean_sets(raw.get("entry_sets")),
+            "exit_sets": _stub_clean_sets(raw.get("exit_sets")),
+            "mode2": mode2, "entry_sets2": _stub_clean_sets(raw.get("entry_sets2")),
+            "exit_sets2": _stub_clean_sets(raw.get("exit_sets2"))}
 
 
 _STUB.SYSTEM_TUN_KEY = "system_tun"
 _STUB.DEFAULT_SYSTEM_TUN_PORT2 = 1889
+_STUB.SYSTEM_TUN_MODES = _STUB_SYSTUN_MODES
+_STUB.DEFAULT_SYSTEM_TUN_MODE = "manual"
 _STUB.normalize_system_tun = _stub_norm_systun
 _STUB.get_system_tun = lambda: _stub_norm_systun(sb_get("system_tun"))
 _STUB.system_tun_enabled = lambda: _STUB.get_system_tun()["enabled"]
@@ -1355,6 +1384,66 @@ def reserve2_settings() -> dict:
     return {"enabled": raw.get("enabled") is True, "default_all": raw.get("default_all") is True}
 
 
+def reserve_mode_settings(slot: int = 1) -> dict:
+    """Managed chain-mode settings for Reserve Node `slot` (1 -> reserve_pool, 2 -> reserve2):
+    {mode, entry_sets, exit_sets}."""
+    key = RESERVE2_KEY if slot == 2 else RESERVE_POOL_KEY
+    try:
+        raw = B.get(key, None)
+    except Exception:                            # noqa: BLE001
+        raw = None
+    raw = raw if isinstance(raw, dict) else {}
+    return {
+        "mode": _norm_systun_mode(raw.get("mode")),
+        "entry_sets": _norm_systun_sets(raw.get("entry_sets")),
+        "exit_sets": _norm_systun_sets(raw.get("exit_sets")),
+    }
+
+
+def _reserve_mode_info(data: dict, nodes: list, slot: int = 1, cfg: Optional[dict] = None) -> dict:
+    """Build mode_info for Reserve Node `slot` via chains_model.reserve_mode_info (with safe fallback)."""
+    rm = reserve_mode_settings(slot) if cfg is None else cfg
+    fn = getattr(cm, "reserve_mode_info", None)
+    if callable(fn):
+        try:
+            return fn(
+                data, nodes, slot=slot,
+                mode=rm["mode"], entry_sets=rm["entry_sets"], exit_sets=rm["exit_sets"],
+            )
+        except Exception:                        # noqa: BLE001
+            pass
+    vless_n = sum(1 for n in (nodes or []) if isinstance(n, dict) and n.get("proto") == "vless")
+    awg_n = sum(1 for n in (nodes or []) if isinstance(n, dict) and n.get("proto") == "amneziawg")
+    return {
+        "mode": rm["mode"],
+        "vless_count": vless_n,
+        "awg_count": awg_n,
+        "modes": {
+            "manual": {"ready": True, "degraded": False, "note": ""},
+            "triple_vless_awg": {"ready": vless_n >= 1 and awg_n >= 1, "degraded": False, "note": ""},
+            "triple_awg_awg": {"ready": awg_n >= 2, "degraded": False, "note": ""},
+            "dual_awg_dual_awg": {"ready": awg_n >= 2, "degraded": False, "note": ""},
+        },
+        "entries": [],
+        "exits": [],
+        "warning": "",
+    }
+
+
+def _reserve_modes_json(data: dict, nodes: list) -> dict:
+    """Read-only per-slot managed-mode snapshot for Reserve 1 & Reserve 2 in GET /api/state."""
+    out: dict = {}
+    for k in (1, 2):
+        rm = reserve_mode_settings(k)
+        out[str(k)] = {
+            "mode": rm["mode"],
+            "entry_sets": list(rm["entry_sets"]),
+            "exit_sets": list(rm["exit_sets"]),
+            "mode_info": _reserve_mode_info(data, nodes, k, rm),
+        }
+    return out
+
+
 def slot_on(slot: int) -> bool:
     """The final switch of a reserve slot: 1 - settings "parallel_nodes"; 2 - "parallel_nodes" AND "reserve2"
     "enabled" (and a model that knows slot 2)."""
@@ -1568,14 +1657,19 @@ def ensure_reserve(ctx: "Ctx", create: bool = True, slot: int = 1) -> Optional[d
     fn = getattr(cm, "ensure_reserve_chain", None)
     if not callable(fn):
         return None
+    rm = reserve_mode_settings(slot)
+    mode_kw = (
+        {"mode": rm["mode"], "entry_sets": rm["entry_sets"], "exit_sets": rm["exit_sets"]}
+        if _accepts(fn, "mode") else {}
+    )
     if slot == 2:
         if not has_slot2() or not _accepts(fn, "slot"):
             return None
         pool = {"nodes": [], "auto": False, "default_all": reserve2_settings()["default_all"]}
-        rc, made = fn(ctx.data, ctx.nodes, enabled=slot_on(2), pool=pool, create=create, slot=2)
+        rc, made = fn(ctx.data, ctx.nodes, enabled=slot_on(2), pool=pool, create=create, slot=2, **mode_kw)
     else:
         pool = reserve_pool()
-        rc, made = fn(ctx.data, ctx.nodes, enabled=parallel_nodes(), pool=pool, create=create)
+        rc, made = fn(ctx.data, ctx.nodes, enabled=parallel_nodes(), pool=pool, create=create, **mode_kw)
     if rc is None or not made:
         return rc
     try:
@@ -1585,7 +1679,14 @@ def ensure_reserve(ctx: "Ctx", create: bool = True, slot: int = 1) -> Optional[d
         pass
     ctx.save()
     if slot == 1 and pool.get("nodes"):
-        B.set_(RESERVE_POOL_KEY, cm.reserve_migrated(pool))
+        mig = cm.reserve_migrated(pool)
+        if rm["mode"] != "manual":
+            mig["mode"] = rm["mode"]
+        if rm["entry_sets"]:
+            mig["entry_sets"] = list(rm["entry_sets"])
+        if rm["exit_sets"]:
+            mig["exit_sets"] = list(rm["exit_sets"])
+        B.set_(RESERVE_POOL_KEY, mig)
     rc = reserve_chain_of(ctx.data, slot)
     if not live() and rc is not None:
         B.rt.reserve_cids[slot] = rc["id"]
@@ -1770,6 +1871,7 @@ SYSTUN_KEY = "system_tun"
 SYSTUN_SERVICE = str(getattr(cm, "SERVICE_SYSTEM_TUN", "system_tun"))
 SYSTUN2_SERVICE = str(getattr(cm, "SERVICE_SYSTEM_TUN_2", "system_tun_2"))
 SYSTUN2_NAME = str(getattr(cm, "SYSTEM_TUN_2_NAME", "Главный узел 2"))
+SYSTUN_MODES = ("manual", "triple_vless_awg", "triple_awg_awg", "dual_awg_dual_awg")
 SYSTUN_DEFAULTS = {
     "enabled": False,
     "port": 1888,
@@ -1778,6 +1880,12 @@ SYSTUN_DEFAULTS = {
     "port2": 1889,
     "tun_slot": 1,
     "chains_slot": 1,
+    "mode": "manual",
+    "entry_sets": [],
+    "exit_sets": [],
+    "mode2": "manual",
+    "entry_sets2": [],
+    "exit_sets2": [],
 }
 SYSTUN_PORT_MIN, SYSTUN_PORT_MAX = 1024, 65535 - 10000      # the front also listens on port + 10000 (HTTP)
 SYSTUN_LOCKED = "Главный узел удалить нельзя - выключите его в настройках (⚙ «Главный узел — TUN на всю систему»)"
@@ -1814,6 +1922,27 @@ def _st_chains_slot(s: Optional[dict]) -> int:
     return 2 if (not isinstance(cs, bool) and cs == 2) else 1
 
 
+def _norm_systun_mode(v: Any) -> str:
+    if isinstance(v, str) and v in SYSTUN_MODES:
+        return v
+    return "manual"
+
+
+def _norm_systun_sets(v: Any) -> list[str]:
+    if not isinstance(v, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in v:
+        if not isinstance(item, str):
+            continue
+        s = item.strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
 def systun_settings() -> dict:
     """settings "system_tun" over the defaults (a broken value -> the default of that key)."""
     raw = B.get(SYSTUN_KEY, None)
@@ -1845,6 +1974,12 @@ def systun_settings() -> dict:
     else:
         out["tun_slot"] = 1
         out["chains_slot"] = 1
+    out["mode"] = _norm_systun_mode(raw.get("mode"))
+    out["entry_sets"] = _norm_systun_sets(raw.get("entry_sets"))
+    out["exit_sets"] = _norm_systun_sets(raw.get("exit_sets"))
+    out["mode2"] = _norm_systun_mode(raw.get("mode2"))
+    out["entry_sets2"] = _norm_systun_sets(raw.get("entry_sets2"))
+    out["exit_sets2"] = _norm_systun_sets(raw.get("exit_sets2"))
     return out
 
 
@@ -1941,6 +2076,53 @@ def tun_main_port() -> int:
     return _st_port2(s) if _st_tun_slot(s) == 2 else int(s["port"])
 
 
+def _systun_mode_info(data: dict, nodes: list, s: dict, slot: int = 1) -> dict:
+    """Read-only mode availability / active entry-exit summary for Main Node slot 1 or 2."""
+    fn = getattr(cm, "system_tun_mode_info", None)
+    if callable(fn):
+        try:
+            info = fn(data, nodes, s, slot=slot)
+            if isinstance(info, dict):
+                return info
+        except Exception:                            # noqa: BLE001
+            pass
+    mode = _norm_systun_mode(s.get("mode2" if slot == 2 else "mode"))
+    vless_count = sum(1 for n in nodes if isinstance(n, dict) and n.get("proto") == "vless")
+    awg_count = sum(1 for n in nodes if isinstance(n, dict) and n.get("proto") == "amneziawg")
+    return {
+        "mode": mode,
+        "vless_count": vless_count,
+        "awg_count": awg_count,
+        "modes": {
+            "manual": {"ready": True, "degraded": False, "note": ""},
+            "triple_vless_awg": {
+                "ready": vless_count >= 1 and awg_count >= 1,
+                "degraded": 0 < vless_count < 3 and awg_count >= 1,
+                "note": "" if (vless_count >= 3 and awg_count >= 1) else (
+                    f"входов: {vless_count} из 3" if (vless_count >= 1 and awg_count >= 1) else "нужны узлы VLESS и AWG"
+                ),
+            },
+            "triple_awg_awg": {
+                "ready": awg_count >= 2,
+                "degraded": 2 <= awg_count < 4,
+                "note": "" if awg_count >= 4 else (
+                    f"входов: {max(0, awg_count - 1)} из 3" if awg_count >= 2 else "нужно минимум 2 узла AWG"
+                ),
+            },
+            "dual_awg_dual_awg": {
+                "ready": awg_count >= 2,
+                "degraded": 2 <= awg_count < 4,
+                "note": "" if awg_count >= 4 else (
+                    f"узлов AWG: {awg_count} из 4" if awg_count >= 2 else "нужно минимум 2 узла AWG"
+                ),
+            },
+        },
+        "entries": [],
+        "exits": [],
+        "warning": "",
+    }
+
+
 def systun_json(data: dict, nodes: list, apps: dict, raw_ids: Optional[Any] = None) -> dict:
     """GET /api/state "system_tun": the settings + main node chains (slot 1 & slot 2) + active role chain ids."""
     if raw_ids is None:
@@ -1967,6 +2149,8 @@ def systun_json(data: dict, nodes: list, apps: dict, raw_ids: Optional[Any] = No
             "state2": rt_of(c2)["state"] if c2 else None,
             "tun_chain": tun_c["id"] if tun_c else None,
             "chains_chain": chains_c["id"] if chains_c else None,
+            "mode_info": _systun_mode_info(data, nodes, s, slot=1),
+            "mode_info2": _systun_mode_info(data, nodes, s, slot=2),
             "admin": True,
             "direct": systun_direct(data, raw_ids),
             "direct_set": direct_set_json(data, nodes),
@@ -2398,7 +2582,27 @@ def _sb_probe_apply(data: dict, nodes: list) -> None:
     cm.apply_direct_probe(data, {sid: r["ok"] for sid, r in res.items()}, nodes)
 
 
-def _ensure_main2(data: dict, nodes: list, port2: int, enabled: bool) -> tuple[Optional[dict], bool]:
+def _call_ensure_systun(ensure: Any, data: dict, nodes: list, *, port: int, enabled: bool,
+                        slot: int = 1, mode: str = "manual",
+                        entry_sets: Optional[list[str]] = None,
+                        exit_sets: Optional[list[str]] = None) -> tuple[Optional[dict], bool]:
+    """Call chains_model.ensure_system_tun_chain passing only supported keyword arguments."""
+    kw: dict[str, Any] = {"port": port, "enabled": enabled}
+    if _accepts(ensure, "slot"):
+        kw["slot"] = slot
+    if _accepts(ensure, "mode"):
+        kw["mode"] = mode
+    if _accepts(ensure, "entry_sets"):
+        kw["entry_sets"] = list(entry_sets or [])
+    if _accepts(ensure, "exit_sets"):
+        kw["exit_sets"] = list(exit_sets or [])
+    return ensure(data, nodes, **kw)
+
+
+def _ensure_main2(data: dict, nodes: list, port2: int, enabled: bool, *,
+                  mode: str = "manual", entry_sets: Optional[list[str]] = None,
+                  exit_sets: Optional[list[str]] = None,
+                  warnings: Optional[list[str]] = None) -> tuple[Optional[dict], bool]:
     """Ensure slot 2 Main Node chain ("Главный узел 2", service="system_tun_2") exists when enabled and keeps port2.
     Calls chains_model.ensure_system_tun_chain(..., slot=2) when supported, with a safe fallback when the model
     does not yet support slot=2 or the direct set is empty in sandbox."""
@@ -2408,8 +2612,14 @@ def _ensure_main2(data: dict, nodes: list, port2: int, enabled: bool) -> tuple[O
     changed = False
     if callable(ensure) and _accepts(ensure, "slot"):
         try:
-            c2, changed = ensure(data, nodes, port=port2, enabled=enabled, slot=2)
-        except Exception:                            # noqa: BLE001
+            c2, changed = _call_ensure_systun(
+                ensure, data, nodes, port=port2, enabled=enabled, slot=2,
+                mode=mode, entry_sets=entry_sets, exit_sets=exit_sets,
+            )
+        except Exception as exc:                     # noqa: BLE001
+            log.warning("_ensure_main2: ensure_system_tun_chain(slot=2) failed: %s", exc)
+            if warnings is not None:
+                warnings.append(f"Главный узел 2: ошибка подготовки цепочки ({exc})")
             c2, changed = None, False
     if c2 is None:
         c2 = systun_chain(data, raw_ids, slot=2)
@@ -2476,13 +2686,23 @@ def _systun_ensure(data: dict, nodes: list, s: dict) -> tuple[Optional[dict], bo
         return None, False
     had = systun_chain(data) is not None
     try:
-        c, changed = ensure(data, nodes, port=s["port"], enabled=s["enabled"])
+        c, changed = _call_ensure_systun(
+            ensure, data, nodes, port=s["port"], enabled=s["enabled"], slot=1,
+            mode=s.get("mode", "manual"),
+            entry_sets=s.get("entry_sets"),
+            exit_sets=s.get("exit_sets"),
+        )
     except Exception:
         c, changed = None, False
     if c is not None and not had and not live():
         B.rt.set_down(c["id"])
     if _st_main2(s):
-        _c2, ch2 = _ensure_main2(data, nodes, _st_port2(s), True)
+        _c2, ch2 = _ensure_main2(
+            data, nodes, _st_port2(s), True,
+            mode=s.get("mode2", "manual"),
+            entry_sets=s.get("entry_sets2"),
+            exit_sets=s.get("exit_sets2"),
+        )
         changed = changed or ch2
     return c, changed
 
@@ -2757,6 +2977,7 @@ def get_state():
                 "parallel_nodes": parallel_nodes(),
                 # the card "Резервный узел" (18.11.2026): the global pool (settings "reserve_pool")
                 "reserve_pool": reserve_pool(),
+                "reserve_modes": _reserve_modes_json(ctx.data, ctx.nodes),
                 "system_tun": systun_json(ctx.data, ctx.nodes, ctx.apps, ids)}
 
 
@@ -4619,7 +4840,10 @@ def put_reserve2_setting(body: dict = Body(...)):
     with _lock:
         cur = reserve2_settings()
         if cur["enabled"] != body["enabled"]:
-            B.set_(RESERVE2_KEY, dict(cur, enabled=body["enabled"]))
+            raw2 = B.get(RESERVE2_KEY, None)
+            stored2 = dict(raw2) if isinstance(raw2, dict) else {}
+            stored2.update(enabled=body["enabled"], default_all=cur["default_all"])
+            B.set_(RESERVE2_KEY, stored2)
             after_write()
         ctx = Ctx()
         on2 = slot_on(2)
@@ -4898,8 +5122,11 @@ def reserve_json(ctx: "Ctx", n: int = 1) -> dict:
         except Exception:                        # noqa: BLE001
             donors = []
     default_all = bool(pool["default_all"]) if n == 1 else reserve2_settings()["default_all"]
+    rm = reserve_mode_settings(n)
     return {"chain": (rsv or {}).get("cid"), "enabled": slot_on(n), "default_all": default_all,
-            "mode": "failover", "name": (rsv or {}).get("name") or reserve_name(n), "port": (rsv or {}).get("port"),
+            "mode": "failover", "chain_mode": rm["mode"], "entry_sets": list(rm["entry_sets"]),
+            "exit_sets": list(rm["exit_sets"]), "mode_info": _reserve_mode_info(data, ctx.nodes, n, rm),
+            "name": (rsv or {}).get("name") or reserve_name(n), "port": (rsv or {}).get("port"),
             "state": (rsv or {}).get("state"), "max_level": MAX_PARALLEL, "applied": applied,
             "n": n, "sid": sid_n, "donors": donors}
 
@@ -4916,30 +5143,96 @@ def get_reserve(n: Optional[str] = None):
 
 @app.put("/api/reserve")
 def put_reserve(body: dict = Body(...), n: Optional[str] = None):
-    """{default_all: bool} -> settings "reserve_pool" "default_all" ("Резерв по умолчанию для всех узлов": every level
-    without its own reserves takes "@reserve" - the chain "Резервный узел"; each such chain restarts once) ->
-    reserve_json. 422 - not a bool / the old pool fields (nodes / auto: the pool became the reserve chain)."""
+    """{default_all?: bool, chain_mode?: manual|triple_vless_awg|triple_awg_awg|dual_awg_dual_awg,
+    entry_sets?: [str], exit_sets?: [str]} -> settings "reserve_pool" (n=1) / "reserve2" (n=2) -> reserve_json.
+    422 - bad value or the old pool fields (nodes / auto: the pool became the reserve chain)."""
     if not isinstance(body, dict):
         raise HTTPException(422, "ожидается объект")
     if "nodes" in body or "auto" in body:
         raise HTTPException(422, "пул резервных узлов заменён цепочкой «Резервный узел»: меняйте её звенья и сабцепочки")
     if "default_all" in body and not isinstance(body["default_all"], bool):
         raise HTTPException(422, "default_all: true или false")
+    req_mode = _parse_systun_mode(body["chain_mode"], "chain_mode") if "chain_mode" in body else None
+    req_entry_sets = _parse_systun_sets(body["entry_sets"], "entry_sets") if "entry_sets" in body else None
+    req_exit_sets = _parse_systun_sets(body["exit_sets"], "exit_sets") if "exit_sets" in body else None
     k = _slot_arg(n)
-    if k == 2:                                   # "Резервный узел 2": settings "reserve2" "default_all"
-        with _lock:
-            cur2 = reserve2_settings()
-            if "default_all" in body and cur2["default_all"] != body["default_all"]:
-                B.set_(RESERVE2_KEY, dict(cur2, default_all=body["default_all"]))
-                after_write()
-            return reserve_json(Ctx(), 2)
+    mode_changed = False
+    rc_id: Optional[str] = None
+    apply_warnings: list[str] = []
     with _lock:
-        cur = reserve_pool()
-        if "default_all" in body and cur["default_all"] != body["default_all"]:
-            B.set_(RESERVE_POOL_KEY, {"nodes": list(cur["nodes"]), "auto": bool(cur["auto"]),
-                                      "default_all": body["default_all"]})
-            after_write()
-        return reserve_json(Ctx())
+        cur_rm = reserve_mode_settings(k)
+        new_mode = cur_rm["mode"] if req_mode is None else req_mode
+        new_en = cur_rm["entry_sets"] if req_entry_sets is None else req_entry_sets
+        new_ex = cur_rm["exit_sets"] if req_exit_sets is None else req_exit_sets
+        mode_changed = (new_mode != cur_rm["mode"] or new_en != cur_rm["entry_sets"] or new_ex != cur_rm["exit_sets"])
+        if k == 2:                                   # "Резервный узел 2": settings "reserve2"
+            cur2 = reserve2_settings()
+            raw2 = B.get(RESERVE2_KEY, None)
+            stored2 = dict(raw2) if isinstance(raw2, dict) else {}
+            new_def = cur2["default_all"] if "default_all" not in body else body["default_all"]
+            if cur2["default_all"] != new_def or mode_changed:
+                stored2.update(
+                    enabled=cur2["enabled"],
+                    default_all=new_def,
+                    mode=new_mode,
+                    entry_sets=new_en,
+                    exit_sets=new_ex,
+                )
+                B.set_(RESERVE2_KEY, stored2)
+                after_write()
+        else:                                        # "Резервный узел": settings "reserve_pool"
+            cur = reserve_pool()
+            raw1 = B.get(RESERVE_POOL_KEY, None)
+            stored1 = dict(raw1) if isinstance(raw1, dict) else {}
+            new_def = bool(cur["default_all"]) if "default_all" not in body else body["default_all"]
+            if bool(cur["default_all"]) != new_def or mode_changed:
+                stored1.update(
+                    nodes=list(cur["nodes"]),
+                    auto=bool(cur["auto"]),
+                    default_all=new_def,
+                    mode=new_mode,
+                    entry_sets=new_en,
+                    exit_sets=new_ex,
+                )
+                B.set_(RESERVE_POOL_KEY, stored1)
+                after_write()
+        ctx = Ctx()
+        rc = reserve_chain_of(ctx.data, k)
+        if mode_changed:
+            if rc is None and slot_on(k):
+                try:
+                    rc = ensure_reserve(ctx, slot=k)
+                except Exception as exc:             # noqa: BLE001
+                    log.warning("put_reserve(slot=%s): ensure_reserve failed: %s", k, exc)
+                    apply_warnings.append(f"Не удалось создать резервную цепочку ({exc})")
+            elif rc is not None:
+                apply_fn = getattr(cm, "apply_reserve_mode", None)
+                if callable(apply_fn):
+                    try:
+                        if apply_fn(
+                            ctx.data, rc, ctx.nodes, mode=new_mode, entry_sets=new_en, exit_sets=new_ex, slot=k,
+                        ):
+                            ctx.save()
+                            rc = reserve_chain_of(ctx.data, k)
+                    except Exception as exc:         # noqa: BLE001
+                        log.warning("put_reserve(slot=%s): apply_reserve_mode(%s) failed: %s", k, new_mode, exc)
+                        apply_warnings.append(f"Не удалось применить режим {new_mode} ({exc})")
+            if not live() and rc is not None and slot_on(k) and rc.get("hops"):
+                B.rt.set_up(rc["id"], rc)
+        rc_id = rc["id"] if rc is not None else None
+        res = reserve_json(Ctx(), k)
+    if live() and mode_changed and rc_id and slot_on(k):
+        mod = getattr(B.rt, "client", None) or B.mod
+        if mod is not None:
+            try:
+                mod.refresh()
+                mod.restart([rc_id])
+            except Exception as exc:                 # noqa: BLE001
+                log.warning("put_reserve(slot=%s): mod.restart(%s) failed: %s", k, rc_id, exc)
+                apply_warnings.append(f"Не удалось перезапустить резервный узел ({exc})")
+    if apply_warnings:
+        res["apply_warnings"] = apply_warnings
+    return res
 
 
 def _apply_body(body: Any) -> tuple[str, Optional[int], Optional[str]]:
@@ -5074,7 +5367,10 @@ def delete_system_tun_direct(sid: str):
         return _direct_reply()
 
 
-_SYSTUN_PUT_KEYS = {"enabled", "port", "tun_name", "main2_enabled", "port2", "tun_slot", "chains_slot"}
+_SYSTUN_PUT_KEYS = {
+    "enabled", "port", "tun_name", "main2_enabled", "port2", "tun_slot", "chains_slot",
+    "mode", "entry_sets", "exit_sets", "mode2", "entry_sets2", "exit_sets2",
+}
 
 
 def _parse_systun_port(v: Any) -> int:
@@ -5092,9 +5388,29 @@ def _parse_systun_slot(v: Any, field: str) -> int:
     return v
 
 
+def _parse_systun_mode(v: Any, field: str) -> str:
+    if not isinstance(v, str) or v not in SYSTUN_MODES:
+        raise HTTPException(422, f"{field}: одно из {', '.join(SYSTUN_MODES)}")
+    return v
+
+
+def _parse_systun_sets(v: Any, field: str) -> list[str]:
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise HTTPException(422, f"{field}: список строк")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in v:
+        s = item.strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
 @app.put("/api/settings/system_tun")
 def put_system_tun(body: dict = Body(...)):
-    """{enabled?, port?, tun_name?, main2_enabled?, port2?, tun_slot?, chains_slot?} - stored in settings "system_tun".
+    """{enabled?, port?, tun_name?, main2_enabled?, port2?, tun_slot?, chains_slot?,
+    mode?, entry_sets?, exit_sets?, mode2?, entry_sets2?, exit_sets2?} - stored in settings "system_tun".
     422 - bad value/type, 409 - port conflict or selecting slot 2 while main2_enabled is false.
     Manages Main Node 1 ("service": "system_tun") and Main Node 2 ("service": "system_tun_2"), and independent
     role selection for system TUN (tun_slot) and chains (chains_slot)."""
@@ -5105,8 +5421,12 @@ def put_system_tun(body: dict = Body(...)):
     port2_changed = False
     main2_toggled_on = False
     main2_toggled_off = False
+    slot1_mode_changed = False
+    slot2_mode_changed = False
+    c1_id: Optional[str] = None
     c2_id: Optional[str] = None
     affected_live_cids: list[str] = []
+    apply_warnings: list[str] = []
     with _lock:
         ctx = Ctx()
         cur = systun_settings()
@@ -5131,6 +5451,18 @@ def put_system_tun(body: dict = Body(...)):
             new["port"] = _parse_systun_port(body["port"])
         if "port2" in body:
             new["port2"] = _parse_systun_port(body["port2"])
+        if "mode" in body:
+            new["mode"] = _parse_systun_mode(body["mode"], "mode")
+        if "entry_sets" in body:
+            new["entry_sets"] = _parse_systun_sets(body["entry_sets"], "entry_sets")
+        if "exit_sets" in body:
+            new["exit_sets"] = _parse_systun_sets(body["exit_sets"], "exit_sets")
+        if "mode2" in body:
+            new["mode2"] = _parse_systun_mode(body["mode2"], "mode2")
+        if "entry_sets2" in body:
+            new["entry_sets2"] = _parse_systun_sets(body["entry_sets2"], "entry_sets2")
+        if "exit_sets2" in body:
+            new["exit_sets2"] = _parse_systun_sets(body["exit_sets2"], "exit_sets2")
         req_tun_slot = _parse_systun_slot(body["tun_slot"], "tun_slot") if "tun_slot" in body else None
         req_chains_slot = _parse_systun_slot(body["chains_slot"], "chains_slot") if "chains_slot" in body else None
 
@@ -5172,6 +5504,16 @@ def put_system_tun(body: dict = Body(...)):
         port2_changed = (new["port2"] != cur["port2"])
         main2_toggled_on = (new["main2_enabled"] and not cur["main2_enabled"])
         main2_toggled_off = (not new["main2_enabled"] and cur["main2_enabled"])
+        slot1_mode_changed = (
+            new["mode"] != cur["mode"]
+            or new["entry_sets"] != cur["entry_sets"]
+            or new["exit_sets"] != cur["exit_sets"]
+        )
+        slot2_mode_changed = (
+            new["mode2"] != cur["mode2"]
+            or new["entry_sets2"] != cur["entry_sets2"]
+            or new["exit_sets2"] != cur["exit_sets2"]
+        )
 
         raw = B.get(SYSTUN_KEY, None)
         stored = dict(raw) if isinstance(raw, dict) else {}
@@ -5183,6 +5525,12 @@ def put_system_tun(body: dict = Body(...)):
             port2=new["port2"],
             tun_slot=new["tun_slot"],
             chains_slot=new["chains_slot"],
+            mode=new["mode"],
+            entry_sets=new["entry_sets"],
+            exit_sets=new["exit_sets"],
+            mode2=new["mode2"],
+            entry_sets2=new["entry_sets2"],
+            exit_sets2=new["exit_sets2"],
         )
         if stored != raw:
             B.set_(SYSTUN_KEY, stored)
@@ -5190,6 +5538,7 @@ def put_system_tun(body: dict = Body(...)):
 
         # Main Node 1: chains_model.ensure_system_tun_chain
         ensure = getattr(cm, "ensure_system_tun_chain", None)
+        apply_mode = getattr(cm, "apply_system_tun_mode", None)
         filled = False
         changed1 = False
         if callable(ensure):
@@ -5200,32 +5549,66 @@ def put_system_tun(body: dict = Body(...)):
                 filled = True
             had1 = systun_chain(ctx.data, slot=1) is not None
             try:
-                c1, changed1 = ensure(ctx.data, ctx.nodes, port=new["port"], enabled=new["enabled"])
-            except Exception:
+                c1, changed1 = _call_ensure_systun(
+                    ensure, ctx.data, ctx.nodes, port=new["port"], enabled=new["enabled"], slot=1,
+                    mode=new["mode"], entry_sets=new["entry_sets"], exit_sets=new["exit_sets"],
+                )
+            except Exception as exc:                 # noqa: BLE001
+                log.warning("put_system_tun(slot=1): ensure_system_tun_chain failed: %s", exc)
+                apply_warnings.append(f"Главный узел 1: ошибка подготовки цепочки ({exc})")
                 c1, changed1 = None, False
+            if (c1 is not None and slot1_mode_changed and new["mode"] != "manual"
+                    and callable(apply_mode)):
+                try:
+                    if apply_mode(ctx.data, c1, ctx.nodes, mode=new["mode"],
+                                  entry_sets=new["entry_sets"], exit_sets=new["exit_sets"], slot=1):
+                        changed1 = True
+                except Exception as exc:             # noqa: BLE001
+                    log.warning("put_system_tun(slot=1): apply_system_tun_mode(%s) failed: %s", new["mode"], exc)
+                    apply_warnings.append(f"Главный узел 1: не удалось применить режим {new['mode']} ({exc})")
             if changed1 and c1 is not None and not had1 and not live():
                 B.rt.set_down(c1["id"])
 
-        # Main Node 2: ensure when enabled, or keep port2 synced if chain2 exists
+        # Main Node 2: ensure when enabled, or keep port2/mode2 synced if chain2 exists
         c2 = systun_chain(ctx.data, slot=2)
         changed2 = False
-        if new["main2_enabled"] or (c2 is not None and port2_changed):
-            c2, changed2 = _ensure_main2(ctx.data, ctx.nodes, new["port2"], new["main2_enabled"])
+        if new["main2_enabled"] or (c2 is not None and (port2_changed or slot2_mode_changed)):
+            c2, changed2 = _ensure_main2(
+                ctx.data, ctx.nodes, new["port2"], new["main2_enabled"],
+                mode=new["mode2"], entry_sets=new["entry_sets2"], exit_sets=new["exit_sets2"],
+                warnings=apply_warnings,
+            )
+            if (c2 is not None and slot2_mode_changed and new["mode2"] != "manual"
+                    and callable(apply_mode)):
+                try:
+                    if apply_mode(ctx.data, c2, ctx.nodes, mode=new["mode2"],
+                                  entry_sets=new["entry_sets2"], exit_sets=new["exit_sets2"], slot=2):
+                        changed2 = True
+                except Exception as exc:             # noqa: BLE001
+                    log.warning("put_system_tun(slot=2): apply_system_tun_mode(%s) failed: %s", new["mode2"], exc)
+                    apply_warnings.append(f"Главный узел 2: не удалось применить режим {new['mode2']} ({exc})")
 
         if changed1 or changed2 or filled:
             ctx.save()
 
-        # Re-read chain2 after save
+        # Re-read chains after save
+        c1 = systun_chain(ctx.data, slot=1)
+        c1_id = c1["id"] if c1 else None
         c2 = systun_chain(ctx.data, slot=2)
         c2_id = c2["id"] if c2 else None
 
         if not live():
+            if c1 is not None and slot1_mode_changed and c1.get("hops"):
+                if B.rt.rt(c1)["state"] in ("up", "starting"):
+                    B.rt.set_up(c1["id"], c1)
             if c2 is not None:
                 if new["main2_enabled"] and c2.get("hops"):
-                    if main2_toggled_on or port2_changed or B.rt.rt(c2)["state"] == "down":
+                    if main2_toggled_on or port2_changed or slot2_mode_changed or B.rt.rt(c2)["state"] == "down":
                         B.rt.set_up(c2["id"], c2)
                 elif main2_toggled_off:
                     B.rt.stop_chain(c2["id"], c2)
+                elif slot2_mode_changed and c2.get("hops") and B.rt.rt(c2)["state"] in ("up", "starting"):
+                    B.rt.set_up(c2["id"], c2)
             # Sync MockRuntime's active Main Node for chains ('@main') immediately
             ctx.data = load_data()
         else:
@@ -5243,30 +5626,42 @@ def put_system_tun(body: dict = Body(...)):
 
     # Live side effects (outside _lock, best-effort, never 500)
     if live():
-        if tun_slot_changed and res.get("enabled"):
+        active_tun_slot = int(res.get("tun_slot") or 1)
+        active_tun_mode_changed = (
+            (active_tun_slot == 1 and slot1_mode_changed)
+            or (active_tun_slot == 2 and slot2_mode_changed)
+        )
+        if (tun_slot_changed or active_tun_mode_changed) and res.get("enabled"):
             try:
                 from main_ui import ctx as mctx
                 mctx.host().call("settings.system_tun_retry", {"force_tick": True})
-            except Exception:                        # noqa: BLE001
-                pass
+            except Exception as exc:                 # noqa: BLE001
+                log.warning("put_system_tun: settings.system_tun_retry failed: %s", exc)
+                apply_warnings.append(f"Не удалось обновить системный TUN ({exc})")
         mod = getattr(B.rt, "client", None) or B.mod
         if mod is not None:
             try:
+                if slot1_mode_changed and c1_id:
+                    mod.refresh()
+                    mod.restart([c1_id])
                 if main2_toggled_on and c2_id:
                     mod.refresh()
                     mod.start(c2_id)
                 elif main2_toggled_off and c2_id:
                     mod.stop(c2_id)
-                elif port2_changed and c2_id and res.get("main2_enabled"):
+                elif (port2_changed or slot2_mode_changed) and c2_id and res.get("main2_enabled"):
                     mod.refresh()
                     mod.restart([c2_id])
                 if chains_slot_changed and affected_live_cids:
                     mod.refresh()
                     mod.restart(affected_live_cids)
-            except Exception:                        # noqa: BLE001
-                pass
+            except Exception as exc:                 # noqa: BLE001
+                log.warning("put_system_tun: mod restart/sync failed: %s", exc)
+                apply_warnings.append(f"Не удалось перезапустить затронутые цепочки ({exc})")
         if B.rt is not None and hasattr(B.rt, "wake"):
             B.rt.wake()
+    if apply_warnings:
+        res["apply_warnings"] = apply_warnings
     return res
 
 
@@ -5393,8 +5788,6 @@ def chain_apps_add(cid: str, body: dict = Body(...)):
     with _lock:
         ctx = Ctx()
         c = ctx.chain(cid)
-        if cm.is_service(c):
-            raise conflict(cm.SERVICE_LOCKED)
         owner_inst, _ = apps_model.find_app(ctx.apps, str(c.get("owner") or ""))
         try:
             app_, _created = apps_model.attach_chain(ctx.apps, cid, str(body.get("exe") or ""),

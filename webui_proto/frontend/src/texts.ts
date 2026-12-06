@@ -299,6 +299,60 @@ export const T = {
   systun_role_tun_active: "Активный TUN",
   systun_role_chains_active: "Для цепочек",
   systun2_locked: "Главный узел 2 нельзя удалить — выключите его в настройках (⚙)",
+  // Main TUN topology mode (manual / 3×VLESS → AWG / 3×AWG → AWG / 2×AWG → 2×AWG)
+  systun_mode_head: (slot: 1 | 2) => (slot === 2 ? "Режим Главного узла 2" : "Режим Главного узла"),
+  systun_mode_counts: (vless: number, awg: number) => `VLESS: ${vless} · AWG: ${awg}`,
+  systun_mode_labels: {
+    manual: "Ручной",
+    triple_vless_awg: "3×VLESS → AWG",
+    triple_awg_awg: "3×AWG → AWG",
+    dual_awg_dual_awg: "2×AWG → 2×AWG",
+  } as Record<string, string>,
+  systun_mode_subs: {
+    manual: "Хопы и резервы настраиваются вручную",
+    triple_vless_awg: "3 входа VLESS (активный + 2 резерва) → выход AWG",
+    triple_awg_awg: "3 входа AWG (активный + 2 резерва) → выход AWG",
+    dual_awg_dual_awg: "2 входа AWG → 2 горячих выхода AWG",
+  } as Record<string, string>,
+  systun_mode_badges: {
+    triple_vless_awg: "Рекомендуется",
+    dual_awg_dual_awg: "Быстрый резерв",
+  } as Record<string, string>,
+  systun_mode_not_ready: "нет узл.",
+  systun_mode_not_ready_toast: "недостаточно подходящих узлов",
+  systun_mode_saved: (slot: 1 | 2, label: string) =>
+    slot === 2 ? `Режим Главного узла 2: ${label}` : `Режим Главного узла: ${label}`,
+  systun_mode_saved_sets_hint: (entryNames: string[], exitNames: string[]) => {
+    const parts: string[] = [];
+    if (entryNames.length) parts.push(`вход: ${entryNames.join(", ")}`);
+    if (exitNames.length) parts.push(`выход: ${exitNames.join(", ")}`);
+    return `Сохранённые наборы для авторежимов — ${parts.join("; ")}`;
+  },
+  systun_mode_clear_sets: "Сбросить наборы",
+  systun_mode_sets_cleared: (slot: 1 | 2) =>
+    slot === 2 ? "Наборы Главного узла 2 сброшены (Авто)" : "Наборы Главного узла сброшены (Авто)",
+  rsv_mode_sets_cleared: (slot: 1 | 2) =>
+    slot === 2 ? "Наборы Резервного узла 2 сброшены (Авто)" : "Наборы Резервного узла сброшены (Авто)",
+  systun_mode_entry: "Вход:",
+  systun_mode_exit: "Выход:",
+  systun_mode_reserve: "резерв",
+  systun_mode_entry_sets: "Наборы для входа",
+  systun_mode_exit_sets: "Наборы для выхода (AWG)",
+  systun_mode_auto_sets: "Авто (все)",
+  systun_mode_auto_sets_tip: "Авто (все подходящие узлы)",
+  systun_mode_sets_saved: (slot: 1 | 2, kind: "entry" | "exit", names: string) => {
+    const target = slot === 2 ? "Главного узла 2" : "Главного узла";
+    const part = kind === "entry" ? "входа" : "выхода";
+    return `Наборы ${part} ${target}: ${names || "Авто (все подходящие)"}`;
+  },
+  rsv_mode_head: (slot: 1 | 2) => (slot === 2 ? "Режим Резервного узла 2" : "Режим Резервного узла"),
+  rsv_mode_saved: (slot: 1 | 2, label: string) =>
+    slot === 2 ? `Режим Резервного узла 2: ${label}` : `Режим Резервного узла: ${label}`,
+  rsv_mode_sets_saved: (slot: 1 | 2, kind: "entry" | "exit", names: string) => {
+    const target = slot === 2 ? "Резервного узла 2" : "Резервного узла";
+    const part = kind === "entry" ? "входа" : "выхода";
+    return `Наборы ${part} ${target}: ${names || "Авто (все подходящие)"}`;
+  },
   // "Напрямую, мимо TUN" (addendum 16.11.2026)
   bypass: "Напрямую, мимо TUN",
   bypass_tip: "При включённом главном узле (TUN на всю систему) звенья цепочки и мосты звена 1 выходят напрямую через физический адаптер, а не через главный узел",

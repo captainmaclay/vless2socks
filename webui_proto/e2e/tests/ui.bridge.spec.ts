@@ -26,6 +26,18 @@ test("bridge panel of a service chain survives switching chains / App.exe page /
     // App.exe page and back, another chain, settings
     await page.getByTestId("btn-apps").click();
     await expect(page.getByTestId("apps-page")).toBeVisible();
+    await expect(page.getByTestId("btn-apps-add")).toBeEnabled();
+    await expect(page.getByTestId("apps-page")).not.toContainText("служебная цепочка On-Bridge: меняется из Обзора");
+    if (round === 0) {
+      await page.getByTestId("btn-apps-add").click();
+      await page.getByTestId("btn-apps-add-name").click();
+      await page.getByTestId("app-name-input").fill("WorkApp.exe");
+      await page.getByTestId("btn-app-name-ok").click();
+      await expect(page.getByTestId("apps-page")).toContainText("WorkApp.exe");
+      await page.getByTestId("btn-app-detach").first().click();
+      await page.getByTestId("dlg-confirm-app-detach").getByRole("button", { name: "Отвязать" }).click();
+      await expect(page.getByTestId("apps-page")).not.toContainText("WorkApp.exe");
+    }
     await page.getByTestId("btn-apps-back").click();
     await selectChain(page, "chain-1");
     await L(page).hop(0).click();

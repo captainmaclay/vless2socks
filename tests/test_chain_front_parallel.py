@@ -71,8 +71,12 @@ class FrontConfigTest(unittest.TestCase):
         self.assertEqual(_ob(cfg, "par-unit-1")["settings"]["servers"], [{"address": "127.0.0.1", "port": 30002}])
         self.assertIsNone(_ob(cfg, "par-unit-2"))                 # only the active unit is the bridge participant
         self.assertEqual(cfg["outbounds"][0]["tag"], "block")      # what no rule takes is dropped
-        self.assertEqual(_bal(cfg, "bal-bridge"), {"tag": "bal-bridge", "selector": ["via-main", "par-"],
-                                                   "strategy": {"type": "roundRobin"}, "fallbackTag": "block"})
+        self.assertEqual(_ob(cfg, "bal-bridge-fb"), {"tag": "bal-bridge-fb", "protocol": "loopback",
+                                                     "settings": {"inboundTag": "bal-bridge-fb"}})
+        self.assertEqual(_bal(cfg, "bal-bridge"), {"tag": "bal-bridge", "selector": ["par-"],
+                                                   "strategy": {"type": "random"}, "fallbackTag": "bal-bridge-fb"})
+        self.assertEqual(_bal(cfg, "bal-bridge-fb"), {"tag": "bal-bridge-fb", "selector": ["via-main"],
+                                                      "strategy": {"type": "random"}, "fallbackTag": "block"})
         self.assertEqual(_bal(cfg, "bal-chain"), {"tag": "bal-chain", "selector": ["unit-1.c"]})
         obs = cfg["burstObservatory"]
         self.assertEqual(obs["subjectSelector"], ["via-main", "par-"])
@@ -254,7 +258,10 @@ class ParallelRunnerTest(tf.RunnerBase):
     def test_starts_the_parallel_front(self):
         cid = self.cid()
         front = self.front_cfg()
-        self.assertEqual(_bal(front, "bal-bridge")["strategy"], {"type": "roundRobin"})
+        self.assertEqual(_bal(front, "bal-bridge"), {"tag": "bal-bridge", "selector": ["par-"],
+                                                     "strategy": {"type": "random"}, "fallbackTag": "bal-bridge-fb"})
+        self.assertEqual(_bal(front, "bal-bridge-fb"), {"tag": "bal-bridge-fb", "selector": ["via-main"],
+                                                        "strategy": {"type": "random"}, "fallbackTag": "block"})
         self.assertEqual(_ob(front, "via-main")["settings"]["servers"][0]["port"], 1888)
         u1 = cf.units(self.chain())[0]
         self.assertEqual(_ob(front, "par-unit-1")["settings"]["servers"][0]["port"], u1["bridge_port"])

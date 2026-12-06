@@ -235,7 +235,9 @@ test("mods ⚙: «Цепочки» - Главный узел, right after it Р�
     const row = page.locator('[data-testid="chain-row"][data-reserve="1"]');
     await expect(row).toHaveCount(1);
     const order = await page.getByTestId("chain-row").evaluateAll((els) => els.map((e) => (e.hasAttribute("data-systun") ? "sys" : e.getAttribute("data-reserve") ? "rsv" : "chain")));
-    expect(order.slice(0, order[0] === "sys" ? 2 : 1)).toEqual(order[0] === "sys" ? ["sys", "rsv"] : ["rsv"]);
+    const firstNonSys = order.findIndex((x) => x !== "sys");
+    expect(firstNonSys).toBeGreaterThanOrEqual(0);
+    expect(order[firstNonSys]).toBe("rsv");
   } finally {
     await request.put("/api/settings/parallel_nodes", { data: { enabled: true } });
   }

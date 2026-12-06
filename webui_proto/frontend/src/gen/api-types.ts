@@ -1064,9 +1064,9 @@ export interface paths {
         get: operations["get_reserve_api_reserve_get"];
         /**
          * Put Reserve
-         * @description {default_all: bool} -> settings "reserve_pool" "default_all" ("Резерв по умолчанию для всех узлов": every level
-         *     without its own reserves takes "@reserve" - the chain "Резервный узел"; each such chain restarts once) ->
-         *     reserve_json. 422 - not a bool / the old pool fields (nodes / auto: the pool became the reserve chain).
+         * @description {default_all?: bool, chain_mode?: manual|triple_vless_awg|triple_awg_awg|dual_awg_dual_awg,
+         *     entry_sets?: [str], exit_sets?: [str]} -> settings "reserve_pool" (n=1) / "reserve2" (n=2) -> reserve_json.
+         *     422 - bad value or the old pool fields (nodes / auto: the pool became the reserve chain).
          */
         put: operations["put_reserve_api_reserve_put"];
         post?: never;
@@ -1120,7 +1120,8 @@ export interface paths {
         get: operations["get_system_tun_api_settings_system_tun_get"];
         /**
          * Put System Tun
-         * @description {enabled?, port?, tun_name?, main2_enabled?, port2?, tun_slot?, chains_slot?} - stored in settings "system_tun".
+         * @description {enabled?, port?, tun_name?, main2_enabled?, port2?, tun_slot?, chains_slot?,
+         *     mode?, entry_sets?, exit_sets?, mode2?, entry_sets2?, exit_sets2?} - stored in settings "system_tun".
          *     422 - bad value/type, 409 - port conflict or selecting slot 2 while main2_enabled is false.
          *     Manages Main Node 1 ("service": "system_tun") and Main Node 2 ("service": "system_tun_2"), and independent
          *     role selection for system TUN (tun_slot) and chains (chains_slot).

@@ -68,6 +68,22 @@ def _is_vpn(nif) -> bool:
         return any(c.owns(nif) for c in app_tun.vpn_clients())
     except Exception:
         return False
+
+
+def system_tun_status() -> Optional[dict]:
+    """Если системный TUN (v2s-system) включён и работает/запускается - вернуть его status(), иначе None.
+    При активном системном TUN отдельный v2s-apps не поднимается: правила приложений выполняет сам v2s-system."""
+    try:
+        import settings_manager
+        if not settings_manager.system_tun_enabled():
+            return None
+        from vless2socks import system_tun
+        st = system_tun.manager().status(probe=False)
+        if isinstance(st, dict) and st.get("state") in ("running", "starting"):
+            return st
+    except Exception:
+        pass
+    return None
 START_GAP = 60.0
 BACKOFF = (30.0, 60.0, 120.0, 300.0)
 WAIT_START_S = 30.0
@@ -111,7 +127,8 @@ class Watcher:
                  chains: Callable[[], Optional[dict]] = load_chains,
                  clock: Callable[[], float] = time.monotonic, sleep: Optional[Callable[[float], Any]] = None,
                  spawn: Callable[[Callable[[], Any]], Any] = _spawn, on_change: Optional[Callable[[], Any]] = None,
-                 log: Optional[Callable[[str], Any]] = None) -> None:
+                 log: Optional[Callable[[str], Any]] = None,
+                 system_tun: Optional[Callable[[], Optional[dict]]] = None) -> None:
         self.tun = tun
         self.host = host
         self.load = load
@@ -121,12 +138,14 @@ class Watcher:
         self.spawn = spawn
         self.on_change = on_change
         self.log = log or (lambda msg: None)
+        self.system_tun = system_tun or system_tun_status
         self._lock = threading.RLock()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._owned = False                      # this mod brought the TUN up (and has not stopped it since)
         self._sig: Optional[list] = None         # signature of the rules of the last start
+        self._delegated_sig: Optional[list] = None  # signature last delegated to system TUN (v2s-system)
         self._started_at: dict[str, float] = {}  # sid -> clock of the last NODE_START
         self._fails = 0
         self._retry_at = 0.0
@@ -136,7 +155,7 @@ class Watcher:
         self._net_wait = False                   # the last start failed because the network is gone (NET_ERRORS)
         self.net_up: Callable[[], bool] = network_up   # tests put a fake here
         self.state: dict[str, Any] = {"result": "", "watcher": False, "tun": "stopped", "msg": "", "error": "",
-                                      "retry_at": 0.0, "apps": [], "host": None, "nodes": None}
+                                      "retry_at": 0.0, "apps": [], "host": None, "nodes": None, "delegated": False}
 
     # ── state for the window ──
     def snapshot(self) -> dict:
@@ -249,12 +268,21 @@ class Watcher:
         except Exception:
             return False
 
+    def _notify_host_refresh(self) -> None:
+        """Сообщить хосту (REFRESH), чтобы v2s-system сразу обновил правила приложений без ожидания тика."""
+        fn = getattr(self.host, "refresh", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception as e:
+                self.log(f"REFRESH: {e}")
+
     def step(self) -> str:
-        """One pass; returns what it did: paused, off, host_down, empty, kept, backoff, started, error, waiting."""
+        """One pass; returns what it did: paused, off, host_down, empty, delegated, kept, backoff, started, error, waiting."""
         with self._lock:
             if self._paused:
                 state, msg = self._tun_state()
-                self._set(result="paused", tun=state, msg=msg)
+                self._set(result="paused", tun=state, msg=msg, delegated=False)
                 return "paused"
             try:
                 data = self.load()
@@ -264,15 +292,18 @@ class Watcher:
             if not data.get("watcher"):
                 if self._owned:
                     self._stop_tun()
+                if self._delegated_sig is not None:
+                    self._delegated_sig = None
+                    self._notify_host_refresh()
                 self._fails, self._retry_at = 0, 0.0
                 state, msg = self._tun_state()
-                self._set(result="off", watcher=False, tun=state, msg=msg, error="", apps=[])
+                self._set(result="off", watcher=False, tun=state, msg=msg, error="", apps=[], delegated=False)
                 return "off"
 
             nodes = self.host.node_list()
             if nodes is None:
                 state, msg = self._tun_state()
-                self._set(result="host_down", watcher=True, tun=state, msg=msg, host=False)
+                self._set(result="host_down", watcher=True, tun=state, msg=msg, host=False, delegated=False)
                 return "host_down"
             self._start_stopped(data, nodes)
 
@@ -285,23 +316,51 @@ class Watcher:
             if not rules:
                 if self._owned:
                     self._stop_tun()
+                if self._delegated_sig is not None:
+                    self._delegated_sig = None
+                    self._notify_host_refresh()
                 state, msg = self._tun_state()
                 self._fails, self._retry_at = 0, 0.0
                 self._set(result="empty", watcher=True, tun=state, msg=msg, error="", apps=[], host=True,
-                          nodes=nodes)
+                          nodes=nodes, delegated=False)
                 return "empty"
 
             labels = [r.label for r in rules]
             sig = apps_model.signature(rules)
+            sys_st = None
+            try:
+                sys_st = self.system_tun()
+            except Exception as e:
+                self.log(f"system_tun check: {e}")
+            if isinstance(sys_st, dict) and sys_st.get("state") in ("running", "starting"):
+                state, _ = self._tun_state()
+                tun_name = str(sys_st.get("tun") or "v2s-system")
+                if self._owned or state in ("running", "starting"):
+                    self.log(f"TUN: активен системный TUN ({tun_name}) - отдельный v2s-apps остановлен")
+                    self._stop_tun()
+                self._fails, self._retry_at = 0, 0.0
+                self._egress_wait, self._net_wait = False, False
+                if sig != self._delegated_sig:
+                    self._delegated_sig = sig
+                    self.log(f"TUN ({tun_name}): " + "; ".join(f"{r.label} -> {r.ports}" for r in rules))
+                    self._notify_host_refresh()
+                self._set(result="delegated", watcher=True, tun=str(sys_st.get("state") or "running"),
+                          msg=f"через системный TUN ({tun_name})", error="", net_wait=False,
+                          apps=labels, host=True, nodes=nodes, delegated=True)
+                return "delegated"
+            self._delegated_sig = None
+
             state, msg = self._tun_state()
             if self._waiting:
-                self._set(result="waiting", watcher=True, tun=state, msg=msg, apps=labels, host=True, nodes=nodes)
+                self._set(result="waiting", watcher=True, tun=state, msg=msg, apps=labels, host=True, nodes=nodes,
+                          delegated=False)
                 return "waiting"
             problem = ""
             if state in ("running", "starting") and sig == self._sig:
                 problem = self._egress_problem() if state == "running" else ""
                 if not problem:
-                    self._set(result="kept", watcher=True, tun=state, msg=msg, apps=labels, host=True, nodes=nodes)
+                    self._set(result="kept", watcher=True, tun=state, msg=msg, apps=labels, host=True, nodes=nodes,
+                              delegated=False)
                     return "kept"
                 self.log(f"TUN: {problem} - restart")
             elif self._egress_wait and self._egress_ready():
@@ -309,11 +368,12 @@ class Watcher:
             if not problem and self._net_wait and state not in ("running", "starting"):
                 if not self.net_up():            # still no network: wait for it, no start, no error colour
                     self._set(result="net_wait", watcher=True, tun=state, msg=msg, apps=labels, host=True,
-                              nodes=nodes)
+                              nodes=nodes, delegated=False)
                     return "net_wait"
                 self._retry_at = 0.0             # the network is back: try at once
             if not problem and self.clock() < self._retry_at:
-                self._set(result="backoff", watcher=True, tun=state, msg=msg, apps=labels, host=True, nodes=nodes)
+                self._set(result="backoff", watcher=True, tun=state, msg=msg, apps=labels, host=True, nodes=nodes,
+                          delegated=False)
                 return "backoff"
             try:
                 self.tun.start(app_rules(rules))
@@ -321,7 +381,8 @@ class Watcher:
                 self._egress_wait = type(e).__name__ == "EgressUnsafe"
                 self._sig = None
                 self._failed(str(e) or type(e).__name__)
-                self._set(result="error", watcher=True, tun="stopped", apps=labels, host=True, nodes=nodes)
+                self._set(result="error", watcher=True, tun="stopped", apps=labels, host=True, nodes=nodes,
+                          delegated=False)
                 return "error"
             self._sig = sig
             self._owned = True
@@ -330,7 +391,7 @@ class Watcher:
             self._net_wait = False
             self.log("TUN: " + "; ".join(f"{r.label} -> {r.ports}" for r in rules))
             self._set(result="started", watcher=True, tun="starting", msg="", error="", net_wait=False, apps=labels,
-                      host=True, nodes=nodes)
+                      host=True, nodes=nodes, delegated=False)
         self.spawn(self._await_start)
         return "started"
 

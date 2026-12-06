@@ -94,7 +94,9 @@ class HostWebSystemTunTest(core.HostTickTest):
     def test_set_enable_port_and_refusals(self):
         d = self.call("settings.system_tun_set", values={"enabled": True, "port": 2777})
         self.assertEqual((d["enabled"], d["port"], d["state"], d["problem"]), (True, 2777, "on", ""))
-        self.assertEqual(sm.get_system_tun(), {"enabled": True, "port": 2777, "tun_name": "v2s-system"})
+        st_got = sm.get_system_tun()
+        self.assertEqual({k: st_got[k] for k in ("enabled", "port", "tun_name")},
+                         {"enabled": True, "port": 2777, "tun_name": "v2s-system"})
         chain = cm.system_tun_chain(self.store["chains"])
         self.assertEqual((chain["port"], d["chain"], d["current"]["sid"]), (2777, chain["id"], "P1"))
         self.check_view(d["direct_set"])
@@ -211,6 +213,200 @@ class HostWebSystemTunTest(core.HostTickTest):
             self.call("settings.system_tun_bypass", chain="chain-99", on=True)
         with self.assertRaises(self.hw.WebError):
             self.call("settings.system_tun_bypass", chain=ch["id"], on="yes")
+
+    def test_system_tun_build_config_with_app_rules(self):
+        from vless2socks import app_tun, system_tun
+
+        plain = system_tun.build_config(system_tun.SystemTunSpec(socks_port=1888, egress="Wi-Fi"))
+        self.assertNotIn("proxy-groups", plain)
+
+        spec = system_tun.SystemTunSpec(
+            socks_port=1888,
+            egress="Wi-Fi",
+            app_rules=[
+                app_tun.AppRule(apps=["ktalk.exe"], ports=[1910, 1030], group="ktalk1"),
+                app_tun.AppRule(apps=["Discord.exe"], ports=[1905], group="discord7"),
+            ],
+        )
+        cfg = system_tun.build_config(spec)
+        proxy_map = {p["name"]: p for p in cfg["proxies"]}
+        self.assertEqual(proxy_map["socks-1910"]["port"], 1910)
+        self.assertEqual(proxy_map["socks-1030"]["port"], 1030)
+        self.assertEqual(proxy_map["socks-1905"]["port"], 1905)
+        self.assertEqual(cfg["proxy-groups"][0]["name"], "app-ktalk1")
+        self.assertEqual(cfg["proxy-groups"][0]["proxies"], ["socks-1910", "socks-1030"])
+        rules = cfg["rules"]
+        idx_ktalk = rules.index("PROCESS-NAME,ktalk.exe,app-ktalk1")
+        idx_disc = rules.index("PROCESS-NAME,Discord.exe,socks-1905")
+        idx_match = rules.index("MATCH,v2s-main")
+        self.assertLess(idx_ktalk, idx_match)
+        self.assertLess(idx_disc, idx_match)
+
+    def test_system_tun_reloads_app_rules_immediately(self):
+        import apps_model
+
+        self.app._sync_tg_chains_sig = lambda *a, **k: None
+        d = self.call("settings.system_tun_set", values={"enabled": True, "port": 1888})
+        self.assertEqual(d["state"], "on")
+        self.app._system_tun_tick()
+        self.wait()
+        self.mod.start.assert_called_once()
+        self.mod.status.return_value = {"state": "running", "running": True, "error": ""}
+        self.app._system_tun_tick()
+        self.wait()
+        self.mod.reload.assert_not_called()
+
+        # Enable apps watcher with ktalk.exe -> P2 (port 1081): triggers immediate reload without waiting 30s gap
+        adata = apps_model.empty()
+        adata["watcher"] = True
+        inst = apps_model.add_instance(adata, "Приложение1")
+        app = apps_model.add_app(adata, inst["id"], "ktalk.exe")
+        apps_model.set_proxies(app, "vless", ["P2"])
+        apps_model.save(adata)
+
+        self.app._system_tun_tick()
+        self.wait()
+        self.assertEqual(self.mod.reload.call_count, 1)
+        reloaded_rules = self.mod.reload.call_args[0][0]["app_rules"]
+        self.assertEqual(len(reloaded_rules), 1)
+        self.assertEqual((reloaded_rules[0].apps, reloaded_rules[0].ports), (["ktalk.exe"], [1081]))
+
+        # Turning apps watcher off clears app_rules immediately
+        adata["watcher"] = False
+        apps_model.save(adata)
+        self.app._system_tun_tick()
+        self.wait()
+        self.assertEqual(self.mod.reload.call_count, 2)
+        self.assertEqual(self.mod.reload.call_args[0][0]["app_rules"], [])
+
+    def _awg_url(self, host: str, port: int = 51830) -> str:
+        import base64
+        from vless2socks.url import AmneziaWGServer
+
+        priv = base64.b64encode(bytes(range(32))).decode()
+        pub = base64.b64encode(bytes(range(1, 33))).decode()
+        return AmneziaWGServer(
+            address=host,
+            port=port,
+            secret_key=priv,
+            peer_public_key=pub,
+            local_address=["10.2.0.2/32"],
+            dns=["10.2.0.1"],
+            awg={"Jc": "3", "Jmin": "1", "Jmax": "3", "S1": "0", "S2": "0", "H1": "1", "H2": "2", "H3": "3", "H4": "4"},
+            remark=host,
+        ).to_url()
+
+    def test_system_tun_resolves_main_hop2_awg_and_direct_awg_into_hosts(self):
+        from vless2socks import system_tun
+
+        self.app._sync_tg_chains_sig = lambda *a, **k: None
+        # Hop 2 AWG nodes of Main Node (active bridged node, set-14 pool member, parallel reserve)
+        awg_ref = self.inst("AWG1", "amneziawg", 1091, "fi2.un1corp.work", url=self._awg_url("fi2.un1corp.work"))
+        awg_ref._bridge_port = 2000  # rides Main Node bridge -> not direct AWG, still must be in hosts!
+        awg_pool = self.inst("AWG2", "amneziawg", 1092, "de1.un1corp.work", url=self._awg_url("de1.un1corp.work"))
+        awg_pool._bridge_port = 2001
+        awg_par = self.inst("AWG3", "amneziawg", 1093, "fi1.un1corp.work", url=self._awg_url("fi1.un1corp.work"))
+        awg_par._bridge_port = 2002
+        # Standalone direct AWG nodes (domain + IP literal)
+        awg_direct = self.inst("AWG4", "amneziawg", 1094, "nl1.un1corp.work", url=self._awg_url("nl1.un1corp.work"))
+        awg_ip = self.inst("AWG5", "amneziawg", 1095, "198.51.100.77", url=self._awg_url("198.51.100.77"))
+        self.app.instances.extend([awg_ref, awg_pool, awg_par, awg_direct, awg_ip])
+
+        # Pre-create Main Node chain with hop 1 = VLESS direct set and hop 2 = AWG pool (set-14 + parallel)
+        data = self.store["chains"]
+        nodes = self.app._system_tun_nodes()
+        chain, _ = cm.ensure_system_tun_chain(data, nodes, port=1888, enabled=True)
+        data.setdefault("sets", []).append({
+            "id": "set-14",
+            "name": "AWG-corp",
+            "type": "amneziawg",
+            "types": ["amneziawg"],
+            "proxies": ["AWG1", "AWG2"],
+        })
+        chain["hops"].append({
+            "kind": "proxy",
+            "ref": "AWG1",
+            "type": "amneziawg",
+            "auto": True,
+            "pool": ["AWG1"],
+            "sets": ["set-14"],
+            "set": "set-14",
+            cm.PARALLEL_KEY: ["AWG3"],
+        })
+        self.store["chains"] = cm.normalize(data)
+
+        dns_map = {
+            "a.example": ["10.1.0.1"],
+            "b.example": ["10.1.0.2"],
+            "fi2.un1corp.work": ["185.10.0.2"],
+            "de1.un1corp.work": ["185.10.0.3"],
+            "fi1.un1corp.work": ["185.10.0.4"],
+            "nl1.un1corp.work": ["185.10.0.5"],
+        }
+        with mock.patch.object(cm, "_resolve_a", side_effect=lambda h: list(dns_map.get(h, []))):
+            self.write(system_tun={"enabled": True, "port": 1888})
+            self.app._system_tun_tick()
+            self.wait()
+            self.mod.start.assert_not_called()  # tick 1 resolved IPs in background
+            self.assertEqual(self.app._system_tun_ips, dns_map)
+
+            self.app._system_tun_tick()
+            self.wait()
+
+        self.mod.start.assert_called_once()
+        spec_kw = self.mod.start.call_args[0][0]
+        self.assertEqual(spec_kw["direct_hosts"], dns_map)
+        self.assertEqual(sorted(spec_kw["direct_domains"]), sorted(dns_map))
+        self.assertNotIn("198.51.100.77", spec_kw["direct_domains"])
+        self.assertNotIn("c.example", spec_kw["direct_domains"])
+
+        # build_config puts every domain in "hosts" and NONE in "nameserver-policy"
+        cfg = system_tun.build_config(system_tun.SystemTunSpec(**spec_kw))
+        self.assertEqual(cfg.get("hosts"), dns_map)
+        self.assertNotIn("nameserver-policy", cfg["dns"])
+
+        # LeakGuard JSON schema stays clean (no non-direct AWG / hop-2 nodes added to direct/pool)
+        lg_state = self.mod.write_leakguard_state.call_args[0][0]
+        self.assertEqual({r["sid"] for r in lg_state["pool"]}, {"P1", "P2"})
+        self.assertEqual({r["sid"] for r in lg_state["direct"]}, {"P1", "P2"})
+
+    def test_system_tun_spec_resolves_missing_direct_domain_on_demand(self):
+        from vless2socks import system_tun
+
+        self.app._sync_tg_chains_sig = lambda *a, **k: None
+        clock = [2000.0]
+        type(self.app)._system_tun_now = staticmethod(lambda: clock[0])
+        self.app._system_tun_ips = {"a.example": ["10.1.0.1"], "b.example": ["10.1.0.2"]}
+
+        awg_new = self.inst("AWG_NEW", "amneziawg", 1096, "nl2.un1corp.work", url=self._awg_url("nl2.un1corp.work"))
+        awg_fail = self.inst("AWG_FAIL", "amneziawg", 1097, "fail.un1corp.work", url=self._awg_url("fail.un1corp.work"))
+        self.app.instances.extend([awg_new, awg_fail])
+
+        calls = []
+
+        def fake_resolve(host):
+            calls.append(host)
+            return ["185.10.0.9"] if host == "nl2.un1corp.work" else []
+
+        setting = {"enabled": True, "port": 1888, "tun_name": "v2s-system"}
+        with mock.patch.object(cm, "_resolve_a", side_effect=fake_resolve):
+            spec1 = self.app._system_tun_spec(setting, self.store["chains"], frozenset({"P1", "P2"}))
+            self.wait()
+            self.assertIn("nl2.un1corp.work", spec1["direct_domains"])
+            self.assertNotIn("nl2.un1corp.work", spec1["direct_hosts"])
+            self.assertEqual(self.app._system_tun_ips.get("nl2.un1corp.work"), ["185.10.0.9"])
+
+            # Second call picks up the resolved IP into direct_hosts and throttles failed domain
+            spec2 = self.app._system_tun_spec(setting, self.store["chains"], frozenset({"P1", "P2"}))
+            self.wait()
+
+        self.assertEqual(spec2["direct_hosts"]["nl2.un1corp.work"], ["185.10.0.9"])
+        self.assertEqual(calls.count("nl2.un1corp.work"), 1)
+        self.assertEqual(calls.count("fail.un1corp.work"), 1)
+
+        cfg = system_tun.build_config(system_tun.SystemTunSpec(**spec2))
+        self.assertEqual(cfg["hosts"]["nl2.un1corp.work"], ["185.10.0.9"])
+        self.assertNotIn("+.nl2.un1corp.work", cfg["dns"].get("nameserver-policy", {}))
 
 
 if __name__ == "__main__":

@@ -80,6 +80,10 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual((vless["network"], vless["security"], vless["wsSettings"]["path"]), ("ws", "tls", "/ws"))
         self.assertEqual(outs["hop2"]["settings"]["id"], UUID)
         self.assertEqual(outs["hop3"]["settings"]["peers"][0]["endpoint"], "203.0.113.7:51820")
+        self.assertEqual(outs["hop3"]["settings"]["mtu"], 1280)
+        wg_small = f"wireguard://{PRIV}:{PUB}@203.0.113.7:51820?address=10.0.0.2/32&mtu=1200#wg"
+        x_small = build(chain(2), 1262, [wg_small], [21001, 21002])
+        self.assertEqual({o["tag"]: o for o in x_small["outbounds"]}["hop2"]["settings"]["mtu"], 1200)
 
         ins = {i["tag"]: i for i in x["inbounds"]}
         self.assertEqual(list(ins), ["chain-in", "chain-http", "probe-1", "probe-2", "probe-3", "probe-4"])

@@ -338,19 +338,23 @@ class GuiAwgStartupGateAndFallbackTest(_Base):
 
     def test_system_tun_spec_direct_programs_only_for_wireproxy(self):
         from vless2socks import system_tun
+        from vless2socks.xray import config_builder
         self.app._system_tun_module = lambda: system_tun
         self.app._system_tun_is_ip = gui.VlessApp._system_tun_is_ip
         spec_fn = gui.VlessApp._system_tun_spec
+        fake_dx = Path("C:/fake/xray-direct.exe")
 
-        # Default (auto / mihomo): direct_programs stays []
-        spec = spec_fn(self.app, {"port": 1888, "tun_name": "v2s-system"}, {}, frozenset())
-        self.assertEqual(spec.direct_programs, [])
+        with mock.patch.object(config_builder, "ensure_direct_xray", return_value=fake_dx):
+            # Default (auto / mihomo): direct_programs contains xray-direct.exe only
+            spec = spec_fn(self.app, {"port": 1888, "tun_name": "v2s-system"}, {}, frozenset())
+            self.assertEqual(spec.direct_programs, [str(fake_dx)])
 
-        # Direct AWG node using awg-wireproxy -> included in direct_programs
-        self.inst.cfg["awg_engine"] = "awg-wireproxy"
-        spec2 = spec_fn(self.app, {"port": 1888, "tun_name": "v2s-system"}, {}, frozenset())
-        self.assertEqual(len(spec2.direct_programs), 1)
-        self.assertTrue(spec2.direct_programs[0].endswith(awg_backends.WIREPROXY_EXE))
+            # Direct AWG node using awg-wireproxy -> included alongside xray-direct.exe
+            self.inst.cfg["awg_engine"] = "awg-wireproxy"
+            spec2 = spec_fn(self.app, {"port": 1888, "tun_name": "v2s-system"}, {}, frozenset())
+            self.assertEqual(len(spec2.direct_programs), 2)
+            self.assertEqual(spec2.direct_programs[0], str(fake_dx))
+            self.assertTrue(spec2.direct_programs[1].endswith(awg_backends.WIREPROXY_EXE))
 
     def test_globe_check_node_uses_probe_awg_tunnel(self):
         self.app._globe_thread = lambda fn: fn()

@@ -1712,7 +1712,6 @@ export async function mockRequest(method: string, path: string, body?: unknown, 
     const list = (apps[c.id] ??= []);
     if (seg.length === 3 && method === "GET") return clone(list);
     if (seg.length === 3 && method === "POST") {
-      if (c.service) throw new ApiError(409, "служебная цепочка On-Bridge: меняется из Обзора");
       const exe = String(b.exe ?? "").trim().split(/[\\/]/).pop() ?? "";
       if (!/\.exe$/i.test(exe)) throw new ApiError(422, "нужно имя .exe");
       if (!list.some((a) => a.sys.toLowerCase() === exe.toLowerCase()))

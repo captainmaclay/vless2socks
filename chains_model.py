@@ -76,6 +76,42 @@ SERVICE_SYSTEM_TUN = "system_tun"
 SERVICE_SYSTEM_TUN_2 = "system_tun_2"
 MAIN_SERVICES = (SERVICE_SYSTEM_TUN, SERVICE_SYSTEM_TUN_2)
 MAIN_SLOTS = (1, 2)
+MAIN_MODE_MANUAL = "manual"
+MAIN_MODE_TRIPLE_VLESS_AWG = "triple_vless_awg"
+MAIN_MODE_TRIPLE_AWG_AWG = "triple_awg_awg"
+MAIN_MODE_DUAL_AWG_DUAL_AWG = "dual_awg_dual_awg"
+MAIN_MODES: tuple[str, ...] = (
+    MAIN_MODE_MANUAL,
+    MAIN_MODE_TRIPLE_VLESS_AWG,
+    MAIN_MODE_TRIPLE_AWG_AWG,
+    MAIN_MODE_DUAL_AWG_DUAL_AWG,
+)
+MAIN_MODE_SPECS: dict[str, dict[str, Any]] = {
+    MAIN_MODE_TRIPLE_VLESS_AWG: {
+        "entry_proto": "vless",
+        "entry_slots": 3,
+        "exit_proto": "amneziawg",
+        "exit_slots": 1,
+    },
+    MAIN_MODE_TRIPLE_AWG_AWG: {
+        "entry_proto": "amneziawg",
+        "entry_slots": 3,
+        "exit_proto": "amneziawg",
+        "exit_slots": 1,
+    },
+    MAIN_MODE_DUAL_AWG_DUAL_AWG: {
+        "entry_proto": "amneziawg",
+        "entry_slots": 2,
+        "exit_proto": "amneziawg",
+        "exit_slots": 2,
+    },
+}
+_MAIN_MODE_LABELS: dict[str, str] = {
+    MAIN_MODE_MANUAL: "Ручной",
+    MAIN_MODE_TRIPLE_VLESS_AWG: "3×VLESS → AWG",
+    MAIN_MODE_TRIPLE_AWG_AWG: "3×AWG → AWG",
+    MAIN_MODE_DUAL_AWG_DUAL_AWG: "2×AWG → 2×AWG",
+}
 SYSTEM_TUN_NAME = "Главный узел"
 SYSTEM_TUN_2_NAME = "Главный узел 2"
 SYSTEM_TUN_SET = "all:vless"                # the OLD hop 1 pool of the main node (replaced by the direct set)
@@ -335,6 +371,8 @@ def normalize(raw: Any) -> dict:
                 _drop_own_reserve(hops, chain)    # never a reserve of itself (the other slot stays)
             if c.get("tun_bypass") is True and not system_tun:     # "Напрямую, мимо TUN" (16.11.2026)
                 chain["tun_bypass"] = True
+            elif c.get("through_main") is True and chain.get(RESERVE_NODE_KEY):
+                chain["through_main"] = True
             if c.get("allow_ru_by") is True:                     # per-chain ⚙: allow RU/BY nodes on all hops
                 chain["allow_ru_by"] = True
             if c.get(TELEGRAM_PROXY_KEY) is True:                # per-chain Telegram Proxy upstream flag
@@ -1070,12 +1108,12 @@ def set_hop_reserve(chain: dict, index: int, on: bool, nodes=()) -> dict:
 
 
 def reserve_pool(hop_: Optional[dict]) -> list[str]:
-    """What a reserved hop holds in reserve: its current proxy, and its pool while auto-pick works (a 🔒 hop holds
-    only the current one - the pool waits for later)."""
+    """What a reserved hop holds in reserve: its current proxy, its parallel reserve proxies, and its pool while
+    auto-pick works (a 🔒 hop holds only the current and parallel ones - the pool waits for later)."""
     h = hop_ or {}
     if not hop_reserve(h):
         return []
-    sids = [str(h.get("ref") or "")]
+    sids = [str(h.get("ref") or "")] + hop_parallel_nodes(h)
     if hop_auto(h):
         sids += _clean_pool(h.get("pool"))
     return _clean_pool(sids)
@@ -1314,11 +1352,13 @@ def parallel_problem(chain: Optional[dict], index: int, front: Optional[bool] = 
                      enabled: Optional[bool] = None) -> str:
     """Why hop `index` cannot run parallel reserve nodes ("" - it can; the stored ones of such a hop are not used).
     Any hop of the row can (18.11.2026); only settings "parallel_nodes" off (`enabled` - its value, None - read)
-    stops them all. `front` - kept for the callers (hop 1 of a front chain runs them in every unit now)."""
+    stops them all — except a Main Node in a managed mode (`!= "manual"`), where parallel slots are part of the mode.
+    `front` - kept for the callers (hop 1 of a front chain runs them in every unit now)."""
     hops = (chain or {}).get("hops") or []
     if not 0 <= index < len(hops):
         return "нет такого звена"
-    if not (parallel_nodes_enabled() if enabled is None else enabled):
+    managed_main = is_system_tun(chain) and system_tun_mode(main_slot(chain)) != MAIN_MODE_MANUAL
+    if not managed_main and not (parallel_nodes_enabled() if enabled is None else enabled):
         return PAR_OFF
     if hops[index].get("kind") not in HOP_KINDS:
         return "звено не поддерживает резервный узел"
@@ -1740,6 +1780,9 @@ def is_reserve_chain(chain: Optional[dict]) -> bool:
     return bool(reserve_slot(chain))
 
 
+is_reserve = is_reserve_chain
+
+
 def reserve_chain(data: Optional[dict], slot: int = 1) -> Optional[dict]:
     """The reserve chain of `slot` in `data` (None - none)."""
     return next((c for c in (data or {}).get("chains", []) if isinstance(c, dict) and reserve_slot(c) == slot), None)
@@ -1955,48 +1998,134 @@ def rsv_of(data: Optional[dict]) -> Any:
     return reserve_chain(data) or False
 
 
+def reserve_mode_settings(slot: int = 1, get: Optional[Callable[..., Any]] = None, raw: Any = None) -> dict[str, Any]:
+    """Normalized managed-mode settings of a reserve chain (`slot` 1 -> settings "reserve_pool", `slot` 2 -> settings
+    "reserve2"): {"mode": manual|triple_vless_awg|triple_awg_awg|dual_awg_dual_awg, "entry_sets": [...],
+    "exit_sets": [...]}."""
+    reserve_id(slot)
+    if raw is None:
+        if get is None:
+            try:
+                import settings_manager
+                get = settings_manager.get_setting
+            except Exception:
+                get = None
+        key = RESERVE2_KEY if slot == 2 else RESERVE_POOL_KEY
+        try:
+            raw = get(key, None) if get is not None else None
+        except Exception:
+            raw = None
+    raw = raw if isinstance(raw, dict) else {}
+    mode = str(raw.get("mode") or MAIN_MODE_MANUAL).strip().lower()
+    if mode not in MAIN_MODES:
+        mode = MAIN_MODE_MANUAL
+    return {
+        "mode": mode,
+        "entry_sets": _clean_pool(raw.get("entry_sets")),
+        "exit_sets": _clean_pool(raw.get("exit_sets")),
+    }
+
+
+def reserve_mode(slot: int = 1, get: Optional[Callable[..., Any]] = None) -> str:
+    """Managed mode of reserve chain `slot` (1 or 2): manual | triple_vless_awg | triple_awg_awg | dual_awg_dual_awg."""
+    return str(reserve_mode_settings(slot, get=get)["mode"])
+
+
+def reserve_mode_sets(slot: int = 1, get: Optional[Callable[..., Any]] = None) -> tuple[list[str], list[str]]:
+    """Optional (entry_sets, exit_sets) configured for reserve chain `slot` (1 or 2)."""
+    st = reserve_mode_settings(slot, get=get)
+    return list(st["entry_sets"]), list(st["exit_sets"])
+
+
+def chain_managed_mode(chain: Optional[dict], get: Optional[Callable[..., Any]] = None) -> str:
+    """Managed topology mode of a Main (slot 1/2) or Reserve (slot 1/2) chain, or `manual` for all other chains."""
+    if not isinstance(chain, dict):
+        return MAIN_MODE_MANUAL
+    ms = main_slot(chain)
+    if ms:
+        return system_tun_mode(ms, get=get)
+    rs = reserve_slot(chain)
+    if rs:
+        return reserve_mode(rs, get=get)
+    return MAIN_MODE_MANUAL
+
+
 def ensure_reserve_chain(data: dict, nodes=(), enabled: Optional[bool] = None, pool: Optional[dict] = None,
-                         create: bool = True, slot: int = 1) -> tuple[Optional[dict], bool]:
+                         create: bool = True, slot: int = 1, *, mode: Optional[str] = None,
+                         entry_sets: Optional[Iterable[str]] = None,
+                         exit_sets: Optional[Iterable[str]] = None) -> tuple[Optional[dict], bool]:
     """The chain "Резервный узел" (slot 1) / "Резервный узел 2" (slot 2): made on the first switch-on (`enabled` -
     the result of its switch, None - reserve_settings(slot); `create`), once, never removed (hidden while off).
     Slot 1: a new chain takes over the old "reserve_pool" "nodes" (`pool`, None - read; nodes NODE_LIST drops
     unknown ones when given): hop 1 - the first node (pool "auto" - an auto hop over all of them), a failover
     sub-chain per next node in priority order; an empty pool - a chain without hops (the user builds it). Slot 2:
-    no migration, no hops. "Прямой режим" on (the reserve never rides the main node it may back up). Returns (the
-    chain or None, changed); the caller clears "reserve_pool" "nodes" after a migration (reserve_migrated)."""
+    no migration, no hops. "Прямой режим" on (the reserve never rides the main node it may back up). When a managed
+    mode (`triple_vless_awg`, `triple_awg_awg`, `dual_awg_dual_awg`) is configured for `slot`, applies/maintains
+    its 2-hop topology via `apply_reserve_mode`. Returns (the chain or None, changed); the caller clears
+    "reserve_pool" "nodes" after a migration (reserve_migrated)."""
     reserve_id(slot)
     if enabled is None:
         enabled = parallel_nodes_enabled() if slot == 1 else reserve_settings(slot)["enabled"]
     chain = reserve_chain(data, slot)
-    if chain is not None or not (enabled and create):
-        return chain, False
-    sids: list[str] = []
-    if slot == 1:
-        pool = reserve_pool_settings() if pool is None else pool
-        sids = [s for s in pool.get("nodes") or []
-                if s not in RESERVE_IDS and (not nodes or _node(nodes, s) is not None)]
-    hops: list[dict] = []
-    if sids:
-        first: dict = {"kind": "proxy", "ref": sids[0]}
-        if (pool or {}).get("auto"):
-            first.update(auto=True, pool=list(sids))
-        hops.append(first)
-    taken = {c.get("name", "") for c in data.get("chains", [])}
-    chain = new_chain(data, hops=hops, name=_free_name(reserve_text(slot, "name"), taken), auto=True)
-    chain.update(named=True, owner="", tun_bypass=True)
-    chain[RESERVE_NODE_KEY] = True if slot == 1 else slot
-    if len(sids) > 1:
-        chain["unit"] = {"id": "unit-1", "port": 0, "bridge_port": 0}
-        chain["subs"] = [{"id": f"unit-{k}", "ref": s, "port": 0, "bridge_port": 0,
-                          "hop": {"kind": "proxy", "ref": s}, "par_own": True} for k, s in enumerate(sids[1:], 2)]
-    return chain, True
+    made = False
+    if chain is None:
+        if not (enabled and create):
+            return None, False
+        sids: list[str] = []
+        if slot == 1:
+            pool = reserve_pool_settings() if pool is None else pool
+            sids = [s for s in pool.get("nodes") or []
+                    if s not in RESERVE_IDS and (not nodes or _node(nodes, s) is not None)]
+        hops: list[dict] = []
+        if sids:
+            first: dict = {"kind": "proxy", "ref": sids[0]}
+            if (pool or {}).get("auto"):
+                first.update(auto=True, pool=list(sids))
+            hops.append(first)
+        taken = {c.get("name", "") for c in data.get("chains", [])}
+        chain = new_chain(data, hops=hops, name=_free_name(reserve_text(slot, "name"), taken), auto=True)
+        chain.update(named=True, owner="", tun_bypass=True)
+        chain[RESERVE_NODE_KEY] = True if slot == 1 else slot
+        if len(sids) > 1:
+            chain["unit"] = {"id": "unit-1", "port": 0, "bridge_port": 0}
+            chain["subs"] = [{"id": f"unit-{k}", "ref": s, "port": 0, "bridge_port": 0,
+                              "hop": {"kind": "proxy", "ref": s}, "par_own": True} for k, s in enumerate(sids[1:], 2)]
+        made = True
+    eff_mode = (
+        str(mode).strip().lower() if mode is not None
+        else (str((pool or {}).get("mode") or "").strip().lower()
+              if isinstance(pool, dict) and "mode" in pool else reserve_mode(slot))
+    )
+    changed = made
+    if eff_mode in MAIN_MODE_SPECS:
+        eff_en = (
+            entry_sets if entry_sets is not None
+            else ((pool or {}).get("entry_sets") if isinstance(pool, dict) and "entry_sets" in pool else None)
+        )
+        eff_ex = (
+            exit_sets if exit_sets is not None
+            else ((pool or {}).get("exit_sets") if isinstance(pool, dict) and "exit_sets" in pool else None)
+        )
+        changed = apply_reserve_mode(
+            data, chain, nodes, mode=eff_mode, entry_sets=eff_en, exit_sets=eff_ex, slot=slot,
+        ) or changed
+    return chain, changed
 
 
 def reserve_migrated(pool: Optional[dict]) -> dict:
     """settings "reserve_pool" after the migration into the reserve chain: the nodes are gone (the chain holds them),
-    "default_all" stays."""
+    "default_all" (and any configured managed mode/sets) stays."""
     p = pool or {}
-    return {"nodes": [], "auto": False, "default_all": p.get("default_all") is True}
+    out: dict[str, Any] = {"nodes": [], "auto": False, "default_all": p.get("default_all") is True}
+    if p.get("mode") in MAIN_MODES and p.get("mode") != MAIN_MODE_MANUAL:
+        out["mode"] = str(p["mode"])
+    en = _clean_pool(p.get("entry_sets"))
+    ex = _clean_pool(p.get("exit_sets"))
+    if en:
+        out["entry_sets"] = en
+    if ex:
+        out["exit_sets"] = ex
+    return out
 
 
 def apply_reserve(chain: dict, hop: Optional[int] = None, unit: Optional[str] = None, add: bool = True,
@@ -2068,16 +2197,58 @@ def parallel_refs(chain: Optional[dict]) -> list[tuple[int, str]]:
     return out
 
 
-def reserve_owner(data: Optional[dict], sid: str, ids: Optional[Iterable[str]] = None) -> str:
-    """The chain that holds proxy `sid` in reserve by the data: the FIRST chain (data order) with a reserved hop
-    whose reserve_pool has it ("" - none). `ids` - only those chains count (e.g. the ones kept up)."""
+def _reserve_active_sids(hop_: Optional[dict]) -> list[str]:
+    """Active proxy(ies) of a reserved hop: its current `ref` and `parallel` members (excluding dormant `pool`)."""
+    h = hop_ or {}
+    if not hop_reserve(h):
+        return []
+    return _clean_pool([str(h.get("ref") or "")] + hop_parallel_nodes(h))
+
+
+def _hop1_entry_sids(data: Optional[dict], exclude_cid: str = "", ids: Optional[Iterable[str]] = None) -> set[str]:
+    """Proxies actively ridden as hop-1 entry (`ref` + `parallel`) by OTHER chains (so a dormant pool candidate of
+    another chain's reserved hop never reserves and stops a live entry AWG node)."""
     keep = None if ids is None else set(ids)
-    for c in (data or {}).get("chains", []):
-        if keep is not None and c.get("id") not in keep:
+    out: set[str] = set()
+    for c in (data or {}).get("chains", []) if isinstance(data, dict) else []:
+        if not isinstance(c, dict):
             continue
+        cid = str(c.get("id") or "")
+        if (exclude_cid and cid == exclude_cid) or (keep is not None and cid not in keep):
+            continue
+        hops = c.get("hops") or []
+        if hops and isinstance(hops[0], dict) and hops[0].get("kind") == "proxy":
+            ref = str(hops[0].get("ref") or "").strip()
+            if ref and not ref.startswith("@"):
+                out.add(ref)
+            for s in hop_parallel_nodes(hops[0]):
+                out.add(s)
+    return out
+
+
+def reserve_owner(data: Optional[dict], sid: str, ids: Optional[Iterable[str]] = None) -> str:
+    """The chain that holds proxy `sid` in reserve by the data ("" - none).
+    Two-tier priority:
+    1. Active `ref` / `parallel` of a reserved hop (first chain in data order) ALWAYS wins over another chain's
+       dormant auto-pick `pool` candidate.
+    2. Dormant `pool` candidates (first chain in data order), skipping proxies actively ridden as hop-1 entry of
+       another chain."""
+    sid = str(sid or "").strip()
+    if not sid or not isinstance(data, dict):
+        return ""
+    keep = None if ids is None else set(ids)
+    chains = [c for c in data.get("chains", []) if isinstance(c, dict) and (keep is None or c.get("id") in keep)]
+    for c in chains:
+        for h in c.get("hops") or []:
+            if sid in _reserve_active_sids(h):
+                return str(c.get("id") or "")
+    for c in chains:
+        cid = str(c.get("id") or "")
         for h in c.get("hops") or []:
             if sid in reserve_pool(h):
-                return str(c.get("id") or "")
+                if sid in _hop1_entry_sids(data, exclude_cid=cid, ids=ids):
+                    break
+                return cid
     return ""
 
 
@@ -2118,17 +2289,23 @@ def reserve_problem(sid: str, nodes=(), apps_data=None, data=None, cid: str = ""
     if labels:
         return "стоит в подгруппе приложения " + ", ".join(labels) + ": не резервируется"
     if data is not None:
-        for c in data.get("chains", []):
-            if c.get("id") == cid:
-                break                               # only an EARLIER chain owns it (one owner, data order)
-            if any(sid in reserve_pool(h) for h in c.get("hops") or []):
-                return f"зарезервирован цепочкой {c.get('name') or c.get('id')}"
+        owner = reserve_owner(data, sid)
+        if owner and owner != cid:
+            oc = find(data, owner) or {}
+            return f"зарезервирован цепочкой {oc.get('name') or owner}"
+        if cid:
+            own_c = find(data, cid)
+            own_active = own_c is not None and any(sid in _reserve_active_sids(h) for h in own_c.get("hops") or [])
+            if not own_active and sid in _hop1_entry_sids(data, exclude_cid=cid):
+                return "используется как вход другой цепочки: не резервируется"
     r = reserved_of(node)
     if r and r.get("chain") != cid:
-        other = find(data or {}, str(r["chain"])) if data is not None else None
-        held = other is not None and any(sid in reserve_pool(h) for h in other.get("hops") or [])
-        if data is None or held:
-            return f"зарезервирован цепочкой {r.get('name') or (other or {}).get('name') or r['chain']}"
+        if data is None:
+            return f"зарезервирован цепочкой {r.get('name') or r['chain']}"
+        rc_id = str(r["chain"])
+        if reserve_owner(data, sid) == rc_id:
+            other = find(data, rc_id) or {}
+            return f"зарезервирован цепочкой {r.get('name') or other.get('name') or rc_id}"
     return ""
 
 
@@ -2144,18 +2321,29 @@ def _reserved_by_other(sid: str, node: Optional[dict], data: Optional[dict], cid
 
 
 def reserved_sids(data: dict, nodes=(), apps_data=None, ids: Optional[Iterable[str]] = None) -> dict[str, str]:
-    """{sid: chain id} - what the chains hold in reserve: the reserve_pool of every reserved hop of the chains
-    `ids` (None - every chain; the Watcher passes the ones it keeps up), minus the proxies with a reserve_problem
-    (System_Proxy, an application subgroup, an earlier owner...). One owner per proxy."""
+    """{sid: chain id} - what the chains hold in reserve: two-pass ownership (active `ref`+`parallel` first, then
+    dormant `pool` candidates that are not actively ridden as hop-1 entry of another chain), minus any proxy with a
+    reserve_problem. One owner per proxy."""
     keep = None if ids is None else set(ids)
+    chains = [c for c in (data or {}).get("chains", [])
+              if isinstance(c, dict) and (keep is None or str(c.get("id") or "") in keep)]
     out: dict[str, str] = {}
-    for c in (data or {}).get("chains", []):
+    # Pass 1: active ref + parallel of reserved hops
+    for c in chains:
         cid = str(c.get("id") or "")
-        if keep is not None and cid not in keep:
-            continue
+        for h in c.get("hops") or []:
+            for sid in _reserve_active_sids(h):
+                if sid in out:
+                    continue
+                if not reserve_problem(sid, nodes, apps_data, data, cid):
+                    out[sid] = cid
+    # Pass 2: dormant pool candidates of reserved hops (never stealing another chain's active ref or hop-1 entry)
+    for c in chains:
+        cid = str(c.get("id") or "")
+        other_entries = _hop1_entry_sids(data, exclude_cid=cid, ids=ids)
         for h in c.get("hops") or []:
             for sid in reserve_pool(h):
-                if sid in out:
+                if sid in out or sid in other_entries:
                     continue
                 if not reserve_problem(sid, nodes, apps_data, data, cid):
                     out[sid] = cid
@@ -4563,6 +4751,37 @@ def _system_tun_setting(get: Optional[Callable[..., Any]] = None) -> dict:
     return settings_manager.normalize_system_tun(get(settings_manager.SYSTEM_TUN_KEY, None))
 
 
+def _norm_system_tun_setting(setting: Optional[dict], get: Optional[Callable[..., Any]] = None) -> dict:
+    if setting is None:
+        return _system_tun_setting(get)
+    try:
+        import settings_manager
+        return settings_manager.normalize_system_tun(setting)
+    except Exception:
+        return dict(setting) if isinstance(setting, dict) else {}
+
+
+def system_tun_mode(slot: int = 1, get: Optional[Callable[..., Any]] = None) -> str:
+    """Configured mode for Main Node `slot` (1 or 2): manual | triple_vless_awg | triple_awg_awg | dual_awg_dual_awg."""
+    try:
+        st = _system_tun_setting(get)
+        val = str(st.get("mode2" if slot == 2 else "mode") or "").strip().lower()
+        return val if val in MAIN_MODES else MAIN_MODE_MANUAL
+    except Exception:
+        return MAIN_MODE_MANUAL
+
+
+def system_tun_mode_sets(slot: int = 1, get: Optional[Callable[..., Any]] = None) -> tuple[list[str], list[str]]:
+    """(entry_sets, exit_sets) configured for Main Node `slot` (1 or 2)."""
+    try:
+        st = _system_tun_setting(get)
+        ek = "entry_sets2" if slot == 2 else "entry_sets"
+        xk = "exit_sets2" if slot == 2 else "exit_sets"
+        return _clean_pool(st.get(ek)), _clean_pool(st.get(xk))
+    except Exception:
+        return [], []
+
+
 def system_tun_on(get: Optional[Callable[..., Any]] = None) -> bool:
     """settings.json "system_tun" "enabled" (off by default; False when the settings cannot be read)."""
     try:
@@ -4673,19 +4892,25 @@ def system_tun_chains(data: Optional[dict]) -> list[dict]:
 def tun_main_chain(data: Optional[dict], get: Optional[Callable[..., Any]] = None) -> Optional[dict]:
     """Main Node chain currently selected to drive the system TUN (falls back to slot 1 if slot 2 missing)."""
     if tun_main_slot(get) == 2:
-        c2 = system_tun_chain(data, slot=2)
+        try:
+            c2 = system_tun_chain(data, slot=2)
+        except TypeError:
+            c2 = None
         if c2 is not None:
             return c2
-    return system_tun_chain(data, slot=1)
+    return system_tun_chain(data)
 
 
 def chains_main_chain(data: Optional[dict], get: Optional[Callable[..., Any]] = None) -> Optional[dict]:
     """Main Node chain currently selected to drive Chains (falls back to slot 1 if slot 2 missing)."""
     if chains_main_slot(get) == 2:
-        c2 = system_tun_chain(data, slot=2)
+        try:
+            c2 = system_tun_chain(data, slot=2)
+        except TypeError:
+            c2 = None
         if c2 is not None:
             return c2
-    return system_tun_chain(data, slot=1)
+    return system_tun_chain(data)
 
 
 def system_tun_label(chain: Optional[dict], port: int = 0) -> str:
@@ -4816,11 +5041,869 @@ def apply_direct_probe(data: dict, results: dict, nodes=()) -> dict:
     return {"added": added, "removed": removed, "alive": len(alive), "outage": outage, "changed": bool(changed)}
 
 
-def system_tun_problem(data: Optional[dict], nodes=(), slot: Optional[int] = None) -> str:
-    """Why the main node (and the system TUN) cannot come up ("" - it can): the direct set is empty - NO_DIRECT;
-    the chain is not made yet."""
-    target = int(slot) if slot in MAIN_SLOTS else (tun_main_slot() if main2_enabled() else 1)
+def _extract_host(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        try:
+            h = urllib.parse.urlsplit(s).hostname
+            if h:
+                return h.strip().lower()
+        except Exception:
+            pass
+    if s.startswith("["):
+        end = s.find("]")
+        if end > 1:
+            return s[1:end].strip().lower()
+    if s.count(":") == 1:
+        host, port = s.rsplit(":", 1)
+        if port.isdigit():
+            s = host
+    return s.strip().lower()
+
+
+def _node_host(node: Any) -> str:
+    """Extract lowercase host/IP (without port) from `node` (`host`, `server`, or `url`), falling back to
+    `server_key` (the NODE_LIST server hash when raw host/url is omitted), else ''."""
+    if not isinstance(node, dict):
+        return ""
+    for key in ("host", "server", "url"):
+        val = node.get(key)
+        if isinstance(val, str) and val.strip():
+            h = _extract_host(val)
+            if h:
+                return h
+    sk = node.get("server_key")
+    if isinstance(sk, str) and sk.strip():
+        h = _extract_host(sk) if "://" in sk else sk.strip().lower()
+        if h:
+            return h
+    return ""
+
+
+def _pick_distinct_sids(
+    candidates: Iterable[str],
+    count: int,
+    nodes=(),
+    *,
+    exclude_sids: Iterable[str] = (),
+    exclude_hosts: Iterable[str] = (),
+    keep: Iterable[str] = (),
+) -> list[str]:
+    """Pick up to `count` proxy sids from `candidates`:
+    - preserves valid `keep` first (avoiding churn on a live chain), then `running=True` + `healthy=True`,
+      then other `running=True` (unknown health before explicitly `healthy=False`), then stopped;
+    - Pass 1 prefers distinct hosts (excluding `exclude_hosts`);
+    - Pass 2 fills remaining slots with distinct sids when there are fewer distinct hosts (preferring non-excluded
+      hosts first), gracefully degrading when fewer than `count` candidates exist."""
+    if count <= 0:
+        return []
+    excl_sids = {str(s).strip() for s in (exclude_sids or ()) if str(s or "").strip()}
+    excl_hosts = {str(h).strip().lower() for h in (exclude_hosts or ()) if str(h or "").strip()}
+    ordered = [s for s in _clean_pool(list(candidates or ())) if s not in excl_sids]
+    if not ordered:
+        return []
+    cand_set = set(ordered)
+    keep_list = [s for s in _clean_pool(list(keep or ())) if s in cand_set]
+    keep_set = set(keep_list)
+    rest = [s for s in ordered if s not in keep_set]
+
+    def _node_rank(sid: str) -> int:
+        n = _node(nodes, sid) or {}
+        if not n.get("running"):
+            return 3
+        h = n.get("healthy")
+        if h is True:
+            return 0
+        if h is False:
+            return 2
+        return 1
+
+    priority = keep_list + sorted(rest, key=_node_rank)
+
+    picked: list[str] = []
+    picked_set: set[str] = set()
+    used_hosts: set[str] = set(excl_hosts)
+
+    for sid in priority:
+        if len(picked) >= count:
+            break
+        host = _node_host(_node(nodes, sid))
+        if host and host in used_hosts:
+            continue
+        picked.append(sid)
+        picked_set.add(sid)
+        if host:
+            used_hosts.add(host)
+
+    if len(picked) < count:
+        for sid in priority:
+            if len(picked) >= count:
+                break
+            if sid in picked_set:
+                continue
+            host = _node_host(_node(nodes, sid))
+            if host and host in excl_hosts:
+                continue
+            picked.append(sid)
+            picked_set.add(sid)
+
+    if len(picked) < count:
+        for sid in priority:
+            if len(picked) >= count:
+                break
+            if sid in picked_set:
+                continue
+            picked.append(sid)
+            picked_set.add(sid)
+
+    return picked
+
+
+def _valid_mode_sets(data: Optional[dict], set_ids: Iterable[str], proto: str) -> list[str]:
+    out: list[str] = []
+    for sid in _clean_set_ids(set_ids):
+        if not _set_ref_ok(sid):
+            continue
+        st = find_set(data, sid)
+        if st is None:
+            continue
+        if proto in _clean_types(st) and sid not in out:
+            out.append(sid)
+    return out
+
+
+def _has_existing_mode_sets(data: Optional[dict], set_ids: Iterable[str]) -> bool:
+    """True when at least one id in `set_ids` resolves to an existing user or built-in set."""
+    for sid in _clean_set_ids(set_ids):
+        if _set_ref_ok(sid) and find_set(data, sid) is not None:
+            return True
+    return False
+
+
+def _mode_sets_incompatible(data: Optional[dict], set_ids: Iterable[str], proto: str) -> bool:
+    """True when `set_ids` is non-empty and contains existing set(s), yet NONE of them supports `proto`."""
+    req = _clean_set_ids(set_ids)
+    if not req:
+        return False
+    if _valid_mode_sets(data, req, proto):
+        return False
+    return _has_existing_mode_sets(data, req)
+
+
+def _mode_candidates(
+    data: Optional[dict],
+    nodes,
+    proto: str,
+    set_ids: Iterable[str] = (),
+    *,
+    prefer_direct: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Return `(candidates, valid_sets)` for a managed mode hop of protocol `proto`.
+    When `set_ids` contains existing set(s) yet none supports `proto` (e.g. a saved VLESS-only set after switching
+    to an AWG-entry mode), falls back to protocol default candidates instead of returning empty.
+    Explicit compatible-proto sets with 0 matching nodes or entirely deleted/missing sets still return `([], ...)`."""
+    req_sets = _clean_set_ids(set_ids)
+    known = {str(n.get("sid") or "") for n in (nodes or ()) if isinstance(n, dict) and n.get("sid")} if nodes else None
+    if req_sets:
+        valid = _valid_mode_sets(data, req_sets, proto)
+        if valid:
+            union = set_union(data, valid, nodes, types=[proto])
+            if known is not None:
+                union = [s for s in union if s in known]
+            return _clean_pool(union), valid
+        if not _has_existing_mode_sets(data, req_sets):
+            return [], []
+        # Protocol-incompatible saved sets: fall back to protocol defaults instead of returning empty.
+    all_proto = _proto_sids(nodes, proto)
+    if prefer_direct and proto == DIRECT_SET_TYPE:
+        ds = direct_set_sids(data, nodes)
+        extra = [s for s in all_proto if s not in set(ds)]
+        return _clean_pool(ds + extra), []
+    return all_proto, []
+
+
+def _mode_missing_reason(mode: str, en_cands: list[str], ex_cands: list[str],
+                         entry_sets: Iterable[str] = (), exit_sets: Iterable[str] = ()) -> str:
+    label = _MAIN_MODE_LABELS.get(mode, mode)
+    has_en_sets = bool(_clean_set_ids(entry_sets))
+    has_ex_sets = bool(_clean_set_ids(exit_sets))
+    if mode == MAIN_MODE_TRIPLE_VLESS_AWG:
+        if not en_cands and not ex_cands:
+            return f"Для режима {label} нужен минимум 1 узел VLESS и 1 узел AWG"
+        if not en_cands:
+            return f"Для режима {label} нужен минимум 1 узел VLESS" + (" в выбранных наборах входа" if has_en_sets else "")
+        return f"Для режима {label} нужен минимум 1 узел AWG" + (" в выбранных наборах выхода" if has_ex_sets else "")
+    if has_en_sets or has_ex_sets:
+        if not en_cands:
+            return f"Для режима {label} нужен минимум 1 узел AWG в выбранных наборах входа"
+        if not ex_cands:
+            return f"Для режима {label} нужен минимум 1 узел AWG в выбранных наборах выхода"
+        return f"Для режима {label} нужно минимум 2 разных узла AWG (вход и выход)"
+    return f"Для режима {label} нужно минимум 2 узла AWG (вход и выход)"
+
+
+def _mode_achievable_counts(en_cands: list[str], ex_cands: list[str], en_slots: int, ex_slots: int) -> tuple[bool, int, int]:
+    en_set, ex_set = set(en_cands), set(ex_cands)
+    total_union = len(en_set | ex_set)
+    if not en_set or not ex_set or total_union < 2:
+        return False, 0, 0
+    en_only = len(en_set - ex_set)
+    ex_only = len(ex_set - en_set)
+    shared_n = len(en_set & ex_set)
+    if total_union >= en_slots + ex_slots:
+        need_sh = max(0, ex_slots - ex_only)
+    else:
+        need_sh = max(0, 1 - ex_only)
+    got_en = min(en_slots, en_only + max(0, shared_n - need_sh))
+    got_ex = min(ex_slots, total_union - got_en, len(ex_set))
+    return (got_en >= 1 and got_ex >= 1), got_en, got_ex
+
+
+def _collect_peer_sids_hosts(
+    chains: Iterable[Optional[dict]], nodes=(),
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Collect (entry_sids, entry_hosts, exit_sids, exit_hosts) across hop 0 & hop 1 (ref + parallel) of peer chains
+    so Main Node 2 / Reserve 1 / Reserve 2 prefer independent servers when available."""
+    en_sids: list[str] = []
+    en_hosts: list[str] = []
+    ex_sids: list[str] = []
+    ex_hosts: list[str] = []
+    for c in chains:
+        if not isinstance(c, dict):
+            continue
+        hops = c.get("hops") or []
+        if len(hops) >= 1 and isinstance(hops[0], dict) and hops[0].get("kind") == "proxy":
+            for sid in _clean_pool([str(hops[0].get("ref") or "")] + hop_parallel_nodes(hops[0])):
+                if sid not in en_sids:
+                    en_sids.append(sid)
+                h = _node_host(_node(nodes, sid))
+                if h and h not in en_hosts:
+                    en_hosts.append(h)
+        if len(hops) >= 2 and isinstance(hops[1], dict) and hops[1].get("kind") == "proxy":
+            for sid in _clean_pool([str(hops[1].get("ref") or "")] + hop_parallel_nodes(hops[1])):
+                if sid not in ex_sids:
+                    ex_sids.append(sid)
+                h = _node_host(_node(nodes, sid))
+                if h and h not in ex_hosts:
+                    ex_hosts.append(h)
+    return tuple(en_sids), tuple(en_hosts), tuple(ex_sids), tuple(ex_hosts)
+
+
+def _reserved_by_other_chains(data: Optional[dict], chain: Optional[dict], cid: str = "") -> set[str]:
+    """Proxy sids actively held by `reserve=True` hops (`ref` + `parallel`) of OTHER chains (excluding dormant pool
+    candidates so chains sharing an AWG set can cleanly partition keys)."""
+    own_id = str(cid or (chain or {}).get("id") or "")
+    out: set[str] = set()
+    for c in (data or {}).get("chains", []) if isinstance(data, dict) else []:
+        if not isinstance(c, dict) or (chain is not None and c is chain) or (own_id and str(c.get("id") or "") == own_id):
+            continue
+        for h in (c.get("hops") or [])[1:]:
+            if isinstance(h, dict) and hop_reserve(h):
+                for sid in _reserve_active_sids(h):
+                    out.add(sid)
+    return out
+
+
+def _filter_mode_hop_candidates(
+    data: Optional[dict],
+    nodes,
+    chain: Optional[dict],
+    entry_proto: str,
+    exit_proto: str,
+    en_cands: list[str],
+    ex_cands: list[str],
+    *,
+    cid: str = "",
+    apps=None,
+) -> tuple[list[str], list[str]]:
+    """Filter out watcher-held, other-chain-reserved, and unreservable candidates for managed mode hops."""
+    eff_cid = str(cid or (chain or {}).get("id") or "")
+    other_reserved = _reserved_by_other_chains(data, chain, cid=eff_cid)
+    en_out = [s for s in en_cands if not watcher_hold(s)]
+    if entry_proto in RESERVE_PROTOS and other_reserved:
+        en_out = [s for s in en_out if s not in other_reserved]
+    other_entries = _hop1_entry_sids(data) if (not eff_cid and isinstance(data, dict)) else set()
+    ex_out = [
+        s for s in ex_cands
+        if not watcher_hold(s)
+        and s not in other_reserved
+        and s not in other_entries
+        and not reserve_problem(s, nodes, apps, data, eff_cid)
+    ]
+    return en_out, ex_out
+
+
+def _apply_managed_chain_mode(
+    data: dict,
+    chain: dict,
+    nodes=(),
+    *,
+    mode: str,
+    entry_sets: Iterable[str] = (),
+    exit_sets: Iterable[str] = (),
+    deprio_chains: Iterable[Optional[dict]] = (),
+    apps=None,
+) -> bool:
+    """Shared 2-hop topology builder for managed modes (`triple_vless_awg`, `triple_awg_awg`, `dual_awg_dual_awg`)
+    used by Main Node 1, Main Node 2, Reserve Node 1, and Reserve Node 2.
+    - Excludes watcher-held nodes, AWG keys reserved by other chains (`_reserved_by_other_chains`), and exits with
+      `reserve_problem(...)` without ever falling back to other chains' reserved keys.
+    - Prioritizes VLESS `direct_set` members even inside user-selected `entry_sets`, while protecting an already
+      working/running VLESS ref on an established managed chain (even in `fallback_vless`).
+    - Keeps `hop1["pool"]` scoped strictly to the picked exit key(s) (never monopolizing an entire AWG set) and
+      leaves `sets` off managed hops so `sync_sets` never expands `hop1["pool"]` or ping-pongs `hop0["pool"]`."""
+    if not isinstance(chain, dict):
+        return False
+    mode = str(mode or "").strip().lower()
+    if mode == MAIN_MODE_MANUAL or mode not in MAIN_MODE_SPECS:
+        return False
+    spec = MAIN_MODE_SPECS[mode]
+    entry_proto = spec["entry_proto"]
+    entry_slots = int(spec["entry_slots"])
+    exit_proto = spec["exit_proto"]
+    exit_slots = int(spec["exit_slots"])
+    cid = str(chain.get("id") or "")
+
+    req_entry_sets = _clean_set_ids(entry_sets)
+    raw_entry_cands, valid_entry_sets = _mode_candidates(
+        data, nodes, entry_proto, req_entry_sets, prefer_direct=(entry_proto == DIRECT_SET_TYPE)
+    )
+    raw_exit_cands, _valid_exit_sets = _mode_candidates(data, nodes, exit_proto, exit_sets, prefer_direct=False)
+
+    other_reserved = _reserved_by_other_chains(data, chain, cid=cid)
+    entry_cands, exit_cands = _filter_mode_hop_candidates(
+        data, nodes, chain, entry_proto, exit_proto, raw_entry_cands, raw_exit_cands, cid=cid, apps=apps,
+    )
+
+    if not entry_cands or not exit_cands or len(set(entry_cands) | set(exit_cands)) < 2:
+        return False
+
+    entry_cand_set = set(entry_cands)
+    direct_all = (
+        [s for s in direct_set_sids(data, nodes) if s in entry_cand_set]
+        if entry_proto == DIRECT_SET_TYPE else []
+    )
+    if entry_proto == DIRECT_SET_TYPE and direct_all:
+        if valid_entry_sets:
+            # Within user-selected VLESS entry_sets, prioritize proxies verified to work directly first.
+            ds_set = set(direct_all)
+            direct_entry = [s for s in entry_cands if s in ds_set]
+            entry_cands = direct_entry + [s for s in entry_cands if s not in ds_set]
+        else:
+            direct_entry = list(direct_all)
+    else:
+        direct_entry = []
+
+    hops = chain.get("hops") or []
+    old_h0 = hops[0] if len(hops) >= 1 and isinstance(hops[0], dict) else None
+    old_h1 = hops[1] if len(hops) >= 2 and isinstance(hops[1], dict) else None
+    keep_entry = (
+        _clean_pool([str(old_h0.get("ref") or "")] + hop_parallel_nodes(old_h0))
+        if old_h0 and old_h0.get("kind") == "proxy" else []
+    )
+    keep_exit = (
+        _clean_pool([str(old_h1.get("ref") or "")] + hop_parallel_nodes(old_h1))
+        if old_h1 and old_h1.get("kind") == "proxy" else []
+    )
+    keep_entry = [
+        s for s in keep_entry
+        if not watcher_hold(s) and (_node(nodes, s) or {}).get("healthy") is not False
+    ]
+    if entry_proto in RESERVE_PROTOS and other_reserved:
+        keep_entry = [s for s in keep_entry if s not in other_reserved]
+    keep_exit = [
+        s for s in keep_exit
+        if not watcher_hold(s)
+        and (_node(nodes, s) or {}).get("healthy") is not False
+        and s not in other_reserved
+        and not reserve_problem(s, nodes, apps, data, cid)
+    ]
+
+    deprio_en_sids, deprio_en_hosts, deprio_ex_sids, deprio_ex_hosts = _collect_peer_sids_hosts(deprio_chains, nodes)
+    deprio_all_sids = tuple(dict.fromkeys(deprio_en_sids + deprio_ex_sids))
+    deprio_all_hosts = tuple(dict.fromkeys(deprio_en_hosts + deprio_ex_hosts))
+    deprio_en_sids = deprio_all_sids
+    deprio_en_hosts = deprio_all_hosts
+    deprio_ex_sids = deprio_all_sids
+    deprio_ex_hosts = deprio_all_hosts
+
+    # Stability guard for VLESS entries: deprioritization and `direct_entry` preference are for picking NEW/missing
+    # entry slots, NEVER a reason to evict an already-working/running VLESS ref on an established managed chain
+    # (even when it lives in `fallback_vless` outside `direct_entry`), which would fight with `_repick_hop1` / Watcher.
+    established_managed = bool(
+        old_h0 and old_h1
+        and str(old_h0.get("type") or "") == entry_proto
+        and str(old_h1.get("type") or "") == exit_proto
+        and hop_reserve(old_h1)
+    )
+    protected_entry_ref = ""
+    if entry_proto == DIRECT_SET_TYPE and old_h0 and str(old_h0.get("type") or "") == entry_proto and keep_entry:
+        cur_ref = keep_entry[0]
+        cur_node = _node(nodes, cur_ref)
+        cur_ok = cur_ref in entry_cand_set and (
+            not nodes
+            or (cur_node is not None and bool(cur_node.get("running")) and cur_node.get("healthy") is not False)
+        )
+        if cur_ok:
+            deprio_en_sids = tuple(s for s in deprio_en_sids if s != cur_ref)
+            cur_host = _node_host(cur_node)
+            if cur_host:
+                deprio_en_hosts = tuple(h for h in deprio_en_hosts if h != cur_host)
+            if established_managed:
+                protected_entry_ref = cur_ref
+
+    def _pick(cands, count, *, exclude_sids=(), exclude_hosts=(), keep=(), deprio_sids=(), deprio_hosts=()):
+        if not deprio_sids and not deprio_hosts:
+            return _pick_distinct_sids(cands, count, nodes, exclude_sids=exclude_sids,
+                                       exclude_hosts=exclude_hosts, keep=keep)
+        first = _pick_distinct_sids(
+            cands, count, nodes,
+            exclude_sids=tuple(exclude_sids) + tuple(deprio_sids),
+            exclude_hosts=tuple(exclude_hosts) + tuple(deprio_hosts),
+            keep=keep,
+        )
+        if len(first) >= count:
+            return first
+        return _pick_distinct_sids(
+            cands, count, nodes,
+            exclude_sids=exclude_sids,
+            exclude_hosts=exclude_hosts,
+            keep=first + [s for s in keep if s not in set(first)],
+        )
+
+    exit_set = set(exit_cands)
+    entry_only = [s for s in entry_cands if s not in exit_set]
+    shared = [s for s in entry_cands if s in exit_set]
+    exit_only = [s for s in exit_cands if s not in entry_cand_set]
+    total_distinct = len(entry_only) + len(shared) + len(exit_only)
+    if total_distinct >= entry_slots + exit_slots:
+        need_shared_for_exit = max(0, exit_slots - len(exit_only))
+    else:
+        need_shared_for_exit = max(0, 1 - len(exit_only))
+    max_shared_for_entry = max(0, len(shared) - need_shared_for_exit)
+
+    if direct_entry:
+        if protected_entry_ref and protected_entry_ref not in set(direct_entry):
+            entry_picked = [protected_entry_ref]
+            if len(entry_picked) < entry_slots:
+                used_hosts = [h for h in (_node_host(_node(nodes, s)) for s in entry_picked) if h]
+                from_direct = _pick(
+                    direct_entry, entry_slots - len(entry_picked),
+                    exclude_sids=entry_picked, exclude_hosts=used_hosts, keep=keep_entry[1:],
+                    deprio_sids=deprio_en_sids, deprio_hosts=deprio_en_hosts,
+                )
+                entry_picked = entry_picked + from_direct
+        else:
+            entry_picked = _pick(
+                direct_entry, entry_slots, keep=keep_entry,
+                deprio_sids=deprio_en_sids, deprio_hosts=deprio_en_hosts,
+            )
+        if len(entry_picked) < entry_slots:
+            fallback_vless = [s for s in entry_cands if s not in set(direct_entry) and s not in set(entry_picked)]
+            if fallback_vless:
+                used_hosts = [h for h in (_node_host(_node(nodes, s)) for s in entry_picked) if h]
+                extra_picked = _pick(
+                    fallback_vless, entry_slots - len(entry_picked),
+                    exclude_sids=entry_picked, exclude_hosts=used_hosts, keep=keep_entry,
+                    deprio_sids=deprio_en_sids, deprio_hosts=deprio_en_hosts,
+                )
+                entry_picked = entry_picked + extra_picked
+    elif len(shared) <= max_shared_for_entry:
+        entry_picked = _pick(
+            entry_cands, entry_slots, keep=keep_entry,
+            deprio_sids=deprio_en_sids, deprio_hosts=deprio_en_hosts,
+        )
+    elif not entry_only:
+        entry_picked = _pick(
+            shared, min(entry_slots, max_shared_for_entry), keep=keep_entry,
+            deprio_sids=deprio_en_sids, deprio_hosts=deprio_en_hosts,
+        )
+    else:
+        deprio_en_set = set(deprio_en_sids)
+        deprio_en_host_set = set(deprio_en_hosts)
+        fresh_entry_only = [
+            s for s in entry_only
+            if s not in deprio_en_set and (_node_host(_node(nodes, s)) not in deprio_en_host_set)
+        ]
+        entry_picked = _pick(
+            fresh_entry_only, entry_slots, keep=keep_entry,
+            deprio_sids=deprio_en_sids, deprio_hosts=deprio_en_hosts,
+        ) if fresh_entry_only else []
+        if len(entry_picked) < entry_slots and max_shared_for_entry > 0:
+            rem = min(entry_slots - len(entry_picked), max_shared_for_entry)
+            used_hosts = [h for h in (_node_host(_node(nodes, s)) for s in entry_picked) if h]
+            more = _pick(
+                shared, rem, exclude_sids=entry_picked, exclude_hosts=used_hosts, keep=keep_entry,
+                deprio_sids=deprio_en_sids, deprio_hosts=deprio_en_hosts,
+            )
+            entry_picked = entry_picked + more
+        if len(entry_picked) < entry_slots:
+            rem_eo = [s for s in entry_only if s not in set(entry_picked)]
+            if rem_eo:
+                used_hosts = [h for h in (_node_host(_node(nodes, s)) for s in entry_picked) if h]
+                more_eo = _pick(
+                    rem_eo, entry_slots - len(entry_picked),
+                    exclude_sids=entry_picked, exclude_hosts=used_hosts, keep=keep_entry,
+                    deprio_sids=deprio_en_sids, deprio_hosts=deprio_en_hosts,
+                )
+                entry_picked = entry_picked + more_eo
+
+    if not entry_picked:
+        return False
+    if keep_entry and keep_entry[0] in entry_picked and entry_picked[0] != keep_entry[0]:
+        entry_picked = [keep_entry[0]] + [s for s in entry_picked if s != keep_entry[0]]
+
+    entry_hosts = [h for h in (_node_host(_node(nodes, s)) for s in entry_picked) if h]
+    exit_picked = _pick(
+        exit_cands, exit_slots, exclude_sids=entry_picked, exclude_hosts=entry_hosts, keep=keep_exit,
+        deprio_sids=deprio_ex_sids, deprio_hosts=deprio_ex_hosts,
+    )
+    if not exit_picked:
+        return False
+    if keep_exit and keep_exit[0] in exit_picked and exit_picked[0] != keep_exit[0]:
+        exit_picked = [keep_exit[0]] + [s for s in exit_picked if s != keep_exit[0]]
+
+    entry_pool = _clean_pool(entry_picked + [s for s in entry_cands if s not in set(exit_picked)])
+    # Keep reserved exit pool strictly to picked exit key(s) so one chain never reserves an entire shared AWG set
+    # (chains_watcher._sync_reserves claims every sid in reserve_pool(hop1)).
+    exit_pool = list(exit_picked)
+
+    hop0: dict[str, Any] = {
+        "kind": "proxy",
+        "ref": entry_picked[0],
+        "type": entry_proto,
+        "auto": True,
+        "pool": entry_pool,
+    }
+    if old_h0 and isinstance(old_h0.get("id"), str) and _HOP_ID_RE.match(old_h0["id"]):
+        hop0["id"] = old_h0["id"]
+    if len(entry_picked) > 1:
+        hop0[PARALLEL_KEY] = entry_picked[1:entry_slots]
+
+    hop1: dict[str, Any] = {
+        "kind": "proxy",
+        "ref": exit_picked[0],
+        "type": exit_proto,
+        "auto": True,
+        "reserve": True,
+        "pool": exit_pool,
+    }
+    if old_h1 and isinstance(old_h1.get("id"), str) and _HOP_ID_RE.match(old_h1["id"]):
+        hop1["id"] = old_h1["id"]
+    if exit_slots > 1 and len(exit_picked) > 1:
+        hop1[PARALLEL_KEY] = exit_picked[1:exit_slots]
+
+    before = json.dumps(
+        {"hops": chain.get("hops"), "node_hop": chain.get("node_hop"), "exit_node": chain.get("exit_node")},
+        sort_keys=True, default=str,
+    )
+    chain["hops"] = [hop0, hop1]
+    chain["node_hop"] = 0
+    chain["exit_node"] = False
+    after = json.dumps(
+        {"hops": chain.get("hops"), "node_hop": chain.get("node_hop"), "exit_node": chain.get("exit_node")},
+        sort_keys=True, default=str,
+    )
+    return after != before
+
+
+def apply_system_tun_mode(
+    data: dict,
+    chain: dict,
+    nodes=(),
+    *,
+    mode: Optional[str] = None,
+    entry_sets: Optional[Iterable[str]] = None,
+    exit_sets: Optional[Iterable[str]] = None,
+    slot: Optional[int] = None,
+    apps=None,
+) -> bool:
+    """Build / maintain the 2-hop topology of a Main Node chain for a managed mode (`triple_vless_awg`,
+    `triple_awg_awg`, `dual_awg_dual_awg`). In `manual` mode returns False without modifying hops.
+    When entry or exit has no suitable nodes, leaves existing hops intact and returns False."""
+    if not isinstance(chain, dict):
+        return False
+    target = 2 if (slot == 2 or (slot is None and main_slot(chain) == 2)) else 1
+    if mode is None:
+        mode = system_tun_mode(target)
+    if entry_sets is None or exit_sets is None:
+        def_en, def_ex = system_tun_mode_sets(target)
+        if entry_sets is None:
+            entry_sets = def_en
+        if exit_sets is None:
+            exit_sets = def_ex
+    peers = [system_tun_chain(data, slot=1)] if target == 2 else []
+    return _apply_managed_chain_mode(
+        data, chain, nodes, mode=mode, entry_sets=entry_sets or (), exit_sets=exit_sets or (),
+        deprio_chains=peers, apps=apps,
+    )
+
+
+def apply_reserve_mode(
+    data: dict,
+    chain: dict,
+    nodes=(),
+    *,
+    mode: Optional[str] = None,
+    entry_sets: Optional[Iterable[str]] = None,
+    exit_sets: Optional[Iterable[str]] = None,
+    slot: Optional[int] = None,
+    apps=None,
+) -> bool:
+    """Build / maintain the 2-hop topology of a Reserve Node chain (slot 1 or 2) for a managed mode.
+    Deprioritizes active Main Node 1 & 2 servers (and Reserve 1 for Reserve 2) so reserves stay independent."""
+    if not isinstance(chain, dict):
+        return False
+    target = 2 if (slot == 2 or (slot is None and reserve_slot(chain) == 2)) else 1
+    if mode is None:
+        mode = reserve_mode(target)
+    if entry_sets is None or exit_sets is None:
+        def_en, def_ex = reserve_mode_sets(target)
+        if entry_sets is None:
+            entry_sets = def_en
+        if exit_sets is None:
+            exit_sets = def_ex
+    peers: list[Optional[dict]] = list(system_tun_chains(data))
+    if target == 2:
+        peers.append(reserve_chain(data, 1))
+    return _apply_managed_chain_mode(
+        data, chain, nodes, mode=mode, entry_sets=entry_sets or (), exit_sets=exit_sets or (),
+        deprio_chains=peers, apps=apps,
+    )
+
+
+def _build_mode_info(
+    data: Optional[dict],
+    nodes,
+    chain: Optional[dict],
+    *,
+    mode: str,
+    entry_sets: Iterable[str],
+    exit_sets: Iterable[str],
+    problem_text: str = "",
+    cid: str = "",
+    apps=None,
+) -> dict[str, Any]:
+    mode = str(mode or MAIN_MODE_MANUAL).strip().lower()
+    if mode not in MAIN_MODES:
+        mode = MAIN_MODE_MANUAL
+    en_sets = _clean_pool(entry_sets)
+    ex_sets = _clean_pool(exit_sets)
+    eff_cid = str(cid or (chain or {}).get("id") or "")
+
+    vless_count = len(_proto_sids(nodes, "vless"))
+    awg_count = len(_proto_sids(nodes, "amneziawg"))
+
+    modes_out: dict[str, dict[str, Any]] = {
+        MAIN_MODE_MANUAL: {"ready": True, "degraded": False, "note": ""},
+    }
+    for m, spec in MAIN_MODE_SPECS.items():
+        en_incompat = _mode_sets_incompatible(data, en_sets, spec["entry_proto"])
+        ex_incompat = _mode_sets_incompatible(data, ex_sets, spec["exit_proto"])
+        raw_en_cands, _ = _mode_candidates(
+            data, nodes, spec["entry_proto"], en_sets, prefer_direct=(spec["entry_proto"] == DIRECT_SET_TYPE)
+        )
+        raw_ex_cands, _ = _mode_candidates(data, nodes, spec["exit_proto"], ex_sets, prefer_direct=False)
+        en_cands, ex_cands = _filter_mode_hop_candidates(
+            data, nodes, chain, spec["entry_proto"], spec["exit_proto"], raw_en_cands, raw_ex_cands,
+            cid=eff_cid, apps=apps,
+        )
+        fallback_note = ""
+        if en_incompat and ex_incompat:
+            fallback_note = "сохранённые наборы не подходят по протоколу — использованы все узлы"
+        elif en_incompat:
+            p_lbl = "AWG" if spec["entry_proto"] == "amneziawg" else proto_title(spec["entry_proto"])
+            fallback_note = f"наборы входа не содержат {p_lbl} — использованы все узлы"
+        elif ex_incompat:
+            p_lbl = "AWG" if spec["exit_proto"] == "amneziawg" else proto_title(spec["exit_proto"])
+            fallback_note = f"наборы выхода не содержат {p_lbl} — использованы все узлы"
+
+        ready, got_en, got_ex = _mode_achievable_counts(
+            en_cands, ex_cands, int(spec["entry_slots"]), int(spec["exit_slots"])
+        )
+        if not ready:
+            if m == MAIN_MODE_TRIPLE_VLESS_AWG:
+                if not en_cands and not ex_cands:
+                    note = "нужен минимум 1 VLESS и 1 AWG"
+                elif not en_cands:
+                    note = "нет свободных узлов VLESS" if raw_en_cands else "нет подходящих узлов VLESS"
+                else:
+                    note = "нет свободных узлов AWG для выхода" if raw_ex_cands else "нет подходящих узлов AWG"
+            else:
+                if not en_cands and not ex_cands:
+                    note = "нет свободных узлов AWG" if (raw_en_cands or raw_ex_cands) else "нужно минимум 2 узла AWG"
+                elif not en_cands:
+                    note = "нет свободных узлов AWG для входа" if raw_en_cands else "нет узлов AWG для входа"
+                elif not ex_cands:
+                    note = "нет свободных узлов AWG для выхода" if raw_ex_cands else "нет узлов AWG для выхода"
+                else:
+                    note = "нужно минимум 2 разных узла AWG"
+            modes_out[m] = {"ready": False, "degraded": False, "note": note}
+        else:
+            degraded = got_en < int(spec["entry_slots"]) or got_ex < int(spec["exit_slots"])
+            deg_parts: list[str] = []
+            if got_en < int(spec["entry_slots"]):
+                deg_parts.append(f"входов: {got_en} из {spec['entry_slots']}")
+            if got_ex < int(spec["exit_slots"]):
+                deg_parts.append(f"выходов: {got_ex} из {spec['exit_slots']}")
+            deg_text = ", ".join(deg_parts)
+            if deg_text and fallback_note:
+                note = f"{deg_text}; {fallback_note}"
+            else:
+                note = deg_text or fallback_note
+            modes_out[m] = {"ready": True, "degraded": degraded, "note": note}
+
+    def _slot_row(sid: str, fallback_proto: str = "") -> dict[str, Any]:
+        node = _node(nodes, sid) or {}
+        return {
+            "sid": sid,
+            "name": str(node.get("name") or sid),
+            "proto": str(node.get("proto") or fallback_proto),
+            "running": bool(node.get("running")),
+        }
+
+    hops = (chain or {}).get("hops") or []
+    entries: list[dict[str, Any]] = []
+    exits: list[dict[str, Any]] = []
+    if len(hops) >= 1 and isinstance(hops[0], dict) and hops[0].get("kind") == "proxy":
+        e_sids = _clean_pool([str(hops[0].get("ref") or "")] + hop_parallel_nodes(hops[0]))
+        entries = [_slot_row(s, str(hops[0].get("type") or "")) for s in e_sids]
+    if len(hops) >= 2 and isinstance(hops[1], dict) and hops[1].get("kind") == "proxy":
+        x_sids = _clean_pool([str(hops[1].get("ref") or "")] + hop_parallel_nodes(hops[1]))
+        exits = [_slot_row(s, str(hops[1].get("type") or "")) for s in x_sids]
+
+    warning = ""
+    if mode != MAIN_MODE_MANUAL:
+        opt = modes_out[mode]
+        if not opt["ready"]:
+            warning = problem_text or opt["note"]
+        elif opt["degraded"]:
+            warning = f"Неполный резерв ({opt['note']})"
+        elif opt["note"]:
+            warning = opt["note"][0].upper() + opt["note"][1:]
+
+    return {
+        "mode": mode,
+        "vless_count": vless_count,
+        "awg_count": awg_count,
+        "modes": modes_out,
+        "entries": entries,
+        "exits": exits,
+        "warning": warning,
+    }
+
+
+def system_tun_mode_info(
+    data: Optional[dict],
+    nodes=(),
+    setting: Optional[dict] = None,
+    slot: int = 1,
+    *,
+    apps=None,
+) -> dict[str, Any]:
+    """Read-only summary of Main Node mode readiness, degradation and current entry/exit slots for UI/API."""
+    target = 2 if slot == 2 else 1
+    st = _norm_system_tun_setting(setting)
+    mode = str(st.get("mode2" if target == 2 else "mode") or MAIN_MODE_MANUAL).strip().lower()
+    if mode not in MAIN_MODES:
+        mode = MAIN_MODE_MANUAL
+    entry_sets = _clean_pool(st.get("entry_sets2" if target == 2 else "entry_sets"))
+    exit_sets = _clean_pool(st.get("exit_sets2" if target == 2 else "exit_sets"))
     chain = system_tun_chain(data, slot=target)
+    cid = str((chain or {}).get("id") or "")
+    prob = system_tun_problem(data, nodes, slot=target, setting=st, apps=apps) if mode != MAIN_MODE_MANUAL else ""
+    return _build_mode_info(
+        data, nodes, chain, mode=mode, entry_sets=entry_sets, exit_sets=exit_sets,
+        problem_text=prob, cid=cid, apps=apps,
+    )
+
+
+def reserve_mode_info(
+    data: Optional[dict],
+    nodes=(),
+    slot: int = 1,
+    *,
+    mode: Optional[str] = None,
+    entry_sets: Optional[Iterable[str]] = None,
+    exit_sets: Optional[Iterable[str]] = None,
+    get: Optional[Callable[..., Any]] = None,
+    apps=None,
+) -> dict[str, Any]:
+    """Read-only summary of Reserve Node (slot 1 or 2) mode readiness, degradation and current entry/exit slots."""
+    target = 2 if slot == 2 else 1
+    st = reserve_mode_settings(target, get=get) if (mode is None or entry_sets is None or exit_sets is None) else {}
+    eff_mode = str(mode if mode is not None else st.get("mode") or MAIN_MODE_MANUAL).strip().lower()
+    eff_en = entry_sets if entry_sets is not None else st.get("entry_sets") or []
+    eff_ex = exit_sets if exit_sets is not None else st.get("exit_sets") or []
+    chain = reserve_chain(data, target)
+    cid = str((chain or {}).get("id") or "")
+    return _build_mode_info(
+        data, nodes, chain, mode=eff_mode, entry_sets=eff_en, exit_sets=eff_ex, cid=cid, apps=apps,
+    )
+
+
+def system_tun_problem(
+    data: Optional[dict],
+    nodes=(),
+    slot: Optional[int] = None,
+    *,
+    get: Optional[Callable[..., Any]] = None,
+    setting: Optional[dict] = None,
+    apps=None,
+) -> str:
+    """Why the main node (and the system TUN) cannot come up ("" - it can):
+    - manual mode: the direct set is empty (unless hop 1 uses user sets) or chain not made yet;
+    - managed modes: checks entry proto + exit AWG availability (respecting entry_sets/exit_sets, watcher holds,
+      other-chain reservations, and reserve_problem) without requiring the VLESS direct set."""
+    st = _norm_system_tun_setting(setting, get) if setting is not None else None
+    if slot in MAIN_SLOTS:
+        target = int(slot)
+    elif st is not None:
+        target = 2 if (st.get("main2_enabled") and st.get("tun_slot") == 2) else 1
+    else:
+        target = tun_main_slot(get) if main2_enabled(get) else 1
+    mode = (
+        str(st.get("mode2" if target == 2 else "mode") or MAIN_MODE_MANUAL).strip().lower()
+        if st is not None else system_tun_mode(target, get=get)
+    )
+    if mode not in MAIN_MODES:
+        mode = MAIN_MODE_MANUAL
+    chain = system_tun_chain(data, slot=target)
+    if mode != MAIN_MODE_MANUAL:
+        spec = MAIN_MODE_SPECS[mode]
+        if st is not None:
+            en_sets = _clean_pool(st.get("entry_sets2" if target == 2 else "entry_sets"))
+            ex_sets = _clean_pool(st.get("exit_sets2" if target == 2 else "exit_sets"))
+        else:
+            en_sets, ex_sets = system_tun_mode_sets(target, get=get)
+        if nodes:
+            en_incompat = _mode_sets_incompatible(data, en_sets, spec["entry_proto"])
+            ex_incompat = _mode_sets_incompatible(data, ex_sets, spec["exit_proto"])
+            raw_en, _ = _mode_candidates(
+                data, nodes, spec["entry_proto"], en_sets, prefer_direct=(spec["entry_proto"] == DIRECT_SET_TYPE)
+            )
+            raw_ex, _ = _mode_candidates(data, nodes, spec["exit_proto"], ex_sets, prefer_direct=False)
+            en_cands, ex_cands = _filter_mode_hop_candidates(
+                data, nodes, chain, spec["entry_proto"], spec["exit_proto"], raw_en, raw_ex,
+                cid=str((chain or {}).get("id") or ""), apps=apps,
+            )
+            if not en_cands or not ex_cands or len(set(en_cands) | set(ex_cands)) < 2:
+                return _mode_missing_reason(
+                    mode, en_cands, ex_cands,
+                    () if en_incompat else en_sets,
+                    () if ex_incompat else ex_sets,
+                )
+            if chain is None:
+                return "главный узел 2 ещё не создан" if target == 2 else "главный узел ещё не создан"
+            return ""
+        if chain is None:
+            return "главный узел 2 ещё не создан" if target == 2 else "главный узел ещё не создан"
+        hops = chain.get("hops") or []
+        if len(hops) >= 2 and str(hops[0].get("ref") or "") and str(hops[1].get("ref") or ""):
+            return ""
+        return _mode_missing_reason(mode, [], [], en_sets, ex_sets)
     if chain is not None and main_hop1_user_sets(data, chain):
         # hop 1 on the user's own favorites set(s) (decision of the user 17.11.2026): the direct set is not needed
         h = (chain.get("hops") or [{}])[0]
@@ -4902,14 +5985,26 @@ def _direct_hop1(data: dict, chain: dict, nodes=()) -> bool:
     return json.dumps(h, sort_keys=True, default=str) != before
 
 
-def ensure_system_tun_chain(data: dict, nodes=(), port: Optional[int] = None, enabled: Optional[bool] = None,
-                            create: bool = True, slot: int = 1) -> tuple[Optional[dict], bool]:
+def ensure_system_tun_chain(
+    data: dict,
+    nodes=(),
+    port: Optional[int] = None,
+    enabled: Optional[bool] = None,
+    create: bool = True,
+    slot: int = 1,
+    mode: Optional[str] = None,
+    entry_sets: Optional[Iterable[str]] = None,
+    exit_sets: Optional[Iterable[str]] = None,
+) -> tuple[Optional[dict], bool]:
     """The chain of the main node (slot 1 or slot 2): made on the first switch-on (`enabled` and `create`; once,
     never removed when the option goes off), its port follows the setting (`port`), slot 1 stays first and slot 2
-    stays right after slot 1. Hop 1 - a VLESS proxy auto-picked by default from the service set
-    "Главный узел - прямые" (direct_set). For slot 1 an empty direct set creates no chain (NO_DIRECT); for slot 2,
-    if the direct set is empty, falls back to the first available proxy from `nodes` if any. Sets the USER chose for
-    hop 1 are kept - never rebound to the direct set. Returns (the chain or None, changed)."""
+    stays right after slot 1.
+    - In `manual` mode: hop 1 is auto-picked by default from the service set "Главный узел - прямые" (direct_set).
+      For slot 1 an empty direct set creates no chain (NO_DIRECT); for slot 2 falls back to available proxies.
+    - In managed modes (`triple_vless_awg`, `triple_awg_awg`, `dual_awg_dual_awg`): creates the chain even when
+      `direct_set` is empty (as long as entry nodes exist for the mode), applies `apply_system_tun_mode`, and does
+      NOT call `_direct_hop1`.
+    Returns (the chain or None, changed)."""
     slot = 2 if slot == 2 else 1
     if port is None:
         if slot == 2:
@@ -4921,41 +6016,86 @@ def ensure_system_tun_chain(data: dict, nodes=(), port: Optional[int] = None, en
             port = system_tun_port()
     if enabled is None:
         enabled = main2_enabled() if slot == 2 else system_tun_on()
+    if mode is None:
+        mode = system_tun_mode(slot)
+    mode = str(mode or "").strip().lower()
+    if mode not in MAIN_MODES:
+        mode = MAIN_MODE_MANUAL
+    if entry_sets is None or exit_sets is None:
+        def_en, def_ex = system_tun_mode_sets(slot)
+        if entry_sets is None:
+            entry_sets = def_en
+        if exit_sets is None:
+            exit_sets = def_ex
+    managed = mode != MAIN_MODE_MANUAL
     port = int(port)
     changed = False
-    if enabled and create:
+    if not managed and enabled and create:
         _set, changed = ensure_direct_set(data)
     chain = system_tun_chain(data, slot=slot)
     if chain is None:
         if not (enabled and create):
             return None, False
-        members = direct_set_sids(data, nodes)
-        if not members:
-            if slot == 1:
+        if managed:
+            spec = MAIN_MODE_SPECS[mode]
+            entry_cands, _ = _mode_candidates(
+                data, nodes, spec["entry_proto"], entry_sets,
+                prefer_direct=(spec["entry_proto"] == DIRECT_SET_TYPE),
+            )
+            entry_cands = [s for s in entry_cands if not watcher_hold(s)]
+            if spec["entry_proto"] in RESERVE_PROTOS:
+                other_res = _reserved_by_other_chains(data, None)
+                entry_cands = [s for s in entry_cands if s not in other_res]
+            if not entry_cands:
                 return None, changed
-            vless_sids = [str(n.get("sid") or "") for n in (nodes or ())
-                          if isinstance(n, dict) and n.get("sid") and str(n.get("proto") or "") == DIRECT_SET_TYPE]
-            any_sids = [str(n.get("sid") or "") for n in (nodes or ()) if isinstance(n, dict) and n.get("sid")]
-            members = vless_sids or any_sids
-            if not members:
-                return None, changed
-        running = [s for s in members if (_node(nodes, s) or {}).get("running")]
-        if slot == 2:
-            c1 = system_tun_chain(data, slot=1)
-            c1_ref = str(((c1 or {}).get("hops") or [{}])[0].get("ref") or "") if c1 else ""
-            diff_running = [s for s in running if s != c1_ref]
-            diff_all = [s for s in members if s != c1_ref]
-            ref = (diff_running or running or diff_all or members)[0]
+            healthy = [
+                s for s in entry_cands
+                if (_node(nodes, s) or {}).get("running") and (_node(nodes, s) or {}).get("healthy") is True
+            ]
+            running = [s for s in entry_cands if (_node(nodes, s) or {}).get("running")]
+            if slot == 2:
+                c1 = system_tun_chain(data, slot=1)
+                c1_ref = str(((c1 or {}).get("hops") or [{}])[0].get("ref") or "") if c1 else ""
+                diff_healthy = [s for s in healthy if s != c1_ref]
+                diff_running = [s for s in running if s != c1_ref]
+                diff_all = [s for s in entry_cands if s != c1_ref]
+                ref = (diff_healthy or healthy or diff_running or running or diff_all or entry_cands)[0]
+            else:
+                ref = (healthy or running or entry_cands)[0]
+            first = {"kind": "proxy", "ref": ref, "type": spec["entry_proto"], "auto": True, "pool": [ref]}
         else:
-            ref = (running or members)[0]
-        first = {"kind": "proxy", "ref": ref, "auto": True, "pool": [ref]}
+            members = direct_set_sids(data, nodes)
+            if not members:
+                if slot == 1:
+                    return None, changed
+                vless_sids = [str(n.get("sid") or "") for n in (nodes or ())
+                              if isinstance(n, dict) and n.get("sid") and str(n.get("proto") or "") == DIRECT_SET_TYPE]
+                any_sids = [str(n.get("sid") or "") for n in (nodes or ()) if isinstance(n, dict) and n.get("sid")]
+                members = vless_sids or any_sids
+                if not members:
+                    return None, changed
+            running = [s for s in members if (_node(nodes, s) or {}).get("running")]
+            if slot == 2:
+                c1 = system_tun_chain(data, slot=1)
+                c1_ref = str(((c1 or {}).get("hops") or [{}])[0].get("ref") or "") if c1 else ""
+                diff_running = [s for s in running if s != c1_ref]
+                diff_all = [s for s in members if s != c1_ref]
+                ref = (diff_running or running or diff_all or members)[0]
+            else:
+                ref = (running or members)[0]
+            first = {"kind": "proxy", "ref": ref, "auto": True, "pool": [ref]}
         taken = {c.get("name", "") for c in data.get("chains", [])}
         base_name = SYSTEM_TUN_2_NAME if slot == 2 else SYSTEM_TUN_NAME
         svc = SERVICE_SYSTEM_TUN_2 if slot == 2 else SERVICE_SYSTEM_TUN
         chain = new_chain(data, hops=[first], name=_free_name(base_name, taken), auto=True)
         chain.update(named=True, owner="", service=svc)
         changed = True
-    changed = _direct_hop1(data, chain, nodes) or changed
+    if managed:
+        changed = apply_system_tun_mode(
+            data, chain, nodes, mode=mode, entry_sets=entry_sets, exit_sets=exit_sets, slot=slot
+        ) or changed
+    else:
+        changed = _direct_hop1(data, chain, nodes) or changed
     if chain.get("port") != port:
         chain["port"] = port
         changed = True
@@ -5004,9 +6144,9 @@ def tun_held_sids(data: Optional[dict]) -> set[str]:
 
 
 def system_tun_current_sids(data: Optional[dict]) -> list[str]:
-    """The proxies the main node(s) ride NOW: hop 1 (+ the bridges of failover units) and socket hops 2..N of both
-    Main 1 and Main 2 (when present). They go out directly ALWAYS - through the TUN they would loop into v2s-system;
-    the host rebinds such a node at once (gui.VlessApp._system_tun_rebind: no restart gap). Empty - no main node."""
+    """The proxies the main node(s) ride NOW: hop 1 (+ parallel entries, + the bridges of failover units) and socket
+    hops 2..N of both Main 1 and Main 2 (when present). They go out directly ALWAYS - through the TUN they would loop
+    into v2s-system; the host rebinds such a node at once (gui.VlessApp._system_tun_rebind: no restart gap)."""
     out: list[str] = []
     for chain in system_tun_chains(data):
         for sid in _entry_refs(chain):
@@ -5015,21 +6155,52 @@ def system_tun_current_sids(data: Optional[dict]) -> list[str]:
     return out
 
 
-def system_tun_direct_sids(data: Optional[dict], nodes=()) -> list[str]:
+def system_tun_primary_sids(data: Optional[dict]) -> list[str]:
+    """Primary entry refs of the main node(s) (unit refs + socket hops 2..N, EXCLUDING hop-1 parallel reserve nodes).
+    Used by gui._system_tun_rebind so only live primary bridges stay warm across switch-on while parallel reserves
+    always rebind immediately to bin/xray-direct.exe (never staying blocked on bin/xray.exe under LeakGuard)."""
+    out: list[str] = []
+    for chain in system_tun_chains(data):
+        for _uid, sid in _unit_refs(chain):
+            if sid and sid not in out:
+                out.append(sid)
+        for h in (chain.get("hops") or [])[1:]:
+            if isinstance(h, dict) and hop_socket(h) and h.get("ref"):
+                sid = str(h["ref"])
+                if sid not in out:
+                    out.append(sid)
+    return out
+
+
+def system_tun_direct_sids(
+    data: Optional[dict],
+    nodes=(),
+    *,
+    get: Optional[Callable[..., Any]] = None,
+    setting: Optional[dict] = None,
+) -> list[str]:
     """The proxies of the main node(s) (Main 1 and Main 2 when present) that dial their servers DIRECTLY through
     the physical adapter (sendThrough = its IP), so neither Main Node ever loops into v2s-system:
-    - current hop 1, unit bridges and socket hops 2..N (system_tun_current_sids) - always;
+    - current hop 1 (+ parallel entries), unit bridges and socket hops 2..N (system_tun_current_sids) - always;
     - auto-pick candidates of those hops (excluding tun_held_sids held by other chains).
-    Empty - no main node."""
+    In managed modes (`mode != "manual"`), hop 1 is NOT restricted to the VLESS direct_set (includes `ref`,
+    `parallel`, and `pool` of hop 1 directly). Empty - no main node."""
     chains = system_tun_chains(data)
     if not chains:
         return []
+    st = _norm_system_tun_setting(setting, get) if setting is not None else None
     direct_members = set(direct_set_sids(data, nodes))
     out: list[str] = []
     chain_meta: list[tuple[dict, bool, Optional[set[str]]]] = []
     for chain in chains:
+        slot = main_slot(chain) or 1
+        mode = (
+            str(st.get("mode2" if slot == 2 else "mode") or MAIN_MODE_MANUAL).strip().lower()
+            if st is not None else system_tun_mode(slot, get=get)
+        )
+        managed = mode != MAIN_MODE_MANUAL
         own_sets = bool(main_hop1_user_sets(data, chain))
-        members = None if own_sets else direct_members
+        members = None if (own_sets or managed) else direct_members
         chain_meta.append((chain, own_sets, members))
         first = str(((chain.get("hops") or [{}])[0] or {}).get("ref") or "")
         for sid in _entry_refs(chain):
@@ -5161,9 +6332,12 @@ def set_tun_bypass(data: dict, cid: str, on: bool, default: Optional[bool] = Non
         if why:
             raise ValueError(why)
     if on:
+        chain.pop("through_main", None)
         chain["tun_bypass"] = True
     else:
         chain.pop("tun_bypass", None)
+        if is_reserve_chain(chain):
+            chain["through_main"] = True
     return chain
 
 
@@ -5300,9 +6474,12 @@ def set_through_main(
         if parallel_main(chain, default):
             chain["parallel_main"] = False
         chain.pop("tun_bypass", None)
+        if is_reserve_chain(chain):
+            chain["through_main"] = True
         if ensure_auto:
             chain["auto"] = True
     else:
+        chain.pop("through_main", None)
         chain["tun_bypass"] = True
     return chain
 
@@ -5325,7 +6502,8 @@ def _chain_sids(chain: dict, nodes=()) -> list[str]:
     return out
 
 
-def tun_direct_plan(data: Optional[dict], nodes=(), node_flags: Iterable[str] = ()) -> dict[str, list]:
+def tun_direct_plan(data: Optional[dict], nodes=(), node_flags: Iterable[str] = (),
+                    *, setting: Optional[dict] = None) -> dict[str, list]:
     """{sid: [(kind, id), ...]} of every proxy that goes out directly while the System TUN is on: ("main", sid) -
     the main node (system_tun_direct_sids: its current hop 1 / unit bridges / socket hops + its auto-pick candidates
     no other chain holds), ("node", sid) - the node's own flag (`node_flags`: sids with instances.json
@@ -5338,12 +6516,25 @@ def tun_direct_plan(data: Optional[dict], nodes=(), node_flags: Iterable[str] = 
         if sid and why not in plan.setdefault(sid, []):
             plan[sid].append(why)
 
-    for sid in system_tun_direct_sids(data, nodes):
+    for sid in system_tun_direct_sids(data, nodes, setting=setting):
         add(sid, ("main", sid))
     for sid in node_flags or ():
         add(str(sid), ("node", str(sid)))
     for c in (data or {}).get("chains", []):
-        if tun_bypass(c) and not is_system_tun(c):
+        if not isinstance(c, dict) or is_system_tun(c):
+            continue
+        rslot = reserve_slot(c)
+        if rslot:
+            rsv_on = parallel_nodes_enabled() if rslot == 1 else reserve_settings(rslot)["enabled"]
+            explicit_through_main = (
+                (c.get("through_main") is True or c.get("tun_bypass") is False)
+                and not parallel_main(c)
+            )
+            if rsv_on and not explicit_through_main:
+                for sid in _chain_sids(c, nodes):
+                    add(sid, ("chain", str(c.get("id") or "")))
+            continue
+        if tun_bypass(c):
             for sid in _chain_sids(c, nodes):
                 add(sid, ("chain", str(c.get("id") or "")))
     return plan
@@ -5390,7 +6581,7 @@ def leakguard_state(data: Optional[dict], setting: dict, servers: dict, xray: st
     active_port = int(setting.get("port2") or 0) if active_slot == 2 else int(setting.get("port") or 0)
     cache: dict[str, list] = {}
 
-    def item(sid: str) -> Optional[dict]:
+    def item(sid: str, *, with_proto: bool = True) -> Optional[dict]:
         hp = servers.get(sid)
         if not hp:
             return None
@@ -5400,12 +6591,16 @@ def leakguard_state(data: Optional[dict], setting: dict, servers: dict, xray: st
                 cache[host] = sorted(set(resolve(host) or []))
             except Exception:
                 cache[host] = []
-        return {"sid": sid, "host": host, "port": port, "ips": list(cache[host])}
+        row = {"sid": sid, "host": host, "port": port, "ips": list(cache[host])}
+        if with_proto:
+            node = _node(nodes, sid) or {}
+            row["proto"] = str(node.get("proto") or "")
+        return row
 
     cur_sid = str(((chain or {}).get("hops") or [{}])[0].get("ref") or "") if chain else ""
-    pool = [x for x in (item(s) for s in system_tun_direct_sids(data, nodes)) if x is not None]
+    pool = [x for x in (item(s) for s in system_tun_direct_sids(data, nodes, setting=setting)) if x is not None]
     direct: list[dict] = []
-    for sid, whys in tun_direct_plan(data, nodes, node_flags).items():
+    for sid, whys in tun_direct_plan(data, nodes, node_flags, setting=setting).items():
         it = item(sid)
         if it is None:
             continue
@@ -5417,15 +6612,16 @@ def leakguard_state(data: Optional[dict], setting: dict, servers: dict, xray: st
             else:
                 name, sock = str(node.get("name") or sid), _node_port(node) if node else 0
             direct.append({"kind": kind, "id": ident, "name": name, "socket": sock, "sid": sid,
-                           "host": it["host"], "port": it["port"], "ips": list(it["ips"])})
+                           "host": it["host"], "port": it["port"], "ips": list(it["ips"]),
+                           "proto": it["proto"]})
     # an empty direct set: the main node and the TUN are not up - LeakGuard keeps the rules of the option off
     return {"version": 1, "enabled": bool(setting.get("enabled")) and chain is not None and bool(
-        pool or not system_tun_problem(data, nodes, slot=main_slot(chain) or 1)),
+        pool or not system_tun_problem(data, nodes, slot=main_slot(chain) or 1, setting=setting)),
             "port": active_port, "tun_name": str(setting.get("tun_name") or ""),
             "chain": str((chain or {}).get("id") or ""), "xray": str(xray or ""),
             "current": item(cur_sid) if cur_sid else None, "pool": pool,
             "direct_xray": str(direct_xray or ""), "direct": direct,
-            "probe": [x for x in (item(s) for s in direct_probe_candidates(nodes)) if x is not None]
+            "probe": [x for x in (item(s, with_proto=False) for s in direct_probe_candidates(nodes)) if x is not None]
             if (bool(setting.get("enabled")) if probe is None else probe) else []}
 
 
@@ -5505,8 +6701,8 @@ def app_chain_problem(data: dict, apps_data, cid: str, app_sys: str = "", nodes=
 
 
 def needed(data: dict, apps_data) -> list[str]:
-    """Chains to keep up, in data order: the `auto` ones + those in a chain subgroup of an application of an
-    instance with `auto`, while the apps Watcher is on."""
+    """Chains to keep up, in data order: the `auto` ones + those marked `telegram_proxy` + those in a chain subgroup
+    of an application of an instance with `auto`, while the apps Watcher is on."""
     used: set[str] = set()
     if isinstance(apps_data, dict) and apps_data.get("watcher"):
         for inst, _app, ids in _app_chain_uses(apps_data):
@@ -5542,7 +6738,7 @@ def needed(data: dict, apps_data) -> list[str]:
             if c.get("hops") and (parallel_nodes_enabled() if k == 1 else reserve_settings(k)["enabled"]):
                 out.append(c["id"])
             continue
-        if c.get("auto") or c.get("id") in used:
+        if c.get("auto") or c.get("telegram_proxy") is True or c.get("id") in used:
             out.append(c["id"])
     return out
 

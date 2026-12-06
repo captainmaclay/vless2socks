@@ -94,12 +94,18 @@ class PrivateAWG:
         self._clock = clock
         self._sleep = sleep
         self._proc = None
+        self._mux = None
+        self.via_ports: list[int] = []
         self.port = 0
         self.pid: Optional[int] = None
         #: None - by the setting awg_bind_interface; "" - never bind; else a value as in the setting
         self.bind_interface = bind_interface
         self.interface = ""
         self.route = ""
+
+    @property
+    def mux(self):
+        return self._mux
 
     @property
     def bind_interface_used(self) -> str:
@@ -114,24 +120,74 @@ class PrivateAWG:
                 raise PrivateAWGError(f"AmneziaWG: нет mihomo ({str(e)[:120]})") from None
         return self.exe
 
-    def launch(self, url: str, via_port: int, port: int = 0) -> int:
+    def launch(self, url: str, via_port: int, port: int = 0, *,
+               via_ports: Optional[list[int]] = None,
+               on_switch: Optional[Callable[[int, int, str], None]] = None) -> int:
         """Start mihomo (no wait): the config goes to <dir>/config.yaml, the pid to <dir>/pid. Returns the port.
-        via_port 0 - straight to the server (then the setting awg_bind_interface applies)."""
-        from .amneziawg import AmneziaWGError, build_mihomo_config, resolve_bind_interface
+        via_port 0 - straight to the server (then the setting awg_bind_interface applies).
+        via_ports (>= 2 local SOCKS5 ports) - start a local UdpBridgeMux for seamless UDP failover across all
+        entry proxies without restarting mihomo or xray."""
+        from .amneziawg import (
+            AmneziaWGError,
+            _is_ip_literal,
+            _resolve_server_ipv4,
+            build_mihomo_config,
+            resolve_bind_interface,
+        )
         self.stop()
         server = parse_awg(url)
         exe = self._exe()
-        via = f"127.0.0.1:{int(via_port)}" if via_port else ""
-        self.interface = ""
-        if not via:
+        server_host = str(getattr(server, "address", None) or getattr(server, "host", "") or "").strip()
+        server_port = int(getattr(server, "port", 0) or 0)
+        resolved_ips: Optional[list[str]] = None
+        if server_host and not _is_ip_literal(server_host):
+            resolved_ips = _resolve_server_ipv4(server_host)
+            if resolved_ips:
+                log.info("private AmneziaWG %s: pre-resolved %s -> %s", self.dir.name, server_host,
+                         ", ".join(resolved_ips))
+
+        mux_ports: list[int] = []
+        for raw_p in via_ports or []:
             try:
-                self.interface = resolve_bind_interface(self.bind_interface)
-            except AmneziaWGError as e:
-                raise PrivateAWGError(f"AmneziaWG: {e}") from None
-        self.route = (f"bridge {via}" if via else f"interface «{self.interface}»" if self.interface else "routes")
+                ip = int(raw_p)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= ip <= 65535 and ip not in mux_ports:
+                mux_ports.append(ip)
+
+        self.via_ports = list(mux_ports)
+        if len(mux_ports) >= 2:
+            from .udp_bridge_mux import UdpBridgeMux
+            allowed: list[tuple[str, int]] = []
+            if server_host and server_port:
+                allowed.append((server_host, server_port))
+            for rip in resolved_ips or []:
+                if server_port:
+                    allowed.append((rip, server_port))
+            mux = UdpBridgeMux(
+                mux_ports,
+                allowed_dests=allowed,
+                name=self.dir.name,
+                on_switch=on_switch,
+            )
+            mux_port = mux.start()
+            self._mux = mux
+            via = f"127.0.0.1:{mux_port}"
+            self.interface = ""
+            self.route = f"udp-mux 127.0.0.1:{mux_port} -> [{', '.join(f':{p}' for p in mux_ports)}]"
+        else:
+            via = f"127.0.0.1:{int(via_port)}" if via_port else ""
+            self.interface = ""
+            if not via:
+                try:
+                    self.interface = resolve_bind_interface(self.bind_interface)
+                except AmneziaWGError as e:
+                    raise PrivateAWGError(f"AmneziaWG: {e}") from None
+            self.route = (f"bridge {via}" if via else f"interface «{self.interface}»" if self.interface else "routes")
+
         self.port = int(port or free_port())
         self.dir.mkdir(parents=True, exist_ok=True)
-        cfg = build_mihomo_config(server, self.port, via=via, interface=self.interface)
+        cfg = build_mihomo_config(server, self.port, via=via, interface=self.interface, resolved_ips=resolved_ips)
         cfg["log-level"] = "warning"
         (self.dir / CONFIG_NAME).write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
         try:
@@ -141,6 +197,12 @@ class PrivateAWG:
                                          cwd=str(self.dir), **no_window_kwargs())
         except OSError as err:
             self._proc = None
+            mux, self._mux = self._mux, None
+            if mux is not None:
+                try:
+                    mux.stop()
+                except Exception:
+                    pass
             _unlink(self.dir / CONFIG_NAME)
             raise PrivateAWGError(f"mihomo не запустился: {err.strerror or err}") from None
         self.pid = getattr(self._proc, "pid", None)
@@ -190,6 +252,12 @@ class PrivateAWG:
         return self.port
 
     def stop(self) -> None:
+        mux, self._mux = self._mux, None
+        if mux is not None:
+            try:
+                mux.stop()
+            except Exception:
+                pass
         proc, self._proc = self._proc, None
         if proc is not None:
             try:

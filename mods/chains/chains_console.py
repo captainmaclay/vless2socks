@@ -2327,7 +2327,7 @@ class ChainsConsole:
         application in the instance of the chain's owner)."""
         import apps_model
         chain = self.chain(cid)
-        if chain is None or chains_model.is_service(chain):
+        if chain is None:
             return None
 
         def change(apps):

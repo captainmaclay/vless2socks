@@ -516,7 +516,7 @@ class HostTickTest(_Settings):
         self.mod.start.assert_called_once()
         spec = self.mod.start.call_args[0][0]
         self.assertEqual(spec["socks_port"], 1888)
-        self.assertEqual(spec["direct_programs"], [])
+        self.assertEqual(spec["direct_programs"], [str(Path("C:/fake/xray-direct.exe"))])
         self.assertEqual(sorted(spec["direct_domains"]), ["a.example", "b.example"])
         self.assertEqual(spec["direct_hosts"], {"a.example": ["7.7.7.7"], "b.example": ["7.7.7.7"]})
         self.mod.wait_started.assert_called_once()

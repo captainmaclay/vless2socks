@@ -17,6 +17,7 @@ import { CountryChip, hasExitNode, HopFlags, nestedOf, PingBadge, STATE_TEXT, St
 import { ChainGraph } from "./ChainGraph";
 import { HopPanel, NextSetNodeButton } from "./HopMenu";
 import { lockedOf, mainSlotOf, SysTunPlaque, useChainActions } from "./ChainList";
+import { MainTunModeBlock, ReserveModeBlock } from "./MainTunModeBlock";
 import { ReserveBlock, ReserveStrip, RsvChainPlaque, slotOf } from "./ReserveChain";
 import { useGlobe } from "./globe";
 import { UnitBanner, UnitsPanel, useUnitScreen } from "./Units";
@@ -287,6 +288,8 @@ export function ChainDetail({ chain }: { chain: Chain }) {
         </div>
       )}
       <div className="flex flex-col gap-4 px-5 py-4">
+        {mslot > 0 && sysTun && data && <MainTunModeBlock st={sysTun} sets={data.sets} slot={mslot as 1 | 2} compact />}
+        {slot > 0 && !chain.system_tun && data && <ReserveModeBlock state={data} sets={data.sets} slot={slot || 1} compact />}
         {slot > 0 && <ReserveStrip slot={slot || 1} />}
         <UnitBanner chain={chain} scr={scr} />
         <ChainGraph chain={scr.shown ?? chain} />

@@ -39,7 +39,7 @@ export function CappsPage({ cid }: { cid: string }) {
       <div className="flex flex-wrap items-center gap-2">
         <Button size="sm" variant="ghost" onClick={back} data-testid="apps-capps-back"><ChevronLeft />Приложения</Button>
         <span className="order-last w-full min-w-0 text-[13px] break-words text-muted-foreground sm:order-none sm:w-auto sm:flex-1 sm:truncate" data-testid="apps-capps-sub">{q.data?.subtitle ?? "…"}</span>
-        {q.data && !q.data.chain.service && <AddProgram testid="apps-capps-add" label="+ App.exe" onAdd={(exe) => void attach(exe)} />}
+        {q.data && <AddProgram testid="apps-capps-add" label="+ App.exe" onAdd={(exe) => void attach(exe)} />}
       </div>
       {q.isError && <div className="p-4 text-sm text-destructive" data-testid="apps-capps-error">{errText(q.error)}</div>}
       <div className="mt-2 divide-y">

@@ -262,6 +262,7 @@ def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
 
 
 _CHAIN_SIDS_CACHE: list = [None, frozenset()]
+_ACTIVE_CHAIN_SIDS_CACHE: list = [None, frozenset()]
 
 
 def _chain_member_sids() -> frozenset:
@@ -285,6 +286,35 @@ def _chain_member_sids() -> frozenset:
             stack.extend(v)
     res = frozenset(out)
     _CHAIN_SIDS_CACHE[0], _CHAIN_SIDS_CACHE[1] = stamp, res
+    return res
+
+
+def _active_chain_sids() -> frozenset:
+    """Proxies actively used NOW by enabled chains (active hop refs, hop_parallel_nodes, failover unit bridges,
+    and service exit nodes — NOT dormant pool/set members). Cached by settings.json file_stamp()."""
+    try:
+        stamp = settings_manager.file_stamp()
+    except Exception:
+        stamp = None
+    if stamp is not None and _ACTIVE_CHAIN_SIDS_CACHE[0] == stamp:
+        return _ACTIVE_CHAIN_SIDS_CACHE[1]
+    out: set = set()
+    try:
+        import chains_model
+        raw = settings_manager.get_setting("chains", None)
+        if isinstance(raw, dict):
+            enabled_ids = set(chains_model.needed(raw))
+            for c in raw.get("chains") or []:
+                if not isinstance(c, dict) or str(c.get("id") or "") not in enabled_ids:
+                    continue
+                out.update(chains_model._chain_sids(c))
+                node_sid = str(c.get("node") or "")
+                if node_sid:
+                    out.add(node_sid)
+    except Exception:
+        pass
+    res = frozenset(out)
+    _ACTIVE_CHAIN_SIDS_CACHE[0], _ACTIVE_CHAIN_SIDS_CACHE[1] = stamp, res
     return res
 
 
@@ -459,6 +489,7 @@ HOST_IP_MASK = "***.***.***.***"   # host IP on the Overview until the eye is cl
 TOPOLOGY_PERIOD_S = 120.0     # Main-Proxy-Bridge line: host / tunnel IPs re-measured this often
 ORDINARY_PORT_CHECK_S = 0.0    # 19.11.2026: 0 - every node's port at every 5 s sweep as before (was 15 s for a while)
 ORDINARY_PROBE_INTERVAL_S = 20.0  # tunnel probe of a node that is no hop / bridge / SystemProfile (20 s as before)
+TUN_IDLE_PROBE_INTERVAL_S = 180.0  # idle SYSTEM_TUN_TUNNEL node while v2s-system is active (prevents hairpin storm)
 BRIDGE_PROBE_INTERVAL_S = 10.0  # end-to-end probe period of an On-Bridge proxy (others: 20 s)
 BRIDGE_FALLBACK_THRESHOLD = 2  # failed end-to-end probes (20 s apart) before a bridged node goes direct
 FRESH_UPKEEP_PERIOD_S = 180.0      # nodes tagged keep_fresh by a live mod: fresh IP check + bridge measurement
@@ -483,6 +514,19 @@ UPDATE_CHECK_INTERVAL_MS = updater.CHECK_INTERVAL_S * 1000
 #: thread start-up again and again while everything else was busy
 _BACKGROUND_POOL = None
 _BACKGROUND_POOL_LOCK = threading.Lock()
+_TG_LOCK_INIT = threading.Lock()
+
+
+def _tg_host_lock(host) -> threading.Lock:
+    """Per-host lock for TelegramProxy in-flight guards (safe even on test doubles without __init__)."""
+    lock = getattr(host, "_tg_ops_lock", None)
+    if lock is None:
+        with _TG_LOCK_INIT:
+            lock = getattr(host, "_tg_ops_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                host._tg_ops_lock = lock
+    return lock
 
 
 def submit_background(fn, *args):
@@ -493,6 +537,48 @@ def submit_background(fn, *args):
             from concurrent.futures import ThreadPoolExecutor
             _BACKGROUND_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="bg")
     return _BACKGROUND_POOL.submit(fn, *args)
+
+
+_KILLSWITCH_POOL = None
+
+
+def submit_killswitch(fn, *args):
+    """Run fn in the dedicated killswitch leak-check pool (max 3 workers, matching
+    _LEAK_CHECK_SLOTS) so boot-time leak checks never starve _BACKGROUND_POOL."""
+    global _KILLSWITCH_POOL
+    with _BACKGROUND_POOL_LOCK:
+        if _KILLSWITCH_POOL is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _KILLSWITCH_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="killswitch")
+    return _KILLSWITCH_POOL.submit(fn, *args)
+
+
+_TELEGRAM_POOL = None
+
+
+def submit_telegram(fn, *args):
+    """Run fn in the dedicated TelegramProxy pool (max 2 workers) so quick-pick,
+    dispatcher sync, and chain probes never wait behind killswitch/geo/bridge jobs."""
+    global _TELEGRAM_POOL
+    with _BACKGROUND_POOL_LOCK:
+        if _TELEGRAM_POOL is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _TELEGRAM_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tg")
+    return _TELEGRAM_POOL.submit(fn, *args)
+
+
+def shutdown_aux_pools() -> None:
+    """On exit: drop pending killswitch and TelegramProxy jobs without blocking shutdown."""
+    global _KILLSWITCH_POOL, _TELEGRAM_POOL
+    with _BACKGROUND_POOL_LOCK:
+        ks_pool, _KILLSWITCH_POOL = _KILLSWITCH_POOL, None
+        tg_pool, _TELEGRAM_POOL = _TELEGRAM_POOL, None
+    for pool in (ks_pool, tg_pool):
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
 
 
 _LIFECYCLE_POOL = None
@@ -580,6 +666,37 @@ def recovery_stable(uptime_s: float, upstream_failures: int) -> bool:
     start and no failed tunnel probe pending. Every poll said "alive" during the start grace and between probes, so a
     dead upstream restarted by self-recovery cleared the counter at once after each restart."""
     return float(uptime_s) >= RECOVERY_STABLE_S and int(upstream_failures or 0) == 0
+
+
+def self_recovery_allowed(rides_chain: bool) -> bool:
+    """Live-process SelfRecovery (apply_health_status) must not restart a node riding a chain (`chain_bridge`):
+    the chains mod owns its bridge failover and NODE_RESTART, and an independent GUI restart unlinks
+    xray-config-<port>.json mid-probe and fights chains_watcher."""
+    return not bool(rides_chain)
+
+
+def _probe_split_tunnel(url: str, port: int, timeout: float = 6.0) -> Optional[tuple[bool, str]]:
+    """For a split-tunnel WireGuard node (e.g. WorkProxy whose AllowedIPs are corporate subnets), probe only the
+    pinned target (192.168.1.138:80 by default, never scanning AllowedIPs or port 22) via chain_runtime.probe_split
+    instead of probe_socks5_tunnel (which leaves via fallbackProxy and measures the bridge instead of the WireGuard
+    tunnel). Returns None for non-split-tunnel nodes."""
+    if not url:
+        return None
+    try:
+        from vless2socks import chain_runtime
+        if not chain_runtime.split_tunnel_url(url):
+            return None
+        targets = chain_runtime.node_split_targets(int(port))
+        if not targets:
+            from vless2socks.url import parse_proxy_url
+            srv = parse_proxy_url(url, strict=False)
+            targets = chain_runtime.split_targets(getattr(srv, "allowed_ips", None) or [])
+        if not targets:
+            return False, "split-tunnel: нет разрешённой цели проверки (192.168.1.138)"
+        ok, _ms = chain_runtime.probe_split(int(port), targets, timeout=timeout, node_port=int(port))
+        return (True, "") if ok else (False, "split-tunnel недоступен")
+    except Exception:
+        return None
 
 
 def _terminate_pid(pid: int) -> bool:
@@ -2109,7 +2226,7 @@ class ProxyInstance:
             worker()
             return None
 
-        return submit_background(worker)
+        return submit_killswitch(worker)
 
     def _format_wireguard_summary(self) -> str:
         url = self.cfg.get("url", "").strip()
@@ -4045,8 +4162,13 @@ class ProxyInstance:
 
             # On-Bridge proxies are probed twice as often: a dead route is noticed in ~20 s
             # 19.11.2026 (CPU): only the nodes that matter keep 20 s (SystemProfile / On-Bridge / chain hops / bridges /
-            # userspace tunnels / TelegramProxy); an ordinary node is probed every ORDINARY_PROBE_INTERVAL_S
-            if self._bridge_via_active():
+            # userspace tunnels / TelegramProxy); an ordinary node is probed every ORDINARY_PROBE_INTERVAL_S;
+            # while System TUN is active, an idle non-direct (SYSTEM_TUN_TUNNEL) node not active in any enabled chain
+            # or pinned profile is throttled to TUN_IDLE_PROBE_INTERVAL_S (>= 120 s) so 100+ idle nodes never hairpin.
+            idle_tun = self._is_idle_tun_node()
+            if idle_tun:
+                probe_every = TUN_IDLE_PROBE_INTERVAL_S
+            elif self._bridge_via_active():
                 probe_every = BRIDGE_PROBE_INTERVAL_S
             elif (self._deep_probe() or self.is_telegram_proxy()
                   or str(self.cfg.get("sid") or "") in _chain_member_sids()):
@@ -4080,8 +4202,12 @@ class ProxyInstance:
                         ok = bool(res.get("ok"))
                         reason = str(res.get("error") or ("" if ok else "нет подключения по AmneziaWG"))
                     else:
-                        deep = self._deep_probe()
-                        ok, reason = probe_socks5_tunnel(h, p, timeout=4.0 if deep else 2.5, deep=deep)
+                        split_res = _probe_split_tunnel(str(self.cfg.get("url") or ""), p, timeout=6.0)
+                        if split_res is not None:
+                            ok, reason = split_res
+                        else:
+                            deep = False if idle_tun else self._deep_probe()
+                            ok, reason = probe_socks5_tunnel(h, p, timeout=4.0 if deep else 2.5, deep=deep)
                     if not ok:
                         self._upstream_failures = getattr(self, "_upstream_failures", 0) + 1
                         self._upstream_reason = reason
@@ -4183,6 +4309,8 @@ class ProxyInstance:
                         and self.is_auto_reconnect_enabled()
                         and self._consecutive_unhealthy >= SELF_RECOVERY_FAIL_THRESHOLD
                         and not self._backoff_blocked()          # stop-list / back-off pause (node_backoff)
+                        and self_recovery_allowed(self.rides_chain())
+                        and not self._is_idle_tun_node()         # suppress hairpin restart storm on idle TUN nodes
                     ):
                         last_rec = getattr(self, "_last_recovery_restart", 0.0)
                         rec_count = getattr(self, "_recovery_restart_count", 0)
@@ -4929,6 +5057,30 @@ class ProxyInstance:
     def _upstream_fail_limit(self) -> int:
         # Through a bridge a dead route moves on sooner (~40 s): the Claude session of the set may ride on it
         return BRIDGE_FALLBACK_THRESHOLD if self._bridge_route_active() else SELF_RECOVERY_FAIL_THRESHOLD
+
+    def _is_idle_tun_node(self) -> bool:
+        """True while System TUN is active and this proxy hairpins through v2s-system (`SYSTEM_TUN_TUNNEL`) without
+        serving any pinned profile (System / Work / Telegram), active bridge/chain exit, or enabled chain hop/unit."""
+        if getattr(self, "_system_tun_mode", None) != "tunnel":
+            return False
+        app_dict = getattr(getattr(self, "app", None), "__dict__", None)
+        if isinstance(app_dict, dict):
+            view = app_dict.get("_system_tun_view")
+            if isinstance(view, tuple) and len(view) >= 1 and not view[0]:
+                return False
+        for pred in ("is_system_proxy", "is_work_proxy", "is_telegram_proxy",
+                     "rides_chain", "_bridge_via_active", "has_onbridge_chain"):
+            fn = getattr(self, pred, None)
+            if callable(fn):
+                try:
+                    if fn():
+                        return False
+                except Exception:
+                    pass
+        sid = str((getattr(self, "cfg", None) or {}).get("sid") or "")
+        if sid and sid in _active_chain_sids():
+            return False
+        return True
 
     def _deep_probe(self) -> bool:
         """End-to-end probe (8.5): SystemProfile nodes, On-Bridge nodes and the bridges themselves; and the
@@ -6728,6 +6880,10 @@ class VlessApp(tk.Tk):
         self._tray_icon: Optional[pystray.Icon] = None
         self._tray_thread: Optional[threading.Thread] = None
         self._hidden = False
+        self._tg_ops_lock = threading.Lock()
+        self._tg_self_check_busy = False
+        self._tg_sync_busy = False
+        self._tg_chain_health_busy = False
 
         # RestartServices State & Checkbox Preferences
         self._restart_menu_open = False
@@ -9317,6 +9473,11 @@ class VlessApp(tk.Tk):
                 inst.refresh_route_lock()
             except Exception:
                 pass
+        if getattr(self, "_system_tun_running", False):
+            try:
+                self._system_tun_tick()
+            except Exception:
+                pass
 
     # ── selection of mod cards (section bulk_actions) ──
     def _on_mod_selected(self, mod_id: str, key: str, selected: bool) -> None:
@@ -9796,20 +9957,9 @@ class VlessApp(tk.Tk):
                 except Exception:
                     pass
             self.start_proxies_throttled(due)
-        if self.watcher_enabled and (
-                any(i.is_telegram_proxy() and self.watcher_allows(i) for i in self.instances)
-                or bool(self._telegram_chain_entries(probe=False))):
-            try:
-                from vless2socks import telegram_proxy
-                if not telegram_proxy.get_tg_dispatcher().is_running():
-                    submit_background(self._sync_telegram_dispatcher)
-                elif time.monotonic() - getattr(self, "_tg_self_check_at", 0.0) >= (
-                        TELEGRAM_SELF_CHECK_S if getattr(self, "_tg_self_check_ok", False) else TELEGRAM_SELF_CHECK_FAST_S):
-                    # until Telegram answers (after a start or a failure) every 15 s, then every 60 s
-                    self._tg_self_check_at = time.monotonic()
-                    submit_background(self._telegram_self_check)
-            except Exception:
-                pass
+        tg_tick = getattr(self, "_telegram_maintenance_tick", None)
+        if callable(tg_tick):
+            tg_tick()
         self.watcher_refresh()
 
     def _load_watcher_backoff(self):
@@ -11750,13 +11900,17 @@ class VlessApp(tk.Tk):
 
     def _report_telegram_health(self):
         """Tell the Telegram dispatcher which Telegram proxies passed their tunnel probe,
-        so it rotates away from a proxy whose server is down even if its port is open."""
+        so it rotates away from a proxy whose server is down even if its port is open.
+
+        Runs on the GUI thread: applies cached chain state immediately (`probe=False`)
+        and offloads live TCP chain probing (`probe=True`) to `_TELEGRAM_POOL` with an
+        in-flight guard so Tk mainloop never blocks. Returns the probe Future or None."""
         try:
             from vless2socks import telegram_proxy
             disp = telegram_proxy.get_tg_dispatcher()
         except Exception:
-            return
-        for inst in self.instances:
+            return None
+        for inst in getattr(self, "instances", ()):
             if not inst.is_telegram_proxy():
                 continue
             try:
@@ -11764,12 +11918,46 @@ class VlessApp(tk.Tk):
                 disp.set_health(host or "127.0.0.1", int(port), bool(inst.running and inst.healthy))
             except Exception:
                 pass
-        for ce in self._telegram_chain_entries(probe=True):
+        chain_fn = getattr(self, "_telegram_chain_entries", None)
+        if not callable(chain_fn):
+            return None
+        chain_entries = chain_fn(probe=False)
+        for ce in chain_entries:
+            if "running" not in ce:
+                continue
             try:
                 disp.set_health(ce["host"], int(ce["port"]),
                                 bool(ce.get("running") and ce.get("healthy", True) is not False))
             except Exception:
                 pass
+        if not chain_entries:
+            return None
+        lock = _tg_host_lock(self)
+        with lock:
+            if getattr(self, "_tg_chain_health_busy", False):
+                return None
+            self._tg_chain_health_busy = True
+
+        def _probe_chains():
+            try:
+                for ce in chain_fn(probe=True):
+                    try:
+                        disp.set_health(
+                            ce["host"], int(ce["port"]),
+                            bool(ce.get("running") and ce.get("healthy", True) is not False),
+                        )
+                    except Exception:
+                        pass
+            finally:
+                with lock:
+                    self._tg_chain_health_busy = False
+
+        try:
+            return submit_telegram(_probe_chains)
+        except Exception:
+            with lock:
+                self._tg_chain_health_busy = False
+            return None
 
     def _open_group_menu(self, inst: ProxyInstance, anchor: tk.Widget):
         """Popup on a card's 📁 button: tick the groups this proxy belongs to (several allowed)."""
@@ -12013,20 +12201,116 @@ class VlessApp(tk.Tk):
         except Exception:
             pass
 
+    def _schedule_telegram_self_check(self, force: bool = False):
+        """Submit `_telegram_self_check` to `_TELEGRAM_POOL` unless one is already in flight
+        or its cadence interval has not elapsed (unless `force=True`). Returns Future or None."""
+        lock = _tg_host_lock(self)
+        with lock:
+            if getattr(self, "_tg_self_check_busy", False):
+                return None
+            now = time.monotonic()
+            if not force:
+                period = (TELEGRAM_SELF_CHECK_S if getattr(self, "_tg_self_check_ok", False)
+                          else TELEGRAM_SELF_CHECK_FAST_S)
+                if now - getattr(self, "_tg_self_check_at", -1e9) < period:
+                    return None
+            self._tg_self_check_busy = True
+            self._tg_self_check_at = now
+
+        def _run():
+            try:
+                return self._telegram_self_check()
+            except Exception:
+                return False
+            finally:
+                with lock:
+                    self._tg_self_check_busy = False
+                    self._tg_self_check_at = time.monotonic()
+
+        try:
+            return submit_telegram(_run)
+        except Exception:
+            with lock:
+                self._tg_self_check_busy = False
+            return None
+
+    def _schedule_telegram_sync(self):
+        """Submit `_sync_telegram_dispatcher` to `_TELEGRAM_POOL` unless one is already in flight.
+        Returns Future or None."""
+        lock = _tg_host_lock(self)
+        with lock:
+            if getattr(self, "_tg_sync_busy", False):
+                return None
+            self._tg_sync_busy = True
+
+        def _run():
+            try:
+                return self._sync_telegram_dispatcher()
+            except Exception:
+                return None
+            finally:
+                with lock:
+                    self._tg_sync_busy = False
+
+        try:
+            return submit_telegram(_run)
+        except Exception:
+            with lock:
+                self._tg_sync_busy = False
+            return None
+
+    def _telegram_maintenance_tick(self):
+        """Keep the TelegramProxy dispatcher alive and self-checked (runs on the 4 s
+        `_poll_loop` and after health sweeps, regardless of `watcher_enabled` or `_hidden`)."""
+        chain_fn = getattr(self, "_telegram_chain_entries", None)
+        has_chains = bool(chain_fn(probe=False)) if callable(chain_fn) else False
+        has_tg = any(i.is_telegram_proxy() for i in getattr(self, "instances", ())) or has_chains
+        if not has_tg:
+            return None
+        try:
+            from vless2socks import telegram_proxy
+            disp = telegram_proxy.get_tg_dispatcher()
+            if not disp.is_running():
+                return self._schedule_telegram_sync()
+            return self._schedule_telegram_self_check()
+        except Exception:
+            return None
+
     def _telegram_self_check(self) -> bool:
         """Worker thread: a Telegram DC must answer through the dispatcher's port. A port
         that answers is not enough - tunnels behind it can be dead while Telegram keeps
         waiting on them. On failure the dispatcher rotates and drops its open relays."""
         from vless2socks import telegram_proxy
         disp = telegram_proxy.get_tg_dispatcher()
+        chain_fn = getattr(self, "_telegram_chain_entries", None)
+        if callable(chain_fn):
+            try:
+                chain_entries = chain_fn(probe=True)
+            except Exception:
+                chain_entries = []
+            if chain_entries:
+                disp.set_pool(list(getattr(self, "instances", ())) + chain_entries)
+                for ce in chain_entries:
+                    try:
+                        disp.set_health(
+                            ce["host"], int(ce["port"]),
+                            bool(ce.get("running") and ce.get("healthy", True) is not False),
+                        )
+                    except Exception:
+                        pass
         if not getattr(self, "_tg_self_check_ok", False):
             # Not answered yet (program start, after a failure): no 12 s wait through the dispatcher - every
             # TelegramProxy is probed at once and the first that reaches Telegram takes over (02.11.2026)
             before = disp.peek_active()
             picked = disp.pick_working(timeout=TELEGRAM_PICK_TIMEOUT_S)
             ok = picked is not None
-            if ok and (before is None or (before["host"], before["port"]) != (picked["host"], picked["port"])):
-                disp.drop_relays()             # Telegram reconnects at once through the one that answers
+            if ok:
+                try:
+                    disp.set_health(picked["host"], int(picked["port"]), True)
+                except Exception:
+                    pass
+                if before is None or (before["host"], before["port"]) != (picked["host"], picked["port"]):
+                    disp.drop_relays()         # Telegram reconnects at once through the one that answers
             self._tg_self_check_ok = ok
             if ok:
                 self._log(f"✈ [TelegramProxy] Telegram answers through {picked.get('name')} :{picked['port']}")
@@ -12108,11 +12392,18 @@ class VlessApp(tk.Tk):
             disp.set_pool(list(self.instances) + chain_entries)
             tg_insts = [i for i in getattr(self, "instances", []) if i.is_telegram_proxy()]
             has_tg = bool(tg_insts or chain_entries)
+            started_now = False
             if has_tg and not disp.is_running():
                 # start() waits for the listener to come up; keep that wait off the GUI thread
                 threading.Thread(target=disp.start, daemon=True).start()
+                started_now = True
             elif not has_tg and disp.is_running():
                 disp.stop()
+                self._tg_self_check_ok = False
+            if has_tg and (started_now or not getattr(self, "_tg_self_check_ok", False)):
+                sched = getattr(self, "_schedule_telegram_self_check", None)
+                if callable(sched):
+                    sched(force=started_now)
         except Exception as err:
             self._log(f"⚠️ [TelegramProxy] dispatcher pool update failed: {err}")
 
@@ -15052,6 +15343,7 @@ class VlessApp(tk.Tk):
                 except Exception:
                     pass
             shutdown_health_pool()                   # the status sweep's pool goes down with the process
+            shutdown_aux_pools()
             self.destroy()
 
         finish()
@@ -15251,6 +15543,14 @@ class VlessApp(tk.Tk):
         if upkeep and time.monotonic() - getattr(self, "_tagged_upkeep_at", -1e9) >= FRESH_UPKEEP_PERIOD_S:
             upkeep(self)
 
+        # TelegramProxy dispatcher upkeep & quick-pick (runs even when Tk is withdrawn or Watcher is off)
+        tg_tick = getattr(self, "_telegram_maintenance_tick", None)
+        if callable(tg_tick):
+            try:
+                tg_tick()
+            except Exception:
+                pass
+
         self.after(4000, self._poll_loop)
 
     # ── System TUN / the main node (build/system_tun_brief.md, decision of the user 16.11.2026) ──
@@ -15262,6 +15562,8 @@ class VlessApp(tk.Tk):
     SYSTEM_TUN_IPS_WAIT_S = 20.0              # the first start waits for the address of the hop 1 server this long
     SYSTEM_TUN_RELOAD_GAP_S = 30.0            # a new config to the running TUN (reload): at most once per this
     SYSTEM_TUN_RELOAD_RETRY_S = 300.0         # a refused reload: tried again not before this
+    SYSTEM_TUN_RESOLVE_GAP_S = 30.0           # on-demand A-record resolve for missing direct_domains: per domain gap
+    _SYSTEM_TUN_IPS_LOCK = threading.Lock()   # serializes background copy-on-write updates to _system_tun_ips
 
     _system_tun_now = staticmethod(time.monotonic)      # the clock of the TUN supervisor (replaced in the tests)
 
@@ -15275,7 +15577,7 @@ class VlessApp(tk.Tk):
             return None
 
     def _system_tun_nodes(self) -> list:
-        """NODE_LIST-like rows of the proxies for chains_model (sid, proto, port, running)."""
+        """NODE_LIST-like rows of the proxies for chains_model (sid, proto, port, running, server_key)."""
         out = []
         for inst in list(self.instances):
             sid = str(inst.cfg.get("sid") or "")
@@ -15285,9 +15587,11 @@ class VlessApp(tk.Tk):
                 port = int(inst.get_listen()[1])
             except (TypeError, ValueError):
                 port = 0
-            out.append({"sid": sid, "proto": apps_model.proto_of_url(str(inst.cfg.get("url") or "")),
+            url = str(inst.cfg.get("url") or "")
+            out.append({"sid": sid, "proto": apps_model.proto_of_url(url),
                         "port": port, "running": bool(inst.running), "name": inst.get_display_name(),
-                        "tun_bypass": inst.cfg.get("tun_bypass") is True})
+                        "tun_bypass": inst.cfg.get("tun_bypass") is True,
+                        "server_key": _node_server_key(url)})
         return out
 
     def _system_tun_direct(self) -> tuple:
@@ -15347,13 +15651,17 @@ class VlessApp(tk.Tk):
               and getattr(self, "_system_tun_sig", None) is not None
               and getattr(self, "_system_tun_state_key", None) is not None):
             self._system_tun_view = (False, frozenset())
-            self._sync_tg_chains_sig(chains_model)
+            sync_tg = getattr(self, "_sync_tg_chains_sig", None)
+            if callable(sync_tg):
+                sync_tg(chains_model)
             return                            # off and never on in this run: nothing to do (cheap)
         nodes = self._system_tun_nodes()
         # re-read + normalize only when settings.json / a chains save changed (data_version); a deep copy - may change
         loader = getattr(chains_model, "load_cached", None) or chains_model.load
         data = loader()
-        self._sync_tg_chains_sig(chains_model, data)
+        sync_tg = getattr(self, "_sync_tg_chains_sig", None)
+        if callable(sync_tg):
+            sync_tg(chains_model, data)
         problem = ""
         if on or main2_on:
             base = json.loads(json.dumps(data))
@@ -15398,7 +15706,9 @@ class VlessApp(tk.Tk):
         # the TUN (one another chain held, 17.11.2026) is rebound at once - no restart gap (a loop into itself)
         cur = getattr(chains_model, "system_tun_current_sids", None)
         urgent = frozenset(cur(data)) if on and callable(cur) else frozenset()
-        self._system_tun_rebind(on, direct, config_builder, urgent)
+        prim = getattr(chains_model, "system_tun_primary_sids", None)
+        keep_warm = frozenset(prim(data)) if on and callable(prim) else urgent
+        self._system_tun_rebind(on, direct, config_builder, urgent, keep_warm=keep_warm)
         self._system_tun_supervise(setting, data, direct)
         self._system_tun_state(setting, data, nodes)
 
@@ -15514,13 +15824,17 @@ class VlessApp(tk.Tk):
         self._system_tun_probe_info = info
 
     def _system_tun_rebind(self, on: bool, direct: frozenset, config_builder,
-                           urgent: frozenset = frozenset()) -> None:
+                           urgent: frozenset = frozenset(),
+                           keep_warm: frozenset | None = None) -> None:
         """Restart every running node whose binding (direct / through the TUN / off) differs from the plan - at most
         once per SYSTEM_TUN_RESTART_GAP_S per node; a node the main node rides now (`urgent`,
         chains_model.system_tun_current_sids) that must go direct - at once (through the TUN it loops into the main
         node itself: e.g. the main node switched hop 1 to a node another chain held a moment ago) - after
-        SYSTEM_TUN_URGENT_GAP_S only (a restart already on its way is not repeated). Such a node still bound as with
-        the option off (auto = the physical IP, past the TUN already) is NOT restarted: the switch-on is seamless."""
+        SYSTEM_TUN_URGENT_GAP_S only (a restart already on its way is not repeated). A live healthy primary bridge in
+        `keep_warm` (defaults to `urgent`) still bound as with the option off (auto = physical IP) is kept warm on
+        switch-on; parallel reserve entries and unhealthy nodes (e.g. blocked by LeakGuard StrictFirewall on
+        bin/xray.exe) always rebind to bin/xray-direct.exe immediately."""
+        warm = urgent if keep_warm is None else keep_warm
         now = time.monotonic()
         for inst in list(self.instances):
             if not inst.running or inst.is_transitioning:
@@ -15552,12 +15866,13 @@ class VlessApp(tk.Tk):
             have = getattr(inst, "_system_tun_mode", None)
             if config_builder.effective_send_through(want) == config_builder.effective_send_through(have):
                 continue
-            if (str(inst.cfg.get("sid") or "") in urgent and config_builder.effective_send_through(want) == "direct"
-                    and config_builder.effective_send_through(have) == "auto"):
-                # the switch-on (17.11.2026): a bridge the main node rides NOW was started with the option off - auto
-                # sendThrough = the physical IP, i.e. it dials past the TUN already; a restart only for the copy
-                # bin/xray-direct.exe dropped every live unit of the main node at once (killswitch, blackhole of the
-                # whole TUN, the other chains through it). It stays; xray-direct.exe comes with its next restart.
+            if (sid in warm and config_builder.effective_send_through(want) == "direct"
+                    and config_builder.effective_send_through(have) == "auto"
+                    and getattr(inst, "healthy", None) is not False):
+                # the switch-on (17.11.2026): a healthy primary bridge the main node rides NOW was started with the
+                # option off - auto sendThrough = physical IP, so keep it warm across switch-on. Parallel reserves
+                # (outside keep_warm) and unhealthy nodes (blocked on bin/xray.exe by LeakGuard StrictFirewall) MUST
+                # restart into bin/xray-direct.exe so they never stay permanently dead.
                 continue
             hurry =str(inst.cfg.get("sid") or "") in urgent                 and config_builder.effective_send_through(want) == "direct"
             gap = self.SYSTEM_TUN_URGENT_GAP_S if hurry else self.SYSTEM_TUN_RESTART_GAP_S
@@ -15573,39 +15888,197 @@ class VlessApp(tk.Tk):
             return int(setting.get("port2") or settings_manager.DEFAULT_SYSTEM_TUN_PORT2)
         return int(setting.get("port") or settings_manager.DEFAULT_SYSTEM_TUN_PORT)
 
-    def _system_tun_spec(self, setting: dict, data: dict, direct: frozenset):
-        mod = self._system_tun_module()
-        hosts = []
-        from vless2socks import chain_runtime
+    def _system_tun_app_rules(self, chains_data: dict) -> list:
+        """Правила мода 'Приложения' (vless2socks.app_tun.AppRule) для единого v2s-system, когда Watcher включён."""
+        try:
+            apps_data = apps_model.load()
+        except Exception:
+            return []
+        if not apps_data.get("watcher"):
+            return []
+        nodes = []
         for inst in list(self.instances):
             sid = str(inst.cfg.get("sid") or "")
-            is_direct_awg = (
-                callable(getattr(inst, "_is_amneziawg", None))
-                and inst._is_amneziawg()
-                and not getattr(inst, "_bridge_port", None)
-            )
-            in_direct = sid in direct or inst.cfg.get("tun_bypass") is True
-            if in_direct or is_direct_awg:
+            if not sid:
+                continue
+            is_res = getattr(inst, "is_reserved", None)
+            if callable(is_res):
                 try:
-                    host = _server_dest_cached(str(inst.cfg.get("url") or ""))[0]
+                    if is_res() is True:
+                        continue
                 except Exception:
+                    pass
+            try:
+                port = int(inst.get_listen()[1])
+            except (TypeError, ValueError):
+                port = 0
+            if port:
+                nodes.append({"sid": sid, "port": port})
+        try:
+            rules = apps_model.rules(apps_data, nodes, chains=chains_data)
+            from vless2socks.app_tun import AppRule
+            return [AppRule(apps=list(r.apps), ports=list(r.ports), group=r.group, label=r.label) for r in rules]
+        except Exception:
+            return []
+
+    @staticmethod
+    def _system_tun_main_hop2_sids(data: dict, nodes=()) -> set[str]:
+        """Proxy sids on hops 2..N of Main Node 1 & 2 (ref, pool, sets, parallel) so their server domains are
+        resolved into hosts/direct_domains and never fall into blocked DoH under LeakGuard StrictFirewall."""
+        if not isinstance(data, dict) or not data.get("chains"):
+            return set()
+        import chains_model
+        out: set[str] = set()
+
+        def add_sid(sid) -> None:
+            s = str(sid or "").strip()
+            if s and not s.startswith("@"):
+                out.add(s)
+
+        for chain in chains_model.system_tun_chains(data):
+            hops = chain.get("hops") or []
+            for h in hops[1:]:
+                if not isinstance(h, dict):
                     continue
-                if is_direct_awg and not in_direct and self._system_tun_is_ip(host):
-                    continue
-                if host and host not in hosts:
-                    hosts.append(host)
+                if h.get("kind") == "proxy":
+                    add_sid(h.get("ref"))
+                for s in h.get("pool") or []:
+                    add_sid(s)
+                for s in chains_model.hop_parallel_nodes(h):
+                    add_sid(s)
+                set_ids = list(chains_model.hop_sets(h))
+                for m_ids in (chains_model.hop_parallel_sets(h) or {}).values():
+                    for sid_ref in m_ids:
+                        if sid_ref not in set_ids:
+                            set_ids.append(sid_ref)
+                if set_ids:
+                    for s in chains_model.set_union(data, set_ids, nodes):
+                        add_sid(s)
+        return out
+
+    def _system_tun_extra_domains(self, data: dict, direct: frozenset = frozenset(), nodes=()) -> list[str]:
+        """Collect server hostnames for System TUN direct_domains / hosts:
+        - direct / tun_bypass nodes (`direct` plan or inst.cfg['tun_bypass'])
+        - direct AmneziaWG nodes (not behind a bridge)
+        - all hop 2..N nodes (ref + pool + sets + parallel) of Main Node 1 & 2 chains."""
+        instances = list(getattr(self, "instances", None) or [])
+        if not nodes and isinstance(data, dict) and data.get("chains"):
+            nodes = [
+                {"sid": str(inst.cfg.get("sid") or ""),
+                 "proto": apps_model.proto_of_url(str(inst.cfg.get("url") or ""))}
+                for inst in instances
+                if isinstance(getattr(inst, "cfg", None), dict) and inst.cfg.get("sid")
+            ]
+        hop2_sids = VlessApp._system_tun_main_hop2_sids(data, nodes)
+        hosts: list[str] = []
+        seen: set[str] = set()
+        for inst in instances:
+            cfg = getattr(inst, "cfg", None)
+            if not isinstance(cfg, dict):
+                continue
+            sid = str(cfg.get("sid") or "")
+            url = str(cfg.get("url") or "")
+            url_l = url.lstrip().lower()
+            is_awg = url_l.startswith(("amneziawg://", "awg://")) or (
+                callable(getattr(inst, "_is_amneziawg", None)) and inst._is_amneziawg() is True
+            )
+            is_direct_awg = is_awg and not getattr(inst, "_bridge_port", None)
+            in_direct = sid in direct or cfg.get("tun_bypass") is True
+            in_main_hop2 = sid in hop2_sids
+            if not (in_direct or is_direct_awg or in_main_hop2):
+                continue
+            try:
+                host = _server_dest_cached(url)[0]
+            except Exception:
+                continue
+            if not host:
+                continue
+            if not in_direct and VlessApp._system_tun_is_ip(host):
+                continue
+            key = host.strip().strip(".").lower()
+            if key and key not in seen:
+                seen.add(key)
+                hosts.append(host)
+        return hosts
+
+    def _system_tun_resolve_missing(self, missing: list[str]) -> bool:
+        """Throttled background A-record resolution for non-IP direct_domains missing from self._system_tun_ips so
+        _system_tun_reload_tick can populate mihomo 'hosts' on the next tick instead of waiting 300 s."""
+        if not missing or getattr(self, "_system_tun_resolve_busy", False):
+            return False
+        now_fn = getattr(self, "_system_tun_now", None)
+        now = now_fn() if callable(now_fn) else time.monotonic()
+        gap = getattr(self, "SYSTEM_TUN_RESOLVE_GAP_S", VlessApp.SYSTEM_TUN_RESOLVE_GAP_S)
+        tried = getattr(self, "_system_tun_resolve_tried", None)
+        if not isinstance(tried, dict):
+            tried = {}
+            self._system_tun_resolve_tried = tried
+        due: list[str] = []
+        for raw in missing:
+            name = str(raw or "").strip().strip(".").lower()
+            if not name or VlessApp._system_tun_is_ip(name) or name in due:
+                continue
+            if now - tried.get(name, -1e9) < gap:
+                continue
+            due.append(name)
+        if not due:
+            return False
+        for name in due:
+            tried[name] = now
+        self._system_tun_resolve_busy = True
+
+        def work():
+            try:
+                import chains_model
+                resolved: dict[str, list[str]] = {}
+                for host in due:
+                    try:
+                        ips = chains_model._resolve_a(host)
+                    except Exception:
+                        ips = []
+                    if ips:
+                        resolved[host] = list(ips)
+                if resolved:
+                    VlessApp._system_tun_merge_ips(self, resolved)
+            except Exception:
+                pass
+            finally:
+                self._system_tun_resolve_busy = False
+        threading.Thread(target=work, daemon=True, name="system-tun-resolve").start()
+        return True
+
+    def _system_tun_spec(self, setting: dict, data: dict, direct: frozenset):
+        mod = self._system_tun_module()
+        hosts = VlessApp._system_tun_extra_domains(self, data, direct)
         # never bin\xray.exe / bin\mihomo.exe: every node runs them - the direct nodes are kept off the TUN by
         # sendThrough = the physical IP (Windows sends such sockets past the TUN); they run bin\xray-direct.exe so
         # that LeakGuard can tell them apart
-        # the names with addresses the host knows already (_system_tun_take_ips): the section "hosts" of mihomo - an
-        # answer with no network (under the strict firewall of LeakGuard mihomo.exe has no rule for DoH directly)
+        # the names with addresses the host knows already (_system_tun_take_ips / _system_tun_merge_ips): the section
+        # "hosts" of mihomo - an answer with no network (under the strict firewall of LeakGuard mihomo.exe has no rule
+        # for DoH directly)
         known = getattr(self, "_system_tun_ips", None) or {}
         direct_hosts = {}
+        missing = []
         for host in hosts:
             name = host.strip().strip(".").lower()
-            if known.get(name) and not self._system_tun_is_ip(name):
+            if not name or VlessApp._system_tun_is_ip(name):
+                continue
+            if known.get(name):
                 direct_hosts[name] = list(known[name])
+            elif name not in missing:
+                missing.append(name)
+        if missing and isinstance(setting, dict) and setting.get("enabled"):
+            VlessApp._system_tun_resolve_missing(self, missing)
         direct_programs = []
+        try:
+            from vless2socks.xray import config_builder
+            dx = config_builder.ensure_direct_xray()
+            if dx:
+                dx_str = str(dx)
+                if dx_str not in direct_programs:
+                    direct_programs.append(dx_str)
+        except Exception:
+            pass
         try:
             from vless2socks import awg_backends
             global_eng = settings_manager.normalize_awg_engine(
@@ -15626,15 +16099,23 @@ class VlessApp(tk.Tk):
                     break
         except Exception:
             pass
-        active_port = self._system_tun_active_port(setting)
+        active_port = VlessApp._system_tun_active_port(setting)
+        app_rules = VlessApp._system_tun_app_rules(self, data)
         kw = dict(socks_port=active_port, tun_name=str(setting["tun_name"]),
                   direct_programs=direct_programs, egress="", direct_domains=hosts)
         try:
             import dataclasses
-            has = any(f.name == "direct_hosts" for f in dataclasses.fields(mod.SystemTunSpec))
+            fields = {f.name for f in dataclasses.fields(mod.SystemTunSpec)}
+            has_hosts = "direct_hosts" in fields
+            has_apps = "app_rules" in fields
         except TypeError:
-            has = True                        # not a dataclass: tried, an old module refuses the field below
-        if has:
+            has_hosts, has_apps = True, True  # not a dataclass: tried, an old module refuses extra fields below
+        if has_hosts and has_apps:
+            try:
+                return mod.SystemTunSpec(direct_hosts=direct_hosts, app_rules=app_rules, **kw)
+            except TypeError:
+                pass
+        if has_hosts:
             try:
                 return mod.SystemTunSpec(direct_hosts=direct_hosts, **kw)
             except TypeError:
@@ -15649,6 +16130,33 @@ class VlessApp(tk.Tk):
         except ValueError:
             return False
 
+    def _system_tun_merge_ips(self, mapping: dict) -> bool:
+        """Copy-on-write merge of {domain: [IPv4]} into self._system_tun_ips (safe while the GUI thread reads it).
+        Empty/invalid entries are ignored so previously known addresses are never lost."""
+        fresh: dict[str, list[str]] = {}
+        for raw_name, raw_ips in (mapping or {}).items():
+            name = str(raw_name or "").strip().strip(".").lower()
+            if not name or VlessApp._system_tun_is_ip(name):
+                continue
+            ips: list[str] = []
+            for raw in raw_ips or []:
+                try:
+                    ip = str(ipaddress.IPv4Address(str(raw).strip()))
+                except ValueError:
+                    continue
+                if ip not in ips:
+                    ips.append(ip)
+            if ips:
+                fresh[name] = sorted(ips)
+        if not fresh:
+            return False
+        with VlessApp._SYSTEM_TUN_IPS_LOCK:
+            prev = getattr(self, "_system_tun_ips", None) or {}
+            merged = dict(prev)
+            merged.update(fresh)
+            self._system_tun_ips = merged
+        return merged != prev
+
     def _system_tun_take_ips(self, state: dict) -> None:
         """The addresses of the servers from a fresh runtime/system_tun.json state (pool / direct / probe / current:
         {"host", "ips"}) -> self._system_tun_ips {name: [IPv4]} for the "hosts" of the TUN config. A NEW dict every
@@ -15659,26 +16167,17 @@ class VlessApp(tk.Tk):
             part = state.get(key)
             rows.extend(part if isinstance(part, list) else [])
         rows.append(state.get("current"))
-        fresh: dict = {}
+        mapping: dict[str, list] = {}
         for row in rows:
             if not isinstance(row, dict):
                 continue
             name = str(row.get("host") or "").strip().strip(".").lower()
-            if not name or self._system_tun_is_ip(name):
+            if not name or VlessApp._system_tun_is_ip(name):
                 continue
-            for raw in row.get("ips") or []:
-                try:
-                    ip = str(ipaddress.IPv4Address(str(raw).strip()))
-                except ValueError:
-                    continue
-                if ip not in fresh.setdefault(name, []):
-                    fresh[name].append(ip)
-        fresh = {name: sorted(ips) for name, ips in fresh.items() if ips}
-        if not fresh:
-            return
-        merged = dict(getattr(self, "_system_tun_ips", None) or {})
-        merged.update(fresh)
-        self._system_tun_ips = merged
+            ips = row.get("ips") or []
+            if ips:
+                mapping.setdefault(name, []).extend(ips)
+        VlessApp._system_tun_merge_ips(self, mapping)
 
     def _system_tun_ips_ready(self, data: dict, now: float) -> bool:
         """True - the TUN may be started: the address of the hop 1 server of the main node is known (it goes to the
@@ -15712,13 +16211,25 @@ class VlessApp(tk.Tk):
 
     @staticmethod
     def _system_tun_conf_sig(spec) -> str:
-        """What reload can change in a running TUN: the server names and their addresses of a spec."""
+        """What reload can change in a running TUN: the server names, their addresses, and app rules of a spec."""
         def get(key):
             return spec.get(key) if isinstance(spec, dict) else getattr(spec, key, None)
         hosts = get("direct_hosts")
+        app_rules = []
+        for r in get("app_rules") or []:
+            if isinstance(r, dict):
+                grp = str(r.get("group") or "")
+                apps = sorted(str(a).lower() for a in (r.get("apps") or []))
+                ports = [int(p) for p in (r.get("ports") or ([r["port"]] if r.get("port") else []))]
+            else:
+                grp = str(getattr(r, "group", "") or "")
+                apps = sorted(str(a).lower() for a in (getattr(r, "apps", None) or []))
+                ports = [int(p) for p in (getattr(r, "ports", None) or ([getattr(r, "port", 0)] if getattr(r, "port", 0) else []))]
+            app_rules.append([grp, apps, ports])
         return json.dumps([sorted(str(d).strip().lower() for d in get("direct_domains") or []),
                            sorted((str(k), sorted(str(ip) for ip in v))
-                                  for k, v in (hosts if isinstance(hosts, dict) else {}).items())])
+                                  for k, v in (hosts if isinstance(hosts, dict) else {}).items()),
+                           app_rules])
 
     def _system_tun_unblock(self) -> None:
         """A new run of start attempts: the count and the block are dropped; the result of a start that is still
@@ -15783,18 +16294,28 @@ class VlessApp(tk.Tk):
         return count
 
     def _system_tun_reload_tick(self, mod, setting: dict, data: dict, direct: frozenset, now: float) -> None:
-        """The TUN runs and the server names / addresses changed: the new config goes to mihomo over its controller
-        (system_tun.reload - the adapter stays, no UAC), in a background thread, at most once per
-        SYSTEM_TUN_RELOAD_GAP_S. False (another port / adapter / egress, no controller, mihomo refused) is NEVER
-        a reason to restart the TUN (a restart = UAC): one log line, again not before SYSTEM_TUN_RELOAD_RETRY_S."""
+        """The TUN runs and the server names / addresses / app rules changed: the new config goes to mihomo over its
+        controller (system_tun.reload - the adapter stays, no UAC), in a background thread, at most once per
+        SYSTEM_TUN_RELOAD_GAP_S (app_rules changes reload at once). False (another port / adapter / egress, no
+        controller, mihomo refused) is NEVER a reason to restart the TUN (a restart = UAC): one log line, again not
+        before SYSTEM_TUN_RELOAD_RETRY_S."""
         if not getattr(self, "_system_tun_running", False) or not callable(getattr(mod, "reload", None)):
             return
-        if now - getattr(self, "_system_tun_reload_at", -1e9) < self.SYSTEM_TUN_RELOAD_GAP_S \
-                or now < getattr(self, "_system_tun_reload_hold", -1e9):
+        if now < getattr(self, "_system_tun_reload_hold", -1e9):
             return
         spec = self._system_tun_spec(setting, data, direct)
         conf = self._system_tun_conf_sig(spec)
-        if conf == getattr(self, "_system_tun_conf", None):
+        prev_conf = getattr(self, "_system_tun_conf", None)
+        if conf == prev_conf:
+            return
+        apps_changed = False
+        try:
+            cur_parts = json.loads(conf)
+            prev_parts = json.loads(prev_conf) if isinstance(prev_conf, str) else None
+            apps_changed = prev_parts is not None and (len(prev_parts) < 3 or prev_parts[2] != cur_parts[2])
+        except Exception:
+            apps_changed = False
+        if not apps_changed and now - getattr(self, "_system_tun_reload_at", -1e9) < self.SYSTEM_TUN_RELOAD_GAP_S:
             return
         self._system_tun_reload_at = now
         self._system_tun_reload_busy = True
@@ -15813,8 +16334,11 @@ class VlessApp(tk.Tk):
             try:
                 if ok:
                     self._system_tun_conf = conf
+                    parts = json.loads(conf)
+                    apps_n = len(parts[2]) if len(parts) > 2 else 0
+                    extra = f", приложений {apps_n}" if apps_n else ""
                     self._safe_log_app("🛡 [System TUN] конфиг обновлён без перезапуска: имён серверов "
-                                       f"{len(json.loads(conf)[0])}, с адресами {len(json.loads(conf)[1])}")
+                                       f"{len(parts[0])}, с адресами {len(parts[1])}{extra}")
                 else:
                     self._system_tun_reload_hold = now + self.SYSTEM_TUN_RELOAD_RETRY_S
                     why = why if isinstance(why, str) and why else "причина неизвестна"
@@ -15954,11 +16478,18 @@ class VlessApp(tk.Tk):
         wanted = bool(setting.get("enabled") or setting.get("wanted"))
         setting = {k: v for k, v in setting.items() if k != "wanted"}
         cands = chains_model.direct_probe_candidates(nodes) if wanted else []
+        extra_domains = VlessApp._system_tun_extra_domains(self, data, frozenset(plan), nodes=nodes)
+        extra_names = sorted({
+            d.strip().strip(".").lower()
+            for d in extra_domains
+            if d and not VlessApp._system_tun_is_ip(d)
+        })
         key = json.dumps([setting, wanted, [(s, servers.get(s)) for s in cands],
                           (chain or {}).get("id"), cur, plan, [servers.get(s) for s in plan],
                           [(n["sid"], n["name"], n["port"]) for n in nodes if n["sid"] in plan],
                           [(c.get("id"), c.get("name"), c.get("port")) for c in data.get("chains", [])
-                           if chains_model.tun_bypass(c)]], sort_keys=True, default=str)
+                           if chains_model.tun_bypass(c)],
+                          extra_names], sort_keys=True, default=str)
         now = time.monotonic()
         if key == getattr(self, "_system_tun_state_key", None) and \
                 now - getattr(self, "_system_tun_state_at", -1e9) < self.SYSTEM_TUN_STATE_EVERY_S:
@@ -15977,7 +16508,28 @@ class VlessApp(tk.Tk):
                 exe = config_builder.ensure_direct_xray() if wanted else None
                 state = chains_model.leakguard_state(data, setting, servers, xray=xray, nodes=nodes,
                                                      node_flags=flags, direct_xray=str(exe or ""), probe=wanted)
-                self._system_tun_take_ips(state)      # the same A records: the "hosts" of the TUN config
+                extra_ips: dict[str, list[str]] = {}
+                if wanted and extra_names:
+                    state_hosts: set[str] = set()
+                    for k in ("pool", "direct", "probe"):
+                        for row in (state.get(k) or []):
+                            if isinstance(row, dict) and row.get("host"):
+                                state_hosts.add(str(row["host"]).strip().strip(".").lower())
+                    cur_row = state.get("current")
+                    if isinstance(cur_row, dict) and cur_row.get("host"):
+                        state_hosts.add(str(cur_row["host"]).strip().strip(".").lower())
+                    for host in extra_names:
+                        if host in state_hosts:
+                            continue
+                        try:
+                            ips = chains_model._resolve_a(host)
+                        except Exception:
+                            ips = []
+                        if ips:
+                            extra_ips[host] = list(ips)
+                if extra_ips:
+                    VlessApp._system_tun_merge_ips(self, extra_ips)
+                VlessApp._system_tun_take_ips(self, state)      # the same A records: the "hosts" of the TUN config
                 mod.write_leakguard_state(state)
             except Exception as e:
                 self._safe_log_app(f"⚠️ [System TUN] runtime/system_tun.json: {type(e).__name__}: {e}")

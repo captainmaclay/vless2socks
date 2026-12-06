@@ -102,6 +102,25 @@ class ChainsModelTelegramProxyTest(unittest.TestCase):
         self.assertFalse(chains_model.is_telegram_proxy(cloned))
         self.assertNotIn("telegram_proxy", cloned)
 
+    def test_needed_includes_telegram_proxy_even_when_auto_false(self):
+        raw = {
+            "version": 1,
+            "counter": 4,
+            "chains": [
+                {"id": "chain-1", "name": "TG Only", "port": 1901, "auto": False, "telegram_proxy": True,
+                 "hops": [{"kind": "proxy", "ref": "Proxy-1"}]},
+                {"id": "chain-2", "name": "Manual Off", "port": 1902, "auto": False, "telegram_proxy": False,
+                 "hops": [{"kind": "proxy", "ref": "Proxy-2"}]},
+                {"id": "chain-3", "name": "Auto On", "port": 1903, "auto": True,
+                 "hops": [{"kind": "proxy", "ref": "Proxy-3"}]},
+                {"id": "chain-4", "name": "Invalid Flag", "port": 1904, "auto": False, "telegram_proxy": "true",
+                 "hops": [{"kind": "proxy", "ref": "Proxy-4"}]},
+            ],
+        }
+        self.assertEqual(chains_model.needed(raw, None), ["chain-1", "chain-3"])
+        norm = chains_model.normalize(raw)
+        self.assertEqual(chains_model.needed(norm, None), ["chain-1", "chain-3"])
+
 
 class DispatcherChainPoolTest(unittest.TestCase):
     def test_set_pool_dict_health_tracking(self):
@@ -267,7 +286,9 @@ class GuiTelegramChainsTest(unittest.TestCase):
             disp = telegram_proxy.TelegramProxyDispatcher()
             with mock.patch.object(chains_model, "load_cached", return_value=patched_data), \
                     mock.patch.object(telegram_proxy, "get_tg_dispatcher", return_value=disp):
-                self.host._report_telegram_health()
+                fut = self.host._report_telegram_health()
+                if fut is not None:
+                    fut.result(timeout=5.0)
                 self.assertTrue(disp._health[("127.0.0.1", open_port)])
         finally:
             sock.close()

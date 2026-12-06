@@ -2558,7 +2558,7 @@
       },
       "put": {
         "summary": "Put Reserve",
-        "description": "{default_all: bool} -> settings \"reserve_pool\" \"default_all\" (\"Резерв по умолчанию для всех узлов\": every level\nwithout its own reserves takes \"@reserve\" - the chain \"Резервный узел\"; each such chain restarts once) ->\nreserve_json. 422 - not a bool / the old pool fields (nodes / auto: the pool became the reserve chain).",
+        "description": "{default_all?: bool, chain_mode?: manual|triple_vless_awg|triple_awg_awg|dual_awg_dual_awg,\nentry_sets?: [str], exit_sets?: [str]} -> settings \"reserve_pool\" (n=1) / \"reserve2\" (n=2) -> reserve_json.\n422 - bad value or the old pool fields (nodes / auto: the pool became the reserve chain).",
         "operationId": "put_reserve_api_reserve_put",
         "parameters": [
           {
@@ -2742,7 +2742,7 @@
       },
       "put": {
         "summary": "Put System Tun",
-        "description": "{enabled?, port?, tun_name?, main2_enabled?, port2?, tun_slot?, chains_slot?} - stored in settings \"system_tun\".\n422 - bad value/type, 409 - port conflict or selecting slot 2 while main2_enabled is false.\nManages Main Node 1 (\"service\": \"system_tun\") and Main Node 2 (\"service\": \"system_tun_2\"), and independent\nrole selection for system TUN (tun_slot) and chains (chains_slot).",
+        "description": "{enabled?, port?, tun_name?, main2_enabled?, port2?, tun_slot?, chains_slot?,\nmode?, entry_sets?, exit_sets?, mode2?, entry_sets2?, exit_sets2?} - stored in settings \"system_tun\".\n422 - bad value/type, 409 - port conflict or selecting slot 2 while main2_enabled is false.\nManages Main Node 1 (\"service\": \"system_tun\") and Main Node 2 (\"service\": \"system_tun_2\"), and independent\nrole selection for system TUN (tun_slot) and chains (chains_slot).",
         "operationId": "put_system_tun_api_settings_system_tun_put",
         "requestBody": {
           "content": {

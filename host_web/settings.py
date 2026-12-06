@@ -463,7 +463,12 @@ def onbridge_migrate(app, args: dict) -> dict:
 # ── settings.system_tun_*: the main node + the system TUN, the direct set (build/system_tun_brief.md) ──
 # The direct set "Главный узел - прямые" goes through the facade of the core system_tun_direct
 # (build/system_tun_direct_api.md): every reply here has "direct_set" = system_tun_direct.view(app).
-SYSTEM_TUN_FIELDS = ("enabled", "port", "tun_name")
+SYSTEM_TUN_FIELDS = (
+    "enabled", "port", "tun_name",
+    "main2_enabled", "port2", "tun_slot", "chains_slot",
+    "mode", "entry_sets", "exit_sets",
+    "mode2", "entry_sets2", "exit_sets2",
+)
 
 
 def _std():
@@ -532,7 +537,9 @@ def system_tun_snapshot(app, view: dict | None = None) -> dict:
         cur = {"sid": sid, "name": str((node or {}).get("name") or sid),
                "running": bool((node or {}).get("running"))}
     problem = cm.system_tun_problem(data, nodes) if setting["enabled"] else ""
-    if setting["enabled"] and not view["nodes"] and (view["probing"] or st.get("running")):
+    active_slot = 2 if (setting.get("main2_enabled") and setting.get("tun_slot") == 2) else 1
+    active_mode = setting.get("mode2") if active_slot == 2 else setting.get("mode", "manual")
+    if setting["enabled"] and active_mode == "manual" and not view["nodes"] and (view["probing"] or st.get("running")):
         state = "probing"                              # the first probe is still looking for direct nodes
     elif not setting["enabled"]:
         state = "off"
@@ -542,9 +549,12 @@ def system_tun_snapshot(app, view: dict | None = None) -> dict:
         cands = std.candidates(app)
     except Exception:                                # noqa: BLE001
         cands = []
+    mode_info = cm.system_tun_mode_info(data, nodes, setting, slot=1)
+    mode_info2 = cm.system_tun_mode_info(data, nodes, setting, slot=2)
     return {**setting, "port_min": sm.SYSTEM_TUN_PORT_MIN, "port_max": sm.SYSTEM_TUN_PORT_MAX,
             "chain": (chain or {}).get("id"), "current": cur, "state": state,
             "problem": problem, "warning": view["warning"] if setting["enabled"] and not problem else "",
+            "mode_info": mode_info, "mode_info2": mode_info2,
             "direct_set": view,
             "probe": {"running": bool(st.get("running")), "reason": str(st.get("run_reason") or st.get("reason") or ""),
                       "started": st.get("started"), "at": st.get("at"), "next": st.get("next"),
@@ -576,10 +586,9 @@ def _edit_chains(app, fn) -> None:
 
 
 def system_tun_set(app, vals: dict) -> dict:
-    """{enabled?: bool, port?: int, tun_name?: str}: the port is checked (settings_manager.system_tun_port_problem:
-    the range, TelegramProxy, System / Work Proxy, the proxies, the chains, free now) - "conflict"; switched on -
-    the direct set and the chain of the main node are made (the chain - once the set has a proxy: the first probe
-    starts at once)."""
+    """{enabled?, port?, tun_name?, main2_enabled?, port2?, tun_slot?, chains_slot?, mode?, entry_sets?, exit_sets?,
+    mode2?, entry_sets2?, exit_sets2?}: ports are checked (settings_manager.system_tun_port_problem) - "conflict";
+    ensures slot 1 and (when main2_enabled or already created) slot 2 main node chains."""
     sm, cm = _sm(), _cm()
     if not isinstance(vals, dict) or not vals or any(k not in SYSTEM_TUN_FIELDS for k in vals):
         raise WebError(f"ключи: {', '.join(SYSTEM_TUN_FIELDS)}", "bad_args")
@@ -591,23 +600,71 @@ def system_tun_set(app, vals: dict) -> dict:
         port = int(str(port).strip())
         if port == cur["port"]:
             port = None
+    port2 = vals.get("port2")
+    if port2 is not None:
+        if isinstance(port2, bool) or not str(port2).strip().isdigit():
+            raise WebError(f"Введите порт {sm.SYSTEM_TUN_PORT_MIN}-{sm.SYSTEM_TUN_PORT_MAX}", "bad_args")
+        port2 = int(str(port2).strip())
+        if port2 == cur["port2"]:
+            port2 = None
     nodes = _tun_nodes(app)
+    node_ports = [n["port"] for n in nodes if n.get("port")]
     if port is not None:
-        why = sm.system_tun_port_problem(port, node_ports=[n["port"] for n in nodes if n.get("port")],
-                                         is_free=lambda p: port_free(app, p), current=cur["port"])
+        why = sm.system_tun_port_problem(port, node_ports=node_ports,
+                                         is_free=lambda p: port_free(app, p), current=cur["port"], slot=1)
+        if why:
+            raise WebError(why, "conflict" if "занят" in why else "bad_args")
+    if port2 is not None:
+        eff_p1 = port if port is not None else cur["port"]
+        if port2 == eff_p1:
+            raise WebError("Порт Главного узла 2 совпадает с портом Главного узла 1", "conflict")
+        why = sm.system_tun_port_problem(port2, node_ports=node_ports,
+                                         is_free=lambda p: port_free(app, p), current=cur["port2"], slot=2)
         if why:
             raise WebError(why, "conflict" if "занят" in why else "bad_args")
     try:
-        new = sm.set_system_tun(enabled=vals.get("enabled"), port=port, tun_name=vals.get("tun_name"),
-                                is_free=lambda p: port_free(app, p),
-                                node_ports=[n["port"] for n in nodes if n.get("port")])
+        new = sm.set_system_tun(
+            enabled=vals.get("enabled"),
+            port=port,
+            tun_name=vals.get("tun_name"),
+            main2_enabled=vals.get("main2_enabled"),
+            port2=port2,
+            tun_slot=vals.get("tun_slot"),
+            chains_slot=vals.get("chains_slot"),
+            mode=vals.get("mode"),
+            entry_sets=vals.get("entry_sets"),
+            exit_sets=vals.get("exit_sets"),
+            mode2=vals.get("mode2"),
+            entry_sets2=vals.get("entry_sets2"),
+            exit_sets2=vals.get("exit_sets2"),
+            is_free=lambda p: port_free(app, p),
+            node_ports=node_ports,
+        )
     except ValueError as e:
         raise WebError(str(e), "bad_args")
     if new != cur:
         app._log(f"🛡 [System TUN] настройка: {'вкл' if new['enabled'] else 'выкл'}, сокет :{new['port']}, "
-                 f"адаптер {new['tun_name']}")
-    _edit_chains(app, lambda data, nd: cm.ensure_system_tun_chain(data, nd, port=new["port"],
-                                                                 enabled=new["enabled"])[1])
+                 f"адаптер {new['tun_name']}, режим {new.get('mode', 'manual')}")
+
+    def _sync_chains(data, nd):
+        _, ch1 = cm.ensure_system_tun_chain(
+            data, nd, port=new["port"], enabled=new["enabled"], slot=1,
+            mode=new.get("mode", "manual"),
+            entry_sets=new.get("entry_sets") or [],
+            exit_sets=new.get("exit_sets") or [],
+        )
+        ch2 = False
+        if new.get("main2_enabled") or cm.system_tun_chain(data, slot=2) is not None:
+            _, ch2 = cm.ensure_system_tun_chain(
+                data, nd, port=new.get("port2", 1889), enabled=bool(new.get("main2_enabled")),
+                create=bool(new.get("main2_enabled")), slot=2,
+                mode=new.get("mode2", "manual"),
+                entry_sets=new.get("entry_sets2") or [],
+                exit_sets=new.get("exit_sets2") or [],
+            )
+        return ch1 or ch2
+
+    _edit_chains(app, _sync_chains)
     return system_tun_snapshot(app)
 
 

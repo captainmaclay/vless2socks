@@ -126,7 +126,46 @@ class AmneziaWGEngineTest(unittest.TestCase):
         self.assertEqual(hop, {"name": BRIDGE_PROXY_NAME, "type": "socks5", "server": "127.0.0.1", "port": 2003,
                                "udp": True})
         self.assertEqual(data["rules"], ["MATCH,proxy"] if wg["name"] == "proxy" else [f"MATCH,{wg['name']}"])
+        self.assertEqual(wg["mtu"], 1240)
         self.assertEqual(AmneziaWGTunnel(parse_proxy_url(AWG_CONF), via=" 127.0.0.1:2003 ").via, "127.0.0.1:2003")
+
+    def test_mihomo_chained_via_clamps_mtu_for_awg3_padding_and_s4(self):
+        from vless2socks.amneziawg import (
+            CHAINED_AWG_MAX_MTU,
+            CHAINED_AWG_PADDED_MAX_MTU,
+            build_mihomo_config,
+        )
+        # Direct (no via): keeps default 1280 / explicit 1360
+        srv_direct = parse_proxy_url(AWG_CONF)
+        self.assertEqual(build_mihomo_config(srv_direct, 40010)["proxies"][0]["mtu"], 1280)
+
+        # Chained via without S4 / AWG3 transport padding: clamped to 1240
+        srv_plain_chain = parse_proxy_url(AWG_CONF)
+        srv_plain_chain.mtu = 1420
+        self.assertEqual(
+            build_mihomo_config(srv_plain_chain, 40011, via="127.0.0.1:2003")["proxies"][0]["mtu"],
+            CHAINED_AWG_MAX_MTU,
+        )
+
+        # Explicit smaller MTU (< 1200) is respected
+        srv_small = parse_proxy_url(AWG_CONF)
+        srv_small.mtu = 1150
+        self.assertEqual(build_mihomo_config(srv_small, 40012, via="127.0.0.1:2003")["proxies"][0]["mtu"], 1150)
+
+        # Chained via with S4 > 0 or ContentPaddingAddition or RandomTrailers: clamped to 1200
+        for extra_awg in (
+            {"S4": "12"},
+            {"ContentPaddingAddition": "0-64"},
+            {"RandomTrailers": "on"},
+        ):
+            srv_pad = parse_proxy_url(AWG_CONF)
+            srv_pad.mtu = 1280
+            srv_pad.awg.update(extra_awg)
+            self.assertEqual(
+                build_mihomo_config(srv_pad, 40013, via="127.0.0.1:2003")["proxies"][0]["mtu"],
+                CHAINED_AWG_PADDED_MAX_MTU,
+                extra_awg,
+            )
 
     def test_xray_config_requires_started_tunnel(self):
         with self.assertRaises(ValueError):

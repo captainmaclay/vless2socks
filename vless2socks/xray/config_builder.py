@@ -232,6 +232,13 @@ def build_xray_config(
         from ..bridge import OUTBOUND_TAG
         stream = primary_outbound.setdefault("streamSettings", {})
         stream.setdefault("sockopt", {})["dialerProxy"] = OUTBOUND_TAG
+        if primary_outbound.get("protocol") == "wireguard":
+            # WG поверх UDP-over-SOCKS внутри VLESS/цепочки: MTU 1420 даёт PMTUD blackhole
+            # на TLS handshake и крупных пакетах; ограничиваем до 1280 (как dup_vps_model.DEFAULT_MTU).
+            wg_s = primary_outbound.setdefault("settings", {})
+            cur_mtu = int(wg_s.get("mtu") or 0)
+            if cur_mtu == 0 or cur_mtu > 1280:
+                wg_s["mtu"] = 1280
     elif send_through == "none":
         pass
     elif send_through and send_through != "auto":

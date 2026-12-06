@@ -849,6 +849,7 @@ def act(s, op: str, a: dict) -> dict:  # noqa: C901 - one dispatch, like the win
     if op == "chain_use":
         app = d.app(sys_name)
         cid = str(a.get("cid") or "")
+        orig_cid = cid
         chain = d.chain(cid)
         text = ""
         if cm.is_service(chain):
@@ -875,8 +876,8 @@ def act(s, op: str, a: dict) -> dict:  # noqa: C901 - one dispatch, like the win
                      app=app["name"])
         apps_model.put_chain_first(app, cid)
         sub = next((x for x in app["subs"] if x["proto"] == apps_model.CHAIN), None)
-        if sub is not None:
-            sub["proxies"] = [x for x in sub["proxies"] if not cm.is_service(cm.find(d.chains, x))]
+        if sub is not None and orig_cid != cid:
+            sub["proxies"] = [x for x in sub["proxies"] if x != orig_cid]
         d.save_apps()
         return _done(d, text or t("chain_used", name=chain.get("name") or cid, app=app["name"]), cid=cid)
     if op == "chain_bind_set":
@@ -977,8 +978,6 @@ def act(s, op: str, a: dict) -> dict:  # noqa: C901 - one dispatch, like the win
     if op == "capps_attach":
         cid = str(a.get("cid") or "")
         chain = d.chain(cid)
-        if cm.is_service(chain):
-            raise HTTPException(409, t("chain_error", error=cm.SERVICE_LOCKED))
         exe = str(a.get("exe") or "").strip()
         if not exe:
             raise HTTPException(422, t("ask_program"))

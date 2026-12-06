@@ -45,17 +45,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .app_tun import HEARTBEAT_STALE, HELPER_PS1, STARTING_STALE
+from .app_tun import (AppRule, FALLBACK_INTERVAL, FALLBACK_URL, HEARTBEAT_STALE, HELPER_PS1, STARTING_STALE,
+                      TrafficReport, parse_apps, parse_traffic)
 from .logging_setup import get_logger
 from .paths import APP_DIR
 
 log = get_logger("system_tun")
 
-__all__ = ["SystemTunSpec", "SystemTunError", "SystemTunManager", "TUN_NAME", "MAIN_PROXY", "DIRECT_PROXY",
+__all__ = ["SystemTunSpec", "SystemTunError", "SystemTunManager", "TUN_NAME", "TUN_MTU", "MAIN_PROXY", "DIRECT_PROXY",
            "build_config", "start", "stop", "status", "reload", "wait_started", "write_leakguard_state", "leakguard_state_path",
            "manager", "runtime_dir"]
 
 TUN_NAME = "v2s-system"
+TUN_MTU = 1500
 TUN_FAKE_RANGE = "198.19.0.1/16"  # адрес TUN = первые /30 этого диапазона (mihomo берёт его из dns.fake-ip-range)
 #: Имена прокси в конфиге mihomo (не "out"/"socks-<port>" app_tun - чтобы логи двух TUN не путались)
 MAIN_PROXY = "v2s-main"
@@ -95,6 +97,8 @@ class SystemTunSpec:
     #: external-controller mihomo на 127.0.0.1 - для reload() без перезапуска (0 = не включать; start() выбирает сам)
     controller_port: int = 0
     controller_secret: str = ""
+    #: правила мода "Приложения" (PROCESS-NAME -> локальный SOCKS5 / группа fallback), выполняются в едином TUN
+    app_rules: list[AppRule] = field(default_factory=list)
 
 
 # ── конфиг ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -177,8 +181,59 @@ def build_config(spec: SystemTunSpec) -> dict[str, Any]:
         {"name": MAIN_PROXY, "type": "socks5", "server": "127.0.0.1", "port": port, "udp": True},
         direct,
     ]
+    seen_proxies = {MAIN_PROXY, DIRECT_PROXY}
+    groups: list[dict[str, Any]] = []
+    seen_groups: set[str] = set()
+    app_lines: list[str] = []
+    seen_apps: set[str] = set()
+    for rule in spec.app_rules or []:
+        apps = parse_apps(getattr(rule, "apps", ()))
+        if not apps:
+            continue
+        raw_ports = getattr(rule, "ports", None) or ([getattr(rule, "port", 0)] if getattr(rule, "port", 0) else [])
+        host = str(getattr(rule, "host", "127.0.0.1") or "127.0.0.1").strip() or "127.0.0.1"
+        names: list[str] = []
+        valid_ports: list[int] = []
+        for raw_p in raw_ports:
+            try:
+                p = int(raw_p)
+            except (TypeError, ValueError):
+                continue
+            if not 0 < p < 65536:
+                continue
+            pname = f"socks-{p}"
+            if pname not in names:
+                names.append(pname)
+                valid_ports.append(p)
+            if pname not in seen_proxies:
+                seen_proxies.add(pname)
+                proxies.append({"name": pname, "type": "socks5", "server": host, "port": p, "udp": True})
+        if not names:
+            continue
+        if len(names) > 1:
+            grp = str(getattr(rule, "group", "") or "").strip()
+            target = f"app-{grp or valid_ports[0]}"
+            if target not in seen_groups and target not in seen_proxies:
+                seen_groups.add(target)
+                groups.append({
+                    "name": target,
+                    "type": "fallback",
+                    "proxies": names,
+                    "url": FALLBACK_URL,
+                    "interval": FALLBACK_INTERVAL,
+                    "lazy": False,
+                })
+        else:
+            target = names[0]
+        for app in apps:
+            key = app.lower()
+            if key in seen_apps:
+                continue
+            seen_apps.add(key)
+            app_lines.append(f"PROCESS-NAME,{app},{target}")
     rules = [f"IP-CIDR,{net},{DIRECT_PROXY},no-resolve" for net in LAN_NETS]
     rules += [f"PROCESS-PATH,{p},{DIRECT_PROXY}" for p in _program_paths(spec.direct_programs)]
+    rules += app_lines
     rules.append(f"MATCH,{MAIN_PROXY}")
 
     dns: dict[str, Any] = {
@@ -216,7 +271,7 @@ def build_config(spec: SystemTunSpec) -> dict[str, Any]:
         extra["external-controller"] = f"127.0.0.1:{cport}"
         extra["secret"] = secret
 
-    return {
+    cfg: dict[str, Any] = {
         **extra,
         "allow-lan": False,
         "mode": "rule",
@@ -238,12 +293,15 @@ def build_config(spec: SystemTunSpec) -> dict[str, Any]:
             "dns-hijack": ["any:53", "tcp://any:53"],
             "route-address": list(ROUTES),
             "route-exclude-address": [n for n in LAN_NETS if not n.startswith("127.")],
-            "mtu": 9000,
+            "mtu": TUN_MTU,
         },
         "dns": dns,
         "proxies": proxies,
         "rules": rules,
     }
+    if groups:
+        cfg["proxy-groups"] = groups
+    return cfg
 
 
 def _controller(spec: SystemTunSpec) -> tuple[int, str]:
@@ -460,7 +518,8 @@ class SystemTunManager:
                              direct_programs=list(spec.direct_programs or []), egress=egress,
                              direct_domains=list(spec.direct_domains or []),
                              direct_hosts=dict(spec.direct_hosts or {}),
-                             controller_port=spec.controller_port, controller_secret=spec.controller_secret)
+                             controller_port=spec.controller_port, controller_secret=spec.controller_secret,
+                             app_rules=list(spec.app_rules or []))
         if not _controller(spec)[0]:
             # контроллер для reload(): свободный локальный порт и случайный секрет (в журнал не пишется)
             try:
@@ -572,6 +631,7 @@ class SystemTunManager:
         run.direct_programs = list(spec.direct_programs or [])
         run.direct_domains = list(spec.direct_domains or [])
         run.direct_hosts = dict(spec.direct_hosts or {})
+        run.app_rules = list(spec.app_rules or [])
         text = json.dumps(build_config(run), ensure_ascii=False, indent=1)
         path = self.dir / "config.yaml"
         try:
@@ -595,8 +655,8 @@ class SystemTunManager:
         except OSError as exc:
             # mihomo уже работает с новым конфигом; файл - только образец и сравнение при следующем reload
             log.warning("системный TUN: конфиг принят, но %s не записан: %s", path, exc)
-        log.info("системный TUN: конфиг обновлён на лету (hosts: %s, прямых программ: %s)",
-                 len(_hosts(run.direct_hosts)), len(_program_paths(run.direct_programs)))
+        log.info("системный TUN: конфиг обновлён на лету (hosts: %s, прямых программ: %s, приложений: %s)",
+                 len(_hosts(run.direct_hosts)), len(_program_paths(run.direct_programs)), len(run.app_rules))
         return True
 
     def log_tail(self, n: int = 15) -> list[str]:
@@ -605,6 +665,17 @@ class SystemTunManager:
         except OSError:
             return []
         return lines[-n:]
+
+    def traffic_report(self, port: int, last: int = 12, name: str = "") -> TrafficReport:
+        """Что системный TUN отправил в прокси на `port` (или в группу `name`, "app-ktalk1"): строки лога mihomo."""
+        try:
+            with open(self.dir / "mihomo.log", "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 1_000_000))
+                text = f.read().decode("utf-8", "replace")
+        except OSError:
+            text = ""
+        return parse_traffic(text, name or f"socks-{port}", last=last)
 
 
 _manager: Optional[SystemTunManager] = None

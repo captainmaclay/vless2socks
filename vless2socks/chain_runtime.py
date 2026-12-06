@@ -99,6 +99,10 @@ def _hop_outbound(k: int, url: str) -> dict:
         out = config_builder._socks_outbound(server)
     elif isinstance(server, WireGuardServer):
         out = config_builder._wireguard_outbound(server)
+        wg_s = out.setdefault("settings", {})
+        cur_mtu = int(wg_s.get("mtu") or 0)
+        if cur_mtu <= 0 or cur_mtu > 1280:
+            wg_s["mtu"] = 1280
     elif isinstance(server, VlessServer):
         out = config_builder._vless_outbound(server)
     else:
@@ -1025,27 +1029,31 @@ async def _staggered(makers: list, need: int, step: Optional[float] = None) -> l
             await asyncio.gather(*pending, return_exceptions=True)
 
 
-# ── a split-tunnel exit node (17.11.2026) ──
+# ── a split-tunnel exit node (17.11.2026; pinned-target rule 04.12.2026) ──
 # chain-24 "On-Bridge · WorkProxy" / chain-25 "Ktalk · WorkProxy": the last hop is a WireGuard node (Proxy-7 :1030)
 # whose AllowedIPs are only the work subnets; everything else (www.gstatic.com, all of PROBE_TARGETS / REAL_TARGETS)
-# leaves the node by its fallbackProxy (the System Proxy :1015) or nowhere. The ordinary probe measured that fallback,
-# not the chain: "выход не отвечает" while the tunnel worked, the bridge was rotated and the node restarted again and
-# again. Through such a node the probe asks the addresses of the node's own AllowedIPs - read from the node's xray
-# config, nothing hard-coded: one of them sending anything back on SPLIT_PORTS is "works". Private addresses only
-# (they are reachable through the tunnel alone, so an answer cannot come by another way); the first address of a
-# subnet stands for the subnet. The address that answered is asked first next time (one connection per check).
-SPLIT_PORTS = (443, 80, 22)
-SPLIT_PARALLEL = 12                      # connections at once; the first answer ends the probe
-SPLIT_MAX_HOSTS = 16                     # addresses asked by one probe
-SPLIT_HELLO = b"HEAD / HTTP/1.0\r\n\r\n"    # an SSH server answers with its banner anyway, a TLS one with an alert
+# leaves the node by its fallbackProxy (the bridge) or nowhere. The ordinary probe measured that fallback, not the
+# WireGuard tunnel.
+# Rule (user decision 04.12.2026): NEVER scan arbitrary AllowedIPs (/32 hosts or subnet .1) and NEVER probe SSH
+# port 22 (sending HTTP HEAD to port 22 on unrelated corporate hosts such as 192.168.1.220 triggers RST and looks
+# like port scanning). Probe ONLY explicitly allowed target(s) - by default the user's own stand 192.168.1.138 on
+# HTTP port 80 (optionally overridden via settings.json "split_probe_targets"), and only when the node's AllowedIPs
+# actually route that private IPv4 address into the WireGuard tunnel (otherwise fail closed with []).
+SPLIT_DEFAULT_HOSTS = ("192.168.1.138",)
+SPLIT_PORTS = (80,)                      # HTTP port 80 only; never port 22 (SSH)
+SPLIT_FORBIDDEN_PORTS = frozenset({22})
+SPLIT_PARALLEL = 4                       # connections at once; the first answer ends the probe
+SPLIT_MAX_HOSTS = 16                     # cap on explicitly configured targets
+SPLIT_HELLO = b"HEAD / HTTP/1.0\r\n\r\n"
 NODE_CONFIG = "xray-config-{port}.json"  # == xray.runner.write_config: the xray config of the node on that port
 _DEFAULT_ROUTES = frozenset({"0.0.0.0/0", "::/0"})
 
 _exit_nodes: dict[int, int] = {}         # chain port / probe-N port -> local port of the node that is the last hop
 _split_exit_ports: set[int] = set()      # chain port / probe-N ports pinned to split-tunnel probing (never fallback)
 _runtime_dirs: list = []                 # folders of the nodes' configs (<runtime>; learnt from <runtime>/mods/chains)
-_split_cache: dict = {}                  # config path -> (mtime, targets)
+_split_cache: dict = {}                  # config path -> (mtime, settings_sig, targets)
 _split_good: dict[int, tuple] = {}       # node port -> (ip, port) that answered last
+_split_settings_cache: dict = {}         # settings path -> (mtime, tuple[str, ...])
 
 
 def _note_runtime_dir(chains_dir: Path) -> None:
@@ -1119,69 +1127,172 @@ def _split_routes(config: dict) -> Optional[list[str]]:
     return found
 
 
-def split_targets(routes: list) -> list[str]:
-    """The addresses a split-tunnel probe asks, in the order of `routes`: a private IPv4 host (/32) as it is, a
-    private subnet by its first address; at most SPLIT_MAX_HOSTS. Public addresses are not asked."""
-    hosts: list[str] = []
-    nets: list[str] = []
+def _parse_split_target(raw: Any) -> Optional[tuple[str, Optional[int]]]:
+    """Parse one pinned split-tunnel target ('ip', 'ip:port', or (ip, port)).
+    Only private non-loopback/non-link-local IPv4 addresses are allowed; ports in SPLIT_FORBIDDEN_PORTS (22/SSH)
+    are always rejected."""
+    host_part: Any
+    port_part: Any = None
+    if isinstance(raw, (tuple, list)) and len(raw) == 2:
+        host_part, port_part = raw[0], raw[1]
+    else:
+        s = str(raw or "").strip()
+        if not s:
+            return None
+        if ":" in s:
+            host_part, port_part = s.rsplit(":", 1)
+        else:
+            host_part = s
+    try:
+        addr = ipaddress.ip_address(str(host_part).strip())
+    except ValueError:
+        return None
+    if addr.version != 4 or not addr.is_private or addr.is_loopback or addr.is_link_local:
+        return None
+    if port_part is not None and str(port_part).strip() != "":
+        try:
+            p = int(str(port_part).strip())
+        except ValueError:
+            return None
+        if not (1 <= p <= 65535) or p in SPLIT_FORBIDDEN_PORTS:
+            return None
+        return (str(addr), p)
+    return (str(addr), None)
+
+
+def _settings_paths() -> list[Path]:
+    dirs = [Path(d).resolve().parent for d in _runtime_dirs] + [Path(__file__).resolve().parent.parent]
+    out: list[Path] = []
+    for d in dirs:
+        p = d / "settings.json"
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def _configured_split_targets() -> tuple[str, ...]:
+    """Explicitly allowed split-tunnel probe targets: settings.json 'split_probe_targets' if set, else
+    SPLIT_DEFAULT_HOSTS (('192.168.1.138',)). Never scans AllowedIPs."""
+    for path in _settings_paths():
+        key = str(path)
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        cached = _split_settings_cache.get(key)
+        if cached and cached[0] == mtime:
+            if cached[1]:
+                return cached[1]
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        raw = data.get("split_probe_targets") if isinstance(data, dict) else None
+        items: list[str] = []
+        if isinstance(raw, str):
+            raw_list = [x.strip() for x in raw.split(",") if x.strip()]
+        elif isinstance(raw, (list, tuple)):
+            raw_list = list(raw)
+        else:
+            raw_list = []
+        for entry in raw_list:
+            parsed = _parse_split_target(entry)
+            if not parsed:
+                continue
+            label = f"{parsed[0]}:{parsed[1]}" if parsed[1] is not None else parsed[0]
+            if label not in items:
+                items.append(label)
+        val = tuple(items)
+        _split_settings_cache[key] = (mtime, val)
+        if val:
+            return val
+    return SPLIT_DEFAULT_HOSTS
+
+
+def split_targets(routes: list, allowed_targets: Optional[list] = None) -> list[str]:
+    """Pinned split-tunnel probe targets covered by `routes`.
+    Rule (04.12.2026): NEVER enumerate AllowedIPs (/32 hosts or subnet .1 addresses) and never probe unrelated
+    corporate servers. Only explicitly pinned private IPv4 targets (SPLIT_DEFAULT_HOSTS = ('192.168.1.138',) or
+    settings.json 'split_probe_targets') that fall inside a private IPv4 network of `routes` are returned; empty
+    list (fail-closed) if none of the pinned targets are routed through this tunnel."""
+    nets: list[ipaddress.IPv4Network] = []
     for r in routes or []:
         try:
             net = ipaddress.ip_network(str(r).strip(), strict=False)
         except ValueError:
             continue
-        if net.version != 4 or not net.is_private or net.is_loopback or net.is_link_local:
+        if net.version != 4 or net.prefixlen == 0 or not net.is_private or net.is_loopback or net.is_link_local:
             continue
-        if net.num_addresses == 1:
-            ip = str(net.network_address)
-            if ip not in hosts:
-                hosts.append(ip)
-        elif net.num_addresses > 2:
-            ip = str(net.network_address + 1)
-            if ip not in nets:
-                nets.append(ip)
-    out = hosts + [ip for ip in nets if ip not in hosts]
+        nets.append(net)
+    if not nets:
+        return []
+    candidates = list(allowed_targets) if allowed_targets is not None else list(_configured_split_targets())
+    out: list[str] = []
+    for raw in candidates:
+        parsed = _parse_split_target(raw)
+        if not parsed:
+            continue
+        ip_str, port = parsed
+        addr = ipaddress.ip_address(ip_str)
+        if not any(addr in net for net in nets):
+            continue
+        label = f"{ip_str}:{port}" if port is not None else ip_str
+        if label not in out:
+            out.append(label)
     return out[:SPLIT_MAX_HOSTS]
 
 
 def node_split_targets(node_port: int) -> list[str]:
     """split_targets of the node on `node_port` when it is a split-tunnel WireGuard node (read from its xray config,
-    cached by mtime); [] - not one / no config. Never raises.
+    cached by mtime); [] - not one / no config / no pinned target covered by routes. Never raises.
     When xray-config-<port>.json is transiently missing or unreadable during NODE_RESTART (XrayProcess.stop() unlinks
     it before start() rewrites it), keep returning the last cached non-empty split targets so probe() never falls back
     to the ordinary internet probe (which leaves via the node's fallback outbound and falsely reports a dead WG tunnel
     as up)."""
     fallback_cached: Optional[list[str]] = None
+    pinned_sig = _configured_split_targets()
     for path in _node_config_paths(node_port):
         key = str(path)
         cached = _split_cache.get(key)
         try:
             mtime = path.stat().st_mtime
         except OSError:
-            if cached and cached[1] and fallback_cached is None:
-                fallback_cached = list(cached[1])
+            if cached and cached[2] and fallback_cached is None:
+                fallback_cached = list(cached[2])
             continue
-        if cached and cached[0] == mtime:
-            return list(cached[1])
+        if cached and cached[0] == mtime and cached[1] == pinned_sig:
+            return list(cached[2])
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            if cached and cached[1]:
-                return list(cached[1])
+            if cached and cached[2]:
+                return list(cached[2])
             return []
         routes = _split_routes(data if isinstance(data, dict) else {})
         targets = split_targets(routes) if routes else []
-        _split_cache[key] = (mtime, targets)
+        _split_cache[key] = (mtime, pinned_sig, targets)
         return list(targets)
     return fallback_cached if fallback_cached is not None else []
 
 
 def probe_split(port: int, targets: list, timeout: float = 8.0, node_port: int = 0) -> tuple[bool, Optional[int]]:
-    """A probe through a split-tunnel node: (ok, ms). Every address of `targets` x SPLIT_PORTS through the SOCKS5 on
-    127.0.0.1:port (at most SPLIT_PARALLEL at once), the one that answered last time first; ok as soon as one sends
-    anything back (a refused / silent port and a dead tunnel send nothing). ms - until that answer."""
+    """A probe through a split-tunnel node: (ok, ms). Connects ONLY to the pinned targets ('ip', 'ip:port', or
+    (ip, port)) on SPLIT_PORTS ((80,) by default; ports in SPLIT_FORBIDDEN_PORTS such as 22/SSH are always skipped)
+    through the SOCKS5 on 127.0.0.1:port; ok as soon as one sends anything back (a refused / silent port and a dead
+    tunnel send nothing). ms - until that answer."""
     from .socks_client import open_via_socks5
 
-    pairs = [(str(ip), int(p)) for ip in targets or [] for p in SPLIT_PORTS]
+    pairs: list[tuple[str, int]] = []
+    for raw in targets or []:
+        parsed = _parse_split_target(raw)
+        if not parsed:
+            continue
+        ip_str, explicit_port = parsed
+        ports = (explicit_port,) if explicit_port is not None else SPLIT_PORTS
+        for p in ports:
+            if p not in SPLIT_FORBIDDEN_PORTS and (ip_str, int(p)) not in pairs:
+                pairs.append((ip_str, int(p)))
     good = _split_good.get(int(node_port or 0))
     if good in pairs:
         pairs.remove(good)

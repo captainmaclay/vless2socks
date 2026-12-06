@@ -28,7 +28,7 @@ export interface NodeInfo {
   sid: string; name: string; port: number | null; running: boolean; transitioning: boolean; proto: string | null;
   groups: string[] | null; workspaces: string[] | null; reserved: boolean;
 }
-export interface Snapshot { result: string; watcher: boolean; tun: string; msg: string; error: string; apps: string[]; host: boolean | null; retry_in: number; net_wait?: boolean }
+export interface Snapshot { result: string; watcher: boolean; tun: string; msg: string; error: string; apps: string[]; host: boolean | null; retry_in: number; net_wait?: boolean; delegated?: boolean }
 export interface StatusLine { seq: number; ts: string; text: string; kind?: string }
 export interface Runtime {
   available: boolean; reason?: "old" | "down"; text?: string; mock?: boolean; watcher?: boolean; snapshot?: Snapshot;
@@ -151,8 +151,9 @@ export function taskText(state: string | undefined): [string, "ok" | "slow" | "m
 export function tunLines(snap: Snapshot | undefined, watcherOn: boolean): { line: string; tone: "ok" | "slow" | "dead" | "muted"; info: string } {
   const s = snap ?? ({ tun: "stopped", apps: [] } as unknown as Snapshot);
   const apps = s.apps ?? [];
-  if (s.tun === "running") return { line: "TUN: работает", tone: "ok", info: apps.length ? `в TUN: ${apps.join(", ")}` : "" };
-  if (s.tun === "starting") return { line: "TUN: запускается…", tone: "slow", info: apps.length ? `в TUN: ${apps.join(", ")}` : "" };
+  const via = s.delegated && s.msg ? ` (${s.msg})` : "";
+  if (s.tun === "running") return { line: "TUN: работает", tone: "ok", info: apps.length ? `в TUN: ${apps.join(", ")}${via}` : (s.delegated ? s.msg : "") };
+  if (s.tun === "starting") return { line: "TUN: запускается…", tone: "slow", info: apps.length ? `в TUN: ${apps.join(", ")}${via}` : (s.delegated ? s.msg : "") };
   let reason = s.msg || "";
   if (!watcherOn) reason = "Watcher выключен";
   else if (s.result === "paused") reason = "на время установки задачи TUN выключен, затем поднимется сам";

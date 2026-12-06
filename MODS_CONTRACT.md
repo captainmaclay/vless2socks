@@ -633,14 +633,13 @@ on `EVENT backup_restored`.
   the first live one (`via`). When it dies the next live one is taken and the chain is restarted with the new port.
 - `probe(port, timeout=8) -> (ok, ping_ms)` - GET `http://www.gstatic.com/generate_204` through SOCKS5;
   `exit_ip(port)` - `geo_ip.fetch_geo_via_socks` (ip, country, flag).
-- Split-tunnel exit (17.11.2026, chain-24 / chain-25 WorkProxy): when the way behind the probed port (the chain port
+- Split-tunnel exit (17.11.2026, chain-24 / chain-25 WorkProxy; **pinned-target rule 04.12.2026**): when the way behind the probed port (the chain port
   or `probe-N`) ends at a node via its own socket whose xray config has a WireGuard outbound with AllowedIPs that do
   NOT contain `0.0.0.0/0` / `::/0` (split routing), `probe` does not ask the internet targets (they leave such a node
-  by its fallback, not by the chain) but `probe_split`: the private IPv4 addresses of those AllowedIPs (a /32 as it
-  is, a subnet by its first address, at most `SPLIT_MAX_HOSTS` 16; read from the node's config, nothing hard-coded)
-  x `SPLIT_PORTS` (443, 80, 22), up to `SPLIT_PARALLEL` 12 at once; ok as soon as one sends back at least one byte;
-  the address that answered is asked first next time. `build_chain_config` notes the exit node of the ports
-  (`exit_node_port`).
+  by its fallback, not by the chain) but `probe_split`.
+  - **Правило (решение пользователя 04.12.2026)**: **запрещено перебирать произвольные адреса из `AllowedIPs` (`/32` или `.1` подсетей) и запрещено стучаться на порт `22` (SSH)** - отправка `HEAD / HTTP/1.0` на порт `22` сторонних корпоративных машин (как `192.168.1.220`) вызывает `RST` от `sshd` и выглядит как сканирование сети.
+  - `split_targets(routes)` возвращает **только** явно закреплённый приватный IPv4-адрес - по умолчанию личный стенд пользователя `SPLIT_DEFAULT_HOSTS = ("192.168.1.138",)` (при необходимости переопределяется ключом `split_probe_targets` в `settings.json`), и только если этот адрес действительно покрыт маршрутами `AllowedIPs` данного WG-узла; иначе `[]` (fail-closed, без отката к перебору `AllowedIPs` или интернет-пробе).
+  - `probe_split` ходит только по `SPLIT_PORTS = (80,)` (`HEAD / HTTP/1.0\r\n\r\n`, порт `22` заблокирован в `SPLIT_FORBIDDEN_PORTS` даже при явной передаче); ok как только пришёл хотя бы один байт ответа. `build_chain_config` notes the exit node of the ports (`exit_node_port`).
 
 ## Watcher (mods/chains/chains_watcher.py)
 Every 20 s (the watcher step of the speed preset, below; 19.11.2026) and at once on `wake()`: load "chains" + "apps" -> the chains to keep up = `auto` ones + those in a

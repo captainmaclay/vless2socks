@@ -43,7 +43,8 @@ log = get_logger("amneziawg")
 __all__ = [
     "AmneziaWGError", "AmneziaWGTunnel", "amnezia_option", "build_mihomo_config",
     "find_mihomo", "ensure_mihomo", "EXE",
-    "DEFAULT_AWG_MTU", "MAX_AWG_MTU", "DEFAULT_AWG_KEEPALIVE", "DEFAULT_AWG_DNS", "STALE_DIR_TTL_S",
+    "DEFAULT_AWG_MTU", "MAX_AWG_MTU", "CHAINED_AWG_MAX_MTU", "CHAINED_AWG_PADDED_MAX_MTU",
+    "DEFAULT_AWG_KEEPALIVE", "DEFAULT_AWG_DNS", "STALE_DIR_TTL_S",
     "BIND_SETTING", "BIND_AUTO", "ALLOW_TETHERING_KEY", "bind_setting", "allow_tethering_enabled",
     "resolve_bind_interface", "physical_interface",
 ]
@@ -53,6 +54,8 @@ START_TIMEOUT = 20.0
 PROXY_NAME = "awg"
 DEFAULT_AWG_MTU = 1280
 MAX_AWG_MTU = 1420
+CHAINED_AWG_MAX_MTU = 1240
+CHAINED_AWG_PADDED_MAX_MTU = 1200
 DEFAULT_AWG_KEEPALIVE = 25
 DEFAULT_AWG_DNS = ("1.1.1.1", "8.8.8.8")
 STALE_DIR_TTL_S = 3600
@@ -123,18 +126,49 @@ def _num_or_text(value: str) -> Any:
     return int(v) if v.isdigit() else v
 
 
-def _effective_mtu(server: Any, default_mtu: int = DEFAULT_AWG_MTU) -> int:
+def _nonzero_awg_param(val: Any) -> bool:
+    if val is None or val is False:
+        return False
+    s = str(val).strip().lower()
+    return s not in ("", "0", "0-0", "off", "false", "no")
+
+
+def _has_transport_padding(awg_or_server: Any) -> bool:
+    """True when AWG transport data packets carry extra header/body/trailer padding (S4, ContentPaddingAddition, RandomTrailers)."""
+    awg = awg_or_server if isinstance(awg_or_server, dict) else (getattr(awg_or_server, "awg", None) or {})
+    if not awg:
+        return False
+    lower_map = {str(k).strip().lower(): v for k, v in awg.items()}
+    if _nonzero_awg_param(lower_map.get("s4")):
+        return True
+    if _nonzero_awg_param(lower_map.get("contentpaddingaddition")) or _nonzero_awg_param(
+        lower_map.get("content-padding-addition")
+    ):
+        return True
+    rt = lower_map.get("randomtrailers", lower_map.get("random-trailers"))
+    if rt is True or str(rt or "").strip().lower() in ("1", "on", "true", "yes"):
+        return True
+    return False
+
+
+def _effective_mtu(server: Any, default_mtu: int = DEFAULT_AWG_MTU, *, via: str = "") -> int:
     try:
         raw = int(getattr(server, "mtu", 0) or 0)
     except (TypeError, ValueError):
         raw = 0
     if raw <= 0:
-        return default_mtu
-    if raw > MAX_AWG_MTU:
+        mtu = default_mtu
+    elif raw > MAX_AWG_MTU:
         log.warning("AmneziaWG: MTU %d > %d — ограничиваю до %d для защиты от фрагментации",
                     raw, MAX_AWG_MTU, MAX_AWG_MTU)
-        return MAX_AWG_MTU
-    return raw
+        mtu = MAX_AWG_MTU
+    else:
+        mtu = raw
+    if str(via or "").strip():
+        chained_cap = CHAINED_AWG_PADDED_MAX_MTU if _has_transport_padding(server) else CHAINED_AWG_MAX_MTU
+        if mtu > chained_cap:
+            mtu = chained_cap
+    return mtu
 
 
 def _effective_keepalive(server: Any, default_keepalive: int = DEFAULT_AWG_KEEPALIVE) -> int:
@@ -154,6 +188,47 @@ def _is_ip_literal(address: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _valid_ipv4_list(values: Any) -> list[str]:
+    if not values:
+        return []
+    found: set[str] = set()
+    for raw in values:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            ip = ipaddress.ip_address(text)
+        except ValueError:
+            continue
+        if isinstance(ip, ipaddress.IPv4Address) and not ip.is_unspecified:
+            found.add(str(ip))
+    return sorted(found)
+
+
+def _resolve_server_ipv4(host: str) -> list[str]:
+    """Предварительно разрешить имя сервера AWG в IPv4 через системный DNS ОС.
+
+    На Windows системный DNS ходит в роутер LAN (исключённый из v2s-system),
+    поэтому результат можно положить в ``hosts`` конфига mihomo и не зависеть
+    от запросов к 1.1.1.1:53 / 8.8.8.8:53, перехватываемых System TUN.
+    Никогда не бросает исключений: при ошибке возвращает ``[]``.
+    """
+    target = str(host or "").strip().strip("[]")
+    if not target:
+        return []
+    try:
+        infos = socket.getaddrinfo(target, None, socket.AF_INET)
+    except Exception:
+        return []
+    raw_ips: list[str] = []
+    for info in infos:
+        try:
+            raw_ips.append(info[4][0])
+        except (IndexError, TypeError):
+            continue
+    return _valid_ipv4_list(raw_ips)
 
 
 def _filter_dns(dns_list: list[str] | tuple[str, ...] | None, *, has_ipv6: bool) -> list[str]:
@@ -445,7 +520,7 @@ BRIDGE_PROXY_NAME = "bridge-hop"
 
 
 def build_mihomo_config(server, socks_port: int, *, host: str = "127.0.0.1", via: str = "",
-                        interface: str = "") -> dict[str, Any]:
+                        interface: str = "", resolved_ips: Optional[list[str]] = None) -> dict[str, Any]:
     """Конфиг mihomo: один WireGuard/AmneziaWG-прокси, SOCKS5 (TCP+UDP) на socks_port, всё в него.
 
     via = "127.0.0.1:<порт>" (bridgeVia: мост On-Bridge или порт моста цепочки, узел-звено): к своему серверу
@@ -457,6 +532,7 @@ def build_mihomo_config(server, socks_port: int, *, host: str = "127.0.0.1", via
 
     YAML - надмножество JSON, поэтому пишем JSON: без зависимостей и без экранирования.
     """
+    via = str(via or "").strip()
     proxy: dict[str, Any] = {
         "name": PROXY_NAME,
         "type": "wireguard",
@@ -465,7 +541,7 @@ def build_mihomo_config(server, socks_port: int, *, host: str = "127.0.0.1", via
         "private-key": server.secret_key,
         "public-key": server.peer_public_key,
         "udp": True,
-        "mtu": _effective_mtu(server),
+        "mtu": _effective_mtu(server, via=via),
         "persistent-keepalive": _effective_keepalive(server),
         "allowed-ips": list(server.allowed_ips or ["0.0.0.0/0", "::/0"]),
     }
@@ -488,7 +564,6 @@ def build_mihomo_config(server, socks_port: int, *, host: str = "127.0.0.1", via
     if opt:
         proxy["amnezia-wg-option"] = opt
     proxies = [proxy]
-    via = str(via or "").strip()
     if via:
         v_host, _, v_port = via.rpartition(":")
         proxy["dialer-proxy"] = BRIDGE_PROXY_NAME
@@ -513,8 +588,14 @@ def build_mihomo_config(server, socks_port: int, *, host: str = "127.0.0.1", via
         cfg["dns"] = {
             "enable": True,
             "enhanced-mode": "normal",
+            "use-hosts": True,
+            "use-system-hosts": True,
             "nameserver": list(DEFAULT_AWG_DNS),
         }
+        valid_ips = _valid_ipv4_list(resolved_ips)
+        server_host = str(server.address or "").strip().lower()
+        if valid_ips and server_host:
+            cfg["hosts"] = {server_host: valid_ips}
     return cfg
 
 
@@ -574,7 +655,15 @@ class AmneziaWGTunnel:
         self.work_dir = self.runtime_dir / f"mihomo-awg-{os.getpid()}"
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.runtime_dir / f"amneziawg-{os.getpid()}-{self.port}.yaml"
-        data = build_mihomo_config(self.server, self.port, host=self.host, via=self.via, interface=self.interface)
+        resolved_ips: Optional[list[str]] = None
+        if not _is_ip_literal(self.server.address):
+            resolved_ips = await loop.run_in_executor(None, _resolve_server_ipv4, self.server.address)
+            if resolved_ips:
+                log.info("AmneziaWG: pre-resolved %s -> %s", self.server.address, ", ".join(resolved_ips))
+        data = build_mihomo_config(
+            self.server, self.port, host=self.host, via=self.via, interface=self.interface,
+            resolved_ips=resolved_ips,
+        )
         self.config_path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         log.info("AmneziaWG: %s:%s через %s, SOCKS5 %s:%d (TCP+UDP), %s",
                  self.server.address, self.server.port, exe.name, self.host, self.port, self._route())

@@ -1001,6 +1001,12 @@ class Units:
                 self.w._put(cid, parallel=None)          # no front - no parallel paths shown
             except Exception:
                 pass
+        clear_u = getattr(self.w, "_clear_units_state", None)
+        if callable(clear_u):
+            try:
+                clear_u(cid)
+            except Exception:
+                pass
         self.log(f"{cid}: front and units stopped")
 
     def stop_all(self) -> None:
@@ -1622,7 +1628,9 @@ class Units:
         try:
             if not chains_model.system_tun_on():
                 return 0, "System TUN is off"
-            if chains_model.system_tun_chain(data) is None:
+            main_fn = getattr(chains_model, "chains_main_chain", None) or chains_model.system_tun_chain
+            mc = main_fn(data)
+            if mc is None:
                 return 0, "no main node"
             node = str(chain.get("node") or "")
             if not node:                         # an ordinary chain (18.11.2026): the ref of its node hop
@@ -1630,7 +1638,18 @@ class Units:
                 node = str((chain.get("hops") or [{}])[ni].get("ref") or "") if ni else ""
             if node and node in chains_model.system_tun_current_sids(data):
                 return 0, f"the main node rides this chain's node {node} (a loop)"
-            return int(chains_model.system_tun_port()), ""
+            has_w_main = (
+                callable(getattr(type(self.w), "_chains_main_port", None))
+                or callable(getattr(self.w, "__dict__", {}).get("_chains_main_port"))
+            )
+            port_fn = (
+                self.w._chains_main_port if has_w_main
+                else (getattr(chains_model, "chains_main_port", None) or chains_model.system_tun_port)
+            )
+            mport = int(port_fn() or 0)
+            if chains_model.main_slot(mc) == 1 and chains_model.chains_main_slot() == 2 and int(mc.get("port") or 0) > 0:
+                mport = int(mc.get("port"))
+            return mport, ""
         except Exception as e:
             return 0, f"{type(e).__name__}: {e}"
 
@@ -1769,7 +1788,16 @@ class Units:
         if main_row is not None:
             if not mport:
                 try:
-                    port_fn = getattr(self.w, "system_tun_port", None) or chains_model.system_tun_port
+                    has_w_main = (
+                        callable(getattr(type(self.w), "_chains_main_port", None))
+                        or callable(getattr(self.w, "__dict__", {}).get("_chains_main_port"))
+                    )
+                    port_fn = (
+                        self.w._chains_main_port if has_w_main
+                        else (getattr(self.w, "system_tun_port", None)
+                              or getattr(chains_model, "chains_main_port", None)
+                              or chains_model.system_tun_port)
+                    )
                     mport = int(port_fn() or 0)
                 except Exception:                          # noqa: BLE001
                     mport = 0

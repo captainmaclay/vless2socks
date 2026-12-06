@@ -262,7 +262,6 @@ class AppsConsole:
         self.task = "unknown"                    # ok | mihomo_old | outdated | missing | unknown | busy
         self.nodes: Optional[list] = None
         self.port_free: Optional[Callable[[int], bool]] = None   # chains_model.allocate_port(is_free=...)
-        moved = self.migrate_service_chains()     # a service chain in a subgroup -> its copy (09.11.2026)
         self.data = apps_model.load()
         self._data_json = _dump(self.data)
         self._nodes_key = "-"
@@ -340,8 +339,6 @@ class AppsConsole:
         self._take_jobs()
         self.render()
         self.update_header()
-        if moved:
-            self.status(self.migrated_text(moved))
 
     # ── threads -> Tk ──
     def _ui(self, fn: Callable[[], Any]) -> None:
@@ -485,16 +482,10 @@ class AppsConsole:
 
     # ── data ──
     def reload(self, outside: bool = False) -> None:
-        """Any thread: re-read settings.json "apps"; a change is drawn on the Tk thread. A service chain put into a
-        chain subgroup (an old version, by hand) is replaced by its copy first (migrate_service_chains)."""
-        moved = self.migrate_service_chains()
-        if moved:
-            self.reload_chains()
+        """Any thread: re-read settings.json "apps"; a change is drawn on the Tk thread."""
         data = apps_model.load()
         text = _dump(data)
         if text == self._data_json:
-            if moved:
-                self._ui(lambda: self.status(self.migrated_text(moved)))
             return
 
         def apply():
@@ -504,8 +495,6 @@ class AppsConsole:
             self.update_header()
             if outside:
                 self.status(t("changed_outside"))
-            if moved:
-                self.status(self.migrated_text(moved))
         self._ui(apply)
         self.watcher.wake()
 
@@ -629,9 +618,6 @@ class AppsConsole:
         ping, exit IP). A new name / hop -> redraw; only a new state -> the mini editors and dots are updated."""
         if chains_model is None:
             return
-        moved = self.migrate_service_chains()
-        if moved:
-            self.reload()                            # the app's subgroup names the copy now
         chains = self._load_chains()
         try:
             state = chains_model.load_state()
@@ -1453,7 +1439,7 @@ class AppsConsole:
         """The program goes through `cid`: a known one (same .exe) gets the chain first, else a new application in
         the instance of the chain's owner (apps_model.attach_chain)."""
         chain = chains_model.find(self.chains, cid) if chains_model is not None else None
-        if chain is None or chains_model.is_service(chain):
+        if chain is None:
             self.status(t("chain_error", error=t("chain_missing")))
             return None
         owner_inst, _ = apps_model.find_app(self.data, str(chain.get("owner") or ""))

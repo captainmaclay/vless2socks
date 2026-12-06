@@ -47,6 +47,8 @@ class BuildConfigTest(unittest.TestCase):
         self.assertTrue(all(n.prefixlen == 1 for n in nets))
         self.assertIn("192.168.0.0/16", tun["route-exclude-address"])
         self.assertFalse(tun["strict-route"])
+        self.assertEqual(tun["mtu"], 1500)
+        self.assertEqual(S.TUN_MTU, 1500)
         # its own address (mihomo takes it from dns.fake-ip-range): the default 198.18.0.1/30 belongs to v2s-apps
         self.assertEqual(_cfg()["dns"]["fake-ip-range"], "198.19.0.1/16")
 

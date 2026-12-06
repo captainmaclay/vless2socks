@@ -102,15 +102,22 @@ function nowOf(c: Chain): string {
 
 /** The plaque of the reserve chain (list card, detail header): "‖ Резервный узел · :port", on / off, now. */
 export function RsvChainPlaque({ chain, slot = 1, className }: { chain: Chain; slot?: ReserveSlot; className?: string }) {
-  const on = slotOn(useAppState().data, slot);
+  const data = useAppState().data;
+  const on = slotOn(data, slot);
   const cur = nowOf(chain);
   const tx = rcText(slot);
+  const rsvMode = data?.reserve_modes?.[String(slot)]?.mode ?? "manual";
   return (
     <div data-testid="rsvchain-plaque" data-slot={slot} data-enabled={on ? "1" : "0"} className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px]", className)}>
       <Tip text={tx.tip}>
         <span className="inline-flex items-center gap-1 rounded bg-primary/15 px-1.5 py-px font-semibold text-primary"><ShieldCheck className="size-3" />{tx.badge(chain.local_socks)}</span>
       </Tip>
       <span data-testid="rsvchain-onoff" data-slot={slot} className={cn("rounded px-1 py-px font-medium", on ? "bg-ok/15 text-ok" : "bg-muted text-muted-foreground")}>{on ? T.systun_state_on : T.systun_state_off}</span>
+      {rsvMode !== "manual" && (
+        <span data-testid="rsvchain-mode-badge" data-slot={slot} data-mode={rsvMode} className="rounded bg-primary/10 px-1 py-px font-medium text-primary">
+          {T.systun_mode_labels[rsvMode] ?? rsvMode}
+        </span>
+      )}
       {cur && <span data-testid="rsvchain-current" data-slot={slot} className="truncate text-muted-foreground">{T.systun_now(cur)}</span>}
     </div>
   );

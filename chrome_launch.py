@@ -57,9 +57,16 @@ class ChromeLaunchError(Exception):
     pass
 
 
-def chrome_exe() -> str:
+def chrome_exe(port: Optional[int] = None) -> str:
+    override = os.environ.get("VLESS2SOCKS_CHROME_EXE", "").strip()
+    if override and os.path.isfile(override):
+        return override
     for p in CHROME_PATHS:
         if os.path.isfile(p):
+            if port is not None:
+                per_port = os.path.join(os.path.dirname(p), f"chrome_{int(port)}.exe")
+                if os.path.isfile(per_port):
+                    return per_port
             return p
     raise ChromeLaunchError("chrome.exe не найден")
 
@@ -127,7 +134,7 @@ def chrome_args(exe: str, port: int, extra: Optional[list] = None, udd: Optional
 def running_proxy_port(udd: str) -> Optional[int]:
     """Port in --proxy-server of a chrome.exe already running on this user-data-dir; 0 = runs without a
     proxy flag; None = not running. Chrome hands a new launch to that process, ignoring our flags."""
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+    ps = ("Get-CimInstance Win32_Process -Filter \"Name LIKE 'chrome%.exe'\" | "
           "ForEach-Object { $_.CommandLine }")
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
@@ -179,7 +186,7 @@ def launch(port: int, profile_id: Optional[int] = None, extra: Optional[list] = 
         check_ip = not work
     if port not in proxy_ports():
         raise ChromeLaunchError(f"в vless2socks нет прокси на :{port}")
-    exe = chrome_exe()
+    exe = chrome_exe(port)
     other = running_proxy_port(user_data_dir(port))
     if other is not None and other != port:
         raise ChromeLaunchError(f"Chrome Proxy{port} уже открыт с прокси :{other or 'без прокси'} - закройте его окна")
@@ -226,7 +233,7 @@ def launch_chain(cid: str, extra: Optional[list] = None, check_ip: bool = True, 
     chain = chain_of(cid, load)
     port = int(chain["port"])
     name = label or f"Chrome ⛓ {chain.get('name') or cid}"
-    exe = chrome_exe()
+    exe = chrome_exe(port)
     udd = chain_user_data_dir(cid)
     other = running_proxy_port(udd)
     if other is not None and other != port:

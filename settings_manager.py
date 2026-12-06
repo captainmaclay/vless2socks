@@ -387,6 +387,8 @@ def set_telegram_proxy_port(port: int) -> None:
 #: reserved for the main node: no proxy / chain / bridge / TelegramProxy may take it (reserved_service_ports).
 SYSTEM_TUN_KEY = "system_tun"
 SYSTEM_TUN_2_KEY = "system_tun_2"
+SYSTEM_TUN_MODES: tuple[str, ...] = ("manual", "triple_vless_awg", "triple_awg_awg", "dual_awg_dual_awg")
+DEFAULT_SYSTEM_TUN_MODE = "manual"
 DEFAULT_SYSTEM_TUN_PORT = 1888
 DEFAULT_SYSTEM_TUN_PORT2 = 1889
 DEFAULT_SYSTEM_TUN_NAME = "v2s-system"
@@ -404,6 +406,12 @@ DEFAULT_SETTINGS[SYSTEM_TUN_KEY] = {
     "port2": DEFAULT_SYSTEM_TUN_PORT2,
     "tun_slot": 1,
     "chains_slot": 1,
+    "mode": DEFAULT_SYSTEM_TUN_MODE,
+    "entry_sets": [],
+    "exit_sets": [],
+    "mode2": DEFAULT_SYSTEM_TUN_MODE,
+    "entry_sets2": [],
+    "exit_sets2": [],
 }
 
 
@@ -430,6 +438,25 @@ def _bump_port2(port: int) -> int:
     return DEFAULT_SYSTEM_TUN_PORT2 if DEFAULT_SYSTEM_TUN_PORT2 != port else port - 1
 
 
+def _system_tun_mode_or(value: Any) -> str:
+    s = str(value or "").strip().lower()
+    return s if s in SYSTEM_TUN_MODES else DEFAULT_SYSTEM_TUN_MODE
+
+
+def _clean_str_list(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, str):
+            s = item.strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+    return out
+
+
 def normalize_system_tun(raw: Any) -> dict[str, Any]:
     """Any stored value -> normalized system_tun dict with slot 1 & slot 2 fields (defaults for anything broken)."""
     raw = raw if isinstance(raw, dict) else {}
@@ -450,6 +477,12 @@ def normalize_system_tun(raw: Any) -> dict[str, Any]:
         "port2": port2,
         "tun_slot": tun_slot,
         "chains_slot": chains_slot,
+        "mode": _system_tun_mode_or(raw.get("mode")),
+        "entry_sets": _clean_str_list(raw.get("entry_sets")),
+        "exit_sets": _clean_str_list(raw.get("exit_sets")),
+        "mode2": _system_tun_mode_or(raw.get("mode2")),
+        "entry_sets2": _clean_str_list(raw.get("entry_sets2")),
+        "exit_sets2": _clean_str_list(raw.get("exit_sets2")),
     }
 
 
@@ -572,7 +605,9 @@ def system_tun_port_problem(port: Any, *, node_ports: Any = None, chains: Any = 
 
 def set_system_tun(enabled: Any = None, port: Any = None, tun_name: Any = None,
                    main2_enabled: Any = None, port2: Any = None, tun_slot: Any = None,
-                   chains_slot: Any = None, *, is_free: Any = None, node_ports: Any = None) -> dict[str, Any]:
+                   chains_slot: Any = None, mode: Any = None, entry_sets: Any = None,
+                   exit_sets: Any = None, mode2: Any = None, entry_sets2: Any = None,
+                   exit_sets2: Any = None, *, is_free: Any = None, node_ports: Any = None) -> dict[str, Any]:
     """Change the System TUN setting (only the given fields); new ports and slots are validated
     (ValueError with the reason in Russian). Returns the stored setting."""
     cfg = load_settings()
@@ -638,6 +673,20 @@ def set_system_tun(enabled: Any = None, port: Any = None, tun_name: Any = None,
         if chains_slot == 2 and not new["main2_enabled"]:
             raise ValueError("Сначала включите Главный узел 2")
         new["chains_slot"] = int(chains_slot)
+    for key, val in (("mode", mode), ("mode2", mode2)):
+        if val is not None:
+            if not isinstance(val, str):
+                raise ValueError(f"{key}: допустимые режимы: {', '.join(SYSTEM_TUN_MODES)}")
+            clean_mode = val.strip().lower()
+            if clean_mode not in SYSTEM_TUN_MODES:
+                raise ValueError(f"{key}: допустимые режимы: {', '.join(SYSTEM_TUN_MODES)}")
+            new[key] = clean_mode
+    for key, val in (("entry_sets", entry_sets), ("exit_sets", exit_sets),
+                     ("entry_sets2", entry_sets2), ("exit_sets2", exit_sets2)):
+        if val is not None:
+            if not isinstance(val, (list, tuple)) or any(not isinstance(x, str) for x in val):
+                raise ValueError(f"{key}: нужен список строк")
+            new[key] = _clean_str_list(val)
     cfg[SYSTEM_TUN_KEY] = new
     save_settings(cfg)
     return new

@@ -207,5 +207,181 @@ class NetWaitTest(unittest.TestCase):
         self.assertEqual(self.w._fails, 1)
 
 
+class AppsConsoleBootTest(unittest.TestCase):
+    """Regression tests for mods/apps/apps_console.py boot safety (no undefined names like leftover `moved`)."""
+
+    def test_apps_console_compiles_without_undefined_names(self):
+        import ast
+        import builtins
+        import symtable
+
+        src_path = MOD_DIR / "apps_console.py"
+        src = src_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, str(src_path))
+        compile(tree, str(src_path), "exec")
+
+        st = symtable.symtable(src, str(src_path), "exec")
+        builtin_names = set(dir(builtins)) | {
+            "__file__", "__name__", "__doc__", "__package__", "__spec__", "__builtins__", "__class__",
+        }
+        mod_globals = {
+            sym.get_name() for sym in st.get_symbols()
+            if sym.is_assigned() or sym.is_imported() or sym.is_namespace() or sym.is_declared_global()
+        } | builtin_names
+
+        undef = []
+
+        def _walk(table, prefix=""):
+            cur = f"{prefix}.{table.get_name()}" if prefix else table.get_name()
+            for sym in table.get_symbols():
+                if sym.is_referenced() and not (
+                    sym.is_local() or sym.is_free() or sym.is_imported()
+                    or sym.is_assigned() or sym.is_parameter() or sym.is_namespace()
+                ):
+                    if sym.is_global() and sym.get_name() not in mod_globals:
+                        undef.append((cur, sym.get_name()))
+            for child in table.get_children():
+                _walk(child, cur)
+
+        _walk(st)
+        self.assertEqual(undef, [], f"Undefined global names in apps_console.py: {undef}")
+
+    def test_apps_console_background_init_clean(self):
+        from unittest import mock
+        import apps_console
+
+        fake_root = mock.MagicMock()
+        fake_root.winfo_fpixels.return_value = 96.0
+        fake_tk = SimpleNamespace(Tk=mock.MagicMock(return_value=fake_root), TclError=Exception)
+
+        def _fake_build_chrome(self):
+            self.body = mock.MagicMock()
+
+        with mock.patch.dict(sys.modules, {"tkinter": fake_tk}), \
+                mock.patch.object(apps_console.apps_model, "load", return_value=apps_model.empty()), \
+                mock.patch.object(apps_console.AppsConsole, "_load_chains", return_value={"version": 1, "chains": []}), \
+                mock.patch.object(apps_console.AppsConsole, "_start_server"), \
+                mock.patch.object(apps_console, "_set_app_id"), \
+                mock.patch.object(apps_console, "_set_dpi_aware"), \
+                mock.patch.object(apps_console, "icon_path", return_value=None), \
+                mock.patch.object(apps_console.AppsConsole, "_saved_geometry", return_value="640x480+10+10"), \
+                mock.patch.object(apps_console.AppsConsole, "_build_chrome", _fake_build_chrome), \
+                mock.patch.object(apps_console.app_list_page, "PageHost", return_value=mock.MagicMock()), \
+                mock.patch.object(apps_console.mod_update, "UpdateNotice", return_value=mock.MagicMock()), \
+                mock.patch.object(apps_console.AppsConsole, "_start_tray"), \
+                mock.patch.object(apps_console.AppsConsole, "_start_workers"), \
+                mock.patch.object(apps_console.AppsConsole, "_take_jobs"), \
+                mock.patch.object(apps_console.AppsConsole, "render"), \
+                mock.patch.object(apps_console.AppsConsole, "update_header"):
+            console = apps_console.AppsConsole(background=True, host=mock.MagicMock(), watcher=FakeWatcher())
+
+        self.assertTrue(console.background)
+        self.assertFalse(console._tk_shown)
+        fake_root.withdraw.assert_called_once()
+
+
+class SystemTunDelegationTest(unittest.TestCase):
+    """When v2s-system is active, apps Watcher stops v2s-apps and delegates rules to v2s-system."""
+
+    def test_watcher_delegates_to_system_tun_and_falls_back(self):
+        import apps_watcher
+
+        data = apps_model.empty()
+        data["watcher"] = True
+        inst = apps_model.add_instance(data, "Приложение1")
+        app = apps_model.add_app(data, inst["id"], "ktalk.exe")
+        apps_model.set_proxies(app, "wireguard", ["Proxy-7"])
+
+        class _FakeTun:
+            def __init__(self):
+                self.state = "running"
+                self.started = []
+                self.stopped = 0
+
+            def status(self):
+                return SimpleNamespace(state=self.state, msg="")
+
+            def start(self, rules):
+                self.started.append(rules)
+                self.state = "running"
+
+            def stop(self):
+                self.stopped += 1
+                self.state = "stopped"
+
+            def wait_started(self, timeout=30.0):
+                return self.status()
+
+        class _FakeHost:
+            def __init__(self):
+                self.refreshes = 0
+                self.starts = []
+
+            def node_list(self):
+                return [{"sid": "Proxy-7", "port": 1030, "running": False, "transitioning": False}]
+
+            def node_start(self, port):
+                self.starts.append(port)
+
+            def refresh(self):
+                self.refreshes += 1
+
+        sys_state = [{"state": "running", "tun": "v2s-system"}]
+        tun, host = _FakeTun(), _FakeHost()
+        w = apps_watcher.Watcher(
+            tun, host,
+            load=lambda: data,
+            chains=lambda: {"chains": []},
+            spawn=lambda fn: fn(),
+            system_tun=lambda: sys_state[0],
+        )
+
+        # 1. System TUN active: stops leftover v2s-apps, still starts needed proxy, notifies host once
+        self.assertEqual(w.step(), "delegated")
+        self.assertEqual(tun.stopped, 1)
+        self.assertEqual(tun.started, [])
+        self.assertEqual(host.starts, [1030])
+        self.assertEqual(host.refreshes, 1)
+        snap = w.snapshot()
+        self.assertTrue(snap["delegated"])
+        self.assertEqual(snap["tun"], "running")
+        self.assertIn("v2s-system", snap["msg"])
+
+        # Same rules again -> no extra refresh
+        self.assertEqual(w.step(), "delegated")
+        self.assertEqual(host.refreshes, 1)
+
+        # 2. Watcher turned off -> notifies host so v2s-system drops app_rules
+        data["watcher"] = False
+        self.assertEqual(w.step(), "off")
+        self.assertEqual(host.refreshes, 2)
+        self.assertFalse(w.snapshot()["delegated"])
+
+        # 3. Watcher back on, System TUN turned off -> falls back to starting v2s-apps
+        data["watcher"] = True
+        sys_state[0] = None
+        self.assertEqual(w.step(), "started")
+        self.assertEqual(len(tun.started), 1)
+        self.assertFalse(w.snapshot()["delegated"])
+
+    def test_web_traffic_reads_system_tun_when_delegated(self):
+        from unittest import mock
+        from vless2socks import system_tun
+
+        app_tun_fake = FakeTun()
+        sys_tun_fake = FakeTun()
+        c, app = make_console(app_tun_fake)
+        c.watcher.snapshot = lambda: {
+            "result": "delegated", "watcher": True, "tun": "running", "msg": "через системный TUN (v2s-system)",
+            "error": "", "apps": ["Discord"], "host": True, "nodes": [], "retry_in": 0, "delegated": True,
+        }
+        with mock.patch.object(system_tun, "manager", return_value=sys_tun_fake):
+            d = run(c, json.dumps({"op": "traffic", "args": {"sys": app["sys"]}}))
+        self.assertTrue(d["ok"])
+        self.assertEqual((d["tcp"], d["udp"]), (3, 2))
+        self.assertEqual(app_tun_fake.asked, [])
+        self.assertEqual(sys_tun_fake.asked, [(1081, f"app-{app['sys']}")])
+
+
 if __name__ == "__main__":
     unittest.main()

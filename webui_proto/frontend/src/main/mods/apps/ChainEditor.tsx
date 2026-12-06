@@ -148,7 +148,7 @@ export function ChainEditor({ app, st }: { app: AppRow; st: AppsState }) {
       </div>
       {view ? (
         <MiniChain view={view} sys={sys} onAdd={(s) => void add(s)} onHop={(i) => void replace(i)} onMenu={(i, e) => void openMenu(i, e)}
-          totalExtra={chain && !chain.service ? (
+          totalExtra={chain ? (
             <Tip text={`Программы, которые идут через эту цепочку: список с путями, добавить .exe (прикреплено: ${app.capps_n})`}>
               <Button size="xs" variant="success" onClick={() => go("mods", "apps", "chain", chain.id)} data-testid={`apps-chain-capps-${sys}`}>+ App.exe{app.capps_n ? ` · ${app.capps_n}` : ""}</Button>
             </Tip>

@@ -83,6 +83,14 @@ test("api apps: hop candidates, draft view, chooser, hop menu, wizard, set candi
   const cp = await (await request.get(`${A}/capps?cid=chain-1`)).json();
   expect(cp.rows.map((r: { sys: string }) => r.sys)).toEqual(["discord1"]);
   expect((await request.get(`${A}/capps?cid=nope`)).status()).toBe(404);
+  // Service On-Bridge chain (chain-3) also accepts attaching and detaching apps via capps_attach / capps_detach
+  const svcAdd = await (await request.post(`${A}/action`, { data: { op: "capps_attach", cid: "chain-3", exe: "WorkApp.exe" } })).json();
+  expect(svcAdd.ok).toBe(true);
+  const cpSvc = await (await request.get(`${A}/capps?cid=chain-3`)).json();
+  expect(cpSvc.rows.map((r: { sys: string }) => r.sys)).toContain(svcAdd.sys);
+  const svcDel = await (await request.post(`${A}/action`, { data: { op: "capps_detach", cid: "chain-3", sys: svcAdd.sys } })).json();
+  expect(svcDel.ok).toBe(true);
+  expect((await (await request.get(`${A}/capps?cid=chain-3`)).json()).rows.map((r: { sys: string }) => r.sys)).not.toContain(svcAdd.sys);
   expect((await (await request.post(`${A}/probe`, { data: { kind: "proxy", sid: "Proxy-1" } })).json()).ok).toBe(true);
   expect((await (await request.post(`${A}/probe`, { data: { kind: "proxy", sid: "Proxy-3" } })).json()).ok).toBe(false);
   expect((await (await request.post(`${A}/probe`, { data: { kind: "hop", sys: "discord1", index: -1 } })).json()).ok).toBe(true);
