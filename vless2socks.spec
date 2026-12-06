@@ -89,8 +89,22 @@ MOD_IMPORTS = [
     'vless2socks.chain_runtime',
     'vless2socks.chain_awg',
     'vless2socks.chain_front',
+    'vless2socks.chain_speed',
     'vless2socks.dup_vps_model',   # "Дублирование через VPS": the model + udp_dup (exe --udp-dup, chains_units)
     'vless2socks.udp_dup',
+    'vless2socks.udp_bridge_mux',
+    'vless2socks.system_tun',
+    'vless2socks.awg_backends',
+    'vless2socks.awg_probe',
+    'vless2socks.app_tun',
+    'vless2socks.direct_probe',
+    'vless2socks.ephemeral_guard',
+    'vless2socks.ipc_server',
+    'vless2socks.power_watcher',
+    'vless2socks.session_env',
+    'vless2socks.telegram_proxy',
+    'vless2socks.tunnel_probe',
+    'vless2socks.winroute',
     'globe_check',               # manual check by a click on a globe (08.11.2026): host, mods chains and apps
     'runpy',
 ]
