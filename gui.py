@@ -11826,6 +11826,10 @@ class VlessApp(tk.Tk):
                     self._phys_ip = phys
                     if prev and prev != phys:
                         self._log(f"🌐 [Network] physical adapter IP changed: {prev} -> {phys}")
+                    if prev != phys:
+                        wake_tun = getattr(self, "_system_tun_on_network_change", None)
+                        if callable(wake_tun):
+                            wake_tun(prev, phys)
                 stale_now = [i for i in stale if i in self.instances and i.running and not i.is_transitioning]
                 if stale_now:
                     self._log(f"🌐 [Network] {len(stale_now)} proxies are bound to an old adapter IP - restarting "
@@ -15557,6 +15561,7 @@ class VlessApp(tk.Tk):
     SYSTEM_TUN_RESTART_GAP_S = 60.0           # a node whose binding changed: restarted at most once per this
     SYSTEM_TUN_URGENT_GAP_S = 8.0             # ... the main node rides it now and it must go direct: this gap
     SYSTEM_TUN_RETRY_S = 60.0                 # the TUN that went down (no physical adapter, ...): started again
+    SYSTEM_TUN_NO_NET_RETRY_S = 15.0          # waiting for physical adapter at boot/offline (no UAC prompt yet)
     SYSTEM_TUN_STATE_EVERY_S = 300.0          # runtime/system_tun.json: written at least this often (DNS changes)
     SYSTEM_TUN_START_TRIES = 2                # failed starts in a row (each one = a UAC prompt), then no more starts
     SYSTEM_TUN_IPS_WAIT_S = 20.0              # the first start waits for the address of the hop 1 server this long
@@ -15761,6 +15766,10 @@ class VlessApp(tk.Tk):
         reason = ctl.due()
         if not reason:
             return False
+        if reason == "network":
+            wake_tun = getattr(self, "_system_tun_on_network_change", None)
+            if callable(wake_tun):
+                wake_tun("network", "network")
         import chains_model
         want = set(chains_model.direct_probe_candidates(nodes))
         items = [{"sid": str(inst.cfg.get("sid") or ""), "url": str(inst.cfg.get("url") or "")}
@@ -16236,7 +16245,46 @@ class VlessApp(tk.Tk):
         running (an older setting) is not counted (_system_tun_epoch)."""
         self._system_tun_tries = 0
         self._system_tun_start_blocked = ""
+        self._system_tun_waiting_net = False
         self._system_tun_epoch = getattr(self, "_system_tun_epoch", 0) + 1
+
+    @staticmethod
+    def _system_tun_is_no_egress(mod, st: Any) -> bool:
+        """True when TUN start failed strictly because no physical interface (Wi-Fi / Ethernet) is up yet (before UAC)."""
+        checker = getattr(mod, "is_no_egress_error", None)
+        if callable(checker):
+            try:
+                res = checker(st)
+                if isinstance(res, bool):
+                    return res
+            except Exception:
+                pass
+        if not isinstance(st, dict):
+            return False
+        if str(st.get("error_code") or "") == "no_egress":
+            return True
+        err = str(st.get("error") or "")
+        return err.startswith("не найден физический интерфейс (Wi-Fi / Ethernet) с выходом в интернет")
+
+    def _system_tun_on_network_change(self, prev=None, phys=None) -> bool:
+        """Network adapter appeared or changed IP: invalidate cached interface list and immediately wake a TUN
+        that was waiting for a physical interface (never unblocks a real UAC rejection)."""
+        waiting = bool(getattr(self, "_system_tun_waiting_net", False))
+        blocked = str(getattr(self, "_system_tun_start_blocked", "") or "")
+        blocked_no_net = bool(blocked and blocked.startswith(
+            "не найден физический интерфейс (Wi-Fi / Ethernet) с выходом в интернет"
+        ))
+        if not waiting and not blocked_no_net:
+            return False
+        try:
+            from vless2socks import amneziawg
+            amneziawg.invalidate_interface_cache()
+        except Exception:
+            pass
+        if blocked_no_net:
+            self._system_tun_unblock()
+        self._system_tun_check_at = -1e9
+        return True
 
     def system_tun_retry(self) -> bool:
         """"Запустить TUN ещё раз" (the web UI, a menu): after SYSTEM_TUN_START_TRIES failed starts the host stops
@@ -16365,7 +16413,10 @@ class VlessApp(tk.Tk):
         now = self._system_tun_now()
         if not sig[0]:
             self._system_tun_ips_wait_at, self._system_tun_ips_late = None, False
-        if last == sig and (not sig[0] or now - getattr(self, "_system_tun_check_at", -1e9) < self.SYSTEM_TUN_RETRY_S):
+            self._system_tun_waiting_net = False
+        retry_gap = (self.SYSTEM_TUN_NO_NET_RETRY_S
+                     if getattr(self, "_system_tun_waiting_net", False) else self.SYSTEM_TUN_RETRY_S)
+        if last == sig and (not sig[0] or now - getattr(self, "_system_tun_check_at", -1e9) < retry_gap):
             if sig[0]:
                 self._system_tun_reload_tick(mod, setting, data, direct, now)
             return
@@ -16396,6 +16447,7 @@ class VlessApp(tk.Tk):
                 if st.get("state") == "running":
                     self._system_tun_running = True
                     self._system_tun_tries, self._system_tun_start_blocked = 0, ""
+                    self._system_tun_waiting_net = False
                     return
                 self._system_tun_running = False
                 if st.get("state") == "starting" or getattr(self, "_system_tun_start_blocked", ""):
@@ -16412,15 +16464,26 @@ class VlessApp(tk.Tk):
                 if state == "running":
                     self._system_tun_running = True
                     self._system_tun_tries, self._system_tun_start_blocked = 0, ""
+                    self._system_tun_waiting_net = False
                     self._safe_log_app(head + "запущен")
                     return
                 if state != "stopped":
+                    self._system_tun_waiting_net = False
                     self._safe_log_app(head + "запускается")
                     return
                 err = str(st.get("error") or "") or "TUN не запустился"
                 if epoch != getattr(self, "_system_tun_epoch", 0):
                     self._safe_log_app(head + f"не запущен: {err}")      # a start of an older setting: not counted
                     return
+                if not ok and self._system_tun_is_no_egress(mod, st):
+                    # No physical adapter up yet (OS boot / Wi-Fi connecting / offline): UAC was never invoked,
+                    # so never burn SYSTEM_TUN_START_TRIES; keep waiting and retry as soon as network appears.
+                    was_waiting = bool(getattr(self, "_system_tun_waiting_net", False))
+                    self._system_tun_waiting_net = True
+                    if not was_waiting:
+                        self._safe_log_app(head + f"ожидание сети: {err} (UAC не запрашивался, автозапуск при появлении сети)")
+                    return
+                self._system_tun_waiting_net = False
                 tries = getattr(self, "_system_tun_tries", 0) + 1
                 self._system_tun_tries = tries
                 if tries >= self.SYSTEM_TUN_START_TRIES:

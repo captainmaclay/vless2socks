@@ -58,6 +58,27 @@ flowchart TD
    - Метод `ProxyInstance._is_idle_tun_node()` возвращает `True`, если системный TUN активен, узел работает в режиме `"tunnel"` (не прямой) и не обслуживает ни один закреплённый профиль (`System_Proxy`, `Work_Proxy`, `Telegram_Proxy`), ни активный мост/выход `On-Bridge`, ни узел из `_active_chain_sids()`.
    - Для таких простаивающих узлов интервал фоновых проб увеличивается до **`TUN_IDLE_PROBE_INTERVAL_S = 180.0 с`** в облегчённом режиме (`deep = False`), а автоматические перезапуски живого процесса `SelfRecovery` подавляются, предотвращая шторм из десятков тысяч рекурсивных соединений через Главный узел при его деградации. Активные, закреплённые и прямые узлы сохраняют штатный опрос `10–20 с` и `SelfRecovery`.
 
+### 1.4. Устойчивый автозапуск Системного TUN при холодном старте и смене сети (`system_tun.py`, `gui.py`)
+При загрузке Windows или выходе из сна `vless2socks` часто стартует на 20–90 секунд раньше, чем Wi-Fi, Ethernet или USB-тетеринг получают IP и маршрут `0.0.0.0/0`. Без разделения причин отказа супервизор `_system_tun_supervise()` ошибочно сжигал лимит попыток `SYSTEM_TUN_START_TRIES = 2` ещё до показа UAC и навсегда блокировал запуск `v2s-system`, из-за чего цепочки после появления сети оживали сами, а браузеры и система оставались без VPN.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Stopped
+    Stopped --> WaitingNet: start() = False & ERR_NO_EGRESS\n(нет Wi-Fi/Ethernet, UAC не вызывался;\ntries не растёт, лог 1 раз)
+    WaitingNet --> WaitingNet: повтор каждые 15 с\n(SYSTEM_TUN_NO_NET_RETRY_S)
+    WaitingNet --> Starting: появление/смена физ. IP\n(_system_tun_on_network_change)\nили повтор на 15 с -> egress найден
+    Stopped --> Starting: egress найден -> ShellExecuteW(runas)
+    Starting --> Running: mihomo поднял v2s-system\n(tries=0, waiting_net=False, blocked="")
+    Starting --> BlockedUAC: 2 реальных сбоя подряд\n(отказ UAC / таймаут помощника)
+    BlockedUAC --> BlockedUAC: смена сети НЕ спамит UAC
+    BlockedUAC --> Starting: system_tun_retry() /\nсмена настроек / тумблер тетеринга
+```
+
+| Класс сбоя `system_tun.start()` | `error_code` / признак | Показывался ли UAC | Влияние на `SYSTEM_TUN_START_TRIES` | Интервал повтора и пробуждение |
+| --- | --- | --- | --- | --- |
+| **Временное отсутствие физического адаптера** (старт ОС, переподключение Wi-Fi, оффлайн) | `ERR_NO_EGRESS` (`"no_egress"`) / префикс `NO_EGRESS_ERROR_PREFIX` (`is_no_egress_error(st) == True`) | **Нет** (отказ до `ShellExecuteW(..., "runas", ...)`) | **Не инкрементируется (`tries` не растёт, `_system_tun_start_blocked` не ставится)** | `SYSTEM_TUN_NO_NET_RETRY_S = 15.0 с` + **мгновенное пробуждение** через `_system_tun_on_network_change()` при появлении/смене физического IP (`_check_network_route`) или `direct_probe` (`reason == "network"`) с инвалидацией кэша `amneziawg.invalidate_interface_cache()`; сообщение `ожидание сети` пишется в лог хоста **один раз** за эпизод |
+| **Реальный сбой запуска** (отказ UAC `rc == 5`, таймаут `START_WAIT = 30 с`, ошибка конфига/mihomo) | `""` (`is_no_egress_error(st) == False`) | **Да** (или критическая ошибка конфигурации) | Инкрементирует `_system_tun_tries`; при `>= SYSTEM_TUN_START_TRIES` (`2`) ставит `_system_tun_start_blocked` | `SYSTEM_TUN_RETRY_S = 60.0 с` до блокировки; после блокировки смена сети **НЕ** снимает замок (исключает спам UAC); разблокируется только вручную (`system_tun_retry()`), сменой настроек TUN или переключением `tun_allow_tethering_adapters` |
+
 ---
 
 ## Requirements
@@ -99,3 +120,20 @@ flowchart TD
 - **GIVEN** `v2s-system` включён, в программе запущено 120 обычных прокси вне активных цепочек и 5 закреплённых `System_Proxy` / активных хопов цепочек
 - **WHEN** Главный узел временно теряет связность
 - **THEN** 120 простаивающих узлов опрашиваются раз в `180 с` без глубоких проб и не уходят в каскадные рестарты `SelfRecovery`, тогда как активные хопы цепочек и `System_Proxy` сохраняют быстрый мониторинг и самовосстановление
+
+---
+
+### Requirement: Non-Blocking No-Egress Wait & Automatic Network-Arrival Wakeup for System TUN
+1. `SystemTunManager.start()` при отсутствии физического интерфейса выхода (`physical_interface(force=True) == ""`) MUST возвращать `False` с `error_code = ERR_NO_EGRESS` (`"no_egress"`), `is_no_egress_error(status()) == True`, до вызова `ShellExecuteW(..., "runas", ...)`, и сбрасывать `error_code` в `""` при успешном запуске или любом ином сбое.
+2. `VlessApp._system_tun_supervise()` при `not ok and _system_tun_is_no_egress(mod, st)` MUST **НЕ** увеличивать `_system_tun_tries` и **НЕ** выставлять `_system_tun_start_blocked`: вместо этого переходить в состояние ожидания сети (`_system_tun_waiting_net = True`), логировать ожидание один раз за эпизод и перепроверять каждые `SYSTEM_TUN_NO_NET_RETRY_S` (`15.0 с`).
+3. При появлении или смене физического IP (`_check_network_route`) либо смене сети в `direct_probe` (`reason == "network"`) `VlessApp._system_tun_on_network_change()` MUST инвалидировать кэш адаптеров (`amneziawg.invalidate_interface_cache()`) и немедленно пробуждать ожидающий `v2s-system` (`_system_tun_check_at = -1e9`), но MUST **НЕ** снимать блокировку `_system_tun_start_blocked`, выставленную после реальных отказов UAC.
+
+#### Scenario: Холодный старт Windows до подключения Wi-Fi и последующее появление сети
+- **GIVEN** `system_tun.enabled = true`, `vless2socks` стартует из автозагрузки, когда Wi-Fi ещё отключён (`physical_interface() == ""`)
+- **WHEN** супервизор `_system_tun_supervise()` выполняет 5 последовательных проверок с интервалом `15 с`, а затем Wi-Fi подключается и получает IP `10.87.42.181`
+- **THEN** на всех 5 проверках `_system_tun_tries == 0`, `_system_tun_start_blocked == ""`, сообщение `ожидание сети` записано в лог ровно 1 раз, UAC не запрашивался; сразу при появлении `10.87.42.181` вызывается `_system_tun_on_network_change()`, кэш адаптеров сбрасывается и на следующем тике `v2s-system` автоматически запускается
+
+#### Scenario: Сохранение антиспам-защиты UAC при реальном отклонении UAC
+- **GIVEN** физический адаптер активен, и пользователь дважды отклоняет запрос UAC (`error_code == ""`)
+- **WHEN** срабатывает `SYSTEM_TUN_START_TRIES = 2` и позже происходит смена Wi-Fi (`192.168.1.199 -> 10.87.42.181`)
+- **THEN** `_system_tun_start_blocked` остаётся установленным, `_system_tun_on_network_change()` возвращает `False`, и повторное окно UAC не показывается до явного `system_tun_retry()` или изменения настроек TUN

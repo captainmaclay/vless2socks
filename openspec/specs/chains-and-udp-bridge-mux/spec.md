@@ -26,6 +26,7 @@ flowchart LR
 - **Режим узла (`node_hop` / `On-Bridge`):** если звено является занятым WireGuard/AmneziaWG-узлом хоста, цепочка открывает `bridge-in` (`2000–2099`) со строгим замком `15.7` (`_bridge_rules`: разрешён трафик только на `host:port` и разрешённые IP сервера этого узла, всё остальное уходит в `block`, без sniffing; исключение — split-tunnel WireGuard с `ANY_DEST`). Сам узел ходит через `bridge-in` и сохраняет свой сокет и сессию ключа.
 - **Зарезервированные выходы `PrivateAWG` (`hop "reserve"`, `chain_awg.py`):** хост останавливает общий инстанс (`NODE_RESERVE`), а цепочка поднимает приватный процесс `mihomo` (`runtime/mods/chains/<cid>/awg-<hop>-<n>/`), удаляющий `config.yaml` сразу после открытия порта. При наличии `>= 2` параллельных входных портов (`via_ports`) `PrivateAWG` автоматически поднимает перед `mihomo` локальный `UdpBridgeMux`.
 - **Многоуровневая проверка живости (`probe()`):** туннель считается живым только при прохождении кворума `PROBE_QUORUM = 2` из 3 независимых HTTP-целей (`gstatic 204`, `msftconnecttest`, `captive.apple.com`) **плюс** успешного TLS-рукопожатия хотя бы с одним реальным сайтом из `REAL_TARGETS` (`github.com`, `www.microsoft.com`, `www.wikipedia.org`), что исключает зависание на «полумёртвых» AWG-сессиях.
+- **Проверка split-туннеля (`probe_split()` для `WorkProxy`, `chain_runtime.py`):** для WireGuard-узлов без `0.0.0.0/0` в `AllowedIPs` запрещено сканировать произвольные хосты `AllowedIPs` или порт `22` (`SPLIT_FORBIDDEN_PORTS = {22}`). Проба обращается только к явно закреплённым приватным IPv4-целям `SPLIT_DEFAULT_HOSTS = ("192.168.1.138", "192.168.1.110:8080")` (переопределяется в `settings.json` ключом `split_probe_targets`), покрытым `AllowedIPs` узла (иначе fail-closed `[]`), отправляя **`GET / HTTP/1.1`** с `Host` и `Connection: close` через `_split_hello()` (вместо `HEAD`, который внутренний nginx на `192.168.1.138:80` обрывает пустым `EOF`/`444`), читая ровно 1 байт и сразу сбрасывая сокет; при отказе последнего успешного хоста (`_split_good`) автоматически выполняется failover на следующий закреплённый хост.
 
 ### 1.2. Высокопроизводительный UDP-мультиплексор `UdpBridgeMux` (`vless2socks/udp_bridge_mux.py`)
 `PrivateAWG` (`mihomo` userspace WireGuard) открывает ровно **одну** долгоживущую сессию `SOCKS5 UDP ASSOCIATE` к своему `dialer-proxy`. Без мультиплексора гибель или тихий DPI-blackhole первого входа навсегда оставляет `mihomo` в мёртвом канале до полного перезапуска цепочки. `UdpBridgeMux` решает это прозрачно и защищён от пиковых нагрузок на Windows:
@@ -107,3 +108,13 @@ flowchart LR
 - **GIVEN** цепочка `chain-26` (`bridgeless On-Bridge`) идёт через `@main`, в резервах звена 0 указан живой `@reserve`, и выходной узел перестал отвечать через `@main`
 - **WHEN** `NODE_FAST_RESTART_MAX` быстрых перезапусков выходного узла подряд не восстанавливают сквозную пробу цепочки
 - **THEN** `Watcher` вызывает `_failover_carrier(..., bad_for_exit=True)`, переключает несущую на `@reserve`, сбрасывает счётчик быстрых рестартов и удерживает `_carrier_bad_until` на `600 с`, исключая преждевременный возврат на `@main`
+
+---
+
+### Requirement: Pinned HTTP/1.1 GET Split-Tunnel Probe with Automatic Fallback Host (`WorkProxy`)
+`chain_runtime.probe_split()` MUST проверять split-tunnel WireGuard-узлы только по закреплённым приватным IPv4-целям (`SPLIT_DEFAULT_HOSTS = ("192.168.1.138", "192.168.1.110:8080")` или `settings.json["split_probe_targets"]`), покрытым `AllowedIPs` узла, никогда не обращаться к порту `22` (`SPLIT_FORBIDDEN_PORTS`), использовать `GET / HTTP/1.1` с `Host` и `Connection: close` (`_split_hello`) вместо `HEAD`, и автоматически переключаться на резервную цель при недоступности основной.
+
+#### Scenario: Ответ nginx с обрывом `HEAD` и автоматический failover на `192.168.1.110:8080`
+- **GIVEN** split-tunnel `WorkProxy` маршрутизирует `192.168.1.0/24`, на `192.168.1.138:80` сервер обрывает `HEAD` с `0` байт, но отвечает на `GET / HTTP/1.1` с `Host: 192.168.1.138`
+- **WHEN** вызывается `probe_split()`, а затем `192.168.1.138:80` становится временно недоступен
+- **THEN** первая проба проходит по `192.168.1.138:80` (`GET / HTTP/1.1`), а при его недоступности следующая проба автоматически переключается на `192.168.1.110:8080` (`Host: 192.168.1.110:8080`) и сохраняет туннель в состоянии `ok=True`

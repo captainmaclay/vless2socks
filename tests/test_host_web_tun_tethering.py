@@ -215,19 +215,31 @@ class SystemTunErrorFreshnessTest(_TempSettings):
     def test_start_no_physical_message_includes_hint_only_when_flag_off(self):
         if os.name != "nt":
             self.skipTest("Windows")
-        prefix = "не найден физический интерфейс (Wi-Fi / Ethernet) с выходом в интернет"
+        prefix = S.NO_EGRESS_ERROR_PREFIX
         with mock.patch.object(awg, "ensure_mihomo", return_value=Path(r"C:\fake\mihomo.exe")), \
                 mock.patch.object(awg, "physical_interface", return_value=""), \
                 mock.patch.object(S.ctypes, "windll"):
             self.assertFalse(self.m.start(S.SystemTunSpec(1888)))
-            err_off = self.m.status(probe=False)["error"]
+            st_off = self.m.status(probe=False)
+            err_off = st_off["error"]
             self.assertTrue(err_off.startswith(prefix))
             self.assertIn("PdaNet", err_off)
+            self.assertEqual(st_off["error_code"], S.ERR_NO_EGRESS)
+            self.assertTrue(S.is_no_egress_error(st_off))
 
             sm.set_setting(sm.TUN_ALLOW_TETHERING_KEY, True)
             self.assertFalse(self.m.start(S.SystemTunSpec(1888)))
-            err_on = self.m.status(probe=False)["error"]
+            st_on = self.m.status(probe=False)
+            err_on = st_on["error"]
             self.assertEqual(err_on, prefix)
+            self.assertEqual(st_on["error_code"], S.ERR_NO_EGRESS)
+            self.assertTrue(S.is_no_egress_error(st_on))
+
+            # Non-egress failure clears error_code so UAC anti-spam still counts it
+            self.m._fail("запрос прав администратора (UAC) отклонён — без них TUN не создать")
+            st_uac = self.m.status(probe=False)
+            self.assertEqual(st_uac["error_code"], "")
+            self.assertFalse(S.is_no_egress_error(st_uac))
 
 
 class GuiTetheringTickTest(_TempSettings):
@@ -251,11 +263,12 @@ class GuiTetheringTickTest(_TempSettings):
         self.mod.SystemTunSpec = lambda **kw: kw
         mod = self.mod
 
+        self.logs = []
         attrs = {n: v for n, v in vars(gui.VlessApp).items() if "system_tun" in n.lower()}
         attrs["_system_tun_module"] = staticmethod(lambda: mod)
         attrs["_system_tun_now"] = staticmethod(lambda: self.clock[0])
-        attrs["_log"] = lambda self_, text: None
-        attrs["_safe_log_app"] = lambda self_, text: None
+        attrs["_log"] = lambda self_, text: self.logs.append(text)
+        attrs["_safe_log_app"] = lambda self_, text: self.logs.append(text)
         attrs["_sync_tg_chains_sig"] = lambda self_, *a, **k: None
         attrs["after"] = lambda self_, ms, fn=None: fn() if fn else None
 
@@ -332,6 +345,71 @@ class GuiTetheringTickTest(_TempSettings):
         with mock.patch.object(awg, "invalidate_interface_cache") as inv:
             self.assertTrue(self.app.system_tun_retry())
         inv.assert_called_once()
+
+    def test_no_egress_at_boot_never_exhausts_uac_tries_and_auto_starts_when_network_arrives(self):
+        no_net = {
+            "state": "stopped",
+            "running": False,
+            "error": S.NO_EGRESS_ERROR_PREFIX,
+            "error_code": S.ERR_NO_EGRESS,
+        }
+        self.mod.is_no_egress_error = S.is_no_egress_error
+        self.mod.start.return_value = False
+        self.mod.status.return_value = dict(no_net)
+
+        # First tick warms IPs, second tick attempts start while Wi-Fi is still down
+        self.tick(2)
+        self.assertEqual(self.mod.start.call_count, 1)
+        self.assertEqual(self.app._system_tun_tries, 0)
+        self.assertEqual(self.app._system_tun_start_blocked, "")
+        self.assertTrue(self.app._system_tun_waiting_net)
+
+        # Repeated offline retries (every 15s) NEVER burn SYSTEM_TUN_START_TRIES or set start_blocked
+        for _ in range(4):
+            self.tick(later=16)
+        self.assertEqual(self.mod.start.call_count, 5)
+        self.assertEqual(self.app._system_tun_tries, 0)
+        self.assertEqual(self.app._system_tun_start_blocked, "")
+        self.assertTrue(self.app._system_tun_waiting_net)
+        # Waiting message logged only once per offline episode (no log spam)
+        wait_logs = [x for x in self.logs if "ожидание сети" in x]
+        self.assertEqual(len(wait_logs), 1)
+
+        # Network adapter appears -> immediate wakeup without waiting 15s -> TUN starts cleanly
+        self.mod.start.return_value = True
+        self.mod.wait_started.return_value = {"state": "running", "running": True, "error": "", "error_code": ""}
+        self.mod.status.return_value = {"state": "stopped", "running": False, "error": "", "error_code": ""}
+        with mock.patch.object(awg, "invalidate_interface_cache") as inv:
+            self.assertTrue(self.app._system_tun_on_network_change(None, "10.87.42.181"))
+        inv.assert_called_once()
+        self.tick()
+        self.assertEqual(self.mod.start.call_count, 6)
+        self.assertTrue(self.app._system_tun_running)
+        self.assertFalse(self.app._system_tun_waiting_net)
+        self.assertEqual(self.app._system_tun_start_blocked, "")
+
+    def test_network_change_does_not_unblock_real_uac_rejection(self):
+        uac_err = {
+            "state": "stopped",
+            "running": False,
+            "error": "запрос прав администратора (UAC) отклонён — без них TUN не создать",
+            "error_code": "",
+        }
+        self.mod.is_no_egress_error = S.is_no_egress_error
+        self.mod.start.return_value = False
+        self.mod.status.return_value = dict(uac_err)
+
+        self.tick(2)
+        self.tick(later=61)
+        self.assertEqual(self.mod.start.call_count, 2)
+        self.assertEqual(self.app._system_tun_tries, 2)
+        self.assertTrue(self.app._system_tun_start_blocked)
+        self.assertFalse(self.app._system_tun_waiting_net)
+
+        # Network IP change must NOT re-trigger UAC prompts after user explicitly rejected UAC
+        self.assertFalse(self.app._system_tun_on_network_change("192.168.1.199", "10.87.42.181"))
+        self.tick(later=61)
+        self.assertEqual(self.mod.start.call_count, 2)
 
 
 if __name__ == "__main__":

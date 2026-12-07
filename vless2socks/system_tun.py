@@ -53,11 +53,14 @@ from .paths import APP_DIR
 log = get_logger("system_tun")
 
 __all__ = ["SystemTunSpec", "SystemTunError", "SystemTunManager", "TUN_NAME", "TUN_MTU", "MAIN_PROXY", "DIRECT_PROXY",
+           "ERR_NO_EGRESS", "NO_EGRESS_ERROR_PREFIX", "is_no_egress_error",
            "build_config", "start", "stop", "status", "reload", "wait_started", "write_leakguard_state", "leakguard_state_path",
            "manager", "runtime_dir"]
 
 TUN_NAME = "v2s-system"
 TUN_MTU = 1500
+ERR_NO_EGRESS = "no_egress"
+NO_EGRESS_ERROR_PREFIX = "не найден физический интерфейс (Wi-Fi / Ethernet) с выходом в интернет"
 TUN_FAKE_RANGE = "198.19.0.1/16"  # адрес TUN = первые /30 этого диапазона (mihomo берёт его из dns.fake-ip-range)
 #: Имена прокси в конфиге mihomo (не "out"/"socks-<port>" app_tun - чтобы логи двух TUN не путались)
 MAIN_PROXY = "v2s-main"
@@ -421,6 +424,17 @@ def _socks_alive(port: int, timeout: float = 0.3) -> bool:
         return False
 
 
+def is_no_egress_error(st: Any) -> bool:
+    """True, если status() остановился исключительно из-за отсутствия физического интерфейса (Wi-Fi / Ethernet)
+    до вызова UAC — это временное состояние старта ОС / оффлайна, которое не должно сжигать лимит попыток UAC."""
+    if not isinstance(st, dict):
+        return False
+    if str(st.get("error_code") or "") == ERR_NO_EGRESS:
+        return True
+    err = str(st.get("error") or "")
+    return err.startswith(NO_EGRESS_ERROR_PREFIX)
+
+
 class SystemTunManager:
     """Один системный TUN на процесс. Всё (config.yaml, helper.ps1, status.json, stop, spec.json, лог, work/) -
     в своей папке runtime/system-tun, не в runtime/app-tun."""
@@ -429,6 +443,7 @@ class SystemTunManager:
         self.dir = Path(base_dir or runtime_dir())
         self.exe = exe
         self.error = ""
+        self.error_code = ""
         self._error_at = 0.0
         self._starting_since = 0.0
         #: подменяется в тестах: (url, body, headers, timeout) -> (код ответа, текст)
@@ -464,14 +479,18 @@ class SystemTunManager:
         if state == "running":
             self._starting_since = 0.0
             self.error = ""
+            self.error_code = ""
             self._error_at = 0.0
         if state == "stopped":
             if self.error and self._error_at >= ts:
                 error = self.error
+                error_code = self.error_code
             else:
                 error = msg or self.error
+                error_code = "" if msg else self.error_code
         else:
             error = ""
+            error_code = ""
         port = int(spec.get("socks_port") or 0)
         running = state == "running"
         return {
@@ -481,6 +500,7 @@ class SystemTunManager:
             "socks_port": port,
             "egress": str(spec.get("egress") or ""),
             "error": error,
+            "error_code": error_code,
             "since": float(spec.get("started") or 0) if running else 0.0,
             "pid": pid,
             # главный узел не слушает - трафик ПК ждёт (killswitch); UI показывает это как проблему
@@ -488,8 +508,9 @@ class SystemTunManager:
         }
 
     # ── запуск ──
-    def _fail(self, text: str) -> bool:
+    def _fail(self, text: str, *, code: str = "") -> bool:
         self.error = text
+        self.error_code = str(code or "")
         self._error_at = time.time()
         self._starting_since = 0.0
         log.warning("системный TUN: %s", text)
@@ -507,11 +528,11 @@ class SystemTunManager:
             return self._fail(str(exc))
         egress = str(spec.egress or "").strip() or physical_interface(force=True)
         if not egress:
-            # без физического выхода DIRECT ушёл бы в наш же TUN (петля) - не поднимаем
-            msg = "не найден физический интерфейс (Wi-Fi / Ethernet) с выходом в интернет"
+            # без физического выхода DIRECT ушёл бы в наш же TUN (петля) - не поднимаем; UAC не вызывался
+            msg = NO_EGRESS_ERROR_PREFIX
             if not allow_tethering_enabled():
                 msg += " (для USB-тетеринга / PdaNet включите опцию в ⚙ → Расширенные настройки)"
-            return self._fail(msg)
+            return self._fail(msg, code=ERR_NO_EGRESS)
         if self.status(probe=False)["state"] in ("running", "starting"):
             self.stop(wait=8.0)
         spec = SystemTunSpec(socks_port=int(spec.socks_port), tun_name=spec.tun_name or TUN_NAME,
@@ -554,6 +575,7 @@ class SystemTunManager:
         log.info("системный TUN %s: весь IPv4 -> SOCKS5 127.0.0.1:%s; DIRECT через %s; прямые программы: %s",
                  spec.tun_name, spec.socks_port, egress, ", ".join(_program_paths(spec.direct_programs)) or "-")
         self.error = ""
+        self.error_code = ""
         self._error_at = 0.0
         rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", args, str(self.dir), 0)
         if rc <= 32:
@@ -561,6 +583,7 @@ class SystemTunManager:
                 return self._fail("запрос прав администратора (UAC) отклонён — без них TUN не создать")
             return self._fail(f"не удалось запустить помощник TUN (код {rc})")
         self.error = ""
+        self.error_code = ""
         self._error_at = 0.0
         self._starting_since = time.time()
         return True
