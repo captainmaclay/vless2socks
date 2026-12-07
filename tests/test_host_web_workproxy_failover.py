@@ -180,8 +180,8 @@ class GuiSelfRecoveryAndSplitProbeTest(unittest.TestCase):
             res = gui._probe_split_tunnel(WORKPROXY_WG_URL, 1030, timeout=6.0)
         self.assertEqual(res, (True, ""))
         ps.assert_called_once()
-        # Rule (04.12.2026): split-tunnel WG probes ONLY the pinned host 192.168.1.138, never arbitrary AllowedIPs.
-        self.assertEqual(ps.call_args[0][1], ["192.168.1.138"])
+        # Rule (04.12.2026): split-tunnel WG probes ONLY the pinned hosts, never arbitrary AllowedIPs.
+        self.assertEqual(ps.call_args[0][1], ["192.168.1.138", "192.168.1.110:8080"])
         self.assertNotIn("10.100.20.9", ps.call_args[0][1])
 
         with mock.patch.object(chain_runtime, "node_split_targets", return_value=["192.168.1.138"]), \
@@ -195,19 +195,31 @@ class GuiSelfRecoveryAndSplitProbeTest(unittest.TestCase):
         import threading
         from vless2socks import chain_runtime
 
-        self.assertEqual(chain_runtime.SPLIT_DEFAULT_HOSTS, ("192.168.1.138",))
+        self.assertEqual(chain_runtime.SPLIT_DEFAULT_HOSTS, ("192.168.1.138", "192.168.1.110:8080"))
         self.assertEqual(chain_runtime.SPLIT_PORTS, (80,))
         self.assertIn(22, chain_runtime.SPLIT_FORBIDDEN_PORTS)
 
         routes = ["192.168.1.0/24", "192.168.1.220/32", "10.100.20.9/32", "172.31.0.0/16"]
-        self.assertEqual(chain_runtime.split_targets(routes), ["192.168.1.138"])
+        self.assertEqual(chain_runtime.split_targets(routes), ["192.168.1.138", "192.168.1.110:8080"])
         # Fail closed if the tunnel's AllowedIPs do not route the pinned host
         self.assertEqual(chain_runtime.split_targets(["10.20.0.0/16", "10.20.30.40/32"]), [])
         # Port 22 is rejected even if passed explicitly
         self.assertEqual(chain_runtime.split_targets(routes, allowed_targets=["192.168.1.138:22"]), [])
 
-        # Live fake SOCKS5: probe_split dials ONLY (192.168.1.138, 80), never port 22 or 192.168.1.220
+        # Live fake SOCKS5: probe_split dials ONLY (192.168.1.138, 80), never port 22 or 192.168.1.220,
+        # and sends HTTP/1.1 GET with Host (mock drops HEAD with empty EOF, reproducing 192.168.1.138:80 nginx).
+        self.assertTrue(chain_runtime.SPLIT_HELLO.startswith(b"GET /"))
+        self.assertEqual(
+            chain_runtime._split_hello("192.168.1.138", 80),
+            b"GET / HTTP/1.1\r\nHost: 192.168.1.138\r\nConnection: close\r\n\r\n",
+        )
+        self.assertEqual(
+            chain_runtime._split_hello("192.168.1.110", 8080),
+            b"GET / HTTP/1.1\r\nHost: 192.168.1.110:8080\r\nConnection: close\r\n\r\n",
+        )
         seen: list[tuple[str, int]] = []
+        received: list[bytes] = []
+        drop_hosts: set[tuple[str, int]] = set()
         srv = socket.socket()
         srv.bind(("127.0.0.1", 0))
         srv.listen(16)
@@ -228,8 +240,14 @@ class GuiSelfRecoveryAndSplitProbeTest(unittest.TestCase):
                         p = struct.unpack("!H", c.recv(2))[0]
                         seen.append((ip, p))
                         c.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
-                        c.recv(4096)
-                        c.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                        req = c.recv(4096)
+                        received.append(req)
+                        if (ip, p) in drop_hosts:
+                            continue
+                        expected_host = f"Host: {ip}\r\n".encode() if p == 80 else f"Host: {ip}:{p}\r\n".encode()
+                        # Mimic nginx/1.22.1 on 192.168.1.138:80: drop HEAD with empty EOF, answer GET + Host
+                        if req.startswith(b"GET / HTTP/1.1\r\n") and (b"\r\n" + expected_host) in req:
+                            c.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
                     except OSError:
                         pass
 
@@ -244,7 +262,24 @@ class GuiSelfRecoveryAndSplitProbeTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertGreaterEqual(ms, 1)
         self.assertEqual(seen, [("192.168.1.138", 80)])
+        self.assertEqual(len(received), 1)
+        self.assertTrue(received[0].startswith(b"GET / HTTP/1.1\r\nHost: 192.168.1.138\r\n"))
+        self.assertIn(b"\r\nConnection: close\r\n\r\n", received[0])
         self.assertEqual(chain_runtime._split_good[41030], ("192.168.1.138", 80))
+
+        # Failover: when 192.168.1.138:80 is down, probe_split falls back to 192.168.1.110:8080
+        seen.clear()
+        received.clear()
+        drop_hosts.add(("192.168.1.138", 80))
+        ok2, ms2 = chain_runtime.probe_split(
+            srv_port, list(chain_runtime.SPLIT_DEFAULT_HOSTS),
+            timeout=2.0, node_port=41030,
+        )
+        self.assertTrue(ok2)
+        self.assertGreaterEqual(ms2, 1)
+        self.assertEqual(seen, [("192.168.1.138", 80), ("192.168.1.110", 8080)])
+        self.assertTrue(received[-1].startswith(b"GET / HTTP/1.1\r\nHost: 192.168.1.110:8080\r\n"))
+        self.assertEqual(chain_runtime._split_good[41030], ("192.168.1.110", 8080))
 
     def test_check_health_sync_uses_split_probe_for_workproxy(self):
         p = _fake_proxy(_start_time=100.0, _last_tunnel_probe=0.0)

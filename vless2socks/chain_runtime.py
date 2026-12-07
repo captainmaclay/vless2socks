@@ -1036,15 +1036,21 @@ async def _staggered(makers: list, need: int, step: Optional[float] = None) -> l
 # WireGuard tunnel.
 # Rule (user decision 04.12.2026): NEVER scan arbitrary AllowedIPs (/32 hosts or subnet .1) and NEVER probe SSH
 # port 22 (sending HTTP HEAD to port 22 on unrelated corporate hosts such as 192.168.1.220 triggers RST and looks
-# like port scanning). Probe ONLY explicitly allowed target(s) - by default the user's own stand 192.168.1.138 on
-# HTTP port 80 (optionally overridden via settings.json "split_probe_targets"), and only when the node's AllowedIPs
-# actually route that private IPv4 address into the WireGuard tunnel (otherwise fail closed with []).
-SPLIT_DEFAULT_HOSTS = ("192.168.1.138",)
+# like port scanning). Probe ONLY explicitly allowed target(s) - by default the user's own hosts 192.168.1.138:80
+# and 192.168.1.110:8080 (optionally overridden via settings.json "split_probe_targets"), and only when the node's
+# AllowedIPs actually route that private IPv4 address into the WireGuard tunnel (otherwise fail closed with []).
+SPLIT_DEFAULT_HOSTS = ("192.168.1.138", "192.168.1.110:8080")
 SPLIT_PORTS = (80,)                      # HTTP port 80 only; never port 22 (SSH)
 SPLIT_FORBIDDEN_PORTS = frozenset({22})
 SPLIT_PARALLEL = 4                       # connections at once; the first answer ends the probe
 SPLIT_MAX_HOSTS = 16                     # cap on explicitly configured targets
-SPLIT_HELLO = b"HEAD / HTTP/1.0\r\n\r\n"
+SPLIT_HELLO = b"GET / HTTP/1.0\r\n\r\n"
+
+
+def _split_hello(ip: str, port: int) -> bytes:
+    """HTTP/1.1 GET probe payload: some internal nginx servers (e.g. 192.168.1.138:80) drop HEAD with empty EOF/444."""
+    host = ip if int(port) == 80 else f"{ip}:{int(port)}"
+    return f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii")
 NODE_CONFIG = "xray-config-{port}.json"  # == xray.runner.write_config: the xray config of the node on that port
 _DEFAULT_ROUTES = frozenset({"0.0.0.0/0", "::/0"})
 
@@ -1172,7 +1178,7 @@ def _settings_paths() -> list[Path]:
 
 def _configured_split_targets() -> tuple[str, ...]:
     """Explicitly allowed split-tunnel probe targets: settings.json 'split_probe_targets' if set, else
-    SPLIT_DEFAULT_HOSTS (('192.168.1.138',)). Never scans AllowedIPs."""
+    SPLIT_DEFAULT_HOSTS (('192.168.1.138', '192.168.1.110:8080')). Never scans AllowedIPs."""
     for path in _settings_paths():
         key = str(path)
         try:
@@ -1213,9 +1219,10 @@ def _configured_split_targets() -> tuple[str, ...]:
 def split_targets(routes: list, allowed_targets: Optional[list] = None) -> list[str]:
     """Pinned split-tunnel probe targets covered by `routes`.
     Rule (04.12.2026): NEVER enumerate AllowedIPs (/32 hosts or subnet .1 addresses) and never probe unrelated
-    corporate servers. Only explicitly pinned private IPv4 targets (SPLIT_DEFAULT_HOSTS = ('192.168.1.138',) or
-    settings.json 'split_probe_targets') that fall inside a private IPv4 network of `routes` are returned; empty
-    list (fail-closed) if none of the pinned targets are routed through this tunnel."""
+    corporate servers. Only explicitly pinned private IPv4 targets (SPLIT_DEFAULT_HOSTS =
+    ('192.168.1.138', '192.168.1.110:8080') or settings.json 'split_probe_targets') that fall inside a private
+    IPv4 network of `routes` are returned; empty list (fail-closed) if none of the pinned targets are routed
+    through this tunnel."""
     nets: list[ipaddress.IPv4Network] = []
     for r in routes or []:
         try:
@@ -1279,8 +1286,9 @@ def node_split_targets(node_port: int) -> list[str]:
 def probe_split(port: int, targets: list, timeout: float = 8.0, node_port: int = 0) -> tuple[bool, Optional[int]]:
     """A probe through a split-tunnel node: (ok, ms). Connects ONLY to the pinned targets ('ip', 'ip:port', or
     (ip, port)) on SPLIT_PORTS ((80,) by default; ports in SPLIT_FORBIDDEN_PORTS such as 22/SSH are always skipped)
-    through the SOCKS5 on 127.0.0.1:port; ok as soon as one sends anything back (a refused / silent port and a dead
-    tunnel send nothing). ms - until that answer."""
+    through the SOCKS5 on 127.0.0.1:port, sending an HTTP/1.1 GET (_split_hello) and aborting right after the first
+    response byte; ok as soon as one sends anything back (a refused / silent port and a dead tunnel send nothing).
+    ms - until that answer."""
     from .socks_client import open_via_socks5
 
     pairs: list[tuple[str, int]] = []
@@ -1310,7 +1318,7 @@ def probe_split(port: int, targets: list, timeout: float = 8.0, node_port: int =
             try:
                 reader, writer = await asyncio.wait_for(
                     open_via_socks5("127.0.0.1", int(port), ip, p, timeout=left), left)
-                writer.write(SPLIT_HELLO)
+                writer.write(_split_hello(ip, p))
                 await writer.drain()
                 left = timeout - (time.monotonic() - started)
                 data = await asyncio.wait_for(reader.read(1), max(0.05, left))
