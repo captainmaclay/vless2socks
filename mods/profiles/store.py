@@ -376,7 +376,8 @@ class Store:
                 port = int(rest[0])
                 nodes = self.nodes()
                 if nodes is None:
-                    return _reply(False, error="host_down", detail="vless2socks не запущен")
+                    import host_api
+                    return _reply(False, error="host_down", detail=f"{host_api.HOST_NAME} не запущен")
                 self.change(lambda d: sp.pin(d, pid, port, nodes))
                 try:                                         # duplicates of the server (10.11.2026): a warning
                     twins = sp.server_twins(sp.find_node(nodes, port), nodes)
@@ -421,7 +422,8 @@ class Store:
             return _reply(False, error="no pinned node")
         reply = self.host.node_check_ip(int(port), bridge) if self.host is not None else None
         if reply is None:
-            return _reply(False, error="vless2socks не запущен")
+            import host_api
+            return _reply(False, error=f"{host_api.HOST_NAME} не запущен")
         if not reply.get("ok") and reply.get("error") == "no such node":
             return _reply(False, error="no pinned node")
         return json.dumps(reply, ensure_ascii=False)

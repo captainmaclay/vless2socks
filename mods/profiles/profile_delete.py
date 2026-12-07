@@ -13,13 +13,19 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import host_api
 import profile_tails
 import system_profiles
 
 __all__ = ["TITLE", "TEMPLATE", "delete_values", "render_prompt", "open_window"]
 
+MOD_DIR = Path(__file__).resolve().parent
 TITLE = "Удалить профиль"
-TEMPLATE = system_profiles.APP_DIR / "new_claude" / "prompts" / "system_profile_delete_prompt.md"
+_PRIMARY_TEMPLATE = system_profiles.APP_DIR / "new_claude" / "prompts" / "system_profile_delete_prompt.md"
+_BUNDLED_TEMPLATE = MOD_DIR / "prompts" / "system_profile_delete_prompt.md"
+TEMPLATE = _PRIMARY_TEMPLATE if _PRIMARY_TEMPLATE.exists() else (
+    _BUNDLED_TEMPLATE if _BUNDLED_TEMPLATE.exists() else _PRIMARY_TEMPLATE
+)
 
 
 def _profiles(pids, data: dict) -> list[dict]:
@@ -117,7 +123,7 @@ def open_window(master, pids, colors: Optional[dict] = None, data: Optional[dict
     text.pack(fill=tk.BOTH, expand=True, padx=14, pady=(10, 0))
     text.insert("1.0", prompt)
     text.config(state=tk.DISABLED)
-    tk.Label(win, text=("Удаляются: профиль в vless2socks, %USERPROFILE%\\.claude-N, C:\\Vendor-C-Profiles\\Cli-Profile-N, "
+    tk.Label(win, text=(f"Удаляются: профиль в {host_api.HOST_NAME}, %USERPROFILE%\\.claude-N, C:\\Vendor-C-Profiles\\Cli-Profile-N, "
                         "лаунчеры и ярлыки набора, ключ Claude Code, WSL: claude-gui-N / claude-cli-N и дом "
                         "/home/<user>/.claude-N. Прокси (SystemProxy) остаётся."),
              font=("Segoe UI", 9), fg=c["peach"], bg=c["bg"], justify=tk.LEFT, anchor="w", wraplength=760).pack(

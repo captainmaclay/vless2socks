@@ -11,8 +11,14 @@ from __future__ import annotations
 import json
 from typing import Any, Callable, Optional
 
+from vless2socks import ipc_server as _ipc_server
 from vless2socks.ipc_server import DEFAULT_IPC_PORT, send_ipc_request
 
+IS_LITE = (
+    str(getattr(_ipc_server, "IPC_PORT_VAR", "")).startswith("V2SLITE_")
+    or DEFAULT_IPC_PORT == 10299
+)
+HOST_NAME = "vless2socksLite" if IS_LITE else "vless2socks"
 MOD_ID = "profiles"
 SERVICES = ("wsl", "work", "system", "telegram")
 
@@ -124,10 +130,10 @@ def ok(reply: Optional[dict]) -> bool:
     return bool(reply and reply.get("ok"))
 
 
-def error_of(reply: Optional[dict], down: str = "vless2socks не запущен") -> str:
+def error_of(reply: Optional[dict], down: Optional[str] = None) -> str:
     """'' for an ok reply, else the reason (down when the host did not answer)."""
     if reply is None:
-        return down
+        return f"{HOST_NAME} не запущен" if down is None else down
     if reply.get("ok"):
         return ""
     return str(reply.get("error") or "ошибка")

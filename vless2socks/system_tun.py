@@ -52,7 +52,9 @@ from .paths import APP_DIR
 
 log = get_logger("system_tun")
 
-__all__ = ["SystemTunSpec", "SystemTunError", "SystemTunManager", "TUN_NAME", "TUN_MTU", "MAIN_PROXY", "DIRECT_PROXY",
+__all__ = ["SystemTunSpec", "SystemTunError", "SystemTunManager", "TUN_NAME", "TUN_MTU", "MAIN_PROXY",
+           "MAIN_PRIMARY_PROXY", "DIRECT_PROXY", "MAIN_FALLBACK_URL", "MAIN_FALLBACK_INTERVAL",
+           "MAIN_FALLBACK_TIMEOUT", "RELOAD_HOSTS_COOLDOWN_S",
            "ERR_NO_EGRESS", "NO_EGRESS_ERROR_PREFIX", "is_no_egress_error",
            "build_config", "start", "stop", "status", "reload", "wait_started", "write_leakguard_state", "leakguard_state_path",
            "manager", "runtime_dir"]
@@ -64,7 +66,11 @@ NO_EGRESS_ERROR_PREFIX = "не найден физический интерфе�
 TUN_FAKE_RANGE = "198.19.0.1/16"  # адрес TUN = первые /30 этого диапазона (mihomo берёт его из dns.fake-ip-range)
 #: Имена прокси в конфиге mihomo (не "out"/"socks-<port>" app_tun - чтобы логи двух TUN не путались)
 MAIN_PROXY = "v2s-main"
+MAIN_PRIMARY_PROXY = "v2s-main-primary"
 DIRECT_PROXY = "v2s-direct"
+MAIN_FALLBACK_URL = "http://www.gstatic.com/generate_204"
+MAIN_FALLBACK_INTERVAL = 10
+MAIN_FALLBACK_TIMEOUT = 3000
 #: Весь IPv4 двумя /1 - как Happ. TUN для приложений (четыре /2) уже и при совместной работе выигрывает.
 ROUTES = ("0.0.0.0/1", "128.0.0.0/1")
 #: Частные сети / LAN / служебные диапазоны: не в TUN (route-exclude) и, если всё же попали, - DIRECT.
@@ -77,6 +83,8 @@ DOH_DIRECT = ("https://1.1.1.1/dns-query", "https://77.88.8.8/dns-query")
 START_WAIT = 30.0
 #: reload(): таймаут запроса к external-controller mihomo (вся функция - не дольше ~6 с)
 RELOAD_TIMEOUT = 5.0
+#: reload(): минимальный интервал между горячими перезагрузками mihomo, когда изменился ТОЛЬКО раздел direct_hosts
+RELOAD_HOSTS_COOLDOWN_S = 15.0
 LEAKGUARD_FILE = "system_tun.json"
 _REPLACE_TRIES = 10
 _REPLACE_PAUSE = 0.05
@@ -102,6 +110,8 @@ class SystemTunSpec:
     controller_secret: str = ""
     #: правила мода "Приложения" (PROCESS-NAME -> локальный SOCKS5 / группа fallback), выполняются в едином TUN
     app_rules: list[AppRule] = field(default_factory=list)
+    #: резервные локальные SOCKS5-порты (Р1 / Р2 / Главный узел 2) для fallback-группы v2s-main
+    fallback_ports: list[int] = field(default_factory=list)
 
 
 # ── конфиг ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -168,6 +178,50 @@ def _is_ip(text: str) -> bool:
         return False
 
 
+def _fallback_ports(ports: Any, primary_port: int) -> list[int]:
+    """Уникальные валидные резервные локальные порты (1..65535), отличные от порта главного узла."""
+    out: list[int] = []
+    if not isinstance(ports, (list, tuple, set)):
+        return out
+    for raw in ports:
+        if isinstance(raw, bool):
+            continue
+        try:
+            p = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if 0 < p < 65536 and p != primary_port and p not in out:
+            out.append(p)
+    return out
+
+
+def _is_hosts_only_change(old_cfg: Any, new_cfg: dict[str, Any]) -> bool:
+    """True, если между старым и новым конфигом изменился только непустой раздел hosts (и вытекающее из него
+    исключение уже разрешённых имён из dns.nameserver-policy), а прокси, fallback-группы, правила и TUN те же."""
+    if not isinstance(old_cfg, dict) or not isinstance(new_cfg, dict):
+        return False
+    new_hosts = new_cfg.get("hosts")
+    if not isinstance(new_hosts, dict) or not new_hosts:
+        return False
+    old_hosts = old_cfg.get("hosts") if isinstance(old_cfg.get("hosts"), dict) else {}
+    if old_hosts == new_hosts:
+        return False
+    for key in ("proxies", "proxy-groups", "rules", "tun", "external-controller", "secret", "mode"):
+        if old_cfg.get(key) != new_cfg.get(key):
+            return False
+    old_dns = dict(old_cfg.get("dns") or {}) if isinstance(old_cfg.get("dns"), dict) else {}
+    new_dns = dict(new_cfg.get("dns") or {}) if isinstance(new_cfg.get("dns"), dict) else {}
+    old_pol = old_dns.pop("nameserver-policy", None) or {}
+    new_pol = new_dns.pop("nameserver-policy", None) or {}
+    if old_dns != new_dns:
+        return False
+    old_known = set(old_hosts) | {k[2:] if k.startswith("+.") else k for k in old_pol}
+    new_pol_names = {k[2:] if k.startswith("+.") else k for k in new_pol}
+    if not new_pol_names.issubset(old_known):
+        return False
+    return True
+
+
 def build_config(spec: SystemTunSpec) -> dict[str, Any]:
     """Конфиг mihomo системного TUN (чистая функция; пишется в config.yaml как JSON - подмножество YAML)."""
     port = int(spec.socks_port)
@@ -180,13 +234,36 @@ def build_config(spec: SystemTunSpec) -> dict[str, Any]:
     if egress:
         # Иначе "прямой" трафик ушёл бы в наш же TUN (петля)
         direct["interface-name"] = egress
-    proxies = [
-        {"name": MAIN_PROXY, "type": "socks5", "server": "127.0.0.1", "port": port, "udp": True},
-        direct,
-    ]
-    seen_proxies = {MAIN_PROXY, DIRECT_PROXY}
+    fb_ports = _fallback_ports(spec.fallback_ports, port)
     groups: list[dict[str, Any]] = []
     seen_groups: set[str] = set()
+    if fb_ports:
+        fb_names = [f"{MAIN_PROXY}-fb-{idx}" for idx in range(1, len(fb_ports) + 1)]
+        proxies = [
+            {"name": MAIN_PRIMARY_PROXY, "type": "socks5", "server": "127.0.0.1", "port": port, "udp": True},
+            *[
+                {"name": fname, "type": "socks5", "server": "127.0.0.1", "port": fp, "udp": True}
+                for fname, fp in zip(fb_names, fb_ports)
+            ],
+            direct,
+        ]
+        seen_proxies = {MAIN_PROXY, MAIN_PRIMARY_PROXY, DIRECT_PROXY, *fb_names}
+        seen_groups.add(MAIN_PROXY)
+        groups.append({
+            "name": MAIN_PROXY,
+            "type": "fallback",
+            "proxies": [MAIN_PRIMARY_PROXY, *fb_names],
+            "url": MAIN_FALLBACK_URL,
+            "interval": MAIN_FALLBACK_INTERVAL,
+            "timeout": MAIN_FALLBACK_TIMEOUT,
+            "lazy": False,
+        })
+    else:
+        proxies = [
+            {"name": MAIN_PROXY, "type": "socks5", "server": "127.0.0.1", "port": port, "udp": True},
+            direct,
+        ]
+        seen_proxies = {MAIN_PROXY, DIRECT_PROXY}
     app_lines: list[str] = []
     seen_apps: set[str] = set()
     for rule in spec.app_rules or []:
@@ -439,13 +516,17 @@ class SystemTunManager:
     """Один системный TUN на процесс. Всё (config.yaml, helper.ps1, status.json, stop, spec.json, лог, work/) -
     в своей папке runtime/system-tun, не в runtime/app-tun."""
 
-    def __init__(self, base_dir: Path | None = None, exe: str = ""):
+    def __init__(self, base_dir: Path | None = None, exe: str = "",
+                 clock: Callable[[], float] = time.monotonic):
         self.dir = Path(base_dir or runtime_dir())
         self.exe = exe
         self.error = ""
         self.error_code = ""
         self._error_at = 0.0
         self._starting_since = 0.0
+        self._clock: Callable[[], float] = clock
+        self._last_reload_at: float = -1e9
+        self._reload_deferred: bool = False
         #: подменяется в тестах: (url, body, headers, timeout) -> (код ответа, текст)
         self.http_put: Callable[[str, bytes, dict[str, str], float], tuple[int, str]] = _http_put
         self._reload_lock = threading.Lock()
@@ -540,7 +621,8 @@ class SystemTunManager:
                              direct_domains=list(spec.direct_domains or []),
                              direct_hosts=dict(spec.direct_hosts or {}),
                              controller_port=spec.controller_port, controller_secret=spec.controller_secret,
-                             app_rules=list(spec.app_rules or []))
+                             app_rules=list(spec.app_rules or []),
+                             fallback_ports=_fallback_ports(spec.fallback_ports, int(spec.socks_port)))
         if not _controller(spec)[0]:
             # контроллер для reload(): свободный локальный порт и случайный секрет (в журнал не пишется)
             try:
@@ -586,6 +668,8 @@ class SystemTunManager:
         self.error_code = ""
         self._error_at = 0.0
         self._starting_since = time.time()
+        self._last_reload_at = -1e9
+        self._reload_deferred = False
         return True
 
     def wait_started(self, timeout: float = START_WAIT) -> dict[str, Any]:
@@ -600,6 +684,8 @@ class SystemTunManager:
     def stop(self, wait: float = 8.0) -> None:
         """Попросить помощника погасить TUN (он с правами администратора - сами процесс не убьём)."""
         self._starting_since = 0.0
+        self._last_reload_at = -1e9
+        self._reload_deferred = False
         if self.status(probe=False)["state"] not in ("running", "starting"):
             return
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -655,15 +741,34 @@ class SystemTunManager:
         run.direct_domains = list(spec.direct_domains or [])
         run.direct_hosts = dict(spec.direct_hosts or {})
         run.app_rules = list(spec.app_rules or [])
-        text = json.dumps(build_config(run), ensure_ascii=False, indent=1)
+        run.fallback_ports = _fallback_ports(spec.fallback_ports, run.socks_port)
+        new_cfg = build_config(run)
+        text = json.dumps(new_cfg, ensure_ascii=False, indent=1)
         path = self.dir / "config.yaml"
+        old_text: Optional[str] = None
         try:
             # config.yaml = конфиг, принятый mihomo (пишется при запуске и после удачного PUT)
-            if path.read_text(encoding="utf-8") == text:
+            old_text = path.read_text(encoding="utf-8")
+            if old_text == text:
+                self._reload_deferred = False
                 return True
         except (OSError, ValueError):
             # файла нет или он не читается как UTF-8 (UnicodeDecodeError) - конфиг просто уходит заново
-            pass
+            old_text = None
+        old_cfg: Any = None
+        if old_text is not None:
+            try:
+                old_cfg = json.loads(old_text)
+            except ValueError:
+                old_cfg = None
+        now = self._clock()
+        if (
+            RELOAD_HOSTS_COOLDOWN_S > 0
+            and now - self._last_reload_at < RELOAD_HOSTS_COOLDOWN_S
+            and _is_hosts_only_change(old_cfg, new_cfg)
+        ):
+            self._reload_deferred = True
+            return True
         body = json.dumps({"payload": text}, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {secret}"}
         url = f"http://127.0.0.1:{cport}/configs?force=true"
@@ -673,13 +778,16 @@ class SystemTunManager:
             return self._reload_fail(f"контроллер mihomo 127.0.0.1:{cport} не отвечает: {exc}")
         if not 200 <= int(code) < 300:
             return self._reload_fail(f"mihomo отклонил конфиг (HTTP {code}): {str(answer or '').strip()[:300]}")
+        self._last_reload_at = self._clock()
+        self._reload_deferred = False
         try:
             _write_atomic(path, text)
         except OSError as exc:
             # mihomo уже работает с новым конфигом; файл - только образец и сравнение при следующем reload
             log.warning("системный TUN: конфиг принят, но %s не записан: %s", path, exc)
-        log.info("системный TUN: конфиг обновлён на лету (hosts: %s, прямых программ: %s, приложений: %s)",
-                 len(_hosts(run.direct_hosts)), len(_program_paths(run.direct_programs)), len(run.app_rules))
+        log.info("системный TUN: конфиг обновлён на лету (hosts: %s, прямых программ: %s, приложений: %s, резервов: %s)",
+                 len(_hosts(run.direct_hosts)), len(_program_paths(run.direct_programs)),
+                 len(run.app_rules), len(run.fallback_ports))
         return True
 
     def log_tail(self, n: int = 15) -> list[str]:

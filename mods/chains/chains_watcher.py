@@ -156,6 +156,15 @@ def step_interval() -> float:
 ON_DEMAND_GAP_S = chains_units.ON_DEMAND_GAP_S    # lean startup: on-demand starts of hop 1 candidates (16.11.2026)
 BACKOFF = (30.0, 60.0, 120.0, 300.0)
 CARRIER_RETRY_CAP_S = 15.0                        # bridgeless On-Bridge ("@main"/"@reserve*"): cap retry backoff
+DEAD_CHAIN_FAST_CYCLES = 3                        # fast recovery cycles before exponential dead-exit backoff
+DEAD_CHAIN_BACKOFF = (15.0, 30.0, 60.0, 120.0, 300.0, 600.0)
+DEAD_CHAIN_RETRY_CAP_S = 600.0                    # max retry backoff for persistently dead exit chains
+SHARED_VLESS_CONVERGE_POST_PICK_COOLDOWN_S = chains_shared_vless.SHARED_VLESS_CONVERGE_POST_PICK_COOLDOWN_S
+HOP1_CORRELATED_FAIL_WINDOW_S = 30.0              # sliding window for cross-chain hop-1 e2e failure correlation
+HOP1_SHARED_FAIL_COOLDOWN_S = 90.0                # cooldown for a hop-1 sid failing >=2 chains in the window
+NET_CHANGED_FILE = "net_changed.ts"               # written to runtime/mods/chains/net_changed.ts on physical net switch
+NET_CHANGED_POLL_S = 1.0                          # poll interval during idle sleep for immediate net_changed wakeup
+_is_target_node_healthy_for_converge = chains_shared_vless._is_target_node_healthy_for_converge
 NODE_FAST_RESTART_COOLDOWN_S = 20.0               # min gap between immediate NODE_RESTARTs on "выход не отвечает"
 NODE_FAST_RESTART_MAX = 2                         # consecutive fast NODE_RESTARTs before normal backoff
 CARRIER_RETURN_S = 20.0                           # primary carrier must stay healthy this long before returning
@@ -340,6 +349,13 @@ class Watcher:
         self.units = chains_units.Units(self, **(units or {}))
         self._custom_system_tun_port = system_tun_port
         self.system_tun_port = system_tun_port or chains_model.system_tun_port
+        self._hop1_fail_events: dict[str, dict[str, float]] = {}
+        self._hop1_shared_cooldown: dict[str, float] = {}
+        self._dead_exit_streak: dict[str, int] = {}
+        self._dead_exit_hk: dict[str, str] = {}
+        self._last_pick_at: dict[str, float] = {}
+        self._skip_destr_logged: dict[str, str] = {}
+        self._net_changed_seen: Optional[tuple[int, str]] = self._read_net_changed_marker()
         # the nodes started on demand and stopping the unused ones (chains_on_demand, 17.11.2026): the book is kept
         # in runtime/mods/chains/on_demand.json for the real mod; a run with its own runtime_dir (tests) - memory only
         # unless `on_demand_file` is given
@@ -473,6 +489,7 @@ class Watcher:
             self.held.discard(cid)
             self._fails.pop(cid, None)
             self._retry_at.pop(cid, None)
+            self._reset_dead_exit_streak(cid)
         self.wake()
 
     def manual_stop(self, cid: str) -> None:
@@ -480,6 +497,7 @@ class Watcher:
         with self._lock:
             self.manual.discard(cid)
             self.held.add(cid)
+            self._reset_dead_exit_streak(cid, clear_retry=True)
         with self._step_lock:
             self._stop_chain(cid)
             self.bridges.release(cid)                  # no longer kept: its bridges are free (17.11.2026)
@@ -509,6 +527,8 @@ class Watcher:
                 self._retry_at.pop(c, None)
                 self._ip_at.pop(c, None)
                 self._force.add(c)
+                if c:
+                    self._reset_dead_exit_streak(c, clear_retry=True)
         self.wake()
 
     def _healthy(self, cid: str) -> bool:
@@ -634,6 +654,7 @@ class Watcher:
             except Exception as e:
                 self.log(f"load: {e}")
                 return "error"
+            net_changed = self._poll_net_changed(data)
             with self._lock:                               # a new step: the old bases go (not of a busy chain's copy)
                 late = {id(d) for d in self._busy.values()}
             self._bases = {k: v for k, v in self._bases.items() if k in late}
@@ -717,25 +738,40 @@ class Watcher:
             if busy & set(jobs):                       # still kept up by an earlier step: never twice at once
                 self.log(f"step: still busy since an earlier step, skipped: {', '.join(sorted(busy & set(jobs)))}")
                 jobs = [cid for cid in jobs if cid not in busy]
-            if self.parallel and len(jobs) > 1:
-                # one chain per thread (a slow one - probes, a node settling - no longer delays the others); each
-                # works on its OWN copy of the data (its own merge base): _save_data merges it over what is stored
-                own = {}
-                for cid in jobs:
-                    mine = copy.deepcopy(data)
-                    self._remember(mine)
-                    own[cid] = mine
-                self._run_parallel(own, jobs, nodes, apps)
-                try:
-                    data = self.load()
-                    self._remember(data)
-                    self._step_data = data
-                except Exception as e:                         # noqa: BLE001 - keep existing snapshot on load error
-                    self.log(f"step reload: {type(e).__name__}: {e}")
+            if net_changed and jobs:
+                jobs = self._prioritize_jobs_for_net_change(data, jobs)
+                main_jobs = [cid for cid in jobs if self._is_main_tun_chain(chains_model.find(data, cid))]
+                rest_jobs = [cid for cid in jobs if cid not in set(main_jobs)]
             else:
-                for cid in jobs:
-                    self._keep_one(data, cid, nodes, apps)
+                main_jobs, rest_jobs = [], jobs
+            for batch_idx, batch in enumerate([b for b in (main_jobs, rest_jobs) if b]):
+                if self.parallel and len(batch) > 1:
+                    # one chain per thread (a slow one - probes, a node settling - no longer delays the others); each
+                    # works on its OWN copy of the data (its own merge base): _save_data merges it over what is stored
+                    own = {}
+                    for cid in batch:
+                        mine = copy.deepcopy(data)
+                        self._remember(mine)
+                        own[cid] = mine
+                    self._run_parallel(own, batch, nodes, apps)
+                    try:
+                        data = self.load()
+                        self._remember(data)
+                        self._step_data = data
+                    except Exception as e:                     # noqa: BLE001 - keep existing snapshot on load error
+                        self.log(f"step reload: {type(e).__name__}: {e}")
+                else:
+                    for cid in batch:
+                        self._keep_one(data, cid, nodes, apps)
+                if net_changed and batch_idx == 0 and main_jobs and rest_jobs:
+                    self._store()                              # publish Main recovery immediately before other chains
             self._boot_report()
+            try:
+                fresh_nodes = self.host.node_list()
+                if fresh_nodes is not None:
+                    self.nodes = nodes = fresh_nodes
+            except Exception:                                  # noqa: BLE001 - keep current step's node snapshot
+                pass
             try:
                 self._shared_vless_signals(data, nodes)
             except Exception as e:                             # noqa: BLE001 - never costs the step
@@ -883,6 +919,9 @@ class Watcher:
                 self._restart_why[c] = why
                 self._force.add(c)
                 self._retry_at.pop(c, None)
+                self._fails.pop(c, None)
+                self._reset_dead_exit_streak(c)
+                self._note_chain_pick(c)
         self.wake()
         return ids
 
@@ -912,6 +951,7 @@ class Watcher:
                 self._sv().clear_source(cid)
             self._put(cid, running=False)
             return
+        self._check_user_edit_streak_reset(cid, chain)
         self._take_restart(cid)
         with self._lock:
             forced = cid in self._force
@@ -1021,7 +1061,16 @@ class Watcher:
                 self._fallback_off(cid)
             hold = own_sets and cid in self._fb_sid and now < self._fb_recheck_at.get(cid, 0.0)
             on_fb = False
-            via = None if hold else self._pick_via(cid, [c for c in candidates if c[2]])
+            h0_cur = (chain.get("hops") or [{}])[0]
+            ref0_cur = str(h0_cur.get("ref") or "")
+            avoid_cooled_cur = bool(
+                not hold and ref0_cur and chains_model.hop_auto(h0_cur) and not h0_cur.get("lock")
+                and (
+                    ref0_cur in self._bad(cid)
+                    or (self._is_hop1_cooled_down(ref0_cur) and self.state_of(cid).get("ok") is not True)
+                )
+            )
+            via = None if (hold or avoid_cooled_cur) else self._pick_via(cid, [c for c in candidates if c[2]])
             blocked = chains_model.geo_blocked_hops(chain, nodes, apps)
             for i, why in blocked:                         # SystemProfile chain through a Russian / Belarusian IP
                 h = chain["hops"][i]
@@ -1043,6 +1092,8 @@ class Watcher:
                 if not hold:
                     via = self._repick_hop1(data, chain, nodes, apps)
                     chain = chains_model.find(data, cid) or chain
+                    if not via and avoid_cooled_cur and ref0_cur not in self._bad(cid):
+                        via = self._pick_via(cid, [c for c in candidates if c[2]])
                     if not via:                            # lean startup: the rest of the pool is not kept up
                         self._start_on_demand(data, chain, nodes, apps)
                 if not via and own_sets:                   # the whole own pool is dead: the direct set, in memory only
@@ -1342,7 +1393,11 @@ class Watcher:
                 self.__dict__.setdefault("_par_main_ports", {})[cid] = par_main_port
             else:
                 self.__dict__.get("_par_main_ports", {}).pop(cid, None)
+            prev_via = self.via.get(cid)
+            was_started_before = (old is not None) or (cid in self._boot_started)
             self.via[cid] = via
+            if prev_via and via and int(prev_via) != int(via):
+                self._reset_dead_exit_streak(cid)
             if launch:
                 hop0_via_ports = self._build_hop0_via_ports(cid, via, par.get(0) or [], nodes)
                 why = self._start_privates(
@@ -1355,13 +1410,15 @@ class Watcher:
                     self._failed(cid, why)
                     return
             restarted = True
+            if was_started_before:
+                self._note_chain_pick(cid)
             self._ip_at.pop(cid, None)
             self.boot_started(cid)
             self.log(f"{cid}: started via :{via} on :{chain['port']}"
                      + (f", node hop {ni + 1} :{exit_p}, bridge :{bridge}" if exit_p else "")
                      + "".join(f", socket hop {i + 1} :{p}" for i, p in sorted(socket_ports.items()))
                      + (f", private AmneziaWG: {len(launch)}" if launch else "") + f"; {why}")
-            if exit_p:                                  # its WireGuard session died with the old chain process
+            if exit_p and not self._in_dead_exit_backoff(cid):  # its WireGuard session died with the old chain process
                 self._restart_exit_node(str(chain["hops"][ni].get("ref") or ""), int(exit_p),
                                         why=f"the chain restarted ({why})", cid=cid)
         self._put(cid, reserved=sorted(s for s, c in self._reserved.items() if c == cid))
@@ -2596,7 +2653,7 @@ class Watcher:
                 if ok2:
                     self._fails.pop(cid, None)
                     self._retry_at.pop(cid, None)
-                    self.__dict__.get("_node_fast_n", {}).pop(cid, None)
+                    self._reset_dead_exit_streak(cid)
                     self._put(cid, ok=True, ping_ms=ms2, hops=[True] * len(chain.get("hops") or []),
                               error="", running=True, at=self.now_text())
         except Exception as e:                         # noqa: BLE001 - never costs the chain
@@ -2630,6 +2687,7 @@ class Watcher:
                         self._force.add(cid)
                     self._retry_at.pop(cid, None)
                     self._fails.pop(cid, None)
+                    self._reset_dead_exit_streak(cid)
                     self.wake()
             else:
                 ok_since.pop(cid, None)
@@ -2678,6 +2736,7 @@ class Watcher:
             self._force.add(cid)
         self._retry_at.pop(cid, None)
         self._fails.pop(cid, None)
+        self._reset_dead_exit_streak(cid)
         self.wake()
         return chosen
 
@@ -2778,6 +2837,7 @@ class Watcher:
                     self._mark_par_set_bad(cid, 0, sid)
                     self._save_data(data)
                     self._notify()
+                    self._note_chain_pick(cid)
                     self._restart_why[cid] = f"reason=par_set_rotate: hop 1 {sid} -> {new_sid}"
                     self.log(f"{cid}: parallel set hop 1: {sid} (not ready) -> {new_sid}; reason=par_set_rotate")
                     chain = chains_model.find(data, cid) or cur_chain
@@ -2845,6 +2905,7 @@ class Watcher:
                     self._save_data(data)
                     self._notify()
                     rotated_any = True
+                    self._note_chain_pick(cid)
                     self._restart_why[cid] = f"reason=par_set_rotate: hop {idx + 1} {sid} -> {new_sid}"
                     self.log(f"{cid}: parallel set hop {idx + 1}: {sid} (dead) -> {new_sid}; reason=par_set_rotate")
         if rotated_any:
@@ -2860,6 +2921,350 @@ class Watcher:
         return rotated_any
 
     # ── Main + Reserve shared VLESS coordination, preference, stability signals & gradual convergence ──
+    def _is_main_tun_chain(self, chain: Optional[dict]) -> bool:
+        """True when `chain` is a Main / System-TUN chain (by `is_system_tun` flag OR main/TUN port match)."""
+        if not isinstance(chain, dict) or not chain:
+            return False
+        if chains_model.is_system_tun(chain):
+            return True
+        cport = _int(chain.get("port"))
+        if cport <= 0:
+            return False
+        main_ports: set[int] = set()
+        for getter in (
+            self.__dict__.get("system_tun_port"),
+            self._chains_main_port,
+            getattr(chains_model, "tun_main_port", None),
+        ):
+            if callable(getter):
+                try:
+                    p = int(getter() or 0)
+                    if 1 <= p <= 65535:
+                        main_ports.add(p)
+                except Exception:                          # noqa: BLE001
+                    pass
+        try:
+            if chains_model.main2_enabled():
+                p2 = int(chains_model.system_tun_port(slot=2) or 0)
+                if 1 <= p2 <= 65535:
+                    main_ports.add(p2)
+        except Exception:                                  # noqa: BLE001
+            pass
+        return cport in main_ports
+
+    def _note_chain_pick(self, cid: str, now: Optional[float] = None) -> None:
+        """Record that `cid` just auto-picked or restarted so `shared_vless_converge` respects post-pick cooldown."""
+        cid_s = str(cid or "")
+        if not cid_s:
+            return
+        clock_fn = self.__dict__.get("clock") or time.monotonic
+        t = clock_fn() if now is None else float(now)
+        with self._dlock():
+            self.__dict__.setdefault("_last_pick_at", {})[cid_s] = t
+        self._sv().note_pick(cid_s, now=t)
+        self.__dict__.get("_skip_destr_logged", {}).pop(cid_s, None)
+
+    def _is_target_node_healthy_for_converge(self, arg1: Any, arg2: Any = None) -> bool:
+        """Verify `target_sid` is present in current `nodes`, running, not transitioning, not paused/dropped
+        by rotation or Watcher, and not in active cross-chain hop-1 failure cooldown.
+        Accepts either `(target_sid, nodes=None)` or `(nodes, target_sid)`."""
+        if isinstance(arg1, str):
+            target_sid = arg1
+            nodes = self.__dict__.get("nodes") if arg2 is None else arg2
+        else:
+            nodes = arg1
+            target_sid = str(arg2 or "")
+        sid = str(target_sid or "").strip()
+        if not sid:
+            return False
+        if self._is_hop1_cooled_down(sid):
+            return False
+        return chains_shared_vless._is_target_node_healthy_for_converge(nodes, sid)
+
+    # ── cross-chain hop-1 failure correlation ──
+    def _active_hop1_sid(self, cid: str, chain: Optional[dict], via: Optional[int] = None) -> str:
+        """Return the real hop-1 proxy `sid` that `chain` is currently riding ("" for virtual carriers / unknown)."""
+        if not isinstance(chain, dict):
+            return ""
+        fb = (self.__dict__.get("_fb_sid") or {}).get(cid)
+        if fb and not chains_model.is_carrier_ref(fb):
+            return str(fb)
+        d0 = self._donor_of(cid, "0")
+        if d0 is not None and d0.get("mode") == "via" and d0.get("sid"):
+            dsid = str(d0.get("sid") or "")
+            if not chains_model.is_carrier_ref(dsid):
+                return dsid
+        hops = chain.get("hops") or []
+        nodes = list(self.__dict__.get("nodes") or [])
+        via_port = _int(via) or _int((self.__dict__.get("via") or {}).get(cid))
+        if hops:
+            h0 = hops[0] or {}
+            ref0 = str(h0.get("ref") or "") if h0.get("kind") == "proxy" else ""
+            if ref0 and not chains_model.is_carrier_ref(ref0):
+                if via_port and nodes:
+                    n0 = next((n for n in nodes if isinstance(n, dict) and str(n.get("sid") or "") == ref0), None)
+                    p0 = _port(n0) if n0 is not None else 0
+                    if p0 and int(p0) != via_port:
+                        by_port = next((n for n in nodes if isinstance(n, dict) and _port(n) == via_port), None)
+                        if by_port is not None and by_port.get("sid"):
+                            bsid = str(by_port["sid"])
+                            if not chains_model.is_carrier_ref(bsid):
+                                return bsid
+                return ref0
+        if via_port and nodes:
+            by_port = next((n for n in nodes if isinstance(n, dict) and _port(n) == via_port), None)
+            if by_port is not None and by_port.get("sid"):
+                bsid = str(by_port["sid"])
+                if not chains_model.is_carrier_ref(bsid):
+                    return bsid
+        return ""
+
+    def _is_hop1_cooled_down(self, sid: str, now: Optional[float] = None) -> bool:
+        sid_s = str(sid or "").strip()
+        if not sid_s:
+            return False
+        clock_fn = self.__dict__.get("clock") or time.monotonic
+        t = clock_fn() if now is None else float(now)
+        with self._dlock():
+            box = self.__dict__.setdefault("_hop1_shared_cooldown", {})
+            for k in [k for k, until in list(box.items()) if t >= until]:
+                del box[k]
+            return t < box.get(sid_s, 0.0)
+
+    def _cooled_down_hop1_sids(self, now: Optional[float] = None) -> set[str]:
+        clock_fn = self.__dict__.get("clock") or time.monotonic
+        t = clock_fn() if now is None else float(now)
+        with self._dlock():
+            box = self.__dict__.setdefault("_hop1_shared_cooldown", {})
+            for k in [k for k, until in list(box.items()) if t >= until]:
+                del box[k]
+            return set(box)
+
+    def _clear_hop1_e2e_failure(self, cid: str, hop1_sid: str = "") -> None:
+        cid_s = str(cid or "")
+        if not cid_s:
+            return
+        with self._dlock():
+            ev_all = self.__dict__.get("_hop1_fail_events") or {}
+            keys = [hop1_sid] if hop1_sid else list(ev_all)
+            for s in keys:
+                bucket = ev_all.get(s)
+                if isinstance(bucket, dict):
+                    bucket.pop(cid_s, None)
+                    if not bucket:
+                        ev_all.pop(s, None)
+
+    def _record_hop1_e2e_failure(self, cid: str, hop1_sid: str,
+                                 now: Optional[float] = None) -> tuple[bool, list[str]]:
+        """Record an e2e / `выход не отвечает` failure on `hop1_sid` for chain `cid`.
+        When >=2 distinct chains fail on `hop1_sid` within `HOP1_CORRELATED_FAIL_WINDOW_S`, marks `hop1_sid`
+        cooled down for `HOP1_SHARED_FAIL_COOLDOWN_S` and returns `(True, peer_cids_to_recover)`."""
+        cid_s = str(cid or "").strip()
+        sid_s = str(hop1_sid or "").strip()
+        if not cid_s or not sid_s or chains_model.is_carrier_ref(sid_s):
+            return False, []
+        clock_fn = self.__dict__.get("clock") or time.monotonic
+        t = clock_fn() if now is None else float(now)
+        win_s = float(HOP1_CORRELATED_FAIL_WINDOW_S)
+        cool_s = float(HOP1_SHARED_FAIL_COOLDOWN_S)
+        peers: list[str] = []
+        triggered = False
+        already_cooled = False
+        all_cids: list[str] = []
+        with self._dlock():
+            ev_all = self.__dict__.setdefault("_hop1_fail_events", {})
+            bucket = ev_all.setdefault(sid_s, {})
+            for ocid in [k for k, ts in list(bucket.items()) if (t - ts) > win_s]:
+                del bucket[ocid]
+            bucket[cid_s] = t
+            all_cids = sorted(bucket)
+            cool_box = self.__dict__.setdefault("_hop1_shared_cooldown", {})
+            for k in [k for k, until in list(cool_box.items()) if t >= until]:
+                del cool_box[k]
+            already_cooled = t < cool_box.get(sid_s, 0.0)
+            if len(bucket) >= 2:
+                cool_box[sid_s] = t + cool_s
+                triggered = True
+                peers = [c for c in all_cids if c != cid_s]
+        if triggered:
+            self.log(f"{cid_s}: correlated hop-1 failure on {sid_s} across {len(all_cids)} chains"
+                     f" ({', '.join(all_cids)}) -> cooldown {int(cool_s)} s; reason=hop1_correlated_fail")
+            return True, peers
+        if already_cooled:
+            return True, []
+        return False, []
+
+    def _recover_peers_on_correlated_hop1(self, hop1_sid: str, peer_cids: list[str]) -> None:
+        """Wake and immediately rotate peer chains that also failed on `hop1_sid` inside the correlation window."""
+        if not hop1_sid or not peer_cids:
+            return
+        now = self.clock()
+        busy = set(self.__dict__.get("_busy") or ())
+        for ocid in peer_cids:
+            with self._dlock():
+                self.__dict__.setdefault("_bad_bridges", {}).setdefault(ocid, {})[hop1_sid] = now
+                self.__dict__.setdefault("_retry_at", {}).pop(ocid, None)
+                self.__dict__.setdefault("_fails", {}).pop(ocid, None)
+                self.__dict__.setdefault("_force", set()).add(ocid)
+            if hasattr(self, "units") and ocid in self.units.runs:
+                rrun = self.units.runs.get(ocid)
+                if rrun is not None:
+                    try:
+                        self.units.wake_repicks(rrun)
+                        rrun.kick.set()
+                    except Exception:                      # noqa: BLE001
+                        pass
+                continue
+            if ocid in busy:
+                continue
+            try:
+                data = self.load()
+                ochain = chains_model.find(data, ocid)
+            except Exception:                              # noqa: BLE001
+                ochain = None
+            if ochain is None:
+                continue
+            oh0 = ((ochain.get("hops") or [{}])[0]) if ochain.get("hops") else {}
+            if (oh0.get("kind") == "proxy" and str(oh0.get("ref") or "") == hop1_sid
+                    and chains_model.hop_auto(oh0) and not oh0.get("lock")):
+                new_sid = self._rotate_bridge(ocid, ochain)
+                if new_sid:
+                    self._restart_why[ocid] = (
+                        f"reason=autopick: correlated hop-1 failure on {hop1_sid} -> {new_sid}"
+                    )
+        try:
+            self.wake()
+        except Exception:                                  # noqa: BLE001
+            pass
+
+    def _on_unit_hop1_e2e_fail(self, cid: str, hop1_sid: str) -> None:
+        """Callback from `Units.tick` when a failover unit hits killswitch on an e2e failure."""
+        corr, peers = self._record_hop1_e2e_failure(cid, hop1_sid)
+        if corr and peers:
+            self._recover_peers_on_correlated_hop1(hop1_sid, peers)
+
+    # ── physical network change signal (`runtime/mods/chains/net_changed.ts`) ──
+    def _net_changed_path(self) -> Optional[Path]:
+        rt_dir_fn = self.__dict__.get("runtime_dir")
+        if not callable(rt_dir_fn):
+            return None
+        try:
+            return Path(rt_dir_fn()) / NET_CHANGED_FILE
+        except Exception:                                  # noqa: BLE001
+            return None
+
+    def _read_net_changed_marker(self) -> Optional[tuple[int, str]]:
+        path = self._net_changed_path()
+        if path is None:
+            return None
+        try:
+            st = path.stat()
+            txt = path.read_text(encoding="utf-8", errors="replace").strip()
+            return (int(st.st_mtime_ns), txt)
+        except OSError:
+            return None
+
+    def _has_new_net_changed(self) -> bool:
+        marker = self._read_net_changed_marker()
+        return marker is not None and marker != self.__dict__.get("_net_changed_seen")
+
+    def _poll_net_changed(self, data: Optional[dict] = None) -> bool:
+        """Poll `runtime/mods/chains/net_changed.ts` at the start of watcher ticks.
+        On a new signal: clear retry backoffs for Main/Reserve chains immediately, reset dead-exit streaks,
+        and mark Main/Reserve for immediate probe/recovery."""
+        marker = self._read_net_changed_marker()
+        if marker is None or marker == self.__dict__.get("_net_changed_seen"):
+            return False
+        self._net_changed_seen = marker
+        if data is None and callable(self.__dict__.get("load")):
+            try:
+                data = self.load()
+            except Exception:                              # noqa: BLE001
+                data = self.__dict__.get("_step_data")
+        chains = [c for c in (data or {}).get("chains", []) if isinstance(c, dict)]
+        cleared_cids: list[str] = []
+        with self._dlock():
+            self._reset_dead_exit_streak(None, clear_retry=True)
+            self.__dict__.get("_hop1_fail_events", {}).clear()
+            self.__dict__.get("_hop1_shared_cooldown", {}).clear()
+            for ch in chains:
+                cid = str(ch.get("id") or "")
+                if not cid:
+                    continue
+                if self._is_main_tun_chain(ch) or self._is_main_or_reserve(ch):
+                    self.__dict__.setdefault("_retry_at", {}).pop(cid, None)
+                    self.__dict__.setdefault("_fails", {}).pop(cid, None)
+                    self.__dict__.setdefault("_checked_at", {}).pop(cid, None)
+                    self.__dict__.setdefault("_force", set()).add(cid)
+                    cleared_cids.append(cid)
+        if hasattr(self, "units"):
+            for rcid, rrun in list(self.units.runs.items()):
+                if self._is_main_tun_chain(rrun.chain) or self._is_main_or_reserve(rrun.chain):
+                    try:
+                        with rrun.lock:
+                            for ur in rrun.units.values():
+                                ur.probed_at = None
+                            rrun.par_probed_at = None
+                        self.units.wake_repicks(rrun)
+                        rrun.kick.set()
+                    except Exception:                      # noqa: BLE001
+                        pass
+        ts_label = marker[1] or str(marker[0])
+        self.log(f"network change detected ({ts_label}): cleared backoffs for"
+                 f" {', '.join(cleared_cids) or 'Main/Reserve'} and prioritized Main recovery; reason=net_changed")
+        return True
+
+    def _prioritize_jobs_for_net_change(self, data: Optional[dict], jobs: list[str]) -> list[str]:
+        """Order step jobs so Main/System-TUN chains probe/recover FIRST, then Reserve chains, then others."""
+        def _tier(cid: str) -> int:
+            ch = chains_model.find(data or {}, cid)
+            if self._is_main_tun_chain(ch):
+                return 0
+            if chains_model.is_reserve_chain(ch):
+                return 1
+            return 2
+        return sorted(jobs, key=_tier)
+
+    # ── dead-exit exponential backoff & streak reset ──
+    def _in_dead_exit_backoff(self, cid: str) -> bool:
+        """True after `DEAD_CHAIN_FAST_CYCLES` consecutive failed checks without reaching `ok=True`."""
+        return int((self.__dict__.get("_dead_exit_streak") or {}).get(str(cid or ""), 0)) >= DEAD_CHAIN_FAST_CYCLES
+
+    def _reset_dead_exit_streak(self, cid: Optional[str] = None, *, clear_retry: bool = False) -> None:
+        with self._dlock():
+            streaks = self.__dict__.setdefault("_dead_exit_streak", {})
+            hks = self.__dict__.setdefault("_dead_exit_hk", {})
+            fast_n = self.__dict__.get("_node_fast_n") or {}
+            fast_at = self.__dict__.get("_node_fast_at") or {}
+            if cid is None:
+                affected = list(streaks)
+                streaks.clear()
+                hks.clear()
+                fast_n.clear()
+                fast_at.clear()
+                if clear_retry:
+                    retry_box = self.__dict__.get("_retry_at") or {}
+                    fails_box = self.__dict__.get("_fails") or {}
+                    for c in affected:
+                        retry_box.pop(c, None)
+                        fails_box.pop(c, None)
+            else:
+                cid_s = str(cid or "")
+                streaks.pop(cid_s, None)
+                hks.pop(cid_s, None)
+                fast_n.pop(cid_s, None)
+                fast_at.pop(cid_s, None)
+                if clear_retry:
+                    (self.__dict__.get("_retry_at") or {}).pop(cid_s, None)
+                    (self.__dict__.get("_fails") or {}).pop(cid_s, None)
+
+    def _check_user_edit_streak_reset(self, cid: str, chain: dict) -> None:
+        """Reset dead-exit backoff streak immediately if the user edited the chain's hops / node_hop."""
+        hks = self.__dict__.get("_dead_exit_hk") or {}
+        prev_hk = hks.get(cid)
+        if prev_hk is not None and prev_hk != self._hops_key(chain):
+            self._reset_dead_exit_streak(cid, clear_retry=True)
+
     def _sv(self) -> chains_shared_vless.SharedVlessCoordinator:
         sv = self.__dict__.get("shared_vless")
         if sv is None:
@@ -2990,9 +3395,10 @@ class Watcher:
         sv = self._sv()
         is_rsv = chains_model.is_reserve_chain(chain)
         blocked_main_donors = self._main_donor_sids(data) if is_rsv else set()
+        cooled_hop1 = self._cooled_down_hop1_sids()
         out: list[str] = []
         sig_sids = [s for s in sv.signaled_sids(exclude_cid=cid)
-                    if self._is_vless_node(nodes, s) and s not in blocked_main_donors]
+                    if self._is_vless_node(nodes, s) and s not in blocked_main_donors and s not in cooled_hop1]
         for s in sig_sids:
             if s not in out:
                 out.append(s)
@@ -3008,11 +3414,13 @@ class Watcher:
                 rows = []
             for r in rows:
                 s = str((r or {}).get("sid") or "")
-                if s and s not in out and s not in blocked_main_donors and self._is_vless_node(nodes, s):
+                if (s and s not in out and s not in blocked_main_donors and s not in cooled_hop1
+                        and self._is_vless_node(nodes, s)):
                     out.append(s)
         for ent in sv.armed_targets(exclude_cid=cid, now=self.clock()):
             s = str(ent.get("sid") or "")
-            if s and s not in out and s not in blocked_main_donors and self._is_vless_node(nodes, s):
+            if (s and s not in out and s not in blocked_main_donors and s not in cooled_hop1
+                    and self._is_vless_node(nodes, s)):
                 out.append(s)
         return out
 
@@ -3336,15 +3744,19 @@ class Watcher:
                 return res if (res is not None and str(res.get("sid") or "") in triggers) else None
 
         # 2. Evaluate Main/Reserve chains that already have confirmed end-to-end connectivity (Main 1/2 ALWAYS first)
-        ordered_chains = sorted(chains, key=lambda c: 0 if chains_model.is_system_tun(c) else 1)
+        for p_cid, p_at in list((self.__dict__.get("_last_pick_at") or {}).items()):
+            prev_sv_at = sv.last_pick_at(p_cid)
+            if prev_sv_at is None or float(p_at) > prev_sv_at:
+                sv.note_pick(p_cid, now=float(p_at))
+        ordered_chains = sorted(chains, key=lambda c: 0 if self._is_main_tun_chain(c) else 1)
         main_donor_sids = self._main_donor_sids(data)
         for ch in ordered_chains:
             cid = str(ch.get("id") or "")
-            if not cid or not self._is_main_or_reserve(ch):
+            if not cid or not (self._is_main_or_reserve(ch) or self._is_main_tun_chain(ch)):
                 continue
             if not self._slot_on(ch):
                 continue
-            is_ch_main = chains_model.is_system_tun(ch)
+            is_ch_main = self._is_main_tun_chain(ch)
             is_ch_rsv = chains_model.is_reserve_chain(ch)
             st = states.get(cid) or {}
             run = self.units.runs.get(cid) if hasattr(self, "units") else None
@@ -3388,10 +3800,13 @@ class Watcher:
                 continue
 
             sig_sids = [s for s in sv.signaled_sids(exclude_cid=cid)
-                        if self._is_vless_node(nodes, s) and not (is_ch_rsv and s in main_donor_sids)]
+                        if self._is_vless_node(nodes, s)
+                        and self._is_target_node_healthy_for_converge(nodes, s)
+                        and not (is_ch_rsv and s in main_donor_sids)]
             armed_all = sv.armed_targets(now=now)
             armed_sids = [str(a["sid"]) for a in armed_all
                           if self._is_vless_node(nodes, a.get("sid"))
+                          and self._is_target_node_healthy_for_converge(nodes, str(a.get("sid") or ""))
                           and not (is_ch_rsv and str(a.get("sid") or "") in main_donor_sids)]
             peer_e2e_sids: list[str] = []
             if managed_vless_rescue:
@@ -3399,10 +3814,30 @@ class Watcher:
                     if ocid == cid:
                         continue
                     osid = str(oact[0] or "")
-                    if osid and self._is_vless_node(nodes, osid) and not (is_ch_rsv and osid in main_donor_sids):
+                    if (osid and self._is_vless_node(nodes, osid)
+                            and self._is_target_node_healthy_for_converge(nodes, osid)
+                            and not (is_ch_rsv and osid in main_donor_sids)):
                         peer_e2e_sids.append(osid)
             trigger_sids = list(dict.fromkeys(sig_sids + armed_sids + peer_e2e_sids))
             if not trigger_sids:
+                continue
+            actual_healthy = bool(chain_e2e_ok and not st.get("error"))
+            is_destructive = (not is_front) and actual_healthy
+            if is_ch_main and is_destructive:
+                cand_sid = next((s for s in trigger_sids if s and s != cur_ref), "")
+                if cand_sid:
+                    _ok_m, why_m = sv.try_begin_switch(
+                        cid, cand_sid, now, chain_e2e_ok=True,
+                        target_e2e_since=sv.target_e2e_since(cand_sid),
+                        reason="skip_destructive_on_main", states=states,
+                        is_main=True, destructive=True, nodes=nodes,
+                    )
+                    if why_m == "skip_destructive_on_main":
+                        skip_box = self.__dict__.setdefault("_skip_destr_logged", {})
+                        if skip_box.get(cid) != cand_sid:
+                            skip_box[cid] = cand_sid
+                            self.log(f"{cid}: shared VLESS converge -> {cand_sid} blocked on healthy non-units"
+                                     " main chain; reason=skip_destructive_on_main")
                 continue
 
             # Pick convergence target: for front chains check active unit AND standby units' pools!
@@ -3411,12 +3846,14 @@ class Watcher:
                 check_units = ([act_uid] if act_uid else []) + [u for u in run_order if u != act_uid]
                 for u_try in check_units:
                     cand_t = _call_target(ch, u_try, trigger_sids)
-                    if cand_t is not None and cand_t.get("in_pool"):
+                    if (cand_t is not None and cand_t.get("in_pool")
+                            and self._is_target_node_healthy_for_converge(nodes, str(cand_t.get("sid") or ""))):
                         target = cand_t
                         break
             else:
                 cand_t = _call_target(ch, None, trigger_sids)
-                if cand_t is not None and cand_t.get("in_pool"):
+                if (cand_t is not None and cand_t.get("in_pool")
+                        and self._is_target_node_healthy_for_converge(nodes, str(cand_t.get("sid") or ""))):
                     target = cand_t
 
             if target is None and has_donor:
@@ -3425,6 +3862,8 @@ class Watcher:
                 for a in own_armed:
                     asid = str(a.get("sid") or "")
                     if not asid or asid == cur_ref or not self._is_vless_node(nodes, asid):
+                        continue
+                    if not self._is_target_node_healthy_for_converge(nodes, asid):
                         continue
                     if is_ch_rsv and asid in main_donor_sids:
                         continue
@@ -3450,6 +3889,8 @@ class Watcher:
             target_port = int(target.get("port") or 0)
             if not target_sid or not target_port:
                 continue
+            if not self._is_target_node_healthy_for_converge(nodes, target_sid):
+                continue
             if is_ch_rsv and target_sid in main_donor_sids:
                 continue
             act_cur = active_map.get(cid)
@@ -3460,16 +3901,29 @@ class Watcher:
                 h0 = (ch.get("hops") or [{}])[0]
                 if h0.get("lock") or not chains_model.hop_auto(h0):
                     continue
+            actual_healthy = bool(chain_e2e_ok and not st.get("error"))
+            is_destructive = (not is_front) and actual_healthy
+            cooldown_gate_s = (
+                SHARED_VLESS_CONVERGE_POST_PICK_COOLDOWN_S
+                if (actual_healthy and not managed_vless_rescue) else 0.0
+            )
             t_since = sv.target_e2e_since(target_sid)
             reason = ("reserve_stable_signal" if target_sid in sig_sids
                       else "donor_ready" if target.get("from_donor")
                       else "managed_vless_rescue" if (managed_vless_rescue and target_sid not in armed_sids)
                       else "subchain_switch")
-            ok_go, _why = sv.try_begin_switch(
+            ok_go, why_no = sv.try_begin_switch(
                 cid, target_sid, now, chain_e2e_ok=True, target_e2e_since=t_since, reason=reason, states=states,
-                is_main=is_ch_main,
+                is_main=is_ch_main, destructive=is_destructive,
+                post_pick_cooldown_s=cooldown_gate_s, nodes=nodes,
             )
             if not ok_go:
+                if why_no == "skip_destructive_on_main":
+                    skip_box = self.__dict__.setdefault("_skip_destr_logged", {})
+                    if skip_box.get(cid) != target_sid:
+                        skip_box[cid] = target_sid
+                        self.log(f"{cid}: shared VLESS converge -> {target_sid} blocked on healthy non-units"
+                                 " main chain; reason=skip_destructive_on_main")
                 continue
             self._sv_publish(cid)
 
@@ -3736,6 +4190,7 @@ class Watcher:
         chain["hops"][index]["ref"] = sid
         self._save_data(data)
         self._notify()
+        self._note_chain_pick(cid)
         self._restart_why[cid] = f"reason=autopick: hop {index + 1} {old} -> {sid}"
         self.log(f"{cid}: auto-pick hop {index + 1}: {old} -> {sid} - the chain restarts with it"
                  + (" (and its exit node)" if chains_model.node_index(chain) else "") + "; reason=autopick")
@@ -3748,15 +4203,29 @@ class Watcher:
         cid = chain["id"]
         current = chain["hops"][0].get("ref")
         bad = self._bad(cid) | self._held_by_others(chain, nodes)       # + the bridges other units / chains hold
+        cooled = self._cooled_down_hop1_sids()
         # probed outside the pick lock, IN PARALLEL (fix 17.11.2026): one by one a dead candidate costs up to
         # PROBE_BUDGET_S (3 tries), and a big pool of running dead proxies (the main node on "Главный узел -
         # прямые", 76 proxies, most cut by the provider) kept hop 1 down for minutes before the live one was reached
+        all_pool_cands = list(chains_model.pool_candidates(chain, 0, nodes=nodes, apps_data=apps, data=data))
         want = [(c["sid"], int(c["port"]))
-                for c in chains_model.pool_candidates(chain, 0, nodes=nodes, apps_data=apps, data=data)
-                if not c["why"] and c["running"] and c["port"] and c["sid"] != current and c["sid"] not in bad]
+                for c in all_pool_cands
+                if not c["why"] and c["running"] and c["port"]
+                and c["sid"] != current and c["sid"] not in bad and c["sid"] not in cooled]
         res = self._probe_many([p for _s, p in want], VIA_PROBE_S)
         live = [(ms or 0, sid, port) for sid, port in want     # (ms, sid, port)
                 for ok, ms in [res.get(port, (False, None))] if ok]
+        if not live and cooled:
+            # Deprioritized fallback: try cooled-down hop-1 sids (excluding current & chain-local bad) only if
+            # no healthy un-cooled alternative exists in the pool.
+            want_cooled = [(c["sid"], int(c["port"]))
+                           for c in all_pool_cands
+                           if not c["why"] and c["running"] and c["port"]
+                           and c["sid"] != current and c["sid"] not in bad and c["sid"] in cooled]
+            if want_cooled:
+                res_c = self._probe_many([p for _s, p in want_cooled], VIA_PROBE_S)
+                live = [(ms or 0, sid, port) for sid, port in want_cooled
+                        for ok, ms in [res_c.get(port, (False, None))] if ok]
         managed_fn = getattr(chains_model, "chain_managed_mode", None)
         is_managed = callable(managed_fn) and managed_fn(chain) != getattr(chains_model, "MAIN_MODE_MANUAL", "manual")
         pref = self._preferred_vless_sids(cid, data=data, nodes=nodes)
@@ -3828,24 +4297,28 @@ class Watcher:
             self.log(f"{cid}: fallback direct set: {type(e).__name__}: {e}")
             cands = []
         bad = self._bad(cid) | self._held_by_others(chain, nodes)       # never a bridge another unit / chain holds
+        cooled = self._cooled_down_hop1_sids()
         cur = self._fb_sid.get(cid)
         run = {c["sid"]: int(c["port"]) for c in cands if c["running"] and c["sid"] not in bad}
-        if cur in run:
+        if cur in run and cur not in cooled:
             ok, _ms = self._probe(run[cur], VIA_PROBE_S)
             if ok:
                 return run[cur]
-        want = [(s, p) for s, p in run.items() if s != cur]
+        want = [(s, p) for s, p in run.items() if s != cur and s not in cooled]
+        if not want and cooled:
+            want = [(s, p) for s, p in run.items() if s != cur]
         res = self._probe_many([p for _s, p in want], VIA_PROBE_S)
         live = [(ms or 0, sid, port) for sid, port in want for ok, ms in [res.get(port, (False, None))] if ok]
         if live:
             pref = self._preferred_vless_sids(cid, data=data, nodes=nodes)
             pref_rank = {s: idx for idx, s in enumerate(pref)}
-            _ms, sid, port = min(live, key=lambda x: (x[1] not in pref_rank, pref_rank.get(x[1], 10 ** 9), x[0]))
+            _ms, sid, port = min(live, key=lambda x: (x[1] in cooled, x[1] not in pref_rank, pref_rank.get(x[1], 10 ** 9), x[0]))
             shared = chains_units._shared_vless_ok(chain, sid, nodes)
             if self._hop1_claims(chain) and not self.bridges.claim(sid, cid, "", self._who(chain), self._rank(chain),
                                                                    steal=False, shared=shared)[0]:
                 return None                            # taken by another chain meanwhile: the next step
             self._fb_sid[cid] = sid
+            self._note_chain_pick(cid)
             self.log(f"{cid}: hop 1 - no proxy of the user's own sets answers: the fallback direct set {sid} :{port}"
                      f" (memory only, the own sets again in {int(FALLBACK_RECHECK_S)} s); reason=fallback_direct")
             return port
@@ -3985,6 +4458,19 @@ class Watcher:
                 error = f"{chains_model.role(bad, n)} не отвечает"
                 donor_via = (self._donor_of(cid, "0") or {}).get("mode") == "via"
                 ni_cur = chains_model.node_index(chain)
+                _hop1_sid = self._active_hop1_sid(cid, chain, via)
+                _corr_hop1 = False
+                _corr_peers: list[str] = []
+                if _hop1_sid and not (bad == 0 and donor_via):
+                    _nh_skip_corr = False
+                    if bad >= 1 and bad == ni_cur:
+                        _, _, _nh_issue_pre, _ = self._node_hop_issue(self._step_data or {}, chain, self.nodes or [])
+                        _nh_skip_corr = bool(_nh_issue_pre)
+                    if not _nh_skip_corr:
+                        _corr_hop1, _corr_peers = self._record_hop1_e2e_failure(cid, _hop1_sid)
+                        if _corr_peers:
+                            self._recover_peers_on_correlated_hop1(_hop1_sid, _corr_peers)
+                _h0_obj = (chain.get("hops") or [{}])[0]
                 if bad == 0 and donor_via:
                     # the donor of hop 1 ("via", §2.3 rule 2) does not carry the chain for DONOR_HOLD_S: marked bad,
                     # the next one at once
@@ -3996,6 +4482,16 @@ class Watcher:
                         self._donor_rotate(cid, "0")
                     else:
                         error += f" - донор {dsid} не отвечает"
+                elif (_corr_hop1 and _h0_obj.get("kind") == "proxy"
+                      and chains_model.hop_auto(_h0_obj) and not _h0_obj.get("lock")):
+                    new = self._rotate_bridge(cid, chain)
+                    if new:
+                        self._restart_why[cid] = (
+                            f"reason=autopick: correlated hop-1 failure on {_hop1_sid} -> {new}"
+                        )
+                        error += f" - сбой hop 1 ({_hop1_sid}) на нескольких цепочках, автоподбор: {new}, перезапуск"
+                    else:
+                        error += f" - сбой hop 1 ({_hop1_sid}), ни один другой живой мост пула не найден"
                 elif bad >= 1 and bad == ni_cur:
                     # Node hop (e.g. AmneziaWG exit): if occupied by another chain or held by Watcher, switch the
                     # node hop immediately; otherwise try rotating bridge1 first, and if no other bridge exists (or
@@ -4038,6 +4534,7 @@ class Watcher:
                         _fat = self.__dict__.setdefault("_node_fast_at", {})
                         _now_f = self.clock()
                         if (_nport and _nobj and _nobj.get("running")
+                                and not self._in_dead_exit_backoff(cid)
                                 and _fn.get(cid, 0) < NODE_FAST_RESTART_MAX
                                 and _now_f - _fat.get(cid, -1e18) >= NODE_FAST_RESTART_COOLDOWN_S):
                             _fn[cid] = _fn.get(cid, 0) + 1
@@ -4055,7 +4552,7 @@ class Watcher:
                                 else:
                                     error += " - быстрый перезапуск узла не помог"
                         if (not ok and chains_model.is_bridgeless_onbridge(chain)
-                                and _fn.get(cid, 0) >= NODE_FAST_RESTART_MAX):
+                                and (_fn.get(cid, 0) >= NODE_FAST_RESTART_MAX or self._in_dead_exit_backoff(cid))):
                             new_carrier = self._failover_carrier(cid, chain, via, bad_for_exit=True)
                             if new_carrier:
                                 _fn.pop(cid, None)
@@ -4114,23 +4611,55 @@ class Watcher:
         if ok:
             self._fails.pop(cid, None)
             self._retry_at.pop(cid, None)
-            self.__dict__.get("_node_fast_n", {}).pop(cid, None)
+            self._reset_dead_exit_streak(cid)
+            self._clear_hop1_e2e_failure(cid)
             try:
                 self._fast_hops(cid, chain)
             except Exception as e:
                 self.log(f"{cid}: fast: {type(e).__name__}: {e}")
         else:
-            self.sigs.pop(cid, None)              # after the back-off: started again
-            self._restart_why.setdefault(cid, f"reason=check_failed: the chain did not answer ({error})")
+            self._check_user_edit_streak_reset(cid, chain)
             with self._lock:
                 repicked = cid in self._force
             if repicked:                          # auto-pick chose another proxy: no back-off, restart now
+                self.sigs.pop(cid, None)
+                self._restart_why.setdefault(cid, f"reason=check_failed: the chain did not answer ({error})")
                 self._put(cid, error=error)
             else:
+                streaks = self.__dict__.setdefault("_dead_exit_streak", {})
+                streak = int(streaks.get(cid, 0)) + 1
+                streaks[cid] = streak
+                self.__dict__.setdefault("_dead_exit_hk", {})[cid] = self._hops_key(chain)
+                ni_exit = chains_model.node_index(chain)
+                keep_running_xray = (
+                    self.is_running(cid)
+                    and (
+                        streak >= DEAD_CHAIN_FAST_CYCLES
+                        or (bool(ni_exit) and len(hops) > ni_exit and hops[ni_exit] is False and all(hops[:ni_exit]))
+                    )
+                )
+                if not keep_running_xray:
+                    self.sigs.pop(cid, None)      # after the back-off: started again (skipped when xray/bridge1 is healthy or in deep backoff)
+                self._restart_why.setdefault(cid, f"reason=check_failed: the chain did not answer ({error})")
                 cap = self._donor_cap(cid)
-                if chains_model.is_bridgeless_onbridge(chain):
-                    cap = CARRIER_RETRY_CAP_S if cap is None else min(cap, CARRIER_RETRY_CAP_S)
-                self._failed(cid, error, cap)
+                if streak <= DEAD_CHAIN_FAST_CYCLES:
+                    if chains_model.is_bridgeless_onbridge(chain):
+                        cap = CARRIER_RETRY_CAP_S if cap is None else min(cap, CARRIER_RETRY_CAP_S)
+                    self._failed(cid, error, cap)
+                else:
+                    idx = min(streak - DEAD_CHAIN_FAST_CYCLES - 1, len(DEAD_CHAIN_BACKOFF) - 1)
+                    exp_delay = min(DEAD_CHAIN_RETRY_CAP_S, float(DEAD_CHAIN_BACKOFF[idx]))
+                    if chains_model.is_bridgeless_onbridge(chain):
+                        delay = exp_delay
+                    else:
+                        n_fails = self._fails.get(cid, 0)
+                        base_delay = BACKOFF[min(n_fails, len(BACKOFF) - 1)]
+                        if streak >= DEAD_CHAIN_FAST_CYCLES + 2 and base_delay >= BACKOFF[-1]:
+                            base_delay = min(DEAD_CHAIN_RETRY_CAP_S, base_delay * 2.0)
+                        delay = min(DEAD_CHAIN_RETRY_CAP_S, max(base_delay, exp_delay))
+                    if cap is not None:
+                        delay = min(delay, float(cap))
+                    self._failed(cid, error, delay_override=delay)
 
     # ── fastest pick (decision of the user 09.11.2026) ──
     def _probe_many(self, ports: list, timeout: float = PROBE_S) -> dict:
@@ -4169,7 +4698,7 @@ class Watcher:
         parallel; the best one takes the place by _fast_switch. Returns the port to use."""
         cid = chain["id"]
         current = str(chain["hops"][0].get("ref") or "")
-        bad = self._bad(cid) | self._held_by_others(chain, nodes)       # + the bridges other units / chains hold (17.11.2026)
+        bad = self._bad(cid) | self._held_by_others(chain, nodes) | self._cooled_down_hop1_sids()
         items = [(c["sid"], int(c["port"])) for c in chains_model.pool_candidates(chain, 0, nodes=nodes,
                                                                                   apps_data=apps, data=data)
                  if not c["why"] and c["running"] and c["port"] and c["sid"] != current and c["sid"] not in bad
@@ -4481,6 +5010,7 @@ class Watcher:
                 if ok:
                     hops = [True] * n
                     st.update(ok=True, ping_ms=ms, error="")
+                    self._reset_dead_exit_streak(cid, clear_retry=True)
                 else:
                     st.update(ok=False, ping_ms=None, error=st.get("error") or "цепочка не отвечает")
             elif ok:
@@ -4489,6 +5019,7 @@ class Watcher:
                 if index == n - 1:                   # probe-N leaves the same way as the chain port
                     hops = [True] * n
                     st.update(ok=True, ping_ms=ms, error="")
+                    self._reset_dead_exit_streak(cid, clear_retry=True)
             else:
                 hops[index] = False
                 bad = next(k for k, h in enumerate(hops) if h is False)
@@ -4705,8 +5236,10 @@ class Watcher:
         hop["ref"] = new_sid
         self._save_data(data)
         self._notify()
+        self._note_chain_pick(cid)
         self._retry_at.pop(cid, None)
         self._fails.pop(cid, None)
+        self._reset_dead_exit_streak(cid)
         self.__dict__.get("_nh_repick_seen", {}).pop(cid, None)
         role = chains_model.role(ni, len(hops))
         self.log(f"{cid}: auto-pick {role} (node hop): {old_sid} -> {new_sid}"
@@ -4869,12 +5402,16 @@ class Watcher:
                 return port
         return None
 
-    def _failed(self, cid: str, error: str, cap: Optional[float] = None) -> None:
+    def _failed(self, cid: str, error: str, cap: Optional[float] = None,
+                delay_override: Optional[float] = None) -> None:
         """The chain could not be kept up: retry after BACKOFF (`cap` - at most that long)."""
         n = self._fails.get(cid, 0)
-        delay = BACKOFF[min(n, len(BACKOFF) - 1)]
-        if cap is not None:
-            delay = min(delay, float(cap))
+        if delay_override is not None:
+            delay = float(delay_override)
+        else:
+            delay = BACKOFF[min(n, len(BACKOFF) - 1)]
+            if cap is not None:
+                delay = min(delay, float(cap))
         self._fails[cid] = n + 1
         self._retry_at[cid] = self.clock() + delay
         self.log(f"{cid}: {error} - retry in {int(delay)} s")
@@ -5044,7 +5581,15 @@ class Watcher:
                 pause = self._step_pause()
             except Exception:                       # noqa: BLE001
                 pause = INTERVAL
-            self._wake.wait(pause)
+            deadline = self.clock() + max(0.0, float(pause))
+            while not self._stop.is_set():
+                rem = deadline - self.clock()
+                if rem <= 0:
+                    break
+                if self._wake.wait(min(NET_CHANGED_POLL_S, rem)):
+                    break
+                if self._has_new_net_changed():
+                    break
             self._wake.clear()
 
     def start(self) -> "Watcher":

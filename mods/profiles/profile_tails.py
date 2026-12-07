@@ -20,6 +20,7 @@ CLI (for an agent following the cleanup prompt; the GUI owns system_profiles.jso
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -33,11 +34,29 @@ from typing import Any, Callable, Optional
 import system_profiles as sp
 from vless2socks.paths import APP_DIR
 
+MOD_DIR = Path(__file__).resolve().parent
+
+
+def _default_backup_root() -> Path:
+    try:
+        import backup_manager
+        base = getattr(backup_manager, "DEFAULT_BACKUP_DIR", None)
+        if base:
+            return Path(base) / "profiles"
+    except Exception:
+        pass
+    return sp.USER_HOME / "Documents" / "VlessBackups" / "profiles"
+
+
 TAILS_LOG = APP_DIR / "logs" / "profile_tails.log"
-BACKUP_ROOT = sp.USER_HOME / "Documents" / "VlessBackups" / "profiles"
+BACKUP_ROOT = _default_backup_root()
 PROXY_DIRS: Optional[tuple] = None   # None = (system_profiles.CLI_BAT_DIR, <project>\proxys), read at call time
 SKILLS_SOURCES = Path(r"C:\myFiles\mainSkill-claude\sources.json")
-CLEANUP_PROMPT = APP_DIR / "new_claude" / "prompts" / "profile_tails_cleanup_prompt.md"
+_PRIMARY_CLEANUP_PROMPT = APP_DIR / "new_claude" / "prompts" / "profile_tails_cleanup_prompt.md"
+_BUNDLED_CLEANUP_PROMPT = MOD_DIR / "prompts" / "profile_tails_cleanup_prompt.md"
+CLEANUP_PROMPT = _PRIMARY_CLEANUP_PROMPT if _PRIMARY_CLEANUP_PROMPT.exists() else (
+    _BUNDLED_CLEANUP_PROMPT if _BUNDLED_CLEANUP_PROMPT.exists() else _PRIMARY_CLEANUP_PROMPT
+)
 NEW_CLAUDE = APP_DIR / "new_claude"
 WSL_ENABLED = True                 # tests switch WSL off
 
@@ -72,19 +91,102 @@ def _num_re(pid: int) -> re.Pattern:
 
 # ── Windows ──────────────────────────────────────────────────
 
+def _scan_shortcuts_fallback() -> list[dict[str, Any]]:
+    """Self-contained shortcut scanner when APP_DIR/new_claude/remove_vendor_c_socket.py is absent."""
+    dirs = [
+        str(sp.USER_HOME / "Desktop"),
+        str(sp.CLI_BAT_DIR / "ink"),
+        str(sp.CLI_BAT_DIR),
+        str(APP_DIR / "proxys" / "ink"),
+        str(APP_DIR / "proxys"),
+    ]
+    ps_dirs = ", ".join("'" + d.replace("'", "''") + "'" for d in dirs)
+    ps = (
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n"
+        "$w = New-Object -ComObject WScript.Shell\n"
+        f"$dirs = @({ps_dirs})\n"
+        "$r = foreach ($d in $dirs) { if (Test-Path -LiteralPath $d) {\n"
+        "    Get-ChildItem -LiteralPath $d -Filter *.lnk -File | ForEach-Object {\n"
+        "        $s = $w.CreateShortcut($_.FullName)\n"
+        "        [pscustomobject]@{ path = $_.FullName; target = $s.TargetPath; args = $s.Arguments; icon = $s.IconLocation } } } }\n"
+        "ConvertTo-Json -Compress -InputObject @($r)\n"
+    )
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        text = r.stdout.decode("utf-8", "replace").strip()
+        if not text:
+            return []
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+
+
 def _scan_shortcuts() -> list[dict[str, Any]]:
-    sys.path.insert(0, str(NEW_CLAUDE))
-    import remove_vendor_c_socket as rm
-    return rm.scan_shortcuts()
+    if NEW_CLAUDE.is_dir():
+        if str(NEW_CLAUDE) not in sys.path:
+            sys.path.insert(0, str(NEW_CLAUDE))
+        try:
+            import remove_vendor_c_socket as rm
+            return rm.scan_shortcuts()
+        except ImportError:
+            pass
+    return _scan_shortcuts_fallback()
+
+
+def _credentials_fallback(profile: Path) -> list[str]:
+    """Windows Credential Manager keys 'Claude Code-credentials-<sha256(config dir)[:8]>' of this profile."""
+    prof = str(profile)
+    variants = {prof, prof.lower(), prof.replace("\\", "/"), prof.lower().replace("\\", "/")}
+    hashes = {hashlib.sha256(v.encode("utf-8")).hexdigest()[:8] for v in variants}
+    out = subprocess.run(["cmdkey", "/list"], capture_output=True,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.decode("utf-8", "replace")
+    return [m.group(1) for m in re.finditer(r"target=(Claude Code-credentials-([0-9a-f]{8}))", out)
+            if m.group(2) in hashes]
 
 
 def _credentials(profile: Path) -> list[str]:
-    sys.path.insert(0, str(NEW_CLAUDE))
-    import remove_vendor_c_socket as rm
+    if NEW_CLAUDE.is_dir():
+        if str(NEW_CLAUDE) not in sys.path:
+            sys.path.insert(0, str(NEW_CLAUDE))
+        try:
+            import remove_vendor_c_socket as rm
+            return rm.credential_targets(str(profile))
+        except ImportError:
+            pass
+        except (OSError, subprocess.SubprocessError):
+            return []
     try:
-        return rm.credential_targets(str(profile))
+        return _credentials_fallback(profile)
     except (OSError, subprocess.SubprocessError):
         return []
+
+
+def _unregister_skills_fallback(profile_dir: str) -> bool:
+    if not SKILLS_SOURCES.exists():
+        return False
+    entry = "~/" + os.path.basename(profile_dir)
+    text = SKILLS_SOURCES.read_text(encoding="utf-8")
+    cfg = json.loads(text)
+    if entry not in cfg.get("claude_homes", []):
+        return False
+    homes = [h for h in cfg["claude_homes"] if h != entry]
+    tools_dir = SKILLS_SOURCES.parent / "tools"
+    if tools_dir.is_dir():
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        try:
+            from add_profile import rewrite_homes
+            new_text = rewrite_homes(text, homes)
+            if new_text is not None and json.loads(new_text)["claude_homes"] == homes:
+                SKILLS_SOURCES.write_text(new_text, encoding="utf-8")
+                return True
+        except Exception:
+            pass
+    cfg["claude_homes"] = homes
+    SKILLS_SOURCES.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return True
 
 
 def _set_bats(pid: int) -> list[Path]:
@@ -151,12 +253,48 @@ def scan_windows(pid: int, shortcuts: Optional[list[dict[str, Any]]] = None) -> 
 
 # ── WSL ──────────────────────────────────────────────────────
 
+def _fallback_default_distro() -> str:
+    try:
+        out = subprocess.check_output(["wsl.exe", "-l", "-q"], text=True, errors="ignore",
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        distros = [line.strip().replace("\x00", "") for line in out.splitlines() if line.strip().replace("\x00", "")]
+        for pref in ("Ubuntu-24.04", "Ubuntu"):
+            if pref in distros:
+                return pref
+        if distros:
+            return distros[0]
+    except Exception:
+        pass
+    return "Ubuntu-24.04"
+
+
+def _fallback_wsl_user(distro: str) -> str:
+    try:
+        user = subprocess.check_output(
+            ["wsl.exe", "-d", distro, "bash", "-c", "id -un 1000 2>/dev/null || whoami"],
+            text=True, errors="ignore", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).strip()
+        if user and user != "root":
+            return user
+    except Exception:
+        pass
+    return "ubuntu"
+
+
 def _wsl_params(pid: int) -> tuple[str, str]:
     conf = sp.gui_launcher_settings(pid)
     if conf.get("DISTRO") and conf.get("WSL_USER"):
         return conf["DISTRO"], conf["WSL_USER"]
-    sys.path.insert(0, str(NEW_CLAUDE))
-    from add_vendor_c_gui_instance import get_default_distro, get_wsl_user
+    get_default_distro = _fallback_default_distro
+    get_wsl_user = _fallback_wsl_user
+    if NEW_CLAUDE.is_dir():
+        if str(NEW_CLAUDE) not in sys.path:
+            sys.path.insert(0, str(NEW_CLAUDE))
+        try:
+            from add_vendor_c_gui_instance import get_default_distro as _gd, get_wsl_user as _gu
+            get_default_distro, get_wsl_user = _gd, _gu
+        except ImportError:
+            pass
     distro = conf.get("DISTRO") or get_default_distro()
     return distro, conf.get("WSL_USER") or get_wsl_user(distro)
 
@@ -237,10 +375,20 @@ def _clean_windows(pid: int, tails: list[dict[str, Any]], backup: Path) -> list[
                 failed.append({**tl, "note": f"{type(e).__name__}: {e.strerror or e} (занят процессом или нет доступа)"})
     for tl in by_kind.get("skills", []):
         try:
-            sys.path.insert(0, str(NEW_CLAUDE))
-            import remove_vendor_c_socket as rm
-            rm.SKILLS_SOURCES = str(SKILLS_SOURCES)
-            rm.unregister_skills(str(sp.USER_HOME / f".claude-{pid}"))
+            profile_dir = str(sp.USER_HOME / f".claude-{pid}")
+            done = False
+            if NEW_CLAUDE.is_dir():
+                if str(NEW_CLAUDE) not in sys.path:
+                    sys.path.insert(0, str(NEW_CLAUDE))
+                try:
+                    import remove_vendor_c_socket as rm
+                    rm.SKILLS_SOURCES = str(SKILLS_SOURCES)
+                    rm.unregister_skills(profile_dir)
+                    done = True
+                except ImportError:
+                    pass
+            if not done:
+                _unregister_skills_fallback(profile_dir)
         except Exception as e:                          # a foreign file layout: left for the prompt
             failed.append({**tl, "note": f"{type(e).__name__}: {e}"})
     return failed

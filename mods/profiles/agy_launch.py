@@ -37,10 +37,19 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 MOD_DIR = Path(__file__).resolve().parent
-APP_DIR = MOD_DIR.parent.parent
-for _p in (str(APP_DIR), str(MOD_DIR)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+_FALLBACK_APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else MOD_DIR.parent.parent
+if str(_FALLBACK_APP_DIR) not in sys.path:
+    sys.path.append(str(_FALLBACK_APP_DIR))
+if str(MOD_DIR) in sys.path:
+    sys.path.remove(str(MOD_DIR))
+sys.path.insert(0, str(MOD_DIR))
+
+try:
+    from vless2socks.paths import APP_DIR  # noqa: E402
+except ImportError:
+    APP_DIR = _FALLBACK_APP_DIR
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(1, str(APP_DIR))
 
 import system_profiles as sp  # noqa: E402
 import agy_herdr  # noqa: E402
@@ -49,7 +58,11 @@ CRED_TARGET = "gemini:antigravity"
 AGY_EXE = Path(os.environ.get("LOCALAPPDATA") or (sp.USER_HOME / "AppData" / "Local")) / "agy" / "bin" / "agy.exe"
 STATE_DIR = sp.USER_HOME / ".agy-profiles"          # desktop.bin (the desktop app's sign-in), state.json
 SLOT_NAME = "vless2socks-signin.bin"                 # in .agy-N: profile N's sign-in, DPAPI
-VERIFY = APP_DIR / "new_claude" / "verify_and_notify.py"
+_PRIMARY_VERIFY = APP_DIR / "new_claude" / "verify_and_notify.py"
+_BUNDLED_VERIFY = MOD_DIR / "verify_and_notify.py"
+VERIFY = _PRIMARY_VERIFY if _PRIMARY_VERIFY.exists() else (
+    _BUNDLED_VERIFY if _BUNDLED_VERIFY.exists() else _PRIMARY_VERIFY
+)
 SKILLS_REPO = Path(r"C:\myFiles\mainSkill-claude")   # Gemini skills + hooks.json auto-deploy (SPEC 18.3)
 BYPASS = "--dangerously-skip-permissions"            # bypass-permissions always on (SPEC 18.3, 12.11.2026)
 EFFORT = ("--effort", "high")                        # reasoning effort high by default (SPEC 18.3, 12.11.2026)

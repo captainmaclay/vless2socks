@@ -1969,6 +1969,13 @@ class Units:
                     self.log(f"{cid}: {ur.uid} failed {chains_failover.FAILS_TO_SWITCH} probes - killswitch;"
                              f" reason={code}: {text}")
                     self._killswitch(run, ur, h, "", diag=(code, text, bool(b_ok)))
+                    if code != R_PROC_EXIT and ur.ref:
+                        corr_fn = getattr(self.w, "_on_unit_hop1_e2e_fail", None)
+                        if callable(corr_fn):
+                            try:
+                                corr_fn(cid, str(ur.ref))
+                            except Exception:                  # noqa: BLE001
+                                pass
             if mport and run.parallel and mport == run.par_main_port:
                 m_res = res.get(mport, (False, None))
                 if not m_res[0]:
@@ -2504,15 +2511,23 @@ class Units:
             except Exception:                              # noqa: BLE001 - never costs the repick
                 preferred = []
         pref_rank = {s: idx for idx, s in enumerate(preferred)}
+        cooled_sids: set[str] = set()
+        cooled_fn = getattr(self.w, "_cooled_down_hop1_sids", None)
+        if callable(cooled_fn):
+            try:
+                cooled_sids = set(cooled_fn() or ())
+            except Exception:                              # noqa: BLE001
+                cooled_sids = set()
+        bad_or_cooled = bad | cooled_sids
         # its own bridge first, alone: answers - no sweep of the whole pool (17.11.2026)
-        own = next((c for c in pool if int(c["port"]) == int(ur.via or 0) and c["sid"] not in bad), None)
+        own = next((c for c in pool if int(c["port"]) == int(ur.via or 0) and c["sid"] not in bad_or_cooled), None)
         good = []
         if own is not None:
             ok, ms = self.measure(int(own["port"]), cand_target)
             if ok:
                 good = [(ms, own)]
         if not good and pref_rank:
-            pref_cands = [c for c in pool if c["sid"] in pref_rank and c["sid"] not in bad
+            pref_cands = [c for c in pool if c["sid"] in pref_rank and c["sid"] not in bad_or_cooled
                           and (own is None or c["sid"] != own["sid"])]
             pref_cands.sort(key=lambda c: pref_rank[c["sid"]])
             if pref_cands:
@@ -2547,7 +2562,7 @@ class Units:
                                                    f" ({names}); reason={R_POOL_SILENT}")
             return False
         old_ref = ur.ref
-        good.sort(key=lambda x: (x[1]["sid"] in bad, x[1]["sid"] not in pref_rank,
+        good.sort(key=lambda x: (x[1]["sid"] in bad, x[1]["sid"] in cooled_sids, x[1]["sid"] not in pref_rank,
                                  pref_rank.get(x[1]["sid"], 10 ** 9),
                                  x[0] if x[0] is not None else 10 ** 9))
         for _ms, c in good[:3]:
@@ -2605,6 +2620,13 @@ class Units:
                 run.repick_said.pop(uid, None)
                 run.why.pop(uid, None)
                 self._choose(run)
+                if old_ref != c["sid"]:
+                    note_fn = getattr(self.w, "_note_chain_pick", None)
+                    if callable(note_fn):
+                        try:
+                            note_fn(cid)
+                        except Exception:                  # noqa: BLE001
+                            pass
                 self._publish(run, store=True)
                 return True
         return False
@@ -2620,6 +2642,13 @@ class Units:
         """Gradually converge a running front/units chain `cid` onto working VLESS `target_sid`.
         Zero-downtime when a standby unit already rides `target_sid` or can be prepared closed and verified e2e
         before switching the front. Never writes a ref outside the unit's pool."""
+        health_fn = getattr(self.w, "_is_target_node_healthy_for_converge", None)
+        if callable(health_fn):
+            try:
+                if not health_fn(target_sid, nodes):
+                    return False, "target_unhealthy"
+            except Exception:                              # noqa: BLE001
+                pass
         run = self.runs.get(cid)
         if run is None or not _alive(run.front):
             return False, "not_running"

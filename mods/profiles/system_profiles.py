@@ -26,8 +26,14 @@ from typing import Any, Iterable, Optional
 
 from vless2socks.paths import APP_DIR
 
+MOD_DIR = Path(__file__).resolve().parent
 STORE_FILE = APP_DIR / "system_profiles.json"
 VERSION = 1
+
+
+def _asset(primary: Path, fallback: Path) -> Path:
+    """Prefer host APP_DIR asset (e.g. new_claude/prompts/*), falling back to the mod's bundled copy."""
+    return primary if primary.exists() else (fallback if fallback.exists() else primary)
 
 # Where add_vendor_c_*_instance.py put shortcuts: Desktop, C:\MyFiles\Proxy\ink, <project>\proxys\ink
 SHORTCUT_DIRS = (
@@ -59,11 +65,13 @@ USER_HOME = Path(os.environ.get("USERPROFILE") or Path.home())
 CLI_WORKDIR_ROOT = Path(r"C:\Vendor-C-Profiles")
 # Change of the pinned SystemProxy: done by an agent only (SYSTEM_PROFILE_REPIN_SPEC.md), the GUI gives the prompt
 REPIN_SPEC = APP_DIR / "SYSTEM_PROFILE_REPIN_SPEC.md"
-REPIN_TEMPLATE = APP_DIR / "new_claude" / "prompts" / "system_profile_repin_prompt.md"
+REPIN_TEMPLATE = _asset(APP_DIR / "new_claude" / "prompts" / "system_profile_repin_prompt.md",
+                        MOD_DIR / "prompts" / "system_profile_repin_prompt.md")
 REPIN_TEMPLATE_CUT = "---8<---"
 # Installing the Vendor C set: also by an agent only (new_claude/howToCreate.md 5-7), the same window gives a 2nd prompt
 INSTALL_GUIDE = APP_DIR / "new_claude" / "howToCreate.md"
-INSTALL_TEMPLATE = APP_DIR / "new_claude" / "prompts" / "system_profile_install_prompt.md"
+INSTALL_TEMPLATE = _asset(APP_DIR / "new_claude" / "prompts" / "system_profile_install_prompt.md",
+                          MOD_DIR / "prompts" / "system_profile_install_prompt.md")
 TARGET_PLACEHOLDER = "<<ВЫБЕРИТЕ SystemProxy кнопкой \"Выбрать прокси\">>"
 
 

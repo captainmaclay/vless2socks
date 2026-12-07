@@ -59,11 +59,12 @@ import store as store_mod  # noqa: E402
 import texts  # noqa: E402
 from vless2socks.ipc_server import DEFAULT_IPC_PORT, env_port, mod_port_var, request_show_running_instance, send_ipc_request  # noqa: E402
 
-HOST = host_api.HostAPI()                       # the host's IPC 10199 (tests pass fakes, never this one)
+HOST = host_api.HostAPI()                       # the host's IPC (10199 Full / 10299 Lite; tests pass fakes)
+HOST_NAME = host_api.HOST_NAME                  # "vless2socks" or "vless2socksLite"
 WATCH_S = 2.0                                   # mtime poll of system_profiles.json (outside writes)
 
-APP_ID = "vless2socks.ProfilesConsole"          # its own taskbar group (the main window has none of its own)
-CONSOLE_PORT = env_port(mod_port_var("profiles"), 10198)     # single instance + SHOW for the console
+APP_ID = f"{HOST_NAME}.ProfilesConsole"         # its own taskbar group (isolated per host brand)
+CONSOLE_PORT = env_port(mod_port_var("profiles"), DEFAULT_IPC_PORT - 1)   # 10198 Full / 10298 Lite
 CONTROL_MAX = 64 * 1024                         # longest control line read (ACTION <json>)
 CONTROL_READ_S = 2.0                            # a client has this long to send its line
 CONTROL_SEND_S = 35.0                           # a relayed IPC reply may be big; the host waits up to 30 s
@@ -486,7 +487,7 @@ def restart_wsl_any(host=None, local=None) -> tuple[bool, str]:
     if reply is None:
         return (local or restart_wsl)()
     if reply.get("ok"):
-        return True, "WSL перезапускается в vless2socks…"
+        return True, f"WSL перезапускается в {HOST_NAME}…"
     return False, "WSL не перезапущен: " + str(reply.get("error") or "ошибка")
 
 
@@ -698,7 +699,7 @@ class ProfilesConsole:
             self.root.withdraw()                     # no window (before any idle task could map it): tray + port
         global SCALE
         SCALE = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
-        self.root.title("Пульт профилей - vless2socks")
+        self.root.title(f"Пульт профилей - {HOST_NAME}")
         ico = icon_path()
         if ico:
             try:
@@ -859,7 +860,7 @@ class ProfilesConsole:
         self.btn_sort = self._button(line2, "⇅", C["subtext"], self.toggle_sort_default, font=10, pad=8)
         self.btn_sort.pack(side=tk.LEFT, padx=px(4), pady=px((2, 6)))
         self.sort_tip = Tooltip(self.btn_sort, self.sort_tip_text)
-        self.btn_main = self._button(line2, "⌂ vless2socks", C["blue"], self.go_main, font=9, pad=8)
+        self.btn_main = self._button(line2, f"⌂ {HOST_NAME}", C["blue"], self.go_main, font=9, pad=8)
         self.btn_main.pack(side=tk.RIGHT, padx=px((4, 10)), pady=px((2, 6)))
         # "☑" Выделить (as in the main window, compact - icon only, 04.11.2026): violet outline;
         # on - checkboxes and the bulk actions bar
@@ -1086,7 +1087,7 @@ class ProfilesConsole:
             except Exception:
                 pass
         self.lbl_link.configure(fg=C["green"] if live else C["muted"])
-        self.lbl_status.configure(text=(f"vless2socks: {'подключено' if live else 'не запущен - состояние узлов неизвестно'}"
+        self.lbl_status.configure(text=(f"{HOST_NAME}: {'подключено' if live else 'не запущен - состояние узлов неизвестно'}"
                                         + (f" · {err}" if err else "")))
         self.render()
 
@@ -1757,13 +1758,13 @@ class ProfilesConsole:
         menu = pystray.Menu(
             pystray.MenuItem("Показать пульт", later(self.show_default), default=True),
             pystray.MenuItem("🖥 Старый вид (Tk)", later(self.show)),
-            pystray.MenuItem("⌂ Открыть vless2socks", later(self.go_main)),
+            pystray.MenuItem(f"⌂ Открыть {HOST_NAME}", later(self.go_main)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Профили", pystray.Menu(lambda: profile_menus())),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Закрыть пульт", later(self.quit)),
         )
-        self._tray = pystray.Icon("vless2socks-profiles", icon=image, title="Пульт профилей (vless2socks)", menu=menu)
+        self._tray = pystray.Icon(f"{HOST_NAME}-profiles", icon=image, title=f"Пульт профилей ({HOST_NAME})", menu=menu)
         threading.Thread(target=self._tray.run, daemon=True, name="console-tray").start()
 
 

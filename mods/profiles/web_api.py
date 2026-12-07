@@ -57,7 +57,7 @@ def error_text(err: Exception) -> str:
     if code == "readonly":
         return _ru("sp_err_readonly", error=detail)
     if code == "host_down":
-        return "vless2socks не запущен - список узлов недоступен"
+        return f"{host_api.HOST_NAME} не запущен - список узлов недоступен"
     if code == "running":
         procs = getattr(err, "processes", []) or []
         return _ru("sp_err_running", id=detail) + ("\n\n" + "\n".join(procs[:12]) if procs else "")
@@ -272,7 +272,7 @@ class WebApi:
     def op_candidates(self, args: dict) -> dict:
         nodes = self._nodes()
         if nodes is None:
-            raise WebError("vless2socks не запущен - список узлов недоступен", "host_down")
+            raise WebError(f"{host_api.HOST_NAME} не запущен - список узлов недоступен", "host_down")
         out = []
         for n in free_nodes(nodes, self._data()):
             out.append({"sid": n.get("sid") or "", "name": _node_name(n), "port": host_api.node_port(n),
@@ -374,14 +374,14 @@ class WebApi:
         if port is None:
             raise WebError("профиль не закреплён за узлом", "not_pinned")
         err = host_api.error_of(self.host.node_check_ip(int(port), bool(args.get("bridge"))),
-                                "vless2socks не запущен")
+                                f"{host_api.HOST_NAME} не запущен")
         if err:
             raise WebError(f"Check IP :{port}: {err}", "refused")
         return {"port": int(port)}
 
     def op_on_bridge(self, args: dict) -> dict:
         sid, on = str(args["sid"]), bool(args.get("on"))
-        err = host_api.error_of(self.host.node_set_on_bridge(sid, on), "vless2socks не запущен")
+        err = host_api.error_of(self.host.node_set_on_bridge(sid, on), f"{host_api.HOST_NAME} не запущен")
         if err:
             raise WebError(f"On-Bridge {sid}: {err}", "refused")
         return {"sid": sid, "on": on}

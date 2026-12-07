@@ -8926,9 +8926,13 @@ class VlessApp(tk.Tk):
         self.refresh_overview()
 
     def restart_proxies_throttled(self, instances: list) -> int:
-        """Restart proxies START_CONCURRENCY at a time, System_Proxy nodes (Vendor C sets) first,
-        so a mode switch does not restart 200+ xray at once."""
-        order = sorted(instances, key=lambda i: (not i.is_system_proxy(), instances.index(i)))
+        """Restart proxies START_CONCURRENCY at a time, Main/Reserve direct & donor nodes first, then
+        System_Proxy nodes (Vendor C sets), so a network or mode switch never stalls Main/Reserve behind 30+ proxies."""
+        prio = getattr(self, "_system_tun_prioritize_instances", None)
+        if callable(prio):
+            order = prio(instances)
+        else:
+            order = sorted(instances, key=lambda i: (not i.is_system_proxy(), instances.index(i)))
         pending = deque(order)
         lock = threading.Lock()
         state = {"active": 0}
@@ -11868,6 +11872,11 @@ class VlessApp(tk.Tk):
                     continue
                 fails = 0
                 self._net_check_at = -1e9            # the next sweep (<= its period) checks the adapter IP
+                self._status_poll_next_at = 0.0
+                try:
+                    self.after(0, self._check_network_route)
+                except Exception:
+                    pass
             self._net_watch_on = False               # the notifications failed: back to the 10 s period
 
         try:
@@ -15461,7 +15470,8 @@ class VlessApp(tk.Tk):
         if getattr(self, "_poll_sweep_running", False):
             return
         self._poll_sweep_running = True
-        instances = list(self.instances)
+        prio = getattr(self, "_system_tun_prioritize_instances", None)
+        instances = prio(list(self.instances)) if callable(prio) else list(self.instances)
 
         def _bg_poll():
             statuses = []
@@ -15568,6 +15578,7 @@ class VlessApp(tk.Tk):
     SYSTEM_TUN_RELOAD_GAP_S = 30.0            # a new config to the running TUN (reload): at most once per this
     SYSTEM_TUN_RELOAD_RETRY_S = 300.0         # a refused reload: tried again not before this
     SYSTEM_TUN_RESOLVE_GAP_S = 30.0           # on-demand A-record resolve for missing direct_domains: per domain gap
+    SYSTEM_TUN_MAX_FALLBACK_PORTS = 3         # max alive reserve / secondary main ports in v2s-main fallback group
     _SYSTEM_TUN_IPS_LOCK = threading.Lock()   # serializes background copy-on-write updates to _system_tun_ips
 
     _system_tun_now = staticmethod(time.monotonic)      # the clock of the TUN supervisor (replaced in the tests)
@@ -15599,9 +15610,350 @@ class VlessApp(tk.Tk):
                         "server_key": _node_server_key(url)})
         return out
 
+    def _system_tun_load_chains_state(self) -> dict:
+        """Read runtime/mods/chains/state.json (cached by mtime/size unless chains_model.load_state is mocked)."""
+        try:
+            import chains_model
+            loader = getattr(chains_model, "load_state", None)
+            if not callable(loader):
+                return {}
+            if getattr(loader, "__module__", "") != "chains_model":
+                st = loader()
+                return st if isinstance(st, dict) else {}
+            path_fn = getattr(chains_model, "state_path", None)
+            if callable(path_fn):
+                p = path_fn()
+                try:
+                    stat = p.stat()
+                except OSError:
+                    return {}
+                key = (str(p), stat.st_mtime_ns, stat.st_size)
+                cached = getattr(self, "_system_tun_chains_state_cache", None)
+                if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
+                    return cached[1]
+                st = loader()
+                st = st if isinstance(st, dict) else {}
+                self._system_tun_chains_state_cache = (key, st)
+                return st
+            st = loader()
+            return st if isinstance(st, dict) else {}
+        except Exception:
+            return {}
+
+    def _system_tun_bridge_bound_sids(self, data: Optional[dict], nodes: list = ()) -> set:
+        """Proxy sids strictly bound to a bridge or reserved as a chain exit (LeakGuard invariant: NEVER direct)."""
+        import chains_model
+        bound: set[str] = set()
+        for inst in list(getattr(self, "instances", None) or []):
+            cfg = getattr(inst, "cfg", None)
+            if not isinstance(cfg, dict):
+                continue
+            sid = str(cfg.get("sid") or "").strip()
+            if not sid:
+                continue
+            bport = getattr(inst, "_bridge_port", None)
+            has_bport = isinstance(bport, int) and not isinstance(bport, bool) and bport > 0
+            if (
+                (cfg.get("on_bridge") is True and cfg.get("bridge") is not True)
+                or valid_chain_bridge(cfg.get("chain_bridge")) is not None
+                or valid_chain_reserve(cfg.get("chain_reserve")) is not None
+                or bool(str(cfg.get("bridgeVia") or "").strip())
+                or has_bport
+            ):
+                bound.add(sid)
+        for c in (data or {}).get("chains", []) if isinstance(data, dict) else []:
+            if not isinstance(c, dict):
+                continue
+            is_svc = False
+            try:
+                is_svc = bool(chains_model.is_service(c))
+            except Exception:
+                is_svc = c.get("service") == "on_bridge"
+            if is_svc and c.get("node"):
+                bound.add(str(c["node"]).strip())
+            hops = c.get("hops") or []
+            if c.get("exit_node") is True and len(hops) >= 2 and isinstance(hops[-1], dict):
+                if hops[-1].get("kind") == "proxy" and hops[-1].get("ref"):
+                    bound.add(str(hops[-1]["ref"]).strip())
+            for h in hops[1:]:
+                if isinstance(h, dict) and chains_model.hop_reserve(h):
+                    for rsid in chains_model.reserve_pool(h):
+                        if rsid:
+                            bound.add(str(rsid).strip())
+        try:
+            for rsid in chains_model.reserved_sids(data, nodes):
+                if rsid:
+                    bound.add(str(rsid).strip())
+        except Exception:
+            pass
+        bound.discard("")
+        return bound
+
+    @staticmethod
+    def _system_tun_chain_is_explicit_through_main(chains_model, chain: dict) -> bool:
+        if not isinstance(chain, dict) or chains_model.is_system_tun(chain):
+            return False
+        hops = chain.get("hops") or []
+        h0_ref = str((hops[0] if hops and isinstance(hops[0], dict) else {}).get("ref") or "")
+        main_par_id = getattr(chains_model, "MAIN_PARALLEL_ID", "@main")
+        if chains_model.is_bridgeless_onbridge(chain) and h0_ref == main_par_id:
+            return True
+        if (chain.get("through_main") is True or chain.get("tun_bypass") is False) and not chains_model.parallel_main(chain):
+            return True
+        return False
+
+    def _system_tun_active_runtime_entry_sids(self, data: Optional[dict]) -> set:
+        """Active runtime hop-0 / unit / donor sids from state.json for Main, enabled non-through_main Reserve,
+        and tun_bypass chains (catches memory-only donors that never appear in settings.json)."""
+        import chains_model
+        states = self._system_tun_load_chains_state()
+        if not states or not isinstance(data, dict):
+            return set()
+        out: set[str] = set()
+        is_carrier = getattr(chains_model, "is_carrier_ref", lambda s: str(s or "").startswith("@"))
+
+        def add_sid(raw) -> None:
+            s = str(raw or "").strip()
+            if s and not is_carrier(s):
+                out.add(s)
+
+        for c in data.get("chains", []) or []:
+            if not isinstance(c, dict):
+                continue
+            rslot = chains_model.reserve_slot(c)
+            if chains_model.is_system_tun(c):
+                eligible = True
+            elif rslot:
+                rsv_on = (
+                    chains_model.parallel_nodes_enabled()
+                    if rslot == 1
+                    else chains_model.reserve_settings(rslot)["enabled"]
+                )
+                eligible = bool(rsv_on and not VlessApp._system_tun_chain_is_explicit_through_main(chains_model, c))
+            else:
+                eligible = bool(chains_model.tun_bypass(c))
+            if not eligible:
+                continue
+            cid = str(c.get("id") or "")
+            st = states.get(cid)
+            if not isinstance(st, dict):
+                continue
+            hops = c.get("hops") or []
+            donors = st.get("donor")
+            if isinstance(donors, dict):
+                for dkey, dinfo in donors.items():
+                    if not isinstance(dinfo, dict):
+                        continue
+                    dk = str(dkey or "")
+                    is_socket_hop = False
+                    if dk.isdigit() and int(dk) >= 1 and int(dk) < len(hops):
+                        h = hops[int(dk)]
+                        is_socket_hop = isinstance(h, dict) and chains_model.hop_socket(h)
+                    if dk == "0" or dk.startswith("u:") or is_socket_hop:
+                        add_sid(dinfo.get("sid"))
+            par0 = (st.get("par") or {}).get("0") if isinstance(st.get("par"), dict) else None
+            for row in par0 or ():
+                if isinstance(row, dict):
+                    add_sid(row.get("sid"))
+            for urow in st.get("units") or ():
+                if isinstance(urow, dict):
+                    add_sid(urow.get("ref"))
+        return out
+
+    def _system_tun_compute_direct_sids(self, setting: dict, data: dict, nodes: Optional[list] = None) -> frozenset:
+        """Compute direct sids for xray-direct.exe (`v2s-direct`): Main/Reserve/tun_bypass plan + verified direct_set
+        VLESS + chain hop-1 VLESS donors/reserves + active runtime donors, strictly excluding bridge-bound nodes."""
+        import chains_model
+        if nodes is None:
+            nodes = self._system_tun_nodes()
+        bridge_bound = self._system_tun_bridge_bound_sids(data, nodes)
+        flags = [
+            str(n["sid"])
+            for n in (nodes or ())
+            if isinstance(n, dict) and n.get("tun_bypass") and str(n.get("sid") or "") not in bridge_bound
+        ]
+        try:
+            base_plan = chains_model.tun_direct_plan(data, nodes, flags, setting=setting)
+        except TypeError:
+            base_plan = chains_model.tun_direct_plan(data, nodes, flags)
+        out: set[str] = {str(sid) for sid in base_plan if sid and str(sid) not in bridge_bound}
+        out.update(self._system_tun_active_runtime_entry_sids(data) - bridge_bound)
+
+        vless_sids = {
+            str(n.get("sid") or "").strip()
+            for n in (nodes or ())
+            if isinstance(n, dict) and str(n.get("proto") or "").lower() == "vless"
+        } - {""}
+        is_carrier = getattr(chains_model, "is_carrier_ref", lambda s: str(s or "").startswith("@"))
+        explicit_tm_sids: set[str] = set()
+        downstream_non_socket: set[str] = set()
+        hop0_donor_sids: set[str] = set()
+        pool_cand_sids: set[str] = set()
+
+        def collect_hop_candidates(h: Optional[dict]) -> None:
+            if not isinstance(h, dict) or h.get("kind") != "proxy":
+                return
+            ref = str(h.get("ref") or "").strip()
+            if ref and not is_carrier(ref):
+                pool_cand_sids.add(ref)
+            for psid in chains_model.hop_parallel_nodes(h):
+                if psid and not is_carrier(psid):
+                    pool_cand_sids.add(str(psid))
+            try:
+                for csid in chains_model.effective_pool(h, nodes):
+                    if csid and not is_carrier(csid):
+                        pool_cand_sids.add(str(csid))
+            except Exception:
+                for csid in h.get("pool") or ():
+                    if csid and not is_carrier(csid):
+                        pool_cand_sids.add(str(csid))
+
+        for c in (data or {}).get("chains", []) if isinstance(data, dict) else []:
+            if not isinstance(c, dict):
+                continue
+            hops = c.get("hops") or []
+            is_main = chains_model.is_system_tun(c)
+            rslot = chains_model.reserve_slot(c)
+            is_exp_tm = VlessApp._system_tun_chain_is_explicit_through_main(chains_model, c)
+            if is_exp_tm:
+                for esid in chains_model._entry_refs(c):
+                    if esid and not is_carrier(esid):
+                        explicit_tm_sids.add(str(esid))
+                continue
+            if is_main:
+                if hops:
+                    collect_hop_candidates(hops[0])
+                for sh in chains_model._sub_hops(c):
+                    collect_hop_candidates(sh)
+                for h in hops[1:]:
+                    if isinstance(h, dict) and chains_model.hop_socket(h):
+                        collect_hop_candidates(h)
+                continue
+            if rslot:
+                rsv_on = (
+                    chains_model.parallel_nodes_enabled()
+                    if rslot == 1
+                    else chains_model.reserve_settings(rslot)["enabled"]
+                )
+                if rsv_on:
+                    if hops:
+                        collect_hop_candidates(hops[0])
+                    for sh in chains_model._sub_hops(c):
+                        collect_hop_candidates(sh)
+                    for h in hops[1:]:
+                        if isinstance(h, dict) and chains_model.hop_socket(h):
+                            collect_hop_candidates(h)
+                continue
+            if chains_model.tun_bypass(c):
+                if hops:
+                    collect_hop_candidates(hops[0])
+                for sh in chains_model._sub_hops(c):
+                    collect_hop_candidates(sh)
+                continue
+            # Regular / On-Bridge chain without explicit through_main: hop-1 VLESS entry is a direct/donor carrier,
+            # while hops 2..N (non-socket) are downstream exits behind hop 1 and must NOT be promoted to direct.
+            for esid in chains_model._entry_refs(c):
+                if esid and not is_carrier(esid):
+                    hop0_donor_sids.add(str(esid))
+            for h in hops[1:]:
+                if isinstance(h, dict) and not chains_model.hop_socket(h) and h.get("kind") == "proxy":
+                    href = str(h.get("ref") or "").strip()
+                    if href and not is_carrier(href):
+                        downstream_non_socket.add(href)
+                    for psid in chains_model.hop_parallel_nodes(h):
+                        if psid and not is_carrier(psid):
+                            downstream_non_socket.add(str(psid))
+
+        direct_set_members = set(chains_model.direct_set_sids(data, nodes))
+        bridge_flag_sids: set[str] = set()
+        for inst in list(getattr(self, "instances", None) or []):
+            cfg = getattr(inst, "cfg", None)
+            if isinstance(cfg, dict) and cfg.get("bridge") is True and cfg.get("sid"):
+                bridge_flag_sids.add(str(cfg["sid"]).strip())
+
+        states = self._system_tun_load_chains_state()
+        runtime_donor_sids: set[str] = set()
+        if states and isinstance(data, dict):
+            try:
+                for row in chains_model.donor_sources(data, states, nodes):
+                    src_c = chains_model.find(data, str(row.get("cid") or ""))
+                    if row.get("hop") == 0 and not VlessApp._system_tun_chain_is_explicit_through_main(chains_model, src_c or {}):
+                        runtime_donor_sids.add(str(row.get("sid") or "").strip())
+            except Exception:
+                pass
+
+        extra_vless = (direct_set_members | pool_cand_sids | hop0_donor_sids | bridge_flag_sids | runtime_donor_sids)
+        downstream_only = downstream_non_socket - (direct_set_members | pool_cand_sids | hop0_donor_sids | bridge_flag_sids)
+        for sid in extra_vless:
+            if (
+                sid in vless_sids
+                and sid not in bridge_bound
+                and sid not in explicit_tm_sids
+                and sid not in downstream_only
+            ):
+                out.add(sid)
+        return frozenset(out)
+
+    def _system_tun_priority_sids(self, data: Optional[dict] = None, nodes: Optional[list] = None) -> tuple:
+        """(tier0_sids, tier1_sids) for prioritizing Main/Reserve direct & donor proxies ahead of unrelated proxies."""
+        try:
+            import chains_model
+            if nodes is None:
+                nodes = self._system_tun_nodes()
+            if data is None:
+                loader = getattr(chains_model, "load_cached", None) or chains_model.load
+                data = loader()
+            bridge_bound = self._system_tun_bridge_bound_sids(data, nodes)
+            tier0: set[str] = set()
+            cur = getattr(chains_model, "system_tun_current_sids", None)
+            if callable(cur):
+                tier0.update(str(s) for s in cur(data) if s)
+            tier0.update(self._system_tun_active_runtime_entry_sids(data))
+            for rslot in (1, 2):
+                rc = chains_model.reserve_chain(data, rslot)
+                if not isinstance(rc, dict):
+                    continue
+                rsv_on = (
+                    chains_model.parallel_nodes_enabled()
+                    if rslot == 1
+                    else chains_model.reserve_settings(rslot)["enabled"]
+                )
+                if rsv_on and not VlessApp._system_tun_chain_is_explicit_through_main(chains_model, rc):
+                    tier0.update(str(s) for s in chains_model._entry_refs(rc) if s)
+            tier0 -= bridge_bound
+            setting = settings_manager.get_system_tun()
+            tier1 = set(self._system_tun_compute_direct_sids(setting, data, nodes)) - tier0 - bridge_bound
+            return frozenset(tier0), frozenset(tier1)
+        except Exception:
+            return frozenset(), frozenset()
+
+    def _system_tun_prioritize_instances(self, instances: list, data: Optional[dict] = None,
+                                         nodes: Optional[list] = None) -> list:
+        """Order proxy instances so Main/Reserve active & candidate direct/donor proxies come first,
+        then System_Proxy nodes, then remaining proxies in their original order."""
+        items = list(instances or [])
+        if len(items) <= 1:
+            return items
+        tier0, tier1 = self._system_tun_priority_sids(data=data, nodes=nodes)
+
+        def rank(pair: tuple) -> tuple:
+            idx, inst = pair
+            cfg = getattr(inst, "cfg", None)
+            sid = str(cfg.get("sid") or "") if isinstance(cfg, dict) else ""
+            is_sys = False
+            fn = getattr(inst, "is_system_proxy", None)
+            if callable(fn):
+                try:
+                    is_sys = fn() is True
+                except Exception:
+                    is_sys = False
+            return (sid not in tier0, sid not in tier1, not is_sys, idx)
+
+        return [inst for _idx, inst in sorted(enumerate(items), key=rank)]
+
     def _system_tun_direct(self) -> tuple:
-        """(the option is on, frozenset of sids of the hops of the main node) - the view of the last tick, else
-        computed now (a node started before the first tick)."""
+        """(the option is on, frozenset of direct/donor sids bypassing v2s-system via xray-direct.exe) - the view of
+        the last tick, else computed now (a node started before the first tick)."""
         view = getattr(self, "_system_tun_view", None)
         if view is not None:
             return view
@@ -15610,9 +15962,14 @@ class VlessApp(tk.Tk):
         if not setting["enabled"]:
             return False, frozenset()
         data, nodes = chains_model.load(), self._system_tun_nodes()
-        if chains_model.system_tun_problem(data, nodes):
+        active_slot = 2 if (setting.get("main2_enabled") and setting.get("tun_slot") == 2) else 1
+        try:
+            prob = chains_model.system_tun_problem(data, nodes, slot=active_slot, setting=setting)
+        except TypeError:
+            prob = chains_model.system_tun_problem(data, nodes)
+        if prob:
             return False, frozenset()         # an empty direct set: no main node, the nodes as with the option off
-        return True, frozenset(chains_model.tun_direct_plan(data, nodes))
+        return True, self._system_tun_compute_direct_sids(setting, data, nodes)
 
     def _system_tun_tick(self) -> None:
         """Every 4 s on the GUI thread (cheap; the slow parts go to background threads):
@@ -15704,18 +16061,23 @@ class VlessApp(tk.Tk):
             if not on:
                 setting = dict(setting, enabled=False, wanted=True)     # the option is on, the main node is not up
         self._system_tun_problem = problem
-        # the hops of the main node + of the chains "Напрямую, мимо TUN"; a node's own flag: its cfg "tun_bypass"
-        direct = frozenset(chains_model.tun_direct_plan(data, nodes)) if on else frozenset()
+        # the hops of the main node + reserve/donor direct VLESS + chains "Напрямую, мимо TUN" + per-node "tun_bypass"
+        direct = self._system_tun_compute_direct_sids(setting, data, nodes) if on else frozenset()
         self._system_tun_view = (on, direct)
-        # what the main node rides NOW (hop 1, its unit bridges, socket hops): a switch of hop 1 to a node bound to
-        # the TUN (one another chain held, 17.11.2026) is rebound at once - no restart gap (a loop into itself)
+        # what the main node rides NOW (hop 1, its unit bridges, socket hops, active runtime donors): a switch of hop 1
+        # to a node bound to the TUN is rebound at once - no restart gap (a loop into itself)
         cur = getattr(chains_model, "system_tun_current_sids", None)
-        urgent = frozenset(cur(data)) if on and callable(cur) else frozenset()
+        urgent_sids = set(cur(data)) if on and callable(cur) else set()
+        if on:
+            urgent_sids.update(
+                self._system_tun_active_runtime_entry_sids(data) - self._system_tun_bridge_bound_sids(data, nodes)
+            )
+        urgent = frozenset(urgent_sids)
         prim = getattr(chains_model, "system_tun_primary_sids", None)
         keep_warm = frozenset(prim(data)) if on and callable(prim) else urgent
         self._system_tun_rebind(on, direct, config_builder, urgent, keep_warm=keep_warm)
         self._system_tun_supervise(setting, data, direct)
-        self._system_tun_state(setting, data, nodes)
+        self._system_tun_state(setting, data, nodes, direct=direct)
 
     def _sync_tg_chains_sig(self, chains_model, data=None) -> None:
         """Detect changes to telegram_proxy chains on the 4 s tick and refresh the live dispatcher pool."""
@@ -15772,8 +16134,9 @@ class VlessApp(tk.Tk):
                 wake_tun("network", "network")
         import chains_model
         want = set(chains_model.direct_probe_candidates(nodes))
+        ordered_insts = self._system_tun_prioritize_instances(list(self.instances), nodes=nodes)
         items = [{"sid": str(inst.cfg.get("sid") or ""), "url": str(inst.cfg.get("url") or "")}
-                 for inst in list(self.instances) if str(inst.cfg.get("sid") or "") in want]
+                 for inst in ordered_insts if str(inst.cfg.get("sid") or "") in want]
 
         def done(state: dict) -> None:
             try:
@@ -16056,6 +16419,64 @@ class VlessApp(tk.Tk):
         threading.Thread(target=work, daemon=True, name="system-tun-resolve").start()
         return True
 
+    def _system_tun_fallback_ports(self, setting: dict, data: dict, active_port: int) -> list[int]:
+        """Collect alive local SOCKS5 ports of Reserve (Р1 / Р2) and secondary Main chains (excluding active_port,
+        capped at SYSTEM_TUN_MAX_FALLBACK_PORTS) for the v2s-main fallback proxy-group."""
+        if not isinstance(data, dict) or not data.get("chains"):
+            return []
+        try:
+            import chains_model
+        except Exception:
+            return []
+        states = self._system_tun_load_chains_state()
+        mod = self._system_tun_module()
+        socks_alive = getattr(mod, "_socks_alive", None)
+        candidates: list[dict] = []
+        for rslot in (1, 2):
+            rc = chains_model.reserve_chain(data, rslot)
+            if not isinstance(rc, dict):
+                continue
+            rsv_on = (
+                chains_model.parallel_nodes_enabled()
+                if rslot == 1
+                else chains_model.reserve_settings(rslot)["enabled"]
+            )
+            if not rsv_on or VlessApp._system_tun_chain_is_explicit_through_main(chains_model, rc):
+                continue
+            candidates.append(rc)
+        if isinstance(setting, dict) and setting.get("main2_enabled"):
+            sec_slot = 1 if setting.get("tun_slot") == 2 else 2
+            sec_main = chains_model.system_tun_chain(data, slot=sec_slot)
+            if isinstance(sec_main, dict):
+                candidates.append(sec_main)
+        max_ports = int(getattr(self, "SYSTEM_TUN_MAX_FALLBACK_PORTS", VlessApp.SYSTEM_TUN_MAX_FALLBACK_PORTS))
+        out: list[int] = []
+        for c in candidates:
+            try:
+                p = int(c.get("port") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not (0 < p < 65536) or p == active_port or p in out:
+                continue
+            cid = str(c.get("id") or "")
+            st = states.get(cid) if (cid and isinstance(states, dict)) else None
+            if isinstance(st, dict):
+                alive = bool(st.get("running")) and st.get("ok") is not False
+            elif callable(socks_alive):
+                try:
+                    alive = socks_alive(p, timeout=0.05) is True
+                except TypeError:
+                    alive = socks_alive(p) is True
+                except Exception:
+                    alive = False
+            else:
+                alive = False
+            if alive:
+                out.append(p)
+                if len(out) >= max_ports:
+                    break
+        return out
+
     def _system_tun_spec(self, setting: dict, data: dict, direct: frozenset):
         mod = self._system_tun_module()
         hosts = VlessApp._system_tun_extra_domains(self, data, direct)
@@ -16110,6 +16531,7 @@ class VlessApp(tk.Tk):
             pass
         active_port = VlessApp._system_tun_active_port(setting)
         app_rules = VlessApp._system_tun_app_rules(self, data)
+        fallback_ports = VlessApp._system_tun_fallback_ports(self, setting, data, active_port)
         kw = dict(socks_port=active_port, tun_name=str(setting["tun_name"]),
                   direct_programs=direct_programs, egress="", direct_domains=hosts)
         try:
@@ -16117,8 +16539,16 @@ class VlessApp(tk.Tk):
             fields = {f.name for f in dataclasses.fields(mod.SystemTunSpec)}
             has_hosts = "direct_hosts" in fields
             has_apps = "app_rules" in fields
+            has_fb = "fallback_ports" in fields
         except TypeError:
-            has_hosts, has_apps = True, True  # not a dataclass: tried, an old module refuses extra fields below
+            has_hosts, has_apps, has_fb = True, True, True  # not a dataclass: tried, old module refuses extra fields
+        if has_hosts and has_apps and has_fb:
+            try:
+                return mod.SystemTunSpec(
+                    direct_hosts=direct_hosts, app_rules=app_rules, fallback_ports=fallback_ports, **kw
+                )
+            except TypeError:
+                pass
         if has_hosts and has_apps:
             try:
                 return mod.SystemTunSpec(direct_hosts=direct_hosts, app_rules=app_rules, **kw)
@@ -16235,10 +16665,21 @@ class VlessApp(tk.Tk):
                 apps = sorted(str(a).lower() for a in (getattr(r, "apps", None) or []))
                 ports = [int(p) for p in (getattr(r, "ports", None) or ([getattr(r, "port", 0)] if getattr(r, "port", 0) else []))]
             app_rules.append([grp, apps, ports])
+        fb_ports: list[int] = []
+        for raw_p in get("fallback_ports") or []:
+            if isinstance(raw_p, bool):
+                continue
+            try:
+                p = int(raw_p)
+            except (TypeError, ValueError):
+                continue
+            if 0 < p < 65536 and p not in fb_ports:
+                fb_ports.append(p)
         return json.dumps([sorted(str(d).strip().lower() for d in get("direct_domains") or []),
                            sorted((str(k), sorted(str(ip) for ip in v))
                                   for k, v in (hosts if isinstance(hosts, dict) else {}).items()),
-                           app_rules])
+                           app_rules,
+                           fb_ports])
 
     def _system_tun_unblock(self) -> None:
         """A new run of start attempts: the count and the block are dropped; the result of a start that is still
@@ -16266,15 +16707,60 @@ class VlessApp(tk.Tk):
         err = str(st.get("error") or "")
         return err.startswith("не найден физический интерфейс (Wi-Fi / Ethernet) с выходом в интернет")
 
+    def _system_tun_chains_runtime_dir(self) -> Path:
+        custom = getattr(self, "_chains_runtime_dir", None)
+        if custom:
+            return Path(custom)
+        root = getattr(settings_manager, "ROOT_DIR", None) or ROOT_DIR
+        return Path(root) / "runtime" / "mods" / "chains"
+
+    def _system_tun_write_net_changed(self) -> Optional[Path]:
+        """Write current epoch float atomically to runtime/mods/chains/net_changed.ts so chains_watcher wakes and
+        prioritizes the System TUN main chain immediately; swallows all IO errors."""
+        try:
+            rt_dir = self._system_tun_chains_runtime_dir()
+            rt_dir.mkdir(parents=True, exist_ok=True)
+            target = rt_dir / "net_changed.ts"
+            tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            text = f"{time.time():.6f}\n"
+            try:
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, target)
+            finally:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            return target
+        except Exception:
+            return None
+
     def _system_tun_on_network_change(self, prev=None, phys=None) -> bool:
-        """Network adapter appeared or changed IP: invalidate cached interface list and immediately wake a TUN
-        that was waiting for a physical interface (never unblocks a real UAC rejection)."""
+        """Network adapter appeared or changed IP: signal chains_watcher via runtime/mods/chains/net_changed.ts,
+        prioritize Main/Reserve direct/donor rebinds & health sweep, invalidate cached interface list, and
+        immediately wake a TUN waiting for a physical interface (never unblocks a real UAC rejection)."""
+        self._system_tun_write_net_changed()
+        self._status_poll_next_at = 0.0
+        if prev and phys and prev != phys:
+            try:
+                tier0, tier1 = self._system_tun_priority_sids()
+                prio_sids = tier0 | tier1
+                if prio_sids and callable(getattr(self, "system_tun_force_rebind", None)):
+                    self.system_tun_force_rebind(prio_sids)
+            except Exception:
+                pass
         waiting = bool(getattr(self, "_system_tun_waiting_net", False))
         blocked = str(getattr(self, "_system_tun_start_blocked", "") or "")
         blocked_no_net = bool(blocked and blocked.startswith(
             "не найден физический интерфейс (Wi-Fi / Ethernet) с выходом в интернет"
         ))
         if not waiting and not blocked_no_net:
+            if getattr(self, "_system_tun_running", False):
+                try:
+                    from vless2socks import amneziawg
+                    amneziawg.invalidate_interface_cache()
+                except Exception:
+                    pass
             return False
         try:
             from vless2socks import amneziawg
@@ -16356,23 +16842,31 @@ class VlessApp(tk.Tk):
         prev_conf = getattr(self, "_system_tun_conf", None)
         if conf == prev_conf:
             return
-        apps_changed = False
+        urgent_reload = False
         try:
             cur_parts = json.loads(conf)
             prev_parts = json.loads(prev_conf) if isinstance(prev_conf, str) else None
             apps_changed = prev_parts is not None and (len(prev_parts) < 3 or prev_parts[2] != cur_parts[2])
+            fb_changed = prev_parts is not None and (len(prev_parts) < 4 or prev_parts[3] != cur_parts[3])
+            urgent_reload = apps_changed or fb_changed
         except Exception:
-            apps_changed = False
-        if not apps_changed and now - getattr(self, "_system_tun_reload_at", -1e9) < self.SYSTEM_TUN_RELOAD_GAP_S:
+            urgent_reload = False
+        if not urgent_reload and now - getattr(self, "_system_tun_reload_at", -1e9) < self.SYSTEM_TUN_RELOAD_GAP_S:
             return
         self._system_tun_reload_at = now
         self._system_tun_reload_busy = True
 
         def work():
             why = ""
+            deferred = False
             try:
                 ok = mod.reload(spec) is True
-                if not ok:
+                if ok:
+                    try:
+                        deferred = getattr(mod.manager(), "_reload_deferred", False) is True
+                    except Exception:
+                        deferred = False
+                else:
                     try:
                         why = mod.manager().error
                     except Exception:
@@ -16380,11 +16874,14 @@ class VlessApp(tk.Tk):
             except Exception as e:
                 ok, why = False, f"{type(e).__name__}: {e}"
             try:
-                if ok:
+                if ok and deferred:
+                    pass
+                elif ok:
                     self._system_tun_conf = conf
                     parts = json.loads(conf)
                     apps_n = len(parts[2]) if len(parts) > 2 else 0
-                    extra = f", приложений {apps_n}" if apps_n else ""
+                    fb_n = len(parts[3]) if len(parts) > 3 else 0
+                    extra = (f", приложений {apps_n}" if apps_n else "") + (f", резервов {fb_n}" if fb_n else "")
                     self._safe_log_app("🛡 [System TUN] конфиг обновлён без перезапуска: имён серверов "
                                        f"{len(parts[0])}, с адресами {len(parts[1])}{extra}")
                 else:
@@ -16515,7 +17012,8 @@ class VlessApp(tk.Tk):
             return
         mod.stop()
 
-    def _system_tun_state(self, setting: dict, data: dict, nodes: list) -> None:
+    def _system_tun_state(self, setting: dict, data: dict, nodes: list,
+                          direct: Optional[frozenset] = None) -> None:
         """runtime/system_tun.json for LeakGuard (chains_model.leakguard_state; the A records resolved in a
         background thread; system_tun.write_leakguard_state writes atomically and skips an unchanged state)."""
         mod = self._system_tun_module()
@@ -16534,8 +17032,21 @@ class VlessApp(tk.Tk):
                 continue
         chain = chains_model.tun_main_chain(data) or chains_model.system_tun_chain(data)
         cur = str(((chain or {}).get("hops") or [{}])[0].get("ref") or "") if chain else ""
-        flags = [n["sid"] for n in nodes if n.get("tun_bypass")]
-        plan = chains_model.tun_direct_plan(data, nodes, flags)
+        bridge_bound = self._system_tun_bridge_bound_sids(data, nodes)
+        base_flags = [n["sid"] for n in nodes if n.get("tun_bypass") and n["sid"] not in bridge_bound]
+        try:
+            base_plan = chains_model.tun_direct_plan(data, nodes, base_flags, setting=setting)
+        except TypeError:
+            base_plan = chains_model.tun_direct_plan(data, nodes, base_flags)
+        extra_direct = (set(direct) - set(base_plan) - bridge_bound) if direct else set()
+        flags = list(base_flags) + [s for s in sorted(extra_direct) if s not in base_flags]
+        if extra_direct:
+            try:
+                plan = chains_model.tun_direct_plan(data, nodes, flags, setting=setting)
+            except TypeError:
+                plan = chains_model.tun_direct_plan(data, nodes, flags)
+        else:
+            plan = base_plan
         # the option is on (also while the direct set is empty and the main node is down): "probe" - the candidates
         # of the direct probe - and "direct_xray" are written, LeakGuard lets bin/xray-direct.exe probe them
         wanted = bool(setting.get("enabled") or setting.get("wanted"))

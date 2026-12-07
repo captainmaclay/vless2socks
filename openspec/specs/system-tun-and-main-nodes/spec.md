@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Описывает архитектуру системного туннеля Windows (`vless2socks/system_tun.py`, `gui.py`, `chains_model.py`, `settings_manager.py`): конфигурацию адаптера `v2s-system` на базе `mihomo` со стандартным **`TUN_MTU = 1500`**, беспетлевую маршрутизацию DNS (`redir-host`, `direct_hosts`, DoH), горячее обновление правил без повторного UAC, архитектуру **Двойного Главного узла** (`Главный узел` слот 1 `:1888` и `Главный узел 2` слот 2 `:1889` с управляемыми режимами `3×VLESS → AWG`, `3×AWG → AWG`, `2×AWG → 2×AWG`), а также комплексную защиту от самоперехвата (hairpin storm) и рекурсивных петель через `v2s-system`.
+Описывает архитектуру системного туннеля Windows (`vless2socks/system_tun.py`, `gui.py`, `chains_model.py`, `settings_manager.py`): конфигурацию адаптера `v2s-system` на базе `mihomo` со стандартным **`TUN_MTU = 1500`**, отказоустойчивую `fallback`-группу `v2s-main` по живым резервным цепочкам (`Р1`/`Р2` и второму Главному узлу), беспетлевую маршрутизацию DNS (`redir-host`, `direct_hosts`, DoH `#v2s-main`), горячее обновление правил без повторного UAC с подавлением лишних перезагрузок `mihomo` при мелких обновлениях `hosts`, быстрый сигнал смены физической сети (`runtime/mods/chains/net_changed.ts`), архитектуру **Двойного Главного узла** (`Главный узел` слот 1 `:1888` и `Главный узел 2` слот 2 `:1889` с управляемыми режимами `3×VLESS → AWG`, `3×AWG → AWG`, `2×AWG → 2×AWG`), а также защиту от самоперехвата (hairpin storm) и рекурсивных петель через `v2s-system`.
 
 ---
 
@@ -14,7 +14,7 @@ flowchart TD
     TUN -- "1. LAN_NETS (IP-CIDR, no-resolve)" --> Direct["v2s-direct\n(interface-name: физ. адаптер)"]
     TUN -- "2. PROCESS-PATH: bin\\xray-direct.exe\n+ прямые AWG бинарники" --> Direct
     TUN -- "3. PROCESS-NAME (правила мода Приложения)" --> AppSocks["socks-<port> / fallback app-<grp>"]
-    TUN -- "4. MATCH (всё остальное, killswitch)" --> MainSocks["v2s-main\nSOCKS5 127.0.0.1:<tun_main_port()>\n(:1888 слот 1 или :1889 слот 2)"]
+    TUN -- "4. MATCH (всё остальное + DoH #v2s-main, killswitch)" --> MainSocks["v2s-main\nодиночный SOCKS5 :1888/:1889\nили fallback-группа:\nv2s-main-primary + v2s-main-fb-1..N\n(живые Р1 / Р2 / второй Главный)"]
 
     subgraph DualMain["Двойной Главный узел (settings.system_tun)"]
         Slot1["Главный узел (Слот 1, :1888)\nmode: manual | 3xVLESS->AWG | 3xAWG->AWG | 2xAWG->2xAWG"]
@@ -33,7 +33,10 @@ flowchart TD
   - Обычные DNS-запросы идут по DoH через Главный узел (`DOH_MAIN`: `https://1.1.1.1/dns-query#v2s-main`, `https://8.8.8.8/dns-query#v2s-main`).
   - Уже разрешённые хостом IPv4-адреса прямых серверов (`direct_hosts`) помещаются в корневую секцию `hosts` конфига `mihomo` — ответ мгновенно возвращается из памяти без выхода в сеть (критично при активном `StrictFirewall LeakGuard`).
   - Домены прямых серверов без известных IP (`direct_domains`) получают `nameserver-policy` `+.domain` через `DOH_DIRECT` (`#v2s-direct`).
-- **Горячий `reload()` без UAC:** при смене порта Главного узла, правил приложений или списка прямых серверов обновлённый конфиг отправляется работающему привилегированному `mihomo` по `PUT http://127.0.0.1:<controller_port>/configs?force=true` со случайным секретом (`controller_secret`), без перезапуска PowerShell-хелпера и без повторного окна UAC.
+- **Отказоустойчивая группа `v2s-main` (`SystemTunSpec.fallback_ports`):**
+  - При пустом `fallback_ports` (`[]`, по умолчанию) `v2s-main` остаётся одиночным прокси `socks5` на `127.0.0.1:<socks_port>` без секции `proxy-groups` (полная обратная совместимость).
+  - Когда `VlessApp._system_tun_spec()` передаёт живые резервные порты (`fallback_ports`, до `SYSTEM_TUN_MAX_FALLBACK_PORTS = 3` портов из включённых резервных цепочек `Р1`/`Р2` без `through_main` и второго Главного узла, исключая `active_port`), `build_config()` создаёт прокси `v2s-main-primary` (`socks_port`) и `v2s-main-fb-1..N` (`fallback_ports`), а поверх них — `proxy-group` `v2s-main` типа `fallback` (`url: "http://www.gstatic.com/generate_204"`, `interval: 10`, `timeout: 3000`, `lazy: false`). И пользовательский трафик (`MATCH,v2s-main`), и DoH DNS (`https://1.1.1.1/dns-query#v2s-main`, `https://8.8.8.8/dns-query#v2s-main`) автоматически переключаются на резервный порт во время рестарта основного Главного узла без ошибок `connectex: actively refused`.
+- **Горячий `reload()` без UAC и дебаунс `hosts`-обновлений:** при смене `fallback_ports`, правил приложений (`app_rules`), `direct_programs` или списка прямых серверов обновлённый конфиг отправляется работающему привилегированному `mihomo` по `PUT http://127.0.0.1:<controller_port>/configs?force=true` со случайным секретом (`controller_secret`), без перезапуска PowerShell-хелпера и без повторного окна UAC. Изменения `fallback_ports`, `app_rules` и `direct_programs` применяются немедленно, тогда как частые обновления **только** секции `direct_hosts` (`hosts`) ограничиваются окном `RELOAD_HOSTS_COOLDOWN_S = 15.0 с` (с пропуском идентичных JSON-конфигов), чтобы не сбрасывать активный сниффер и DoH-сессии `mihomo`.
 - **Флаг раздачи (Tethering / Hotspot):** настройка `allow_tethering` (`amneziawg.py` / `settings_manager.py`) управляет разрешением транзитного трафика подключённых устройств локальной сети / мобильного хотспота.
 
 ### 1.2. Двойной Главный узел и управляемые режимы (`chains_model.py`, `settings_manager.py`)
@@ -52,7 +55,10 @@ flowchart TD
 ### 1.3. Защита от самоперехвата (Hairpin Storm) и обход TUN для Резервных узлов (`gui.py`, `chains_model.py`)
 Для полного исключения рекурсивного попадания служебных прокси и фоновых проб обратно в `v2s-system` действуют три обязательных барьера:
 1. **Явное правило `PROCESS-PATH` для `bin\xray-direct.exe` (`gui._system_tun_spec`):** все прямые узлы запускаются отдельным бинарником `bin\xray-direct.exe` (`config_builder.ensure_direct_xray()`, с `sendThrough` на IP физического интерфейса). Полный путь к `xray-direct.exe` обязательно включается в `SystemTunSpec.direct_programs`, формируя правило `PROCESS-PATH,<...>\bin\xray-direct.exe,v2s-direct` в `runtime/system-tun/config.yaml` (тогда как обычный `bin\xray.exe` остаётся туннелируемым для узлов, которые намеренно идут через TUN).
-2. **Автоматическое включение Резервных цепочек в `tun_direct_plan` (`chains_model.py`):** пока системный TUN включён, `tun_direct_plan()` автоматически включает активные прокси (`_chain_sids`: Hop-1 VLESS, параллельные входы и мосты единиц) всех включённых резервных цепочек (`@reserve` при `parallel_nodes == True` и `@reserve2` при `reserve2.enabled == True`) в план прямого выхода мимо TUN — **за исключением** случая, когда на самой резервной цепочке явно включён режим `through_main: true` (`tun_bypass: false` без `parallel_main`). Это гарантирует, что `@reserve` и `@reserve2` никогда не зацикливаются через упавший `v2s-system`.
+2. **Автоматическое включение прямых, резервных и донорских VLESS-узлов в прямой набор (`gui._system_tun_direct`, `chains_model.tun_direct_plan`) со строгой изоляцией мостовых выходов (`LeakGuard`):**
+   - `chains_model.tun_direct_plan()` включает активные узлы (`_chain_sids`) включённых резервных цепочек (`@reserve` и `@reserve2`), кроме случаев, когда на резервной цепочке явно активирован `through_main: true` (`tun_bypass: false` без `parallel_main`).
+   - `VlessApp._system_tun_compute_direct_sids()` дополняет прямой набор для `bin\xray-direct.exe` (`v2s-direct`) подтверждёнными VLESS-узлами из `Главный узел - прямые` (`direct_set_sids`), кандидатами пулов `hop 1` включённых резервных цепочек, входными VLESS-донорами (`hop 1`) активных цепочек без явного `through_main`, узлами группы мостов (`bridge: true`), узлами с собственным `tun_bypass: true` и активными оперативными донорами (`runtime/mods/chains/state.json` `donor` / `par["0"]` / `units`). Это исключает лавину `connectex: actively refused` через `:1888` при рестарте Главного узла.
+   - При этом любые мостовые и зарезервированные выходные узлы (`on_bridge: true`, `chain_bridge`, активный `_bridge_port` / `bridgeVia`, целевой `node` служебной цепочки `on_bridge`, `exit_node`, `chain_reserve` / `hop_reserve`, несокетные звенья `hops[1:]` и входы цепочек с явным `through_main: true`) жёстко исключаются из `direct` и из `runtime/system_tun.json` `direct[]`, сохраняя инварианты `LeakGuard`.
 3. **Троттлинг проб и подавление `SelfRecovery` для простаивающих туннельных узлов (`gui.py`):**
    - Кэшируемый по штампу `settings.json` набор `_active_chain_sids()` содержит только прокси, **реально задействованные сейчас** во включённых цепочках (`needed()`), исключая спящие кандидаты из пулов и наборов.
    - Метод `ProxyInstance._is_idle_tun_node()` возвращает `True`, если системный TUN активен, узел работает в режиме `"tunnel"` (не прямой) и не обслуживает ни один закреплённый профиль (`System_Proxy`, `Work_Proxy`, `Telegram_Proxy`), ни активный мост/выход `On-Bridge`, ни узел из `_active_chain_sids()`.
@@ -78,6 +84,10 @@ stateDiagram-v2
 | --- | --- | --- | --- | --- |
 | **Временное отсутствие физического адаптера** (старт ОС, переподключение Wi-Fi, оффлайн) | `ERR_NO_EGRESS` (`"no_egress"`) / префикс `NO_EGRESS_ERROR_PREFIX` (`is_no_egress_error(st) == True`) | **Нет** (отказ до `ShellExecuteW(..., "runas", ...)`) | **Не инкрементируется (`tries` не растёт, `_system_tun_start_blocked` не ставится)** | `SYSTEM_TUN_NO_NET_RETRY_S = 15.0 с` + **мгновенное пробуждение** через `_system_tun_on_network_change()` при появлении/смене физического IP (`_check_network_route`) или `direct_probe` (`reason == "network"`) с инвалидацией кэша `amneziawg.invalidate_interface_cache()`; сообщение `ожидание сети` пишется в лог хоста **один раз** за эпизод |
 | **Реальный сбой запуска** (отказ UAC `rc == 5`, таймаут `START_WAIT = 30 с`, ошибка конфига/mihomo) | `""` (`is_no_egress_error(st) == False`) | **Да** (или критическая ошибка конфигурации) | Инкрементирует `_system_tun_tries`; при `>= SYSTEM_TUN_START_TRIES` (`2`) ставит `_system_tun_start_blocked` | `SYSTEM_TUN_RETRY_S = 60.0 с` до блокировки; после блокировки смена сети **НЕ** снимает замок (исключает спам UAC); разблокируется только вручную (`system_tun_retry()`), сменой настроек TUN или переключением `tun_allow_tethering_adapters` |
+
+При каждом вызове `_system_tun_on_network_change()` (смена физического IP адаптера или обнаружение новой сети в `direct_probe`) хост также:
+- атомарно записывает текущий UNIX-штамп (`float`) в `runtime/mods/chains/net_changed.ts` (создавая родительские каталоги и молча перехватывая ошибки ввода-вывода), чтобы `chains_watcher` немедленно сбросил backoff и в первую очередь восстановил Главный и Резервные узлы;
+- немедленно запускает проверку маршрута по событию `NotifyAddrChange` / `NotifyRouteChange` (`after(0, _check_network_route)`), сбрасывает паузу ребинда (`_system_tun_restart_at`) для прямых и донорских прокси Главного/Резервных узлов и ставит их первыми в очередь опроса и перезапуска (`_system_tun_prioritize_instances` в `restart_proxies_throttled`, `_start_status_sweep` и `_system_tun_probe_tick`) впереди десятков второстепенных прокси.
 
 ---
 
@@ -137,3 +147,42 @@ stateDiagram-v2
 - **GIVEN** физический адаптер активен, и пользователь дважды отклоняет запрос UAC (`error_code == ""`)
 - **WHEN** срабатывает `SYSTEM_TUN_START_TRIES = 2` и позже происходит смена Wi-Fi (`192.168.1.199 -> 10.87.42.181`)
 - **THEN** `_system_tun_start_blocked` остаётся установленным, `_system_tun_on_network_change()` возвращает `False`, и повторное окно UAC не показывается до явного `system_tun_retry()` или изменения настроек TUN
+
+---
+
+### Requirement: Fallback `proxy-group` for `v2s-main` & Hosts-Only `reload()` Cooldown
+1. `SystemTunSpec` SHALL принимать `fallback_ports: list[int] = []`. При пустом списке (или отсутствии валидных портов, отличных от `socks_port`) `system_tun.build_config()` MUST оставлять `v2s-main` одиночным прокси `socks5` на `127.0.0.1:<socks_port>` без секции `proxy-groups`.
+2. При наличии валидных уникальных портов в `fallback_ports` (`!= socks_port`) `system_tun.build_config()` MUST создавать прокси `v2s-main-primary` (`socks_port`) и `v2s-main-fb-1..N` (`fallback_ports`), а также `proxy-group` `v2s-main` типа `fallback` (`proxies: ["v2s-main-primary", "v2s-main-fb-1", ...]`, `url: "http://www.gstatic.com/generate_204"`, `interval: 10`, `timeout: 3000`, `lazy: false`), через которую маршрутизируются и `MATCH,v2s-main`, и DoH `nameserver` (`#v2s-main`).
+3. `VlessApp._system_tun_spec()` MUST собирать до `3` живых локальных портов из включённых резервных цепочек (`@reserve`, `@reserve2` без явного `through_main`) и второго Главного узла (`main2_enabled`, исключая `active_port`) и передавать их в `fallback_ports`.
+4. `SystemTunManager.reload()` MUST поддерживать горячее обновление `fallback_ports` без UAC-перезапуска и подавлять повторные перезагрузки `mihomo` в течение `RELOAD_HOSTS_COOLDOWN_S = 15.0 с`, когда изменился **только** непустой раздел `direct_hosts` (`hosts`), но MUST применять изменения `fallback_ports`, `app_rules` и `direct_programs` немедленно.
+
+#### Scenario: Бесшовное переключение трафика и DoH при рестарте основного порта `:1888`
+- **GIVEN** системный TUN работает с `socks_port = 1888` и живыми резервными портами `fallback_ports = [1914, 1889]`
+- **WHEN** вызывается `system_tun.build_config(spec)` (или горячий `reload(spec)`) и основной процесс цепочки на `:1888` кратковременно перезапускается
+- **THEN** в конфиге `mihomo` присутствует `fallback`-группа `v2s-main` по `["v2s-main-primary", "v2s-main-fb-1", "v2s-main-fb-2"]`, а правило `MATCH,v2s-main` и DoH-резолверы `#v2s-main` уходят через живой резерв `:1914` без отказа соединений
+
+#### Scenario: Подавление шторма горячих перезагрузок `mihomo` на мелких обновлениях `direct_hosts`
+- **GIVEN** `SystemTunManager.reload()` только что обновил конфиг `mihomo` (`t = 100.0 с`)
+- **WHEN** через `3 с` (`t = 103.0 с < 115.0 с`) поступает `reload()` только с обновлённым `direct_hosts`, а через `1 с` (`t = 104.0 с`) поступает `reload()` с новым `fallback_ports = [1914]`
+- **THEN** первый `hosts`-only запрос откладывается без HTTP `PUT` к контроллеру `mihomo`, а второй запрос с изменённым `fallback_ports` немедленно отправляет новый конфиг в `mihomo`
+
+---
+
+### Requirement: Fast Network-Change Signal (`net_changed.ts`) & Main/Reserve Proxy Prioritization
+1. `VlessApp._system_tun_on_network_change()` MUST атомарно записывать текущий UNIX-штамп (`float`) в `runtime/mods/chains/net_changed.ts` (создавая родительские каталоги и перехватывая любые ошибки ввода-вывода), сохраняя прежнее поведение пробуждения `ERR_NO_EGRESS` и защиту от повторного показа UAC при `_system_tun_start_blocked`.
+2. При смене физической сети хост MUST сбрасывать паузу ребинда (`_system_tun_restart_at`) для прямых и донорских прокси Главного и Резервных узлов и ставить их в начало очереди перезапуска (`restart_proxies_throttled`), опроса здоровья и прямой пробы впереди остальных прокси.
+
+#### Scenario: Переключение Wi-Fi при 35+ запущенных второстепенных прокси
+- **GIVEN** запущены 35 обычных прокси и прямые/донорские узлы Главного и Резервного узлов (`M_HOP`, `R_HOP`, `D_DONOR`), физический IP меняется `192.168.1.10 -> 10.0.0.25`
+- **WHEN** вызывается `_system_tun_on_network_change("192.168.1.10", "10.0.0.25")` и `restart_proxies_throttled()`
+- **THEN** файл `runtime/mods/chains/net_changed.ts` содержит свежий `float`-штамп времени без остаточных `.tmp`-файлов, а `M_HOP`, `R_HOP` и `D_DONOR` перезапускаются в первой волне раньше всех 35 второстепенных прокси
+
+---
+
+### Requirement: Direct & Donor VLESS Bypass via `xray-direct.exe` with Strict LeakGuard Exit Exclusion
+`VlessApp._system_tun_direct()` (и запись `runtime/system_tun.json` в `_system_tun_state()`) MUST включать в прямой набор (`bin\xray-direct.exe` / `v2s-direct`) проверенные VLESS-узлы из `Главный узел - прямые`, кандидатов `hop 1` включённых резервных цепочек, входных VLESS-доноров (`hop 1`) цепочек без явного `through_main`, активных оперативных доноров из `state.json`, VLESS-мосты (`bridge: true`) и узлы с `tun_bypass: true`, но MUST жёстко исключать любые мостовые и зарезервированные выходы (`on_bridge`, `chain_bridge`, `_bridge_port`, `bridgeVia`, целевой `node` цепочки `on_bridge`, `exit_node`, `chain_reserve` / `hop_reserve`, несокетные `hops[1:]` и входы цепочек с явным `through_main: true`).
+
+#### Scenario: Защита донорских VLESS от петли через `:1888` без утечки мостовых выходов в `LeakGuard`
+- **GIVEN** системный TUN включён на `:1888`, `V_HOP1_DONOR` служит входным мостом цепочки `On-Bridge · E_OB_SVC`, `V_MEM_DONOR` выдан оперативным донором Главному узлу в `state.json`, а `E_OB_SVC` и `E_ON_BRIDGE` являются мостовыми выходными узлами
+- **WHEN** вычисляется `VlessApp._system_tun_direct()` и формируется `runtime/system_tun.json`
+- **THEN** `V_HOP1_DONOR` и `V_MEM_DONOR` входят в `direct` (получают `bin\xray-direct.exe` + `sendThrough = "auto"` и разрешаются в `LeakGuard` `direct[]`), а `E_OB_SVC` и `E_ON_BRIDGE` отсутствуют и в `direct`, и в `LeakGuard` `direct[]`

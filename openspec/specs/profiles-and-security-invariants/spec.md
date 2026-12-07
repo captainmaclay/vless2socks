@@ -31,6 +31,13 @@
 - **Рабочие пространства (`workspaces.py`):** сужают область видимости групп и узлов в Обзоре и в `Watcher`; удаление прокси внутри `WorkSpace` лишь исключает его из подборки, не стирая сам инстанс из `instances.json`.
 - **Авто-ротация `Watcher` (`auto_rotation.py`, `server_health.py`):** поддерживает пул лучших по рейтингу и задержке `N` VLESS + `M` AmneziaWG узлов активного `WorkSpace` (по умолчанию `15 + 5`) плюс все обязательные сервисные узлы (`System_Proxy`, `Work_Proxy`, `Telegram_Proxy`, `Bridge`, активные хопы цепочек), автоматически заменяя деградировавшие узлы.
 
+### 1.4. Dual-Host Compatibility (`vless2socks` & `vless2socksLite`)
+Один и тот же каталог `mods/profiles/` переносится без правок между **`vless2socks`** (Full) и **`vless2socksLite`** (Lite) и может работать одновременно на обеих копиях хоста без конфликтов:
+- **Порт управления и IPC хоста:** клиент хоста (`host_api.py`, `profiles_console.py`, `vendor_c_accounts.py`) всегда использует `vless2socks.ipc_server.DEFAULT_IPC_PORT` (`10199` на Full, `10299` на Lite). Собственный контрольный порт мода вычисляется как `env_port(mod_port_var("profiles"), DEFAULT_IPC_PORT - 1)` → **`10198`** на Full и **`10298`** на Lite (с приоритетом переменной окружения `V2SLITE_MOD_PORT_PROFILES` → `V2S_MOD_PORT_PROFILES`), а неизменённый `manifest.json` (`"control_port": 10198`) автоматически сдвигается хостом Lite в `10298`.
+- **Динамический бренд и изоляция UI/таскбара:** `host_api.HOST_NAME` определяется по `IPC_PORT_VAR` / `DEFAULT_IPC_PORT` (`"vless2socksLite"` на Lite, `"vless2socks"` на Full) и используется в `AppUserModelID` (`<HOST_NAME>.ProfilesConsole`), заголовке Tk-окна (`Пульт профилей - <HOST_NAME>`), трее (`<HOST_NAME>-profiles`), кнопке возврата и статусах.
+- **Автономность без `APP_DIR/new_claude/`:** шаблоны промптов (`mods/profiles/prompts/*.md`), скрипт проверки IP перед запуском (`mods/profiles/verify_and_notify.py`, использующий IPC `NODE_LIST` в приоритете над `instances.json`) и встроенные фолбэки сканера хвостов (`profile_tails.py`: ярлыки, Credential Manager, `sources.json`, дистрибутив/пользователь WSL, `BACKUP_ROOT` от `backup_manager.DEFAULT_BACKUP_DIR`) подхватываются автоматически при отсутствии `APP_DIR/new_claude/`.
+- **Политика Zero-Export:** мод `mods/profiles/` никогда не запрашивает `NODE_CONF` и не читает сырые VLESS/AWG URL, ключи или UUID — вся работа с узлами идёт по метаданным `NODE_LIST` (`sid`, `port`, `name`, `ip`, `country`, `server_key`, `on_bridge`).
+
 ---
 
 ## Requirements
@@ -62,3 +69,13 @@
 - **GIVEN** настроены профили `SystemProfile`, цепочки и 60-дневная история IP
 - **WHEN** создаётся зашифрованный `.hbak` (AES-256-GCM, 600 000 итераций PBKDF2) и восстанавливается на чистом состоянии
 - **THEN** все инстансы, цепочки, `system_profiles.json` и `ip_history.json` полностью восстанавливаются, а модам рассылается событие `EVENT backup_restored`
+
+---
+
+### Requirement: Dual-Host Portability & Self-Contained Operation
+Каталог `mods/profiles/` SHALL без модификаций работать в обоих хостах (`vless2socks` и `vless2socksLite`), автоматически изолируя контрольный порт (`DEFAULT_IPC_PORT - 1`), `AppUserModelID`, заголовки окон/трея и сохраняя полную работоспособность при отсутствии `APP_DIR/new_claude/`.
+
+#### Scenario: Подключение `mods/profiles/` к `vless2socksLite` при одновременно работающем `vless2socks`
+- **GIVEN** `vless2socks` запущен на IPC `10199` с модом `profiles` на контрольном порту `10198`, а тот же каталог `mods/profiles/` скопирован в `vless2socksLite` (IPC `10299`, без каталога `new_claude/`)
+- **WHEN** `vless2socksLite` запускает мод `profiles`
+- **THEN** мод занимает контрольный порт `10298`, использует `AppUserModelID = "vless2socksLite.ProfilesConsole"` и заголовок `"Пульт профилей - vless2socksLite"`, подключается строго к IPC `10299`, а диалоги промптов (`repin`, `install`, `delete`, `tails`), проверка IP (`verify_and_notify.py`) и сканер хвостов (`profile_tails.py`) работают через встроенные фолбэки `mods/profiles/` без `FileNotFoundError` и `ModuleNotFoundError`

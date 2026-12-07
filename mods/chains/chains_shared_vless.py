@@ -19,8 +19,10 @@ Provides:
 
 from __future__ import annotations
 
+import json
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 import chains_model
@@ -29,6 +31,116 @@ DEFAULT_CONVERGE_HOLD_S = 10.0
 DEFAULT_STAGGER_S = 15.0
 DEFAULT_SWITCH_TIMEOUT_S = 30.0
 DEFAULT_RESERVE_STABLE_SIGNAL_S = 15.0
+SHARED_VLESS_CONVERGE_POST_PICK_COOLDOWN_S = 180.0
+DEFAULT_POST_PICK_COOLDOWN_S = SHARED_VLESS_CONVERGE_POST_PICK_COOLDOWN_S
+
+_ROT_CACHE: dict[str, Any] = {"path": None, "mtime": None, "started": set(), "active": set()}
+_ROT_LOCK = threading.Lock()
+
+
+def _node_port(node: dict) -> int:
+    try:
+        if node.get("port") not in (None, ""):
+            return int(node["port"])
+        return int(str(node.get("listen", "")).rsplit(":", 1)[1])
+    except (IndexError, ValueError, TypeError):
+        return 0
+
+
+def _is_rotation_dropped(sid: str) -> bool:
+    """True when Auto-Rotation started `sid` earlier and subsequently dropped it from the active rotation set."""
+    if not sid:
+        return False
+    try:
+        import auto_rotation
+        if not auto_rotation.is_enabled():
+            return False
+        mem_state = getattr(auto_rotation, "_STATE", None)
+        if mem_state is not None:
+            started_mem = set(getattr(mem_state, "started", None) or ())
+            if sid in started_mem:
+                scopes_mem = getattr(mem_state, "scopes", None) or {}
+                active_mem = {
+                    str(m)
+                    for sc in scopes_mem.values() if isinstance(sc, dict)
+                    for m in (
+                        [x for lst in (sc.get("members") or {}).values() if isinstance(lst, list) for x in lst]
+                        + list((sc.get("pending") or {}).keys())
+                    )
+                    if m
+                }
+                if sid not in active_mem:
+                    return True
+        path = Path(auto_rotation.state_path())
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        return False
+    with _ROT_LOCK:
+        if _ROT_CACHE["path"] != str(path) or _ROT_CACHE["mtime"] != mtime:
+            started: set[str] = set()
+            active: set[str] = set()
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    started = {str(s) for s in (raw.get("started") or ()) if s}
+                    for sc in (raw.get("scopes") or {}).values():
+                        if not isinstance(sc, dict):
+                            continue
+                        for lst in (sc.get("members") or {}).values():
+                            if isinstance(lst, list):
+                                active.update(str(x) for x in lst if x)
+                        for p_sid in (sc.get("pending") or {}):
+                            if p_sid:
+                                active.add(str(p_sid))
+            except (OSError, ValueError):
+                started, active = set(), set()
+            _ROT_CACHE.update(path=str(path), mtime=mtime, started=started, active=active)
+        return sid in _ROT_CACHE["started"] and sid not in _ROT_CACHE["active"]
+
+
+def _is_target_node_healthy_for_converge(nodes: Any, target_sid: str) -> bool:
+    """Verify `target_sid` is present in current `nodes`, running, not transitioning,
+    not unhealthy/failed, and not paused/held or dropped by rotation."""
+    sid = str(target_sid or "").strip()
+    if not sid or not nodes:
+        return False
+    node = next((n for n in (nodes or ()) if isinstance(n, dict) and str(n.get("sid") or "") == sid), None)
+    if node is None:
+        return False
+    if not bool(node.get("running")) or bool(node.get("transitioning")):
+        return False
+    if ("port" in node or "listen" in node) and _node_port(node) <= 0:
+        return False
+    if node.get("healthy") is False or node.get("ok") is False:
+        return False
+    if bool(node.get("error")) or bool(node.get("failed")):
+        return False
+    if any(bool(node.get(k)) for k in (
+        "paused", "watcher_paused", "hold", "watcher_hold",
+        "dropped", "rotation_dropped", "rotation_drop",
+    )):
+        return False
+    if node.get("in_rotation") is False:
+        return False
+    rot_status = str(node.get("rotation") or "").strip().lower()
+    if rot_status in ("dropped", "drop", "gone", "stopping", "stopped", "paused"):
+        return False
+    try:
+        if chains_model.watcher_hold(sid):
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if chains_model.reserved_of(node) or chains_model.chain_bridge_of(node):
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    if _is_rotation_dropped(sid):
+        return False
+    return True
 
 
 def _now_text() -> str:
@@ -61,6 +173,8 @@ class SharedVlessCoordinator:
         self._stable_since: dict[str, float] = {}
         self._stable_since_text: dict[str, str] = {}
         self._signals: dict[str, dict[str, Any]] = {}
+        # Post-autopick / restart cooldown timestamps per chain:
+        self._last_pick_at: dict[str, float] = {}
         self._seq = 0
 
     # ── inspection properties ──
@@ -135,6 +249,27 @@ class SharedVlessCoordinator:
                     times.append(float(sig["since"]))
         return min(times) if times else None
 
+    # ── post-autopick / restart cooldown tracking ──
+    def note_pick(self, cid: str, now: Optional[float] = None) -> None:
+        """Record that `cid` just auto-picked or restarted so `shared_vless_converge` cools down."""
+        cid_s = str(cid or "")
+        if not cid_s:
+            return
+        t = self.clock() if now is None else float(now)
+        with self._lock:
+            self._last_pick_at[cid_s] = t
+
+    def last_pick_at(self, cid: str) -> Optional[float]:
+        with self._lock:
+            return self._last_pick_at.get(str(cid or ""))
+
+    def clear_pick_cooldown(self, cid: str = "") -> None:
+        with self._lock:
+            if cid:
+                self._last_pick_at.pop(str(cid), None)
+            else:
+                self._last_pick_at.clear()
+
     # ── gradual / staggered switching gate ──
     def _can_start_locked(
         self,
@@ -148,15 +283,29 @@ class SharedVlessCoordinator:
         stagger_s: Optional[float] = None,
         switch_timeout_s: Optional[float] = None,
         is_main: bool = False,
+        destructive: bool = False,
+        post_pick_cooldown_s: Optional[float] = None,
+        nodes: Optional[list] = None,
     ) -> tuple[bool, str]:
         hold_s = _const("SHARED_VLESS_CONVERGE_HOLD_S", DEFAULT_CONVERGE_HOLD_S) if e2e_hold_s is None else float(e2e_hold_s)
         stag_s = _const("SHARED_VLESS_STAGGER_S", DEFAULT_STAGGER_S) if stagger_s is None else float(stagger_s)
         to_s = _const("SHARED_VLESS_SWITCH_TIMEOUT_S", DEFAULT_SWITCH_TIMEOUT_S) if switch_timeout_s is None else float(switch_timeout_s)
+        cooldown_s = (
+            _const("SHARED_VLESS_CONVERGE_POST_PICK_COOLDOWN_S", SHARED_VLESS_CONVERGE_POST_PICK_COOLDOWN_S)
+            if post_pick_cooldown_s is None else float(post_pick_cooldown_s)
+        )
 
         if not cid or not target_sid:
             return False, "invalid_target"
+        if is_main and destructive and chain_e2e_ok:
+            return False, "skip_destructive_on_main"
         if not chain_e2e_ok:
             return False, "chain_not_e2e_ready"
+        if nodes is not None and not _is_target_node_healthy_for_converge(nodes, target_sid):
+            return False, "target_unhealthy"
+        last_pick = self._last_pick_at.get(cid)
+        if chain_e2e_ok and last_pick is not None and cooldown_s > 0.0 and (t - last_pick) < cooldown_s:
+            return False, "post_pick_cooldown"
         if target_e2e_since is None or (t - float(target_e2e_since)) < hold_s:
             return False, "e2e_hold"
 
@@ -194,6 +343,9 @@ class SharedVlessCoordinator:
         stagger_s: Optional[float] = None,
         switch_timeout_s: Optional[float] = None,
         is_main: bool = False,
+        destructive: bool = False,
+        post_pick_cooldown_s: Optional[float] = None,
+        nodes: Optional[list] = None,
     ) -> tuple[bool, str]:
         """Gate for starting a gradual convergence switch of Main/Reserve chain `cid` onto `target_sid`.
         Never blindly auto-confirms an in-flight switch from stale `states[other_cid]['ok']`; an in-flight
@@ -205,7 +357,8 @@ class SharedVlessCoordinator:
                 str(cid or ""), str(target_sid or ""), t,
                 chain_e2e_ok=chain_e2e_ok, target_e2e_since=target_e2e_since,
                 e2e_hold_s=e2e_hold_s, stagger_s=stagger_s, switch_timeout_s=switch_timeout_s,
-                is_main=is_main,
+                is_main=is_main, destructive=destructive,
+                post_pick_cooldown_s=post_pick_cooldown_s, nodes=nodes,
             )
 
     def try_begin_switch(
@@ -222,6 +375,9 @@ class SharedVlessCoordinator:
         stagger_s: Optional[float] = None,
         switch_timeout_s: Optional[float] = None,
         is_main: bool = False,
+        destructive: bool = False,
+        post_pick_cooldown_s: Optional[float] = None,
+        nodes: Optional[list] = None,
     ) -> tuple[bool, str]:
         """Atomically check the gradual switch gate and mark `cid` in-flight under a single lock."""
         del states
@@ -232,7 +388,8 @@ class SharedVlessCoordinator:
                 cid_s, sid_s, t,
                 chain_e2e_ok=chain_e2e_ok, target_e2e_since=target_e2e_since,
                 e2e_hold_s=e2e_hold_s, stagger_s=stagger_s, switch_timeout_s=switch_timeout_s,
-                is_main=is_main,
+                is_main=is_main, destructive=destructive,
+                post_pick_cooldown_s=post_pick_cooldown_s, nodes=nodes,
             )
             if not ok:
                 return False, why
@@ -355,6 +512,7 @@ class SharedVlessCoordinator:
             self._stable_since.pop(cid, None)
             self._stable_since_text.pop(cid, None)
             self._signals.pop(cid, None)
+            self._last_pick_at.pop(cid, None)
             if self._in_flight is not None and self._in_flight.get("cid") == cid:
                 self._in_flight = None
 
@@ -374,6 +532,7 @@ class SharedVlessCoordinator:
             self._stable_since.clear()
             self._stable_since_text.clear()
             self._signals.clear()
+            self._last_pick_at.clear()
             self._in_flight = None
             self._last_switch_at = None
             self._last_switch_is_main = False

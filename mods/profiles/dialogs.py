@@ -367,7 +367,7 @@ class Dialogs:
         if lnk is None:
             self.log(f"🧩 Profile-{pid}: {name} not found in the shortcut folders")
             if self.show:
-                messagebox.showwarning("vless2socks", t("sp_shortcut_missing", name=name), parent=self.master())
+                messagebox.showwarning(host_api.HOST_NAME, t("sp_shortcut_missing", name=name), parent=self.master())
             return None
         if str(kind).lower() == "cli":
             try:
@@ -383,7 +383,7 @@ class Dialogs:
         except OSError as e:
             self.log(f"🧩 Profile-{pid}: {name}: {e}")
             if self.show:
-                messagebox.showerror("vless2socks", f"{name}: {e}", parent=self.master())
+                messagebox.showerror(host_api.HOST_NAME, f"{name}: {e}", parent=self.master())
         return name
 
     def chrome(self, pid: int) -> None:

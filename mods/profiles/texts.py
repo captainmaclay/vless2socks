@@ -11,12 +11,17 @@ from typing import Any, Callable, Optional
 
 LANGS = ("ru", "en")
 
+try:
+    from host_api import HOST_NAME as _HOST_NAME
+except Exception:
+    _HOST_NAME = "vless2socks"
+
 TEXTS: dict[str, dict[str, str]] = {
     "ru": {
         "tag_attach": "🧩 Прикрепить к SystemProfile…",
         "node_menu_title": "🧩 SystemProxy :{port}",
         "node_menu_open_console": "🧩 Показать в пульте",
-        "err_host_down": "vless2socks не запущен - список узлов недоступен",
+        "err_host_down": f"{_HOST_NAME} не запущен - список узлов недоступен",
         "err_title": "Пульт профилей",
         "bulk_wsl_gui": "⬆ GUI_WSL",
         "bulk_delete": "🗑",
@@ -26,13 +31,13 @@ TEXTS: dict[str, dict[str, str]] = {
         "services_restarted": "Перезапущено: {which}",
         "backup_restored": "Восстановлен бэкап - данные профилей перечитаны",
         "no_such_node": "нет узла на порту :{port}",
-        "wsl_via_host": "WSL перезапускается в vless2socks…",
+        "wsl_via_host": f"WSL перезапускается в {_HOST_NAME}…",
     },
     "en": {
         "tag_attach": "🧩 Pin to a SystemProfile…",
         "node_menu_title": "🧩 SystemProxy :{port}",
         "node_menu_open_console": "🧩 Show in the console",
-        "err_host_down": "vless2socks is not running - no node list",
+        "err_host_down": f"{_HOST_NAME} is not running - no node list",
         "err_title": "Profiles console",
         "bulk_wsl_gui": "⬆ GUI_WSL",
         "bulk_delete": "🗑",
@@ -42,7 +47,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "services_restarted": "Restarted: {which}",
         "backup_restored": "Backup restored - profile data re-read",
         "no_such_node": "no node on port :{port}",
-        "wsl_via_host": "WSL is being restarted by vless2socks…",
+        "wsl_via_host": f"WSL is being restarted by {_HOST_NAME}…",
     },
 }
 
