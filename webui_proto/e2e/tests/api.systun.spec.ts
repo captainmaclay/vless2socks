@@ -164,6 +164,7 @@ const D = "/api/settings/system_tun/direct";
 
 test("direct set: empty -> error, no main node chain; add / remove by hand; bad requests", async ({ request }) => {
   await request.post("/api/sandbox/reset");
+  await request.put("/api/settings/system_tun", { data: { mode: "manual" } });
   let s = await (await request.get("/api/settings/system_tun")).json();
   const had = s.chain as string | null;   // the sandbox is a copy: the main node chain may already be there (made live)
   for (const n of (s.direct_set as DSet).nodes) await request.delete(`${D}/${encodeURIComponent(n.sid)}`);   // a copied non-empty set

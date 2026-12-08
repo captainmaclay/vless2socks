@@ -640,11 +640,182 @@ def run_webui(argv: list[str]) -> int:
     return int(rc or 0)
 
 
+def _load_mod_cli_module():
+    """Load ``tools/mod_cli.py`` in dev or frozen builds; return None if unavailable."""
+    try:
+        from tools import mod_cli as _mc
+        return _mc
+    except ImportError:
+        pass
+    import importlib.util
+    candidates = [Path(__file__).resolve().parent / "tools" / "mod_cli.py"]
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.insert(0, exe_dir / "tools" / "mod_cli.py")
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.insert(0, Path(meipass) / "tools" / "mod_cli.py")
+    for cand in candidates:
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("vless2socks_mod_cli", cand)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    return None
+
+
+def _run_mod_cli_fallback(rest: list[str]) -> int:
+    """Frozen fallback delegating directly to ``vless2socks.mod_package`` if ``tools/mod_cli.py`` is absent."""
+    import os
+    from vless2socks.mod_package import (
+        DEFAULT_PKG_DIR,
+        SUPPORTED_MODS,
+        ModPackageError,
+        backup_mod_settings,
+        import_mod_settings,
+        install_mod_package,
+        list_mods,
+        pack_mod,
+        resolve_package_path,
+        uninstall_mod,
+        verify_mod_package,
+    )
+    from vless2socks.paths import APP_DIR
+
+    as_json = "--json" in rest
+    p = argparse.ArgumentParser(prog="vless2socks --mod-cli")
+    p.add_argument("--app-dir", default=str(APP_DIR))
+    p.add_argument("--json", action="store_true")
+    sub = p.add_subparsers(dest="command", required=True)
+    p_ls = sub.add_parser("list")
+    p_ls.add_argument("--app-dir", default=argparse.SUPPRESS)
+    p_ls.add_argument("--no-ping", action="store_true")
+    p_ls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_pk = sub.add_parser("pack")
+    p_pk.add_argument("mod")
+    p_pk.add_argument("--app-dir", default=argparse.SUPPRESS)
+    p_pk.add_argument("--out", default=None)
+    p_pk.add_argument("--version", default=None)
+    p_pk.add_argument("--verify", action="store_true")
+    p_pk.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_vf = sub.add_parser("verify")
+    p_vf.add_argument("package")
+    p_vf.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_in = sub.add_parser("install")
+    p_in.add_argument("target")
+    p_in.add_argument("--app-dir", default=argparse.SUPPRESS)
+    p_in.add_argument("--pkg-dir", default=None)
+    p_in.add_argument("--host-app", default=None)
+    p_in.add_argument("--force", action="store_true", default=True)
+    p_in.add_argument("--no-force", dest="force", action="store_false")
+    p_in.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_un = sub.add_parser("uninstall")
+    p_un.add_argument("mod")
+    p_un.add_argument("--app-dir", default=argparse.SUPPRESS)
+    p_un.add_argument("--keep-data", dest="keep_data", action="store_true", default=True)
+    p_un.add_argument("--purge-data", dest="keep_data", action="store_false")
+    p_un.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_bk = sub.add_parser("backup")
+    p_bk.add_argument("mod")
+    p_bk.add_argument("--out", required=True)
+    p_bk.add_argument("--app-dir", default=argparse.SUPPRESS)
+    p_bk.add_argument("--password", default="")
+    p_bk.add_argument("--password-env", default=None)
+    p_bk.add_argument("--source-app", default=None)
+    p_bk.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_im = sub.add_parser("import")
+    p_im.add_argument("file")
+    p_im.add_argument("--mod", default="all")
+    p_im.add_argument("--app-dir", default=argparse.SUPPRESS)
+    p_im.add_argument("--mode", default="merge")
+    p_im.add_argument("--password", default="")
+    p_im.add_argument("--password-env", default=None)
+    p_im.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    try:
+        args = p.parse_args(rest)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    try:
+        cmd = args.command
+        app_dir = Path(args.app_dir).resolve()
+        if cmd == "list":
+            res = list_mods(app_dir, check_running=not args.no_ping)
+        elif cmd == "pack":
+            res = pack_mod(args.mod, app_dir, Path(args.out).resolve() if args.out else DEFAULT_PKG_DIR, version=args.version)
+            if args.verify:
+                res["verified"] = (
+                    {m: verify_mod_package(v["output"]) for m, v in res["packages"].items()}
+                    if args.mod == "all"
+                    else verify_mod_package(res["output"])
+                )
+        elif cmd == "verify":
+            res = verify_mod_package(Path(args.package).resolve())
+        elif cmd == "install":
+            pkg_dir = Path(args.pkg_dir).resolve() if args.pkg_dir else None
+            if args.target.strip().lower() == "all":
+                items = {}
+                for mid in SUPPORTED_MODS:
+                    pkg = resolve_package_path(mid, pkg_dir=pkg_dir, app_dir=app_dir)
+                    items[mid] = install_mod_package(pkg, app_dir, host_app=args.host_app, force=args.force)
+                res = {"ok": True, "installed": list(items.keys()), "results": items}
+            else:
+                pkg = resolve_package_path(args.target, pkg_dir=pkg_dir, app_dir=app_dir)
+                res = install_mod_package(pkg, app_dir, host_app=args.host_app, force=args.force)
+        elif cmd == "uninstall":
+            res = uninstall_mod(args.mod, app_dir, keep_data=args.keep_data)
+        elif cmd == "backup":
+            if args.password_env:
+                pwd = os.environ.get(args.password_env)
+                if pwd is None:
+                    raise ModPackageError(f"Переменная окружения пароля не задана: {args.password_env}", code="password_required")
+            else:
+                pwd = args.password
+            res = backup_mod_settings(args.mod, app_dir, out_path=Path(args.out).resolve(), password=pwd, source_app=args.source_app)
+        elif cmd == "import":
+            if args.password_env:
+                pwd = os.environ.get(args.password_env)
+                if pwd is None:
+                    raise ModPackageError(f"Переменная окружения пароля не задана: {args.password_env}", code="password_required")
+            else:
+                pwd = args.password
+            res = import_mod_settings(Path(args.file).resolve(), app_dir, mod_id=args.mod, mode=args.mode, password=pwd)
+        else:
+            return 2
+    except ModPackageError as exc:
+        if args.json or as_json:
+            print(json.dumps({"ok": False, "error": str(exc), "code": exc.code}, ensure_ascii=False), file=sys.stderr)
+        else:
+            print(f"Error [{exc.code}]: {exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def run_mod_cli(argv: list[str]) -> int:
+    """``--mod-cli <cmd> ...``: delegate to ``tools/mod_cli.py`` (or ``vless2socks.mod_package`` when frozen)."""
+    i = argv.index("--mod-cli")
+    rest = argv[:i] + argv[i + 1:]
+    if not getattr(sys, "frozen", False):
+        repo_root = str(Path(__file__).resolve().parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+    mod_cli = _load_mod_cli_module()
+    if mod_cli is not None and hasattr(mod_cli, "main"):
+        return int(mod_cli.main(rest) or 0)
+    return _run_mod_cli_fallback(rest)
+
+
 def main(argv: list[str] | None = None) -> int:
     # Первым делом — до любого print: имя профиля в ссылке вполне может
     # содержать эмодзи, а консоль Windows живёт в cp866/cp1251.
     configure_console()
     raw = list(sys.argv[1:] if argv is None else argv)
+    if "--mod-cli" in raw:                    # universal mod package & settings backup CLI
+        return run_mod_cli(raw)
     if "--webui" in raw:                      # the web UI of a tab (as gui.py "--mod"): no proxy, no GUI, no tray
         return run_webui(raw)
     args = build_parser().parse_args(argv)

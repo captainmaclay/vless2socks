@@ -11,9 +11,11 @@ emails are @example.com, prompts are short demo texts.
 from __future__ import annotations
 
 import copy
+import importlib.util
 import ipaddress
 import itertools
 import time
+from pathlib import Path
 from typing import Any
 
 from main_ui.ctx import HostError
@@ -417,4 +419,59 @@ def call(root: dict, op: str, args: dict) -> dict:   # noqa: C901 - one table of
         if job is None:
             raise HostError("нет такой задачи", "not_found")
         return {"job": {**_brief(job), "lines": list(job["lines"])}}
+    if op in ("backup_export", "SP_BACKUP_EXPORT"):
+        pb = _load_profiles_backup()
+        store_view = {
+            "version": 1,
+            "next_id": st["next_id"],
+            "profiles": [{k: v for k, v in p.items() if not k.startswith("_")} for p in st["profiles"]],
+            "retired": copy.deepcopy(st["retired"]),
+        }
+        try:
+            res = pb.export_profiles_data(
+                store_view,
+                password=str(args.get("password") or ""),
+                source_app="vless2socks",
+            )
+        except pb.ProfilesBackupError as e:
+            raise HostError(str(e), e.code) from None
+        return res
+    if op in ("backup_import", "SP_BACKUP_IMPORT"):
+        pb = _load_profiles_backup()
+        existing_view = {
+            "version": 1,
+            "next_id": st["next_id"],
+            "profiles": [{k: v for k, v in p.items() if not k.startswith("_")} for p in st["profiles"]],
+            "retired": copy.deepcopy(st["retired"]),
+        }
+        inst_by_id = {int(p["id"]): dict(p.get("_installed") or {"cli": False, "gui": False, "wslcli": False})
+                      for p in st["profiles"]}
+        try:
+            new_store, res = pb.import_profiles_data(
+                existing_view,
+                str(args.get("data_b64") or ""),
+                password=str(args.get("password") or ""),
+                mode=str(args.get("mode") or "merge"),
+                nodes=nodes,
+            )
+        except pb.ProfilesBackupError as e:
+            raise HostError(str(e), e.code) from None
+        st["profiles"] = [
+            {**p, "_installed": inst_by_id.get(int(p["id"]), {"cli": False, "gui": False, "wslcli": False})}
+            for p in new_store["profiles"]
+        ]
+        st["retired"] = list(new_store.get("retired") or [])
+        st["next_id"] = int(new_store.get("next_id") or 1)
+        return res
     raise HostError(f"нет операции {op}", "unknown_op")
+
+
+def _load_profiles_backup():
+    project_root = Path(__file__).resolve().parents[4]
+    mod_path = project_root / "mods" / "profiles" / "profiles_backup.py"
+    spec = importlib.util.spec_from_file_location("_v2s_sb_profiles_backup", mod_path)
+    if spec is None or spec.loader is None:
+        raise HostError("profiles_backup.py не найден", "mod_missing")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod

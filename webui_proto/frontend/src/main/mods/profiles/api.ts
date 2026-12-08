@@ -2,7 +2,7 @@
  * WEB <json> -> mods/profiles/web_api.py; sandbox: main_ui/sandbox/mod_profiles.py). */
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { errText, mget, mpatch, mpost, mput } from "../../api";
+import { ApiError, errText, mget, mpatch, mpost, mput } from "../../api";
 
 export type Kind = "cli" | "gui" | "wslcli" | "chrome" | "agy";
 export type Dot = "up" | "unhealthy" | "down" | "unknown";
@@ -25,6 +25,49 @@ export interface Candidate { sid: string; name: string; port: number; running: b
 export interface Repin {
   title: string; now: string; current: string; email: string; manual_ip: string; target: string; prompt: string;
   placeholder: string; install_head: string; install_prompt: string; install_text: string; warning: string;
+}
+
+export interface ProfilesBackupExportResult {
+  ok: boolean;
+  filename: string;
+  data_b64: string;
+  encrypted: boolean;
+  profiles_count: number;
+  source_app: string;
+  mock?: boolean;
+}
+export interface ProfilesBackupImportResult {
+  ok: boolean;
+  imported: number;
+  skipped: number;
+  replaced: number;
+  unbound_proxies: number[];
+  warnings: string[];
+  encrypted?: boolean;
+  source_app?: string;
+  pre_import_backup?: string;
+  mock?: boolean;
+}
+
+async function rawPost<T>(url: string, body: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    let code: string | undefined;
+    try {
+      const j = await res.json();
+      const d = j?.detail;
+      detail = typeof d === "string" ? d : typeof d?.detail === "string" ? d.detail : JSON.stringify(d ?? j);
+      const c = d?.code ?? j?.code;
+      if (typeof c === "string") code = c;
+    } catch { /* not json */ }
+    throw new ApiError(res.status, detail, code);
+  }
+  return (await res.json()) as T;
 }
 
 export const PROF_KEY = ["main", "mod_profiles"] as const;
@@ -61,6 +104,14 @@ export const api = {
   /** The separate Пульт профилей web view window (app_window.py --app profiles -> /profiles). */
   openWindow: () => mpost<{ started: boolean; mock?: boolean }>("/mods/profiles/window"),
   job: (id: string) => mget<{ job: JobBrief & { lines: string[] } }>(`${B}/jobs/${encodeURIComponent(id)}`),
+  backupExport: (password = "") =>
+    rawPost<ProfilesBackupExportResult>("/api/profiles/backup/export", { password }),
+  backupImport: (body: { data_b64: string; password?: string; mode: "merge" | "replace" }) =>
+    rawPost<ProfilesBackupImportResult>("/api/profiles/backup/import", {
+      data_b64: body.data_b64,
+      password: body.password ?? "",
+      mode: body.mode,
+    }),
 };
 
 export const useProfiles = () =>

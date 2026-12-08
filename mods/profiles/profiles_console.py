@@ -65,7 +65,7 @@ WATCH_S = 2.0                                   # mtime poll of system_profiles.
 
 APP_ID = f"{HOST_NAME}.ProfilesConsole"         # its own taskbar group (isolated per host brand)
 CONSOLE_PORT = env_port(mod_port_var("profiles"), DEFAULT_IPC_PORT - 1)   # 10198 Full / 10298 Lite
-CONTROL_MAX = 64 * 1024                         # longest control line read (ACTION <json>)
+CONTROL_MAX = 4 * 1024 * 1024                   # longest control line read (ACTION / WEB / IPC backup <json>)
 CONTROL_READ_S = 2.0                            # a client has this long to send its line
 CONTROL_SEND_S = 35.0                           # a relayed IPC reply may be big; the host waits up to 30 s
 UI_TICK_MS = 50                                 # how often the Tk thread takes work from the other threads

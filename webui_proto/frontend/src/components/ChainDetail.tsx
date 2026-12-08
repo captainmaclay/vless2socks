@@ -129,6 +129,14 @@ export function ChainDetail({ chain }: { chain: Chain }) {
             <span>{STATE_TEXT[chain.state ?? "unknown"]}</span>
             {chain.owner && (<><span>·</span><span>{T.owner(chain.owner)}</span></>)}
             {chain.service && !chain.system_tun && !chain.reserve_node && (<><span>·</span><Tip text={T.service_tip}><span className="text-peach">{T.service(serviceNode)}</span></Tip></>)}
+            {chain.topology_mode_label && (
+              <>
+                <span>·</span>
+                <span data-testid="chain-detail-topology-mode" data-mode={chain.topology_mode ?? undefined} className="rounded bg-primary/10 px-1.5 py-px font-medium text-primary">
+                  {chain.topology_mode_label}
+                </span>
+              </>
+            )}
             {chain.bridgeless && (<><span>·</span><Tip text={T.bridgeless_tip}><span data-testid="chain-detail-bridgeless" className="rounded bg-primary/15 px-1.5 py-px font-medium text-primary">{T.bridgeless_badge}</span></Tip></>)}
             {chain.standard && (<><span>·</span><span className="text-ok">{T.std_toggle_n(units.length || stdSubs + 1)}</span></>)}
             {chain.tun_bypass && !chain.system_tun && !(chain.bridgeless && (chain.hops[0]?.carrier ?? chain.hops[0]?.ref) === "@main") && (<><span>·</span><Tip text={T.bypass_tip}><span data-testid="chain-detail-direct" className="text-peach">↗ {T.bypass}{data?.system_tun?.enabled ? "" : ` (${T.bypass_off_note})`}</span></Tip></>)}
@@ -466,10 +474,11 @@ function HopRow({ chain, h }: { chain: Chain; h: Hop }) {
         {h.error && <div className="text-[11px] text-dead">{h.error}</div>}
       </td>
       <td className="px-2 py-2 whitespace-nowrap text-purple">
-        {h.carrier || h.ref === "@main" || h.ref === "@reserve" || h.ref === "@reserve2"
-          ? ((h.carrier || h.ref) === "@main" ? "TUN" : (h.carrier || h.ref) === "@reserve2" ? "‖ Резерв 2" : "‖ Резерв")
+        {h.carrier || h.ref === "@main" || h.ref === "@main2" || h.ref === "@reserve" || h.ref === "@reserve2"
+          ? ((h.carrier || h.ref) === "@main" ? "TUN" : (h.carrier || h.ref) === "@main2" ? "TUN 2" : (h.carrier || h.ref) === "@reserve2" ? "‖ Резерв 2" : "‖ Резерв")
           : chain.service && h.index === 0 ? "🌉 мост" : protoTitle(h.type ?? "")}
-        {(h.socket || h.carrier || h.ref === "@main" || h.ref === "@reserve" || h.ref === "@reserve2") && h.port ? <span className="ml-1 font-mono text-[11px] text-muted-foreground">:{h.port}</span> : null}
+        {(h.socket || h.carrier || h.ref === "@main" || h.ref === "@main2" || h.ref === "@reserve" || h.ref === "@reserve2") && h.port ? <span className="ml-1 font-mono text-[11px] text-muted-foreground">:{h.port}</span> : null}
+        {h.mode_label && <div data-testid="hop-row-mode" className="mt-0.5 text-[10.5px] font-medium text-primary/90">{h.mode_label}</div>}
       </td>
       <td className="px-2 py-2"><span className="inline-flex items-center gap-1"><HopFlags hop={h} /><NextSetNodeButton chain={chain} hop={h} testid="hop-row-next" /></span></td>
       <td className="px-2 py-2 whitespace-nowrap text-muted-foreground">{statusText(h.status)}</td>

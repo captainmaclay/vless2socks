@@ -172,6 +172,10 @@ class WebApi:
         return _dump(out)
 
     def call(self, op: str, args: dict) -> dict:
+        if op == "SP_BACKUP_EXPORT":
+            op = "backup_export"
+        elif op == "SP_BACKUP_IMPORT":
+            op = "backup_import"
         fn = getattr(self, "op_" + op, None) if op.replace("_", "").isalnum() else None
         if fn is None:
             raise WebError(f"нет операции {op}", "unknown_op")
@@ -461,6 +465,36 @@ class WebApi:
     def op_tails_recheck(self, args: dict) -> dict:
         ids = self.store.tails_recheck_all()
         return {"ids": ids}
+
+    # ── portable profiles backup (.v2sprof, SP_BACKUP_EXPORT / SP_BACKUP_IMPORT) ──
+    def op_backup_export(self, args: dict) -> dict:
+        import profiles_backup
+
+        try:
+            res = self.store.backup_export(
+                password=str(args.get("password") or ""),
+                source_app=args.get("source_app") or None,
+            )
+        except profiles_backup.ProfilesBackupError as e:
+            raise WebError(str(e), e.code) from None
+        res.pop("ok", None)
+        return res
+
+    def op_backup_import(self, args: dict) -> dict:
+        import profiles_backup
+
+        try:
+            res = self.store.backup_import(
+                data_b64=str(args.get("data_b64") or ""),
+                password=str(args.get("password") or ""),
+                mode=str(args.get("mode") or "merge"),
+            )
+        except profiles_backup.ProfilesBackupError as e:
+            raise WebError(str(e), e.code) from None
+        self._notify_host()
+        _quiet(self.on_change)
+        res.pop("ok", None)
+        return res
 
     # ── jobs: GUI_WSL update, WSL restart ──
     def op_wsl_gui_confirm(self, args: dict) -> dict:

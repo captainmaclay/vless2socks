@@ -15893,6 +15893,10 @@ class VlessApp(tk.Tk):
                     if csid and not is_carrier(csid):
                         pool_cand_sids.add(str(csid))
 
+        main_uses_rsv = {
+            1: chains_model.main_uses_reserve(data, 1),
+            2: chains_model.main_uses_reserve(data, 2),
+        } if isinstance(data, dict) else {1: False, 2: False}
         for c in (data or {}).get("chains", []) if isinstance(data, dict) else []:
             if not isinstance(c, dict):
                 continue
@@ -15920,9 +15924,17 @@ class VlessApp(tk.Tk):
                     if rslot == 1
                     else chains_model.reserve_settings(rslot)["enabled"]
                 )
-                if rsv_on:
+                if rsv_on or main_uses_rsv.get(rslot):
                     if hops:
                         collect_hop_candidates(hops[0])
+                        h0_ref = str(hops[0].get("ref") or "").strip() if isinstance(hops[0], dict) else ""
+                        if h0_ref and not is_carrier(h0_ref) and h0_ref not in bridge_bound:
+                            out.add(h0_ref)
+                        if isinstance(hops[0], dict):
+                            for psid in chains_model.hop_parallel_nodes(hops[0]):
+                                ps = str(psid or "").strip()
+                                if ps and not is_carrier(ps) and ps not in bridge_bound:
+                                    out.add(ps)
                     for sh in chains_model._sub_hops(c):
                         collect_hop_candidates(sh)
                     for h in hops[1:]:
@@ -16116,12 +16128,32 @@ class VlessApp(tk.Tk):
             _chain2 = None
             ch1 = False
             ch2 = False
+            ch_rsv = False
+            want_rsv_tick = (
+                ((on and setting.get("mode") == chains_model.MAIN_MODE_DUAL_AWG)
+                 or (main2_on and setting.get("mode2") == chains_model.MAIN_MODE_DUAL_AWG))
+                and settings_manager.get_setting(chains_model.PARALLEL_NODES_KEY, True) is not False
+                and (chains_model.reserve_chain(data, 1) is None or chains_model.reserve_chain(data, 2) is None)
+            )
+            if want_rsv_tick and hasattr(chains_model, "ensure_main_reserves"):
+                ch_rsv = chains_model.ensure_main_reserves(
+                    data, nodes,
+                    set_setting=settings_manager.set_setting,
+                    get=settings_manager.get_setting,
+                ) or ch_rsv
+                if hasattr(chains_model, "release_reserve_extra_awg"):
+                    ch_rsv = chains_model.release_reserve_extra_awg(data, nodes) or ch_rsv
             if on:
                 _chain, ch1 = chains_model.ensure_system_tun_chain(data, nodes, port=setting["port"], enabled=True)
             if main2_on:
                 _chain2, ch2 = chains_model.ensure_system_tun_chain(
                     data, nodes, port=setting["port2"], enabled=True, slot=2)
-            if ch1 or ch2:
+            if want_rsv_tick:
+                for _k in chains_model.RESERVE_SLOTS:
+                    _rc = chains_model.reserve_chain(data, _k)
+                    if _rc is not None:
+                        ch_rsv = chains_model.apply_reserve_mode(data, _rc, nodes, slot=_k) or ch_rsv
+            if ch_rsv or ch1 or ch2:
                 data = chains_model.save_merged(base, data)
                 if ch1 and _chain is not None:
                     self._log("🛡 [System TUN] главный узел: "
@@ -16535,8 +16567,26 @@ class VlessApp(tk.Tk):
             if isinstance(sec_main, dict):
                 candidates.append(sec_main)
         max_ports = int(getattr(self, "SYSTEM_TUN_MAX_FALLBACK_PORTS", VlessApp.SYSTEM_TUN_MAX_FALLBACK_PORTS))
+        # Determine active main chain's hop-1 ref so independent-entry fallbacks are prioritized over shared-donor ones
+        active_slot = 2 if (isinstance(setting, dict) and setting.get("main2_enabled") and setting.get("tun_slot") == 2) else 1
+        active_main = chains_model.system_tun_chain(data, slot=active_slot)
+        active_hop1_ref = ""
+        if isinstance(active_main, dict):
+            ahops = active_main.get("hops") or []
+            if ahops and isinstance(ahops[0], dict):
+                active_hop1_ref = str(ahops[0].get("ref") or "").strip()
+
+        def _shares_entry(c: dict) -> bool:
+            if not active_hop1_ref:
+                return False
+            chops = c.get("hops") or []
+            if chops and isinstance(chops[0], dict):
+                return str(chops[0].get("ref") or "").strip() == active_hop1_ref
+            return False
+
+        ordered_candidates = sorted(candidates, key=lambda c: (1 if _shares_entry(c) else 0))
         out: list[int] = []
-        for c in candidates:
+        for c in ordered_candidates:
             try:
                 p = int(c.get("port") or 0)
             except (TypeError, ValueError):
@@ -16546,7 +16596,20 @@ class VlessApp(tk.Tk):
             cid = str(c.get("id") or "")
             st = states.get(cid) if (cid and isinstance(states, dict)) else None
             if isinstance(st, dict):
-                alive = bool(st.get("running")) and st.get("ok") is not False
+                ok_val = st.get("ok")
+                if not st.get("running") or ok_val is False:
+                    alive = False
+                elif ok_val is True:
+                    alive = True
+                elif callable(socks_alive):
+                    try:
+                        alive = socks_alive(p, timeout=0.05) is True
+                    except TypeError:
+                        alive = socks_alive(p) is True
+                    except Exception:
+                        alive = False
+                else:
+                    alive = True
             elif callable(socks_alive):
                 try:
                     alive = socks_alive(p, timeout=0.05) is True
@@ -16617,33 +16680,70 @@ class VlessApp(tk.Tk):
         active_port = VlessApp._system_tun_active_port(setting)
         app_rules = VlessApp._system_tun_app_rules(self, data)
         fallback_ports = VlessApp._system_tun_fallback_ports(self, setting, data, active_port)
+        direct_server_ips: list[str] = []
+        seen_ips: set[str] = set()
+        for host in hosts:
+            h_clean = str(host or "").strip().strip("[]")
+            if h_clean and VlessApp._system_tun_is_ip(h_clean) and h_clean not in seen_ips:
+                seen_ips.add(h_clean)
+                direct_server_ips.append(h_clean)
+        for ip_list in direct_hosts.values():
+            for ip in ip_list or ():
+                ip_s = str(ip or "").strip()
+                if ip_s and ip_s not in seen_ips:
+                    seen_ips.add(ip_s)
+                    direct_server_ips.append(ip_s)
+        active_slot = (
+            2 if (isinstance(setting, dict) and setting.get("main2_enabled") and setting.get("tun_slot") == 2) else 1
+        )
+        raw_mode = (setting or {}).get("mode2" if active_slot == 2 else "mode") if isinstance(setting, dict) else None
+        tun_mode = str(raw_mode or "manual").strip().lower()
+        if tun_mode in ("2awg", "2xawg", "triple_awg", "3awg", "3xawg"):
+            tun_mode = "dual_awg"
+        explicit_mtu = (setting or {}).get("mtu") if isinstance(setting, dict) else None
+        try:
+            explicit_mtu_int = int(explicit_mtu) if explicit_mtu is not None and not isinstance(explicit_mtu, bool) else 0
+        except (TypeError, ValueError):
+            explicit_mtu_int = 0
+        if 1200 <= explicit_mtu_int <= 1500:
+            tun_mtu = explicit_mtu_int
+        else:
+            use_dual_mtu = tun_mode in ("dual_awg_dual_awg", "dual_awg")
+            fallback_mtu = 1280 if use_dual_mtu else 1360
+            raw_mtu = getattr(mod, "TUN_MTU_DUAL_AWG" if use_dual_mtu else "TUN_MTU_SAFE", fallback_mtu)
+            tun_mtu = raw_mtu if isinstance(raw_mtu, int) and not isinstance(raw_mtu, bool) else fallback_mtu
+        block_quic = bool((setting or {}).get("block_quic", True)) if isinstance(setting, dict) else True
         kw = dict(socks_port=active_port, tun_name=str(setting["tun_name"]),
                   direct_programs=direct_programs, egress="", direct_domains=hosts)
         try:
             import dataclasses
             fields = {f.name for f in dataclasses.fields(mod.SystemTunSpec)}
-            has_hosts = "direct_hosts" in fields
-            has_apps = "app_rules" in fields
-            has_fb = "fallback_ports" in fields
         except TypeError:
-            has_hosts, has_apps, has_fb = True, True, True  # not a dataclass: tried, old module refuses extra fields
-        if has_hosts and has_apps and has_fb:
+            fields = {"direct_hosts", "app_rules", "fallback_ports", "direct_server_ips", "mtu", "block_quic"}
+        opt_fields = {
+            "direct_hosts": direct_hosts,
+            "app_rules": app_rules,
+            "fallback_ports": fallback_ports,
+            "direct_server_ips": direct_server_ips,
+            "mtu": tun_mtu,
+            "block_quic": block_quic,
+        }
+        full_kw = {**kw, **{k: v for k, v in opt_fields.items() if k in fields}}
+        try:
+            return mod.SystemTunSpec(**full_kw)
+        except TypeError:
+            pass
+        # Graceful fallback for older / mock SystemTunSpec definitions
+        for subset in (
+            ("direct_hosts", "app_rules", "fallback_ports"),
+            ("direct_hosts", "app_rules"),
+            ("direct_hosts",),
+            (),
+        ):
             try:
-                return mod.SystemTunSpec(
-                    direct_hosts=direct_hosts, app_rules=app_rules, fallback_ports=fallback_ports, **kw
-                )
+                return mod.SystemTunSpec(**{**kw, **{k: opt_fields[k] for k in subset if k in fields}})
             except TypeError:
-                pass
-        if has_hosts and has_apps:
-            try:
-                return mod.SystemTunSpec(direct_hosts=direct_hosts, app_rules=app_rules, **kw)
-            except TypeError:
-                pass
-        if has_hosts:
-            try:
-                return mod.SystemTunSpec(direct_hosts=direct_hosts, **kw)
-            except TypeError:
-                pass                          # an old module: no "hosts", the names are resolved over DoH directly
+                continue
         return mod.SystemTunSpec(**kw)
 
     @staticmethod

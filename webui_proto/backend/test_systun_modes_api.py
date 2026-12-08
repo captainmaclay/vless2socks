@@ -85,20 +85,22 @@ def _get_chain(client, cid):
 def test_defaults_and_mode_info_shape(env):
     c, _ = env
     st = c.get("/api/settings/system_tun").json()
-    assert st["mode"] == "manual"
+    assert st["mode"] == "dual_awg"
     assert st["entry_sets"] == []
     assert st["exit_sets"] == []
-    assert st["mode2"] == "manual"
+    assert st["mode2"] == "dual_awg"
     assert st["entry_sets2"] == []
     assert st["exit_sets2"] == []
 
     for key in ("mode_info", "mode_info2"):
         info = st[key]
-        assert info["mode"] == "manual"
+        assert info["mode"] == "dual_awg"
         assert info["vless_count"] == 4
         assert info["awg_count"] == 5
         assert set(info["modes"]) == {
             "manual",
+            "dual_awg",
+            "triple_vless_plus_awg",
             "triple_vless_awg",
             "triple_awg_awg",
             "dual_awg_dual_awg",
@@ -107,13 +109,16 @@ def test_defaults_and_mode_info_shape(env):
             assert opt["ready"] is True, f"mode {m} should be ready with 4 VLESS + 5 AWG"
             assert opt["degraded"] is False
         assert isinstance(info["entries"], list)
-        assert isinstance(info["exits"], list)
+        assert info["exits"] == []
         assert isinstance(info["warning"], str)
 
-    state_st = c.get("/api/state").json()["system_tun"]
-    assert state_st["mode"] == "manual"
-    assert state_st["mode2"] == "manual"
+    state = c.get("/api/state").json()
+    state_st = state["system_tun"]
+    assert state_st["mode"] == "dual_awg"
+    assert state_st["mode2"] == "dual_awg"
     assert "mode_info" in state_st and "mode_info2" in state_st
+    assert state["reserve_modes"]["1"]["mode"] == "triple_vless_plus_awg"
+    assert state["reserve_modes"]["2"]["mode"] == "triple_vless_plus_awg"
 
 
 @pytest.mark.parametrize("payload", [
@@ -159,8 +164,8 @@ def test_sets_normalization_and_corrupted_raw(env):
     server.B.set_(server.SYSTUN_KEY, raw)
 
     norm = server.systun_settings()
-    assert norm["mode"] == "manual"
-    assert norm["mode2"] == "manual"
+    assert norm["mode"] == "dual_awg"
+    assert norm["mode2"] == "dual_awg"
     assert norm["entry_sets"] == []
     assert norm["exit_sets2"] == ["ok"]
 
@@ -405,3 +410,217 @@ def test_reserve_slots_1_and_2_modes_and_sets_api(env):
     assert len(r1_e) >= 2 and len(r1_x) == 1
     assert (r1_e | r1_x).isdisjoint(r2_x)
     assert all(e["proto"] == "amneziawg" for e in b1_awg["mode_info"]["entries"])
+
+
+def test_dual_awg_main_and_reserve_defaults_with_aliases(env):
+    c, server = env
+
+    # Start from a completely clean state with parallel_nodes OFF and reserve2 OFF/missing:
+    # Enabling Main 1 in default `dual_awg` MUST auto-enable & create Reserve 1 + Reserve 2 (3×VLESS + AWG)
+    # and build Main 1 immediately as 2-hop `@reserve ∥ @reserve2 -> 2×AWG`!
+    assert c.put("/api/settings/parallel_nodes", json={"enabled": False}).status_code == 200
+    assert c.put("/api/settings/reserve2", json={"enabled": False}).status_code == 200
+    r1 = c.put("/api/settings/system_tun", json={"enabled": True})
+    assert r1.status_code == 200
+    j1 = r1.json()
+    assert j1["mode"] == "dual_awg"
+    assert c.get("/api/settings/parallel_nodes").json() == {"enabled": True}
+    assert c.get("/api/settings/reserve2").json() == {"enabled": True}
+
+    # mode_info shows reserves in entries and 2×AWG in exits
+    assert [e["sid"] for e in j1["mode_info"]["entries"]] == ["@reserve", "@reserve2"]
+    assert [e["name"] for e in j1["mode_info"]["entries"]] == ["Резервный узел", "Резервный узел 2"]
+    assert all(e["proto"] == "chain" and e["running"] is True for e in j1["mode_info"]["entries"])
+    assert len(j1["mode_info"]["exits"]) == 2
+    assert all(x["proto"] == "amneziawg" for x in j1["mode_info"]["exits"])
+
+    ch1 = _get_chain(c, j1["chain"])
+    assert ch1 is not None
+    assert ch1["topology_mode"] == "dual_awg"
+    assert "Через резервы" in ch1["topology_mode_label"]
+    assert "2×AWG" in ch1["topology_mode_label"]
+    assert len(ch1["hops"]) == 2
+    assert ch1["hops"][0]["ref"] == "@reserve"
+    assert [p["sid"] for p in ch1["hops"][0].get("parallel") or []] == ["@reserve2"]
+    assert ch1["hops"][1]["ref"].startswith("awg-")
+    assert ch1["hops"][1]["reserve"] is True
+    assert len(ch1["hops"][1].get("parallel") or []) == 1
+    assert not ch1.get("exit_node")
+
+    # Reserve 1 & Reserve 2 were created, run 3×VLESS + AWG, are UP in sandbox, and avoid Main 1's reserved AWG keys
+    gr1 = c.get("/api/reserve").json()
+    gr2 = c.get("/api/reserve?n=2").json()
+    assert gr1["chain_mode"] == "triple_vless_plus_awg"
+    assert gr2["chain_mode"] == "triple_vless_plus_awg"
+    rc1_def = _get_chain(c, gr1["chain"])
+    rc2_def = _get_chain(c, gr2["chain"])
+    assert rc1_def is not None and rc1_def["state"] == "up" and len(rc1_def["hops"]) == 1
+    assert rc2_def is not None and rc2_def["state"] == "up" and len(rc2_def["hops"]) == 1
+    m1_awg = {x["sid"] for x in j1["mode_info"]["exits"]}
+    for rch in (rc1_def, rc2_def):
+        r_sids = {rch["hops"][0]["ref"], *(p["sid"] for p in rch["hops"][0].get("parallel") or [])}
+        assert r_sids.isdisjoint(m1_awg)
+
+    # Main 2 enabled using aliases "3awg" / "via_reserve" / "via_reserves" / "reserve_dual_awg" -> "dual_awg"
+    for alias in ("3awg", "via_reserve", "via_reserves", "reserve_dual_awg"):
+        r2 = c.put("/api/settings/system_tun", json={"main2_enabled": True, "mode2": alias})
+        assert r2.status_code == 200
+        j2 = r2.json()
+        assert j2["mode2"] == "dual_awg"
+        assert [e["sid"] for e in j2["mode_info2"]["entries"]] == ["@reserve2", "@reserve"]
+        assert len(j2["mode_info2"]["exits"]) == 2
+        ch2 = _get_chain(c, j2["chain2"])
+        assert ch2 is not None
+        assert "Через резервы" in ch2["topology_mode_label"] and "2×AWG" in ch2["topology_mode_label"]
+        assert len(ch2["hops"]) == 2
+        assert ch2["hops"][0]["ref"] == "@reserve2"
+        assert [p["sid"] for p in ch2["hops"][0].get("parallel") or []] == ["@reserve"]
+        assert ch2["hops"][1]["ref"].startswith("awg-")
+        assert ch2["hops"][1]["reserve"] is True
+        assert len(ch2["hops"][1].get("parallel") or []) == 1
+
+    # Manual disabling of parallel_nodes AFTER enabling Main 1/2 safely falls back to 1-hop 2×AWG without crashing
+    assert c.put("/api/settings/parallel_nodes", json={"enabled": False}).status_code == 200
+    assert c.get("/api/settings/parallel_nodes").json() == {"enabled": False}
+    st_off = c.get("/api/settings/system_tun").json()
+    assert len(st_off["mode_info"]["entries"]) == 2
+    assert all(e["proto"] == "amneziawg" for e in st_off["mode_info"]["entries"])
+    assert st_off["mode_info"]["exits"] == []
+    ch1_fb = _get_chain(c, j1["chain"])
+    assert ch1_fb is not None and len(ch1_fb["hops"]) == 1
+    assert ch1_fb["hops"][0]["ref"].startswith("awg-")
+    assert len(ch1_fb["hops"][0].get("parallel") or []) == 1
+
+    # Switch Main 1 to 2-hop (triple_vless_awg), then back via alias "triple_awg" -> re-enables reserves & 2-hop via reserves
+    r_2h = c.put("/api/settings/system_tun", json={"mode": "triple_vless_awg"})
+    assert r_2h.status_code == 200
+    assert len(_get_chain(c, j1["chain"])["hops"]) == 2
+    r_via = c.put("/api/settings/system_tun", json={"mode": "triple_awg"})
+    assert r_via.status_code == 200
+    assert r_via.json()["mode"] == "dual_awg"
+    assert [e["sid"] for e in r_via.json()["mode_info"]["entries"]] == ["@reserve", "@reserve2"]
+    assert len(r_via.json()["mode_info"]["exits"]) == 2
+    ch1_via = _get_chain(c, j1["chain"])
+    assert len(ch1_via["hops"]) == 2
+    assert ch1_via["hops"][0]["ref"] == "@reserve"
+    assert any(p["sid"] == "@reserve2" for p in ch1_via["hops"][0].get("parallel") or [])
+
+    # direct_awg_only=True on Main 1 also falls back safely to 1-hop 2×AWG even with reserves ON
+    raw_data = server.load_data()
+    raw_c1 = server.systun_chain(raw_data, slot=1)
+    raw_c1["direct_awg_only"] = True
+    server.cm.save(raw_data, server.B.set_)
+    r_direct = c.put("/api/settings/system_tun", json={"mode": "2xawg"})
+    assert r_direct.status_code == 200
+    ch1_dir = _get_chain(c, j1["chain"])
+    assert len(ch1_dir["hops"]) == 1
+    assert ch1_dir["hops"][0]["ref"].startswith("awg-")
+    assert r_direct.json()["mode_info"]["exits"] == []
+    raw_data = server.load_data()
+    server.systun_chain(raw_data, slot=1).pop("direct_awg_only", None)
+    server.cm.save(raw_data, server.B.set_)
+
+    # Switching back to manual preserves hops
+    r_man = c.put("/api/settings/system_tun", json={"mode": "manual"})
+    assert r_man.status_code == 200
+    assert r_man.json()["mode"] == "manual"
+    assert len(_get_chain(c, j1["chain"])["hops"]) == 1
+
+    # Alias "3vless+awg" / "3vless+1awg" / "3vless_plus_awg" -> "triple_vless_plus_awg"
+    for alias in ("3vless+awg", "3vless+1awg", "3vless_plus_awg"):
+        pa = c.put("/api/reserve", json={"chain_mode": alias})
+        assert pa.status_code == 200
+        assert pa.json()["chain_mode"] == "triple_vless_plus_awg"
+        assert pa.json()["mode_info"]["exits"] == []
+
+    # Switching Reserve 1 & 2 via aliases "2awg" / "3xawg" -> 1-hop 2×AWG (with Main 1/2 not holding reserved AWG exits)
+    assert c.put("/api/settings/system_tun", json={"mode": "triple_vless_awg", "main2_enabled": False}).status_code == 200
+    pr1 = c.put("/api/reserve", json={"chain_mode": "2awg"})
+    assert pr1.status_code == 200
+    assert pr1.json()["chain_mode"] == "dual_awg"
+    assert pr1.json()["mode_info"]["exits"] == []
+    rc1 = _get_chain(c, pr1.json()["chain"])
+    assert rc1 is not None and len(rc1["hops"]) == 1
+    assert len(rc1["hops"][0].get("parallel") or []) == 1
+
+    pr2 = c.put("/api/reserve?n=2", json={"chain_mode": "3xawg"})
+    assert pr2.status_code == 200
+    assert pr2.json()["chain_mode"] == "dual_awg"
+    assert pr2.json()["mode_info"]["exits"] == []
+    rc2 = _get_chain(c, pr2.json()["chain"])
+    assert rc2 is not None and len(rc2["hops"]) == 1
+    assert len(rc2["hops"][0].get("parallel") or []) == 1
+
+
+def test_dual_awg_degraded_and_not_ready(env):
+    c, server = env
+    # 2 AWG nodes -> ready=True, degraded=False for dual_awg (Main 1 auto-creates reserves -> entries=reserves, exits=2×AWG)
+    nodes_2 = [n for n in _make_nodes() if n["proto"] == "vless" or n["sid"] in ("awg-1", "awg-2")]
+    server.NODES_FILE.write_text(json.dumps(nodes_2, ensure_ascii=False), encoding="utf-8")
+    r2 = c.put("/api/settings/system_tun", json={"enabled": True, "mode": "dual_awg"})
+    assert r2.status_code == 200
+    opt2 = r2.json()["mode_info"]["modes"]["dual_awg"]
+    assert opt2["ready"] is True
+    assert opt2["degraded"] is False
+    assert [e["sid"] for e in r2.json()["mode_info"]["entries"]] == ["@reserve", "@reserve2"]
+    assert len(r2.json()["mode_info"]["exits"]) == 2
+
+    # 1 AWG node -> ready=True, degraded=True ("узлов AWG: 1 из 2")
+    nodes_1 = [n for n in _make_nodes() if n["proto"] == "vless" or n["sid"] == "awg-1"]
+    server.NODES_FILE.write_text(json.dumps(nodes_1, ensure_ascii=False), encoding="utf-8")
+    st1 = c.get("/api/settings/system_tun").json()
+    opt1 = st1["mode_info"]["modes"]["dual_awg"]
+    assert opt1["ready"] is True
+    assert opt1["degraded"] is True
+    assert "узлов AWG: 1 из 2" in opt1["note"]
+
+    # 0 AWG nodes -> ready=False ("нужен минимум 1 узел AWG")
+    nodes_0 = [n for n in _make_nodes() if n["proto"] == "vless"]
+    server.NODES_FILE.write_text(json.dumps(nodes_0, ensure_ascii=False), encoding="utf-8")
+    st0 = c.get("/api/settings/system_tun").json()
+    opt0 = st0["mode_info"]["modes"]["dual_awg"]
+    assert opt0["ready"] is False
+    assert opt0["degraded"] is False
+    assert "нужен минимум 1 узел AWG" in opt0["note"]
+
+
+def test_triple_vless_plus_awg_degraded_and_not_ready(env):
+    c, server = env
+    assert c.put("/api/settings/parallel_nodes", json={"enabled": True}).status_code == 200
+    # Full: 4 VLESS + 5 AWG -> ready=True, degraded=False, 4 entries (3 VLESS + 1 AWG), exits=[]
+    r_full = c.put("/api/reserve", json={"chain_mode": "3vless+awg"})
+    assert r_full.status_code == 200
+    j_full = r_full.json()
+    assert j_full["chain_mode"] == "triple_vless_plus_awg"
+    opt_full = j_full["mode_info"]["modes"]["triple_vless_plus_awg"]
+    assert opt_full["ready"] is True
+    assert opt_full["degraded"] is False
+    assert len(j_full["mode_info"]["entries"]) == 4
+    assert sum(1 for e in j_full["mode_info"]["entries"] if e["proto"] == "vless") == 3
+    assert sum(1 for e in j_full["mode_info"]["entries"] if e["proto"] == "amneziawg") == 1
+    assert j_full["mode_info"]["exits"] == []
+
+    # 2 VLESS + 1 AWG -> ready=True, degraded=True ("VLESS: 2 из 3, AWG: 1 из 1")
+    nodes_2v_1a = [n for n in _make_nodes() if n["sid"] in ("vless-1", "vless-2", "awg-1")]
+    server.NODES_FILE.write_text(json.dumps(nodes_2v_1a, ensure_ascii=False), encoding="utf-8")
+    st_2v = c.get("/api/reserve").json()
+    opt_2v = st_2v["mode_info"]["modes"]["triple_vless_plus_awg"]
+    assert opt_2v["ready"] is True
+    assert opt_2v["degraded"] is True
+    assert "VLESS: 2 из 3, AWG: 1 из 1" in opt_2v["note"]
+
+    # 3 VLESS + 0 AWG -> ready=True, degraded=True ("нет AWG (VLESS: 3 из 3)")
+    nodes_3v_0a = [n for n in _make_nodes() if n["proto"] == "vless"]
+    server.NODES_FILE.write_text(json.dumps(nodes_3v_0a, ensure_ascii=False), encoding="utf-8")
+    st_3v = c.get("/api/reserve").json()
+    opt_3v = st_3v["mode_info"]["modes"]["triple_vless_plus_awg"]
+    assert opt_3v["ready"] is True
+    assert opt_3v["degraded"] is True
+    assert "нет AWG (VLESS: 3 из 3)" in opt_3v["note"]
+
+    # 0 VLESS + 0 AWG -> ready=False
+    server.NODES_FILE.write_text(json.dumps([], ensure_ascii=False), encoding="utf-8")
+    st_0 = c.get("/api/reserve").json()
+    opt_0 = st_0["mode_info"]["modes"]["triple_vless_plus_awg"]
+    assert opt_0["ready"] is False
+    assert opt_0["degraded"] is False

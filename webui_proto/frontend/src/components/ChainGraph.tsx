@@ -98,6 +98,9 @@ const HopNode = memo(function HopNode({ data }: NodeProps<Node<HopData>>) {
   const service = chain.service && hop.index === 0;
   const carrierRef = hop.carrier || (isCarrierRef(hop.ref) ? hop.ref : null);
   const isCarrier = !!carrierRef;
+  const isMainReserveCarrier = Boolean(
+    chain.system_tun && (carrierRef === "@reserve" || carrierRef === "@reserve2"),
+  );
   const status = hs(hop.status);
   return (
     <ContextMenu>
@@ -128,9 +131,17 @@ const HopNode = memo(function HopNode({ data }: NodeProps<Node<HopData>>) {
                 {isCarrier ? (
                   <>
                     <span className="flex shrink-0 items-center gap-0.5 rounded bg-primary/15 px-1.5 py-px text-[10px] leading-4 font-bold text-primary">
-                      {carrierRef === "@main" ? <><ShieldCheck className="size-3" />{T.via_badge}</> : carrierRef === "@reserve2" ? "‖ Резерв 2" : "‖ Резерв"}
+                      {carrierRef === "@main"
+                        ? <><ShieldCheck className="size-3" />{T.via_badge}</>
+                        : carrierRef === "@main2"
+                          ? <><ShieldCheck className="size-3" />Главный 2</>
+                          : carrierRef === "@reserve2"
+                            ? "‖ Резерв 2"
+                            : "‖ Резерв"}
                     </span>
-                    <span className="truncate text-[11px] font-medium text-primary/80">{T.bridgeless_badge}</span>
+                    <span className="truncate text-[11px] font-medium text-primary/80">
+                      {isMainReserveCarrier ? T.reserve_entry_badge : T.bridgeless_badge}
+                    </span>
                   </>
                 ) : (
                   <>
@@ -155,6 +166,18 @@ const HopNode = memo(function HopNode({ data }: NodeProps<Node<HopData>>) {
                 </span>
               </div>
               <div className="mt-1 line-clamp-2 text-[12.5px] leading-[16px] font-semibold break-words" title={hop.label}>{hop.label}</div>
+              {hop.mode_label && (
+                <div className="mt-0.5 flex items-center">
+                  <span
+                    data-testid="hop-mode-badge"
+                    data-mode={hop.mode ?? undefined}
+                    title={hop.mode_label}
+                    className="max-w-full truncate rounded bg-primary/10 px-1.5 py-px text-[10px] leading-[14px] font-medium text-primary"
+                  >
+                    {hop.mode_label}
+                  </span>
+                </div>
+              )}
               <div className="mt-auto flex items-center gap-1.5 text-[11px] text-muted-foreground">
                 <CountryChip cc={hop.country} />
                 {(hop.socket || isCarrier) && hop.port ? <span className="font-mono">:{hop.port}</span> : null}
@@ -347,6 +370,7 @@ function RsvChainNode({ data }: { data: RsvData }) {
   const cid = node.chain ?? rc.cid;
   const port = rc.chain?.local_socks ?? node.port;
   const subs = Math.max(0, (rc.chain?.units?.length ?? 0) - 1);
+  const modeLbl = rc.chain?.topology_mode_label || "";
   const sub = rc.chain && !rc.chain.hops.length ? T.rc_no_hops : rc.chain || port ? `${port ? `:${port}` : ""}${subs ? ` · +${subs}` : ""}` : tx.none;
   const go = () => select(cid ?? slotAlias(slot));
   return (
@@ -366,7 +390,8 @@ function RsvChainNode({ data }: { data: RsvData }) {
         onKeyDown={(e) => e.key === "Enter" && go()}
         style={{ width: HOP_W, height: RSV_H }}
         className={cn(
-          "nodrag nopan relative flex cursor-pointer flex-col overflow-hidden rounded-lg border border-dashed border-primary/50 bg-primary/5 px-3 pt-1.5 pb-1 text-left shadow-sm hover:bg-primary/10",
+          "nodrag nopan relative flex cursor-pointer flex-col overflow-hidden rounded-lg border border-dashed border-primary/50 bg-primary/5 px-3 text-left shadow-sm hover:bg-primary/10",
+          modeLbl ? "pt-1 pb-1" : "pt-1.5 pb-1",
           "before:absolute before:inset-y-0 before:left-0 before:w-[3px]",
           STATUS_RING[status],
           inactive && "opacity-55",
@@ -403,6 +428,17 @@ function RsvChainNode({ data }: { data: RsvData }) {
           <span className="truncate text-[12px] leading-[16px] font-semibold" title={rc.chain?.name ?? node.label}>{rc.chain?.name ?? node.label}</span>
           <Tip text={rc.chain ? T.rc_card_sub(rc.chain.local_socks, rc.chain.hops.length, subs) : sub}><span data-testid="rsv-goto" className="ml-auto max-w-[45%] shrink-0 truncate font-mono text-[10.5px] text-muted-foreground">{sub}</span></Tip>
         </div>
+        {modeLbl && (
+          <div className="flex min-w-0 items-center">
+            <span
+              data-testid="rsv-mode-badge"
+              title={modeLbl}
+              className="max-w-full truncate rounded bg-primary/10 px-1 text-[10px] leading-[14px] font-medium text-primary"
+            >
+              {modeLbl}
+            </span>
+          </div>
+        )}
       </div>
     </Tip>
   );
@@ -963,7 +999,10 @@ function useVia(chain: Chain): ViaMain | null {
  * riding another chain (par_route), that On-Bridge chain must have parallel_main on too.
  * Disabled when bridgeless On-Bridge already has "@main" as hop 0 (no duplicate Main Node next to itself). */
 const isBridgelessMain = (chain: Chain) =>
-  !!chain.bridgeless && (chain.hops[0]?.ref === "@main" || chain.hops[0]?.carrier === "@main");
+  !!chain.bridgeless && (
+    chain.hops[0]?.ref === "@main" || chain.hops[0]?.carrier === "@main"
+    || chain.hops[0]?.ref === "@main2" || chain.hops[0]?.carrier === "@main2"
+  );
 
 const isParallel = (chain: Chain) =>
   !!chain.parallel_main && !isBridgelessMain(chain) && chain.hops.length >= 1 && (!chain.par_route || chain.par_route.parallel);
@@ -1078,7 +1117,18 @@ export function ChainGraph({ chain }: { chain: Chain }) {
   const height = (par ? 260 : 180) + 40 + depth * (RSV_H + RSV_GAP);
   const boxRef = useRef<HTMLDivElement>(null);
   return (
-    <div ref={boxRef} data-testid="chain-graph" data-parallel={par ? "1" : "0"} data-rsv={depth} style={{ height }} className="w-full shrink-0 overflow-hidden rounded-xl border bg-[var(--flow-bg)]">
+    <div ref={boxRef} data-testid="chain-graph" data-parallel={par ? "1" : "0"} data-rsv={depth} style={{ height }} className="relative w-full shrink-0 overflow-hidden rounded-xl border bg-[var(--flow-bg)]">
+      {chain.topology_mode_label && (
+        <div className="pointer-events-none absolute top-2 left-2.5 z-10 flex items-center gap-1.5">
+          <span
+            data-testid="chain-topology-mode"
+            data-mode={chain.topology_mode ?? undefined}
+            className="rounded-md border border-primary/25 bg-card/90 px-2 py-0.5 text-[11px] font-medium text-primary shadow-xs backdrop-blur-xs"
+          >
+            {chain.topology_mode_label}
+          </span>
+        </div>
+      )}
       <ReactFlowProvider>
         <Graph chain={chain} height={height} boxRef={boxRef} />
       </ReactFlowProvider>

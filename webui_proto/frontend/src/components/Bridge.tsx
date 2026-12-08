@@ -6,14 +6,17 @@ import { api, useAct, useAppState } from "@/hooks";
 import { scoped } from "@/api";
 import { useUi } from "@/store";
 import { T } from "@/texts";
-import { MAIN_SID, RESERVE2_SID, RESERVE_SID, type Chain, type Hop } from "@/types";
+import { MAIN2_SID, MAIN_SID, RESERVE2_SID, RESERVE_SID, type Chain, type Hop } from "@/types";
 import { CountryChip, PingBadge } from "./bits";
 
-export const isCarrierRef = (ref?: string | null) => ref === MAIN_SID || ref === RESERVE_SID || ref === RESERVE2_SID;
+export { MAIN2_SID };
+export const isCarrierRef = (ref?: string | null) =>
+  ref === MAIN_SID || ref === MAIN2_SID || ref === RESERVE_SID || ref === RESERVE2_SID;
 export const isCarrierHop = (hop?: Hop | null) => !!hop && (!!hop.carrier || isCarrierRef(hop.ref));
 
 export const CARRIER_OPTIONS = [
   { ref: MAIN_SID, label: "Главный узел (TUN)", short: "Главный узел", badge: "TUN", testid: "bridge-carrier-main" },
+  { ref: MAIN2_SID, label: "Главный узел 2 (TUN)", short: "Главный 2", badge: "TUN 2", testid: "bridge-carrier-main2" },
   { ref: RESERVE_SID, label: "Резервный узел", short: "Резервный узел", badge: "‖ Резерв", testid: "bridge-carrier-reserve" },
   { ref: RESERVE2_SID, label: "Резервный узел 2", short: "Резервный узел 2", badge: "‖ Резерв 2", testid: "bridge-carrier-reserve2" },
 ] as const;
@@ -116,7 +119,7 @@ export function BridgePanel({ chain, hop, onDone, inContextMenu }: { chain: Chai
       <div data-testid="bridge-panel" data-bridgeless="1" className="flex flex-col gap-3">
         <div className="flex items-start gap-2">
           <span className="flex shrink-0 items-center gap-0.5 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-bold text-primary">
-            {carrierRef === MAIN_SID && <ShieldCheck className="size-3" />}
+            {(carrierRef === MAIN_SID || carrierRef === MAIN2_SID) && <ShieldCheck className="size-3" />}
             {curOpt.badge}
           </span>
           <div className="min-w-0 flex-1">

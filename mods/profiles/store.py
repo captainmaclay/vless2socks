@@ -29,7 +29,7 @@ import system_profiles as sp
 NODE_FIELDS = ("name", "running", "healthy", "ip", "country", "system_proxy", "sid", "ip_shown", "ip_at",
                "ip_confirmed", "on_bridge", "bridge")
 IPC_COMMANDS = ("GET_SYSTEM_PROFILES", "SP_SET_EMAIL", "SP_PIN", "SP_UNPIN", "SP_SET_NAME", "SP_SET_ORDER",
-                "SP_CHECK_IP", "SP_CHECK_IP_BRIDGE", "SP_DELETE")
+                "SP_CHECK_IP", "SP_CHECK_IP_BRIDGE", "SP_DELETE", "SP_BACKUP_EXPORT", "SP_BACKUP_IMPORT")
 
 
 class SetRunning(sp.SystemProfileError):
@@ -341,14 +341,64 @@ class Store:
             data, error = self.read()
         return reply_of(data, nodes, error)
 
+    # ── portable profiles backup (.v2sprof) ──
+    def backup_export(self, password: str = "", source_app: Optional[str] = None) -> dict:
+        """Export sanitized profiles & tails into a portable .v2sprof payload."""
+        import profiles_backup
+
+        data, err = self.read()
+        if err:
+            raise sp.SystemProfileError("readonly", err)
+        return profiles_backup.export_profiles_data(
+            data,
+            password=str(password or ""),
+            source_app=source_app,
+        )
+
+    def backup_import(self, data_b64: str, password: str = "", mode: str = "merge",
+                      nodes: Optional[list] = None) -> dict:
+        """Import a portable .v2sprof backup into this store with pre-import safety copy and node reconciliation."""
+        import profiles_backup
+
+        resolved_nodes = nodes if nodes is not None else self.nodes()
+        box: dict[str, Any] = {}
+
+        def _apply(existing: dict) -> dict:
+            new_store, result = profiles_backup.import_profiles_data(
+                existing,
+                data_b64,
+                password=str(password or ""),
+                mode=str(mode or "merge"),
+                nodes=resolved_nodes,
+            )
+            pre_import_path = self.path.with_name(profiles_backup.PRE_IMPORT_FILENAME)
+            profiles_backup._atomic_write_json(pre_import_path, existing)
+            existing.clear()
+            existing.update(new_store)
+            result["pre_import_backup"] = str(pre_import_path)
+            box["result"] = result
+            return result
+
+        self.change(_apply)
+        res = box["result"]
+        self.log(
+            f"📦 profiles backup import ({mode}): imported={res['imported']} "
+            f"skipped={res['skipped']} replaced={res['replaced']} unbound={len(res['unbound_proxies'])}"
+        )
+        return res
+
     # ── relayed IPC (manifest ipc_commands; gui._ipc_on_command + _ipc_sp_apply before stage 4) ──
     def handle_ipc(self, line: str) -> str:
-        parts = (line or "").strip().split()
-        if not parts:
+        raw = (line or "").strip()
+        if not raw:
             return "UNKNOWN"
-        name, args = parts[0].upper(), parts[1:]
+        head, _, tail = raw.partition(" ")
+        name = head.upper()
         if name not in IPC_COMMANDS:
             return "UNKNOWN"
+        if name in ("SP_BACKUP_EXPORT", "SP_BACKUP_IMPORT"):
+            return self._ipc_backup(name, tail.strip())
+        args = tail.split() if tail.strip() else []
         try:
             pid = int(args[0]) if name not in ("GET_SYSTEM_PROFILES", "SP_SET_ORDER") else None
             if name == "SP_SET_ORDER":
@@ -427,3 +477,35 @@ class Store:
         if not reply.get("ok") and reply.get("error") == "no such node":
             return _reply(False, error="no pinned node")
         return json.dumps(reply, ensure_ascii=False)
+
+    def _ipc_backup(self, name: str, payload_text: str) -> str:
+        """SP_BACKUP_EXPORT [<json>] / SP_BACKUP_IMPORT <json>."""
+        import profiles_backup
+
+        params: dict[str, Any] = {}
+        if payload_text:
+            try:
+                parsed = json.loads(payload_text)
+                if not isinstance(parsed, dict):
+                    raise ValueError("JSON object expected")
+                params = parsed
+            except ValueError as e:
+                return _reply(False, error="bad_args", detail=f"плохой JSON: {e}")
+        try:
+            if name == "SP_BACKUP_EXPORT":
+                res = self.backup_export(
+                    password=str(params.get("password") or ""),
+                    source_app=params.get("source_app") or None,
+                )
+            else:
+                res = self.backup_import(
+                    data_b64=str(params.get("data_b64") or ""),
+                    password=str(params.get("password") or ""),
+                    mode=str(params.get("mode") or "merge"),
+                )
+        except profiles_backup.ProfilesBackupError as e:
+            return _reply(False, error=str(e), code=e.code, detail=e.detail)
+        except (sp.SystemProfileError, OSError) as e:
+            code = getattr(e, "code", "") or "refused"
+            return _reply(False, error=str(e), code=code, detail=getattr(e, "detail", ""))
+        return json.dumps(res, ensure_ascii=False)

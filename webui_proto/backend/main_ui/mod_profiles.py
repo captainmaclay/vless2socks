@@ -10,9 +10,11 @@ The section polls GET /state itself while it is open (no SSE poller: no load on 
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import socket
+from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Body, HTTPException
@@ -21,6 +23,7 @@ from main_ui import ctx
 from main_ui.ctx import HostError
 
 router = APIRouter()
+backup_router = APIRouter(prefix="/api/profiles/backup", tags=["profiles-backup"])
 
 PORT_ENV = "V2S_MOD_PORT_PROFILES"
 DEFAULT_PORT = 10198
@@ -252,6 +255,148 @@ def wsl_gui_update(body: dict = Body(...)):
 @router.post("/mod/profiles/wsl_restart")
 def wsl_restart():
     return op("wsl_restart")
+
+
+def live_ipc_call(cmd: str, payload: dict, send=None) -> dict:
+    """Send ``IPC <cmd> <json>`` directly to the running profiles mod control port."""
+    line = f"IPC {cmd} " + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    reply = (send or _send)(line)
+    if reply.strip().upper() == "UNKNOWN":
+        raise HostError(MOD_OLD, "mod_old")
+    try:
+        d = json.loads(reply)
+    except ValueError:
+        raise HostError(f"плохой ответ мода: {reply[:120]}") from None
+    if not isinstance(d, dict):
+        raise HostError("плохой ответ мода")
+    if not d.get("ok"):
+        raise HostError(str(d.get("error") or "ошибка"), str(d.get("code") or ""))
+    return d
+
+
+def _load_profiles_backup_mod():
+    """Load mods/profiles/profiles_backup.py directly for offline fallback or sandbox."""
+    project_root = Path(__file__).resolve().parents[3]
+    mod_path = project_root / "mods" / "profiles" / "profiles_backup.py"
+    if not mod_path.is_file():
+        raise HostError("модуль profiles_backup.py не найден", "mod_missing")
+    spec = importlib.util.spec_from_file_location("_v2s_profiles_backup", mod_path)
+    if spec is None or spec.loader is None:
+        raise HostError("не удалось загрузить profiles_backup.py", "mod_missing")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _backup_http_error(e: HostError) -> HTTPException:
+    if e.code in ("bad_args", "bad_payload", "bad_format", "password_required", "decrypt_failed"):
+        return HTTPException(422, {"detail": e.text, "code": e.code})
+    if e.code == "mod_down":
+        return HTTPException(503, {"detail": e.text, "code": e.code})
+    if e.code == "mod_old":
+        return HTTPException(501, {"detail": e.text, "code": e.code})
+    return ctx.to_http(e)
+
+
+def _live_nodes_for_backup() -> Optional[list]:
+    d = ctx.try_call("nodes.list")
+    if isinstance(d, dict) and isinstance(d.get("nodes"), list):
+        return d["nodes"]
+    return None
+
+
+def _do_backup_export(body: Optional[dict]) -> dict:
+    b = body or {}
+    password = str(b.get("password") or "")
+    try:
+        if ctx.live():
+            try:
+                res = live_ipc_call("SP_BACKUP_EXPORT", {"password": password})
+                res.setdefault("ok", True)
+                return res
+            except HostError as e:
+                if e.code not in ("mod_down", "mod_old"):
+                    raise
+                pb = _load_profiles_backup_mod()
+                try:
+                    return pb.export_profiles(password=password, source_app="vless2socks")
+                except pb.ProfilesBackupError as be:
+                    raise HostError(str(be), be.code) from None
+        from main_ui.sandbox import mod_profiles as sb
+
+        h = ctx.host()
+        with h.lock:
+            d = sb.call(h.state, "backup_export", {"password": password})
+        d = dict(d)
+        d["ok"] = True
+        d["mock"] = True
+        return d
+    except HostError as e:
+        raise _backup_http_error(e)
+
+
+def _do_backup_import(body: dict) -> dict:
+    b = body or {}
+    data_b64 = str(b.get("data_b64") or "")
+    password = str(b.get("password") or "")
+    mode = str(b.get("mode") or "merge")
+    if not data_b64.strip():
+        raise HTTPException(422, {"detail": "data_b64: обязательное поле", "code": "bad_args"})
+    if mode not in ("merge", "replace"):
+        raise HTTPException(422, {"detail": "mode: merge или replace", "code": "bad_args"})
+    try:
+        if ctx.live():
+            try:
+                res = live_ipc_call(
+                    "SP_BACKUP_IMPORT",
+                    {"data_b64": data_b64, "password": password, "mode": mode},
+                )
+                res.setdefault("ok", True)
+                return res
+            except HostError as e:
+                if e.code not in ("mod_down", "mod_old"):
+                    raise
+                pb = _load_profiles_backup_mod()
+                try:
+                    return pb.import_profiles(
+                        data_b64,
+                        password=password,
+                        mode=mode,
+                        nodes=_live_nodes_for_backup(),
+                    )
+                except pb.ProfilesBackupError as be:
+                    raise HostError(str(be), be.code) from None
+        from main_ui.sandbox import mod_profiles as sb
+
+        h = ctx.host()
+        with h.lock:
+            d = sb.call(h.state, "backup_import", {"data_b64": data_b64, "password": password, "mode": mode})
+        d = dict(d)
+        d["ok"] = True
+        d["mock"] = True
+        return d
+    except HostError as e:
+        raise _backup_http_error(e)
+
+
+@backup_router.post("/export")
+def profiles_backup_export(body: Optional[dict] = Body(default=None)):
+    return _do_backup_export(body)
+
+
+@backup_router.post("/import")
+def profiles_backup_import(body: dict = Body(...)):
+    return _do_backup_import(body)
+
+
+@router.post("/mod/profiles/backup/export")
+def mod_profiles_backup_export(body: Optional[dict] = Body(default=None)):
+    return _do_backup_export(body)
+
+
+@router.post("/mod/profiles/backup/import")
+def mod_profiles_backup_import(body: dict = Body(...)):
+    return _do_backup_import(body)
 
 
 @router.get("/mod/profiles/_sandbox")

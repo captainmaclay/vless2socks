@@ -170,7 +170,7 @@ export function SysTunPlaque({ st, chain, className }: { st?: SystemTun; chain?:
     const port = st?.port2 ?? chain?.local_socks ?? 1889;
     const on = !!st?.main2_enabled;
     const cur = st?.current2?.name ?? chain?.hops[0]?.label ?? "";
-    const mode2 = st?.mode2 ?? "manual";
+    const mode2 = st?.mode2 ?? "dual_awg";
     return (
       <div data-testid="systun-plaque" data-slot="2" data-enabled={on ? "1" : "0"} className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px]", className)}>
         <Tip text={T.systun2_hint}>
@@ -179,7 +179,7 @@ export function SysTunPlaque({ st, chain, className }: { st?: SystemTun; chain?:
         <span data-testid="systun-onoff" className={cn("rounded px-1 py-px font-medium", on ? "bg-ok/15 text-ok" : "bg-muted text-muted-foreground")}>{on ? T.systun_state_on : T.systun_state_off}</span>
         {mode2 !== "manual" && (
           <span data-testid="systun-mode-badge" data-mode={mode2} className="rounded bg-primary/10 px-1 py-px font-medium text-primary">
-            {T.systun_mode_labels[mode2] ?? mode2}
+            {T.systun_main_mode_short[mode2] ?? T.systun_mode_labels[mode2] ?? mode2}
           </span>
         )}
         {isTun && <span data-testid="systun-role-tun" className="rounded bg-primary/15 px-1 py-px font-semibold text-primary">{T.systun_role_tun_badge}</span>}
@@ -191,7 +191,7 @@ export function SysTunPlaque({ st, chain, className }: { st?: SystemTun; chain?:
   const port = st?.port ?? chain?.local_socks ?? 0;
   const on = !!st?.enabled;
   const cur = st?.current?.name ?? chain?.hops[0]?.label ?? "";
-  const mode1 = st?.mode ?? "manual";
+  const mode1 = st?.mode ?? "dual_awg";
   return (
     <div data-testid="systun-plaque" data-slot="1" data-enabled={on ? "1" : "0"} className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px]", className)}>
       <Tip text={T.systun_tip}>
@@ -200,7 +200,7 @@ export function SysTunPlaque({ st, chain, className }: { st?: SystemTun; chain?:
       <span data-testid="systun-onoff" className={cn("rounded px-1 py-px font-medium", on ? "bg-ok/15 text-ok" : "bg-muted text-muted-foreground")}>{on ? T.systun_state_on : T.systun_state_off}</span>
       {mode1 !== "manual" && (
         <span data-testid="systun-mode-badge" data-mode={mode1} className="rounded bg-primary/10 px-1 py-px font-medium text-primary">
-          {T.systun_mode_labels[mode1] ?? mode1}
+          {T.systun_main_mode_short[mode1] ?? T.systun_mode_labels[mode1] ?? mode1}
         </span>
       )}
       {main2On && isTun && <span data-testid="systun-role-tun" className="rounded bg-primary/15 px-1 py-px font-semibold text-primary">{T.systun_role_tun_badge}</span>}

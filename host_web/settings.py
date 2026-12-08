@@ -646,7 +646,39 @@ def system_tun_set(app, vals: dict) -> dict:
         app._log(f"🛡 [System TUN] настройка: {'вкл' if new['enabled'] else 'выкл'}, сокет :{new['port']}, "
                  f"адаптер {new['tun_name']}, режим {new.get('mode', 'manual')}")
 
+    slot1_want_reserves = (
+        new.get("mode") == "dual_awg"
+        and (
+            (new.get("enabled") and ("enabled" in vals or "mode" in vals or not cur.get("enabled")))
+            or ("mode" in vals)
+        )
+    )
+    slot2_want_reserves = (
+        new.get("mode2") == "dual_awg"
+        and (
+            (new.get("main2_enabled") and ("main2_enabled" in vals or "mode2" in vals or not cur.get("main2_enabled")))
+            or ("mode2" in vals)
+        )
+    )
+    want_reserves = bool(slot1_want_reserves or slot2_want_reserves)
+    if want_reserves:
+        if sm.get_setting(cm.PARALLEL_NODES_KEY, True) is False:
+            sm.set_setting(cm.PARALLEL_NODES_KEY, True)
+        raw2 = sm.get_setting(cm.RESERVE2_KEY, None)
+        stored2 = dict(raw2) if isinstance(raw2, dict) else {}
+        if stored2.get("enabled") is not True:
+            stored2["enabled"] = True
+            stored2.setdefault("default_all", False)
+            sm.set_setting(cm.RESERVE2_KEY, stored2)
+
     def _sync_chains(data, nd):
+        ch_rsv = False
+        if want_reserves and hasattr(cm, "ensure_main_reserves"):
+            ch_rsv = cm.ensure_main_reserves(
+                data, nd, set_setting=sm.set_setting, get=sm.get_setting,
+            ) or ch_rsv
+            if hasattr(cm, "release_reserve_extra_awg"):
+                ch_rsv = cm.release_reserve_extra_awg(data, nd) or ch_rsv
         _, ch1 = cm.ensure_system_tun_chain(
             data, nd, port=new["port"], enabled=new["enabled"], slot=1,
             mode=new.get("mode", "manual"),
@@ -662,7 +694,12 @@ def system_tun_set(app, vals: dict) -> dict:
                 entry_sets=new.get("entry_sets2") or [],
                 exit_sets=new.get("exit_sets2") or [],
             )
-        return ch1 or ch2
+        if want_reserves:
+            for k in cm.RESERVE_SLOTS:
+                rc = cm.reserve_chain(data, k)
+                if rc is not None:
+                    ch_rsv = cm.apply_reserve_mode(data, rc, nd, slot=k) or ch_rsv
+        return ch_rsv or ch1 or ch2
 
     _edit_chains(app, _sync_chains)
     return system_tun_snapshot(app)

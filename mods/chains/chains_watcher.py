@@ -181,6 +181,8 @@ NODE_SETTLE_S = 15.0                              # wait for the exit node to se
 NODE_POLL_S = 0.5
 SOCKET_SCHEME = "socket:"                         # == chain_runtime.SOCKET_SCHEME: a candidate = a node's own socket
 MAIN_PAR_ID = getattr(chains_model, "MAIN_PARALLEL_ID", "@main")  # runtime-only hop-1 parallel Main Node member
+MAIN2_PAR_ID = getattr(chains_model, "MAIN2_PARALLEL_ID", "@main2")
+MAIN_PAR_IDS = (MAIN_PAR_ID, MAIN2_PAR_ID)
 FAST_GAIN_PCT = chains_model.FAST_GAIN_PCT        # "fast": faster by more than 30 %
 FAST_GAIN_MS = chains_model.FAST_GAIN_MS          # ... and by more than 100 ms
 FAST_HOLD_S = chains_model.FAST_HOLD_S            # ... at most every 300 s per hop (a failure: at once)
@@ -1272,7 +1274,7 @@ class Watcher:
         if par:                                        # "Резервный узел" in parallel: a member added / gone restarts
             dons = {i: (self._donor_of(cid, str(i)) or {}).get("sid") for i in par}
             extra["parallel_urls"] = [
-                f"{i}:main:{sid}:{u}" if (i == 0 and j == 0 and sid == MAIN_PAR_ID)
+                f"{i}:main:{sid}:{u}" if (i == 0 and sid in MAIN_PAR_IDS)
                 else f"{i}:donor:{sid}:{u}" if (j == len(items) - 1 and sid == dons.get(i))
                 else f"{i}:{sid}:{u}"
                 for i, items in sorted(par.items())
@@ -1281,11 +1283,30 @@ class Watcher:
         sig = self.rt.signature(sig_chain(chain), via, urls, exit_port=exit_p, bridge_port=bridge, node_hop=ni or None,
                                 candidate_urls=cand_urls, **extra)
         restarted = False
-        if self._privates_dead(cid):                  # a private mihomo died: the chain starts again with it
+        priv_dead = self._privates_dead(cid)
+        if priv_dead:                  # a private mihomo died: the chain starts again with it
             self.log(f"{cid}: a private AmneziaWG copy exited - restart; reason=proc_exit")
             self._restart_why[cid] = "reason=proc_exit: a private AmneziaWG copy exited"
             self.sigs.pop(cid, None)
-        if not self.is_running(cid) or self.sigs.get(cid) != sig:
+        need_restart = not self.is_running(cid) or self.sigs.get(cid) != sig
+        if need_restart and self.is_running(cid) and not priv_dead:
+            parts = self._plain_parts(sig_chain(chain), via, urls, exit_p, bridge, ni, cand_urls, extra)
+            if (
+                cid not in self._force
+                and self._is_main_tun_chain(chain)
+                and self.state_of(cid).get("ok") is True
+                and self._is_reserve_only_sig_diff(self.sig_parts.get(cid) or {}, parts)
+            ):
+                deferred = self.__dict__.setdefault("_deferred_main_sig", {})
+                if deferred.get(cid) != sig:
+                    deferred[cid] = sig
+                    self.log(
+                        f"{cid}: deferred reserve-only restart while main TUN chain is healthy "
+                        f"({chains_units._diff(self.sig_parts.get(cid) or {}, parts)}); reason=skip_destructive_on_main"
+                    )
+                need_restart = False
+        if need_restart:
+            self.__dict__.get("_deferred_main_sig", {}).pop(cid, None)
             parts = self._plain_parts(sig_chain(chain), via, urls, exit_p, bridge, ni, cand_urls, extra)
             why = self._restart_why.pop(cid, "")
             old = self.procs.get(cid)
@@ -1339,7 +1360,7 @@ class Watcher:
                         par_main_port = 0
                 run_par[i] = spec
                 own_ref = str(chain["hops"][i].get("ref") or "")
-                if i == 0 and chains_model.is_bridgeless_onbridge(chain):
+                if i == 0 and self._has_carrier_hop0(chain):
                     own_ref = self.__dict__.get("_carrier_override", {}).get(cid) or own_ref
                 par_ports[i] = [(own_ref, p0)] + [(sid, pp) for sid, _u, pp in members]
             rbridges: dict = {}
@@ -1474,15 +1495,8 @@ class Watcher:
             if not (1 <= mp <= 65535) or mp in out:
                 continue
             sid_s = str(sid or "")
-            if sid_s == MAIN_PAR_ID or self._reserve_slot(sid_s):
-                ccid = ""
-                if sid_s == MAIN_PAR_ID:
-                    main_fn = getattr(chains_model, "chains_main_chain", None) or chains_model.system_tun_chain
-                    mc = main_fn(step_data) if step_data is not None else None
-                    ccid = str(mc.get("id") or "") if isinstance(mc, dict) else ""
-                else:
-                    rc = rsvs.get(self._reserve_slot(sid_s))
-                    ccid = str(rc.get("id") or "") if isinstance(rc, dict) else ""
+            if sid_s in MAIN_PAR_IDS or self._reserve_slot(sid_s):
+                ccid = self._carrier_chain_id(step_data, sid_s)
                 if ccid:
                     cst = self.state_of(ccid)
                     if cst and (not cst.get("running") or cst.get("ok") is False):
@@ -1543,9 +1557,12 @@ class Watcher:
             if (i == 0 and not hop1) or (i > 0 and first_only):
                 continue
             sids = chains_model.hop_parallel(h) or list(levels.get(i) or [])
-            ov_ref = (self.__dict__.get("_carrier_override", {}).get(cid) or "") if (
-                i == 0 and chains_model.is_bridgeless_onbridge(chain)
-            ) else ""
+            has_carrier0 = (i == 0 and self._has_carrier_hop0(chain))
+            ov_ref = (self.__dict__.get("_carrier_override", {}).get(cid) or "") if has_carrier0 else ""
+            if has_carrier0:
+                for cref in self._carrier_candidates(chain):
+                    if cref not in sids:
+                        sids.append(cref)
             if ov_ref:
                 primary_ref = str(h.get("ref") or "")
                 sids = [s for s in sids if s != ov_ref]
@@ -1556,14 +1573,33 @@ class Watcher:
             items = []
             if sids and not chains_model.parallel_problem(chain, i):
                 items = self._level_members(chain, i, h, sids, rsvs, by_sid, nodes, apps, skip_ref=ov_ref)
+            active_h0 = ov_ref or str(h.get("ref") or "")
             bridgeless_non_main = (
                 chains_model.is_bridgeless_onbridge(chain)
-                and (ov_ref or str(h.get("ref") or "")) != MAIN_PAR_ID
+                and active_h0 not in MAIN_PAR_IDS
             )
             if i == 0 and hop1 and (not ni or bridgeless_non_main):
-                mport = self._parallel_main_port(chain, data, nodes)
-                if mport and all(s != MAIN_PAR_ID for s, _u in items):
-                    items.insert(0, (MAIN_PAR_ID, f"{SOCKET_SCHEME}{mport}"))
+                m_legs = self._via_main_ports(chain, data, nodes)
+                if m_legs:
+                    ins = 0
+                    for mref, mport in m_legs:
+                        if mref == active_h0:
+                            continue
+                        if all(s != mref for s, _u in items):
+                            items.insert(ins, (mref, f"{SOCKET_SCHEME}{mport}"))
+                            ins += 1
+            if (i == 0 and hop1 and not has_carrier0
+                    and not chains_model.is_system_tun(chain)
+                    and not chains_model.is_reserve_chain(chain)
+                    and not chains_model.parallel_main(chain)
+                    and not chains_model.tun_bypass(chain)):
+                tm_legs = self._via_main_ports(chain, data, nodes, for_through_main=True)
+                if len(tm_legs) >= 2:
+                    ins = 0
+                    for mref, mport in tm_legs:
+                        if all(s != mref for s, _u in items):
+                            items.insert(ins, (mref, f"{SOCKET_SCHEME}{mport}"))
+                            ins += 1
             key = donor_key if (i == 0 and donor_key) else (None if first_only else str(i))
             got = self._donor_member(chain, i, key, by_sid, nodes, apps) if key else None
             if got and all(s != got[0] for s, _u in items):
@@ -1571,6 +1607,13 @@ class Watcher:
             if items:
                 out[i] = items
         return out
+
+    @staticmethod
+    def _has_carrier_hop0(chain: Optional[dict]) -> bool:
+        """True when hop 0 of `chain` is a virtual carrier ref ('@main'/'@main2'/'@reserve'/'@reserve2'),
+        covering both bridgeless On-Bridge chains and Main Node chains riding Reserve carriers."""
+        hops = (chain or {}).get("hops") or []
+        return bool(hops and chains_model.is_carrier_hop(hops[0]))
 
     def _chains_main_port(self) -> int:
         """Active Main Node SOCKS port for other chains riding Main Node (follows chains_slot unless custom injected)."""
@@ -1584,8 +1627,32 @@ class Watcher:
         fn = getattr(chains_model, "chains_main_port", None) or chains_model.system_tun_port
         return int(fn() or 0)
 
+    def _carrier_chain_id(self, data: Optional[dict], ref: str) -> str:
+        ref = str(ref or "")
+        if ref == MAIN_PAR_ID:
+            main_fn = getattr(chains_model, "chains_main_chain", None) or chains_model.system_tun_chain
+            mc = main_fn(data) if data is not None else None
+            return str(mc.get("id") or "") if isinstance(mc, dict) else ""
+        if ref == MAIN2_PAR_ID:
+            mc2 = chains_model.system_tun_chain(data, slot=2) if data is not None else None
+            return str(mc2.get("id") or "") if isinstance(mc2, dict) else ""
+        slot = self._reserve_slot(ref)
+        if slot:
+            rc = self._rsvs().get(slot)
+            if not isinstance(rc, dict) and data is not None:
+                rc = chains_model.reserve_chain(data, slot)
+            return str(rc.get("id") or "") if isinstance(rc, dict) else ""
+        return ""
+
+    def _carrier_is_dead(self, data: Optional[dict], ref: str) -> bool:
+        ccid = self._carrier_chain_id(data, ref)
+        if not ccid:
+            return False
+        cst = self.state_of(ccid)
+        return bool(cst and (cst.get("running") is False or cst.get("ok") is False))
+
     def _carrier_port(self, data: Optional[dict], ref: str) -> tuple[Optional[int], str]:
-        """Resolve a single virtual carrier ref ("@main" / "@reserve" / "@reserve2") to its local SOCKS port."""
+        """Resolve a single virtual carrier ref ('@main' / '@main2' / '@reserve' / '@reserve2') to its local SOCKS port."""
         ref = str(ref or "")
         if ref == MAIN_PAR_ID:
             try:
@@ -1601,6 +1668,22 @@ class Watcher:
             if not st_on or main is None or not (1 <= mport <= 65535):
                 return None, "Главный узел выключен / нет порта"
             return mport, ""
+        if ref == MAIN2_PAR_ID:
+            try:
+                m2_on = bool(chains_model.main2_enabled())
+            except Exception:                          # noqa: BLE001
+                m2_on = False
+            main2 = chains_model.system_tun_chain(data, slot=2) if data is not None else None
+            mport2 = 0
+            try:
+                mport2 = int(chains_model.system_tun_port(slot=2) or 0)
+            except Exception:                          # noqa: BLE001
+                mport2 = 0
+            if not (1 <= mport2 <= 65535) and isinstance(main2, dict):
+                mport2 = int(main2.get("port") or 0)
+            if not m2_on or main2 is None or not (1 <= mport2 <= 65535):
+                return None, "Главный узел 2 выключен / нет порта"
+            return mport2, ""
         slot = self._reserve_slot(ref)
         if slot:
             rsvs = self._rsvs()
@@ -1620,7 +1703,8 @@ class Watcher:
         return None, f"bridge1: неизвестный несущий узел {ref}"
 
     def _carrier_candidates(self, chain: dict) -> list[str]:
-        """Ordered carrier refs configured on hop 1 of a bridgeless On-Bridge chain (primary first, then parallel)."""
+        """Ordered carrier refs configured on hop 1 of a carrier-backed chain (primary first, then parallel;
+        automatically adds '@main2' alongside '@main' when Main 2 is enabled)."""
         h0 = (chain.get("hops") or [{}])[0]
         out: list[str] = []
         primary = str(h0.get("ref") or "")
@@ -1629,27 +1713,49 @@ class Watcher:
         for sid in chains_model.hop_parallel(h0):
             if chains_model.is_carrier_ref(sid) and sid not in out:
                 out.append(sid)
+        non_mr = not chains_model.is_system_tun(chain) and not chains_model.is_reserve_chain(chain)
         if chains_model.parallel_main(chain) and MAIN_PAR_ID not in out:
             out.append(MAIN_PAR_ID)
+        if non_mr and (MAIN_PAR_ID in out or MAIN2_PAR_ID in out):
+            data = self.__dict__.get("_step_data")
+            try:
+                m2_on = bool(chains_model.main2_enabled())
+            except Exception:                          # noqa: BLE001
+                m2_on = False
+            if MAIN_PAR_ID in out and MAIN2_PAR_ID not in out and m2_on:
+                if data is None or chains_model.system_tun_chain(data, slot=2) is not None:
+                    out.append(MAIN2_PAR_ID)
+            if MAIN2_PAR_ID in out and MAIN_PAR_ID not in out:
+                if data is None or chains_model.system_tun_chain(data, slot=1) is not None:
+                    out.append(MAIN_PAR_ID)
         return out
 
     def _resolve_carrier_via(self, data: dict, chain: dict) -> tuple[Optional[int], str]:
-        """Local SOCKS port of a bridgeless On-Bridge carrier hop ("@main" / "@reserve" / "@reserve2"),
-        honoring memory-only carrier failover overrides when the primary carrier failed full probes."""
+        """Local SOCKS port of a carrier hop ('@main' / '@main2' / '@reserve' / '@reserve2'),
+        honoring memory-only carrier failover overrides and skipping explicitly dead carriers when a live alt exists."""
         cid = str(chain.get("id") or "")
         primary = str(((chain.get("hops") or [{}])[0]).get("ref") or "")
         ov_map = self.__dict__.setdefault("_carrier_override", {})
         ov_ref = ov_map.get(cid)
         if ov_ref:
             port, _err = self._carrier_port(data, ov_ref)
-            if port:
+            if port and not self._carrier_is_dead(data, ov_ref):
                 return port, ""
             ov_map.pop(cid, None)
             self.__dict__.get("_carrier_primary_ok", {}).pop(cid, None)
         port, err = self._carrier_port(data, primary)
+        if port and not self._carrier_is_dead(data, primary):
+            return port, ""
+        # Primary carrier is off, has no port, or is explicitly down: fail over to a live parallel carrier
+        for alt in self._carrier_candidates(chain):
+            if alt == primary:
+                continue
+            alt_port, _alt_err = self._carrier_port(data, alt)
+            if alt_port and not self._carrier_is_dead(data, alt):
+                ov_map[cid] = alt
+                return alt_port, ""
         if port:
             return port, ""
-        # Primary carrier is off / has no port: fail over to a configured parallel carrier if available
         for alt in self._carrier_candidates(chain):
             if alt == primary:
                 continue
@@ -1659,16 +1765,24 @@ class Watcher:
                 return alt_port, ""
         return None, err
 
-    def _parallel_main_port(self, chain: dict, data: Optional[dict] = None, nodes: Optional[list] = None) -> int:
-        """Local SOCKS port of the Main Node for ordinary chains with `parallel_main` on hop 1, 0 when off / missing
-        / would form a cycle."""
-        if not chain or chains_model.is_system_tun(chain) or not chains_model.parallel_main(chain):
-            return 0
+    def _via_main_ports(self, chain: dict, data: Optional[dict] = None, nodes: Optional[list] = None,
+                        *, for_through_main: bool = False) -> list[tuple[str, int]]:
+        """Ordered [(carrier_ref, port), ...] of Main Node carrier legs for a non-Main chain:
+        - parallel_main: [('@main', p1)] or [('@main', p1), ('@main2', p2)] when Main 2 is enabled & alive;
+        - for_through_main=True: [('@main', p1), ('@main2', p2)] only when both Main 1 and Main 2 are enabled & alive."""
+        if not chain or chains_model.is_system_tun(chain):
+            return []
+        if for_through_main:
+            if chains_model.is_reserve_chain(chain) or chains_model.tun_bypass(chain) or chains_model.parallel_main(chain):
+                return []
+        else:
+            if not chains_model.parallel_main(chain):
+                return []
         try:
             if not chains_model.system_tun_on():
-                return 0
+                return []
         except Exception:                              # noqa: BLE001
-            return 0
+            return []
         if data is None:
             data = self.__dict__.get("_step_data")
         if data is None and callable(self.__dict__.get("load")):
@@ -1677,30 +1791,51 @@ class Watcher:
             except Exception:                          # noqa: BLE001
                 data = None
         if data is None:
-            return 0
+            return []
         main_fn = getattr(chains_model, "chains_main_chain", None) or chains_model.system_tun_chain
         main = main_fn(data)
         cid = str(chain.get("id") or "")
         if main is None or (cid and str(main.get("id") or "") == cid):
-            return 0
+            return []
         reach = getattr(chains_model, "_main_reach_problem", None)
         if reach is not None:
             try:
                 if reach(data, chain):
-                    return 0
+                    return []
             except Exception:                          # noqa: BLE001
-                return 0
+                return []
         if cid and nodes:
             by_sid = {str(n.get("sid") or ""): n for n in nodes if isinstance(n, dict)}
             for sid in chains_model.system_tun_current_sids(data):
                 cb = chains_model.chain_bridge_of(by_sid.get(sid))
                 if cb and str(cb.get("chain") or "") == cid:
-                    return 0
+                    return []
+        legs: list[tuple[str, int]] = []
         try:
-            port = self._chains_main_port()
+            p1 = self._chains_main_port()
         except Exception:                              # noqa: BLE001
-            return 0
-        return port if 1 <= port <= 65535 else 0
+            p1 = 0
+        if 1 <= p1 <= 65535:
+            legs.append((MAIN_PAR_ID, int(p1)))
+        p2, _err2 = self._carrier_port(data, MAIN2_PAR_ID)
+        if p2 and 1 <= int(p2) <= 65535 and all(p != int(p2) for _r, p in legs):
+            if not self._carrier_is_dead(data, MAIN2_PAR_ID):
+                legs.append((MAIN2_PAR_ID, int(p2)))
+        elif p2 and 1 <= int(p2) <= 65535 and len(legs) == 1 and legs[0][1] == int(p2):
+            # chains_slot == 2: @main resolved to port2; also add Main 1 as secondary leg when alive
+            m1 = chains_model.system_tun_chain(data, slot=1)
+            p1_alt = int((m1 or {}).get("port") or 0) if isinstance(m1, dict) else 0
+            if 1 <= p1_alt <= 65535 and p1_alt != int(p2):
+                legs.append((MAIN2_PAR_ID, p1_alt))
+        if for_through_main and len(legs) < 2:
+            return []
+        return legs
+
+    def _parallel_main_port(self, chain: dict, data: Optional[dict] = None, nodes: Optional[list] = None) -> int:
+        """Local SOCKS port of the primary Main Node for ordinary chains with `parallel_main` on hop 1, 0 when off /
+        missing / would form a cycle."""
+        legs = self._via_main_ports(chain, data, nodes)
+        return legs[0][1] if legs else 0
 
     def _rsvs(self) -> dict:
         """{slot: the reserve chain | False | None} of this step (slot 1 - self.reserve_rc, as before)."""
@@ -1724,10 +1859,10 @@ class Watcher:
         for sid in sids:
             if active_ref and sid == active_ref:
                 continue
-            if sid == MAIN_PAR_ID:
-                mport, _merr = self._carrier_port(data, MAIN_PAR_ID)
+            if sid in MAIN_PAR_IDS:
+                mport, _merr = self._carrier_port(data, sid)
                 if mport:
-                    items.append((MAIN_PAR_ID, f"{SOCKET_SCHEME}{mport}"))
+                    items.append((sid, f"{SOCKET_SCHEME}{mport}"))
                 continue
             slot = self._reserve_slot(sid)
             if slot:
@@ -2664,7 +2799,7 @@ class Watcher:
         original primary carrier in par[0]: once healthy for CARRIER_RETURN_S, return to it."""
         try:
             chain = chains_model.find(self.__dict__.get("_step_data") or {}, cid)
-            if chain is None or not chains_model.is_bridgeless_onbridge(chain):
+            if chain is None or not self._has_carrier_hop0(chain):
                 self.__dict__.get("_carrier_override", {}).pop(cid, None)
                 self.__dict__.get("_carrier_primary_ok", {}).pop(cid, None)
                 return
@@ -2909,15 +3044,27 @@ class Watcher:
                     self._restart_why[cid] = f"reason=par_set_rotate: hop {idx + 1} {sid} -> {new_sid}"
                     self.log(f"{cid}: parallel set hop {idx + 1}: {sid} (dead) -> {new_sid}; reason=par_set_rotate")
         if rotated_any:
-            self.sigs.pop(cid, None)
-            with self._lock:
-                self._force.add(cid)
-            self._retry_at.pop(cid, None)
-            self._fails.pop(cid, None)
-            try:
-                self.wake()
-            except Exception:                          # noqa: BLE001
-                pass
+            defer_main = (
+                unit is None
+                and self._is_main_tun_chain(chain0)
+                and self.is_running(cid)
+                and self.state_of(cid).get("ok") is True
+            )
+            if defer_main:
+                self.log(
+                    f"{cid}: parallel set reserve saved; skipping destructive restart while main TUN chain is healthy; "
+                    f"reason=skip_destructive_on_main"
+                )
+            else:
+                self.sigs.pop(cid, None)
+                with self._lock:
+                    self._force.add(cid)
+                self._retry_at.pop(cid, None)
+                self._fails.pop(cid, None)
+                try:
+                    self.wake()
+                except Exception:                          # noqa: BLE001
+                    pass
         return rotated_any
 
     # ── Main + Reserve shared VLESS coordination, preference, stability signals & gradual convergence ──
@@ -3292,7 +3439,7 @@ class Watcher:
         if not chain:
             return None
         if self._is_main_tun_chain(chain):
-            return MAIN_PAR_ID
+            return MAIN2_PAR_ID if chains_model.main_slot(chain) == 2 else MAIN_PAR_ID
         rslot = chains_model.reserve_slot(chain)
         if rslot == 1:
             return "@reserve"
@@ -3301,8 +3448,8 @@ class Watcher:
         return None
 
     def _notify_dependents_on_carrier_up(self, carrier_cid: str, carrier_chain: dict, restarted: bool) -> None:
-        """When Main/Reserve recovers (or restarts cleanly), wake dependent On-Bridge chains that are
-        unhealthy or awaiting post-net_changed refresh so stale WireGuard UDP sockets recover immediately."""
+        """When Main/Reserve recovers (or restarts cleanly), wake dependent carrier-backed chains (On-Bridge or Main
+        riding Reserve) that are unhealthy or awaiting post-net_changed refresh so stale UDP sockets recover immediately."""
         cref = self._carrier_ref_of_chain(carrier_chain)
         if not cref:
             return
@@ -3316,7 +3463,7 @@ class Watcher:
         with self._dlock():
             for ch in chains:
                 ocid = str(ch.get("id") or "")
-                if not ocid or ocid == carrier_cid or not chains_model.is_bridgeless_onbridge(ch):
+                if not ocid or ocid == carrier_cid or not self._has_carrier_hop0(ch):
                     continue
                 primary = str(((ch.get("hops") or [{}])[0]).get("ref") or "")
                 active_ref = ov_map.get(ocid) or primary
@@ -3909,7 +4056,10 @@ class Watcher:
             managed_mode = (managed_fn(ch) if callable(managed_fn)
                             else getattr(chains_model, "MAIN_MODE_MANUAL", "manual"))
             is_managed = managed_mode != getattr(chains_model, "MAIN_MODE_MANUAL", "manual")
-            is_managed_vless = managed_mode == getattr(chains_model, "MAIN_MODE_TRIPLE_VLESS_AWG", "triple_vless_awg")
+            is_managed_vless = managed_mode in (
+                getattr(chains_model, "MAIN_MODE_TRIPLE_VLESS_AWG", "triple_vless_awg"),
+                getattr(chains_model, "MAIN_MODE_TRIPLE_VLESS_PLUS_AWG", "triple_vless_plus_awg"),
+            )
             managed_vless_rescue = (
                 is_managed_vless
                 and self._managed_vless_failing(cid, st, nodes, cur_ref, chain_e2e_ok)
@@ -4105,12 +4255,46 @@ class Watcher:
         for i, hop in enumerate(chain.get("hops") or []):
             out[f"hop {i + 1}"] = {str(k): json.dumps(v, sort_keys=True, ensure_ascii=False)
                                    for k, v in (hop or {}).items()}
+        priv_primary = [x for x in (extra.get("private") or ()) if ":p:" not in str(x)]
         out.update({"via": via, "port": chain.get("port") or 0, "hop URLs": h(urls), "exit node port": exit_p or 0,
                     "bridge": bridge or 0, "node hop": ni or 0, "candidates": h(cand_urls),
                     "socket hops": str(sorted((extra.get("socket_ports") or {}).items())),
                     "node server": str(extra.get("bridge_dests") or ""), "private": h(extra.get("private")),
+                    "private primary": h(priv_primary),
                     "parallel": h(extra.get("parallel_urls"))})
         return out
+
+    @staticmethod
+    def _is_reserve_only_sig_diff(old_parts: dict, new_parts: dict) -> bool:
+        """True when old_parts and new_parts differ ONLY in non-primary reserve/parallel/candidate fields
+        (so a healthy running Main TUN chain does not need a destructive stop/start)."""
+        if not old_parts or not new_parts:
+            return False
+        primary_scalar_keys = (
+            "via", "port", "hop URLs", "exit node port", "bridge", "node hop",
+            "socket hops", "node server", "private primary",
+        )
+        for k in primary_scalar_keys:
+            if old_parts.get(k) != new_parts.get(k):
+                return False
+        old_hops = {k for k in old_parts if k.startswith("hop ")}
+        new_hops = {k for k in new_parts if k.startswith("hop ")}
+        if old_hops != new_hops:
+            return False
+        reserve_hop_keys = {"parallel", "parallel_sets"}
+        for hk in old_hops:
+            oh = old_parts.get(hk)
+            nh = new_parts.get(hk)
+            if not isinstance(oh, dict) or not isinstance(nh, dict):
+                if oh != nh:
+                    return False
+                continue
+            for subk in set(oh) | set(nh):
+                if subk in reserve_hop_keys:
+                    continue
+                if oh.get(subk) != nh.get(subk):
+                    return False
+        return True
 
     def _start_socket_node(self, hop: dict, nodes: list) -> str:
         """A socket hop whose node is stopped: a proxy of CHAIN_PROTOS is dialled by the chain ("" - go on with its
@@ -4700,7 +4884,7 @@ class Watcher:
                         error += f" - автоподбор: {new}, перезапуск"
                     elif (self.cand_ports.get(cid) or {}).get(bad):
                         error += " - автоподбор: ни один прокси пула не отвечает"
-                elif bad == 0 and chains_model.is_bridgeless_onbridge(chain):
+                elif bad == 0 and self._has_carrier_hop0(chain):
                     new_carrier = self._failover_carrier(cid, chain, via)
                     if new_carrier:
                         error += f" - переключение на {new_carrier}, перезапуск"
@@ -4803,13 +4987,13 @@ class Watcher:
                 self._restart_why.setdefault(cid, f"reason=check_failed: the chain did not answer ({error})")
                 cap = self._donor_cap(cid)
                 if streak <= DEAD_CHAIN_FAST_CYCLES:
-                    if chains_model.is_bridgeless_onbridge(chain):
+                    if self._has_carrier_hop0(chain):
                         cap = CARRIER_RETRY_CAP_S if cap is None else min(cap, CARRIER_RETRY_CAP_S)
                     self._failed(cid, error, cap)
                 else:
                     idx = min(streak - DEAD_CHAIN_FAST_CYCLES - 1, len(DEAD_CHAIN_BACKOFF) - 1)
                     exp_delay = min(DEAD_CHAIN_RETRY_CAP_S, float(DEAD_CHAIN_BACKOFF[idx]))
-                    if chains_model.is_bridgeless_onbridge(chain):
+                    if self._has_carrier_hop0(chain):
                         delay = exp_delay
                     else:
                         n_fails = self._fails.get(cid, 0)

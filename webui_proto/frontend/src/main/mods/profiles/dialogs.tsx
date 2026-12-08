@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { errText } from "../../api";
-import { api, copyText, PROF_KEY, type Candidate, type JobBrief } from "./api";
+import { api, copyText, PROF_KEY, type Candidate, type JobBrief, type ProfilesBackupImportResult } from "./api";
 
 type Spec =
   | { kind: "prompt"; title: string; text?: string; value: string; testid: string; submit: (v: string) => Promise<string | null> }
@@ -20,7 +20,9 @@ type Spec =
   | { kind: "picker"; title?: string; onPick: (c: Candidate) => void }
   | { kind: "delete"; ids: number[] }
   | { kind: "tails" }
-  | { kind: "job"; job: JobBrief };
+  | { kind: "job"; job: JobBrief }
+  | { kind: "backup_export" }
+  | { kind: "backup_import" };
 
 interface DlgState { stack: Spec[]; push: (s: Spec) => void; pop: () => void }
 const useDlg = create<DlgState>((set) => ({
@@ -40,6 +42,8 @@ export const dlg = {
   remove: (ids: number[]) => useDlg.getState().push({ kind: "delete", ids }),
   tails: () => useDlg.getState().push({ kind: "tails" }),
   job: (job: JobBrief) => useDlg.getState().push({ kind: "job", job }),
+  backupExport: () => useDlg.getState().push({ kind: "backup_export" }),
+  backupImport: () => useDlg.getState().push({ kind: "backup_import" }),
 };
 
 export function ProfilesDialogs() {
@@ -68,7 +72,9 @@ function One({ spec, top, close }: { spec: Spec; top: boolean; close: () => void
             : spec.kind === "picker" ? <PickerBody title={spec.title} onPick={spec.onPick} close={close} />
               : spec.kind === "delete" ? <DeleteBody ids={spec.ids} close={close} />
                 : spec.kind === "tails" ? <TailsBody close={close} />
-                  : <JobBody job={spec.job} close={close} />}
+                  : spec.kind === "backup_export" ? <BackupExportBody close={close} />
+                    : spec.kind === "backup_import" ? <BackupImportBody close={close} />
+                      : <JobBody job={spec.job} close={close} />}
     </Dialog>
   );
 }
@@ -339,6 +345,177 @@ function JobBody({ job, close }: { job: JobBrief; close: () => void }) {
       </DialogHeader>
       <Pre text={text || "…"} testid="prof-job-log" />
       <DialogFooter><Button variant="outline" onClick={close} data-testid="prof-job-close">Закрыть</Button></DialogFooter>
+    </DialogContent>
+  );
+}
+
+function downloadBase64File(filename: string, dataB64: string) {
+  const bin = atob(dataB64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  const blob = new Blob([bytes], { type: "application/octet-stream" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
+    reader.onload = () => {
+      const buf = reader.result as ArrayBuffer;
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+      resolve(btoa(bin));
+    };
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+function BackupExportBody({ close }: { close: () => void }) {
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  const submit = async () => {
+    if (busy) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const res = await api.backupExport(password);
+      downloadBase64File(res.filename, res.data_b64);
+      toast.success(
+        `Экспортировано профилей: ${res.profiles_count} (${res.encrypted ? "V2SBAK1 шифрование" : "JSON без пароля"})`
+      );
+      close();
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <DialogContent data-testid="prof-backup-export-dlg">
+      <DialogHeader>
+        <DialogTitle>Экспорт профилей (.v2sprof)</DialogTitle>
+        <DialogDescription>
+          Переносимый бэкап профилей для vless2socks и vless2socksLite. Секреты, токены и ссылки прокси не экспортируются (Zero-Export).
+        </DialogDescription>
+      </DialogHeader>
+      <form onSubmit={(e) => { e.preventDefault(); void submit(); }} className="grid gap-3">
+        <div className="grid gap-1">
+          <label className="text-xs font-medium text-muted-foreground" htmlFor="prof-bkp-exp-pwd">
+            Пароль шифрования (необязательно — оставьте пустым для обычного JSON)
+          </label>
+          <Input id="prof-bkp-exp-pwd" type="password" value={password} placeholder="Без пароля"
+            onChange={(e) => { setPassword(e.target.value); setErr(""); }} data-testid="prof-backup-export-password" />
+        </div>
+        {err && <div className="text-[13px] whitespace-pre-line text-destructive" data-testid="prof-backup-export-error">{err}</div>}
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={close} data-testid="prof-backup-export-cancel">Отмена</Button>
+          <Button type="submit" disabled={busy} data-testid="prof-backup-export-submit">
+            {busy ? "Экспорт…" : "Скачать .v2sprof"}
+          </Button>
+        </DialogFooter>
+      </form>
+    </DialogContent>
+  );
+}
+
+function BackupImportBody({ close }: { close: () => void }) {
+  const qc = useQueryClient();
+  const [file, setFile] = useState<File | null>(null);
+  const [mode, setMode] = useState<"merge" | "replace">("merge");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [result, setResult] = useState<ProfilesBackupImportResult | null>(null);
+
+  const submit = async () => {
+    if (busy) return;
+    if (!file) {
+      setErr("Выберите файл .v2sprof");
+      return;
+    }
+    setBusy(true);
+    setErr("");
+    try {
+      const data_b64 = await fileToBase64(file);
+      const res = await api.backupImport({ data_b64, password, mode });
+      setResult(res);
+      void qc.invalidateQueries({ queryKey: [...PROF_KEY, "state"] });
+      toast.success(`Импорт завершён: добавлено ${res.imported}, пропущено ${res.skipped}`);
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <DialogContent data-testid="prof-backup-import-dlg" className="sm:max-w-lg">
+      <DialogHeader>
+        <DialogTitle>Импорт профилей (.v2sprof)</DialogTitle>
+        <DialogDescription>
+          Совместим с бэкапами из vless2socks и vless2socksLite. Перед изменением автоматически сохраняется резервная копия system_profiles.pre_import.json.
+        </DialogDescription>
+      </DialogHeader>
+      {result ? (
+        <div className="grid gap-2 text-sm" data-testid="prof-backup-import-result">
+          <div className="rounded-md border bg-muted/40 p-2.5 text-xs">
+            <div>Источник: <b>{result.source_app || "неизвестно"}</b></div>
+            <div>Импортировано: <b>{result.imported}</b> · Пропущено: <b>{result.skipped}</b> · Заменено: <b>{result.replaced}</b></div>
+            {result.unbound_proxies.length > 0 && (
+              <div className="mt-1 text-amber-600 dark:text-amber-400">
+                Профили без найденного прокси на этом хосте: {result.unbound_proxies.map((id) => `Profile-${id}`).join(", ")}
+              </div>
+            )}
+          </div>
+          {result.warnings.length > 0 && (
+            <Pre text={result.warnings.join("\n")} testid="prof-backup-import-warnings" className="max-h-[26vh]" />
+          )}
+          <DialogFooter>
+            <Button onClick={close} data-testid="prof-backup-import-done">Готово</Button>
+          </DialogFooter>
+        </div>
+      ) : (
+        <form onSubmit={(e) => { e.preventDefault(); void submit(); }} className="grid gap-3">
+          <div className="grid gap-1">
+            <label className="text-xs font-medium text-muted-foreground" htmlFor="prof-bkp-imp-file">Файл бэкапа (.v2sprof)</label>
+            <Input id="prof-bkp-imp-file" type="file" accept=".v2sprof,.json"
+              onChange={(e) => { setFile(e.target.files?.[0] ?? null); setErr(""); }}
+              data-testid="prof-backup-import-file" />
+          </div>
+          <div className="flex items-center gap-2">
+            <Button type="button" size="xs" variant={mode === "merge" ? "secondary" : "outline"}
+              onClick={() => setMode("merge")} data-testid="prof-backup-import-mode-merge">Объединить (merge)</Button>
+            <Button type="button" size="xs" variant={mode === "replace" ? "destructive" : "outline"}
+              onClick={() => setMode("replace")} data-testid="prof-backup-import-mode-replace">Заменить (replace)</Button>
+          </div>
+          <div className="grid gap-1">
+            <label className="text-xs font-medium text-muted-foreground" htmlFor="prof-bkp-imp-pwd">
+              Пароль (только если файл зашифрован V2SBAK1)
+            </label>
+            <Input id="prof-bkp-imp-pwd" type="password" value={password} placeholder="Оставьте пустым для обычного JSON"
+              onChange={(e) => { setPassword(e.target.value); setErr(""); }} data-testid="prof-backup-import-password" />
+          </div>
+          {err && <div className="text-[13px] whitespace-pre-line text-destructive" data-testid="prof-backup-import-error">{err}</div>}
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={close} data-testid="prof-backup-import-cancel">Отмена</Button>
+            <Button type="submit" disabled={busy || !file} data-testid="prof-backup-import-submit">
+              {busy ? "Импорт…" : "Импортировать"}
+            </Button>
+          </DialogFooter>
+        </form>
+      )}
     </DialogContent>
   );
 }

@@ -3,7 +3,7 @@
  * ⚙ (Desktop shortcuts, tails), the mod's Tk window. Cards: CLI / GUI / WSL-CLI / Chrome / agy, rename, {L}, email,
  * IP / bridge lines, drag order, menus. Data and actions - the mod (api.ts); the state is polled while open. */
 import { useEffect, useMemo, useState } from "react";
-import { AppWindow, ArrowDownUp, ExternalLink, Plus, RotateCw, Settings, SquareCheckBig } from "lucide-react";
+import { AppWindow, ArrowDownUp, Download, ExternalLink, Plus, RotateCw, Settings, SquareCheckBig, Upload } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
@@ -137,6 +137,13 @@ export function ProfilesSection({ m, standalone }: { m: ModInfo; sub: string[]; 
               </DropdownMenuItem>
               <DropdownMenuItem data-testid="prof-gear-create-pin" onSelect={() => createPinFlow(refresh)}>+ Новый SystemProfile и закрепить…</DropdownMenuItem>
               <DropdownMenuSeparator />
+              <DropdownMenuItem data-testid="prof-gear-backup-export" onSelect={() => dlg.backupExport()}>
+                <Download />Экспорт профилей (.v2sprof)…
+              </DropdownMenuItem>
+              <DropdownMenuItem data-testid="prof-gear-backup-import" onSelect={() => dlg.backupImport()}>
+                <Upload />Импорт профилей (.v2sprof)…
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
               {m.autostart && (
                 <DropdownMenuCheckboxItem checked={m.autostart.value} data-testid="prof-gear-autostart"
                   onSelect={async () => {
@@ -166,6 +173,14 @@ export function ProfilesSection({ m, standalone }: { m: ModInfo; sub: string[]; 
               className={d?.sort_default ? "text-primary" : "text-muted-foreground"} disabled={!d} onClick={() => void toggleSort()}><ArrowDownUp />{"{L}"}</Button>
           </Tip>
           <span className="flex-1" />
+          <Tip text="Экспорт профилей в переносимый файл .v2sprof (совместим с vless2socksLite)">
+            <Button size="xs" variant="ghost" className="text-muted-foreground" data-testid="prof-backup-export" disabled={!d}
+              onClick={() => dlg.backupExport()}><Download /><span className="max-md:hidden">Экспорт</span></Button>
+          </Tip>
+          <Tip text="Импорт профилей из файла .v2sprof (из vless2socks или vless2socksLite)">
+            <Button size="xs" variant="ghost" className="text-muted-foreground" data-testid="prof-backup-import" disabled={!d}
+              onClick={() => dlg.backupImport()}><Upload /><span className="max-md:hidden">Импорт</span></Button>
+          </Tip>
           <Tip text="Перезапустить WSL (wsl --shutdown): чинит зависший WSLg, когда GUI-профили не открываются. Закроет все WSL-окна и WSL-CLI">
             <Button size="xs" variant="ghost" className="text-muted-foreground" data-testid="prof-wsl-restart" disabled={!d}
               onClick={() => void wslRestartFlow(refresh)}><RotateCw /><span className="max-sm:hidden">{density === "S" ? "WSL" : "WSL-Restart"}</span><span className="sm:hidden">WSL</span></Button>

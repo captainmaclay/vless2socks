@@ -42,6 +42,7 @@ class HostWebSystemTunTest(core.HostTickTest):
         p = mock.patch.object(hs, "port_free", lambda app, port: port != 2500)
         p.start()
         self.addCleanup(p.stop)
+        self.write(system_tun={"enabled": False, "port": 1888, "mode": "manual"})
 
     def call(self, name, **args):
         res = self.hw.call(self.app, name, args)
@@ -315,7 +316,7 @@ class HostWebSystemTunTest(core.HostTickTest):
         # Pre-create Main Node chain with hop 1 = VLESS direct set and hop 2 = AWG pool (set-14 + parallel)
         data = self.store["chains"]
         nodes = self.app._system_tun_nodes()
-        chain, _ = cm.ensure_system_tun_chain(data, nodes, port=1888, enabled=True)
+        chain, _ = cm.ensure_system_tun_chain(data, nodes, port=1888, enabled=True, mode="manual")
         data.setdefault("sets", []).append({
             "id": "set-14",
             "name": "AWG-corp",
@@ -344,7 +345,7 @@ class HostWebSystemTunTest(core.HostTickTest):
             "nl1.un1corp.work": ["185.10.0.5"],
         }
         with mock.patch.object(cm, "_resolve_a", side_effect=lambda h: list(dns_map.get(h, []))):
-            self.write(system_tun={"enabled": True, "port": 1888})
+            self.write(system_tun={"enabled": True, "port": 1888, "mode": "manual"})
             self.app._system_tun_tick()
             self.wait()
             self.mod.start.assert_not_called()  # tick 1 resolved IPs in background
@@ -407,6 +408,35 @@ class HostWebSystemTunTest(core.HostTickTest):
         cfg = system_tun.build_config(system_tun.SystemTunSpec(**spec2))
         self.assertEqual(cfg["hosts"]["nl2.un1corp.work"], ["185.10.0.9"])
         self.assertNotIn("+.nl2.un1corp.work", cfg["dns"].get("nameserver-policy", {}))
+
+    def test_system_tun_set_dual_awg_auto_enables_and_creates_reserves(self):
+        self.app._sync_tg_chains_sig = lambda *a, **k: None
+        self.app.instances.extend([
+            self.inst("P3", "vless", 1084, "c.example"),
+            self.inst("AWG1", "amneziawg", 1091, "awg1.example", url=self._awg_url("awg1.example")),
+            self.inst("AWG2", "amneziawg", 1092, "awg2.example", url=self._awg_url("awg2.example")),
+            self.inst("AWG3", "amneziawg", 1093, "awg3.example", url=self._awg_url("awg3.example")),
+        ])
+        self.write(parallel_nodes=False, reserve2={"enabled": False, "default_all": False})
+        self.call("settings.system_tun_set", values={"enabled": True, "mode": "via_reserve"})
+        self.assertTrue(sm.get_setting("parallel_nodes", False))
+        self.assertTrue(sm.get_setting("reserve2", {}).get("enabled"))
+        data = self.store["chains"]
+        r1 = cm.reserve_chain(data, 1)
+        r2 = cm.reserve_chain(data, 2)
+        m1 = cm.system_tun_chain(data, slot=1)
+        self.assertIsNotNone(r1)
+        self.assertIsNotNone(r2)
+        self.assertIsNotNone(m1)
+        self.assertEqual(len(m1["hops"]), 2)
+        self.assertEqual(m1["hops"][0]["ref"], "@reserve")
+        self.assertEqual(m1["hops"][0].get(cm.PARALLEL_KEY), ["@reserve2"])
+        self.assertEqual(m1["hops"][1]["type"], "amneziawg")
+        self.assertTrue(m1["hops"][1].get("reserve"))
+        m1_awg = {m1["hops"][1]["ref"], *cm.hop_parallel_nodes(m1["hops"][1])}
+        for rc in (r1, r2):
+            r_sids = {rc["hops"][0]["ref"], *cm.hop_parallel_nodes(rc["hops"][0])}
+            self.assertTrue(r_sids.isdisjoint(m1_awg))
 
 
 if __name__ == "__main__":

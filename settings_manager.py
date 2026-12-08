@@ -387,8 +387,29 @@ def set_telegram_proxy_port(port: int) -> None:
 #: reserved for the main node: no proxy / chain / bridge / TelegramProxy may take it (reserved_service_ports).
 SYSTEM_TUN_KEY = "system_tun"
 SYSTEM_TUN_2_KEY = "system_tun_2"
-SYSTEM_TUN_MODES: tuple[str, ...] = ("manual", "triple_vless_awg", "triple_awg_awg", "dual_awg_dual_awg")
-DEFAULT_SYSTEM_TUN_MODE = "manual"
+SYSTEM_TUN_MODES: tuple[str, ...] = (
+    "manual",
+    "dual_awg",
+    "triple_vless_plus_awg",
+    "triple_vless_awg",
+    "triple_awg_awg",
+    "dual_awg_dual_awg",
+)
+_SYSTEM_TUN_MODE_ALIASES: dict[str, str] = {
+    "2awg": "dual_awg",
+    "2xawg": "dual_awg",
+    "triple_awg": "dual_awg",
+    "3awg": "dual_awg",
+    "3xawg": "dual_awg",
+    "via_reserve": "dual_awg",
+    "via_reserves": "dual_awg",
+    "reserve_dual_awg": "dual_awg",
+    "3vless+awg": "triple_vless_plus_awg",
+    "3vless+1awg": "triple_vless_plus_awg",
+    "3vless_plus_awg": "triple_vless_plus_awg",
+    "triple_vless_plus_awg": "triple_vless_plus_awg",
+}
+DEFAULT_SYSTEM_TUN_MODE = "dual_awg"
 DEFAULT_SYSTEM_TUN_PORT = 1888
 DEFAULT_SYSTEM_TUN_PORT2 = 1889
 DEFAULT_SYSTEM_TUN_NAME = "v2s-system"
@@ -440,6 +461,7 @@ def _bump_port2(port: int) -> int:
 
 def _system_tun_mode_or(value: Any) -> str:
     s = str(value or "").strip().lower()
+    s = _SYSTEM_TUN_MODE_ALIASES.get(s, s)
     return s if s in SYSTEM_TUN_MODES else DEFAULT_SYSTEM_TUN_MODE
 
 
@@ -678,6 +700,7 @@ def set_system_tun(enabled: Any = None, port: Any = None, tun_name: Any = None,
             if not isinstance(val, str):
                 raise ValueError(f"{key}: допустимые режимы: {', '.join(SYSTEM_TUN_MODES)}")
             clean_mode = val.strip().lower()
+            clean_mode = _SYSTEM_TUN_MODE_ALIASES.get(clean_mode, clean_mode)
             if clean_mode not in SYSTEM_TUN_MODES:
                 raise ValueError(f"{key}: допустимые режимы: {', '.join(SYSTEM_TUN_MODES)}")
             new[key] = clean_mode

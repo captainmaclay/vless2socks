@@ -106,7 +106,7 @@ export function RsvChainPlaque({ chain, slot = 1, className }: { chain: Chain; s
   const on = slotOn(data, slot);
   const cur = nowOf(chain);
   const tx = rcText(slot);
-  const rsvMode = data?.reserve_modes?.[String(slot)]?.mode ?? "manual";
+  const rsvMode = data?.reserve_modes?.[String(slot)]?.mode ?? "triple_vless_plus_awg";
   return (
     <div data-testid="rsvchain-plaque" data-slot={slot} data-enabled={on ? "1" : "0"} className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px]", className)}>
       <Tip text={tx.tip}>

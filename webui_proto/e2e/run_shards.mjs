@@ -27,7 +27,7 @@ const DIST = path.join(os.tmpdir(), "v2s_shards_dist");
 const PW_CLI = path.join(HERE, "node_modules", "@playwright", "test", "cli.js");
 const PY_PROTO = path.join(PROTO, ".venv", "Scripts", "python.exe");
 const PY_ROOT = path.join(ROOT, ".venv", "Scripts", "python.exe");
-let API_PORTS = [8800, 8839], UI_PORTS = [8840, 8879];
+let API_PORTS = [8800, 8859], UI_PORTS = [8860, 8919];
 function setPorts(spec) {                                  // "8781-8789": API 8781-8784, UI 8785-8788 (pairs = floor(n/2))
   const m = /^(\d+)-(\d+)$/.exec(String(spec).trim());
   const n = m ? Number(m[2]) - Number(m[1]) + 1 : 0;
@@ -94,7 +94,7 @@ function planShards() {
   for (const [file, { project, tests }] of discover()) {
     const key = file.replace(/\.spec\.ts$/, "");
     const n = tests.length;
-    const parts = n <= 1 ? 1 : n > 14 ? 3 : n > 10 || HEAVY.has(key) ? 2 : 1;
+    const parts = n <= 2 ? 1 : n > 12 ? 4 : n > 7 || HEAVY.has(key) ? 3 : n > 4 ? 2 : 1;
     const per = Math.ceil(n / parts);
     for (let i = 0; i < parts; i++) {
       const chunk = tests.slice(i * per, (i + 1) * per);
@@ -306,10 +306,13 @@ if (!shards.length) {
 const times = readJson(TIMES, {});
 const est = (s) => times[s.name] ?? (s.kind === "pw" ? 6 + 4 * s.tests : 5);
 shards.sort((a, b) => est(b) - est(a));                     // longest first
-const ramSlots = Math.max(1, Math.floor(os.freemem() / (0.6 * 2 ** 30)));
-const portSlots = API_PORTS[1] - API_PORTS[0] + 1;                 // every playwright shard holds one API/UI port pair
-// 16.11.2026: default = half of the CPU threads (15 parallel chromium+python+vite jobs on 16 threads coincided with crashes of Windows Terminal, which hosts all CLI consoles); --jobs N overrides
-const jobs = Math.max(1, Math.min(shards.length, opt.jobs === Infinity ? Math.max(1, Math.floor(os.cpus().length / 2)) : opt.jobs, ramSlots, portSlots));
+const hasPw = shards.some((s) => s.kind === "pw");
+const ramSlots = Math.max(1, Math.floor(os.freemem() / ((hasPw ? 0.4 : 0.15) * 2 ** 30)));
+const portSlots = hasPw ? (API_PORTS[1] - API_PORTS[0] + 1) : Infinity; // only playwright shards hold an API/UI port pair
+const envJobs = Number(process.env.V2S_SHARDS_JOBS || 0);
+const cpuDefault = Math.max(1, os.cpus().length - 1); // maximize CPU throughput while keeping 1 thread for OS/UI
+const reqJobs = opt.jobs !== Infinity ? opt.jobs : (envJobs > 0 ? envJobs : cpuDefault);
+const jobs = Math.max(1, Math.min(shards.length, reqJobs, ramSlots, portSlots));
 console.log(`${shards.length} shards, ${shards.reduce((n, s) => n + (s.tests || 0), 0)}+ tests, ${jobs} jobs ` +
   `(cpus ${os.cpus().length}, free RAM ${(os.freemem() / 2 ** 30).toFixed(1)} GB)`);
 if (opt.list) {

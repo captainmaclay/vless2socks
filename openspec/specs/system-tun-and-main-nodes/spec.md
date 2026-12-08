@@ -47,10 +47,11 @@ flowchart TD
   - `tun_main_slot()` / `tun_main_port()` / `tun_main_chain()` определяют, какой из двух Главных узлов питает системный адаптер `v2s-system`.
   - `chains_main_slot()` / `chains_main_port()` / `chains_main_chain()` определяют, какой Главный узел обслуживает цепочки (`Through Главный TUN`, `parallel_main` / `via-main` и несущую `@main`). Это позволяет держать системный трафик ОС на одном Главном узле (`:1888`), а рабочие цепочки и профили — на втором (`:1889`) без взаимной конкуренции за канал.
 - **Управляемые топологии каждого слота (`MAIN_MODES`):**
-  1. `manual` (`Ручной`) — произвольная пользовательская конфигурация звеньев и сабцепочек.
-  2. `triple_vless_awg` (`3×VLESS → AWG`) — `3` параллельных входа VLESS (из `entry_sets` / набора прямых `Главный узел - прямые`) → `1` приватный выход AmneziaWG (`exit_sets`) через `UdpBridgeMux`.
-  3. `triple_awg_awg` (`3×AWG → AWG`) — `3` параллельных входа AmneziaWG → `1` выход AmneziaWG через `UdpBridgeMux`.
-  4. `dual_awg_dual_awg` (`2×AWG → 2×AWG`) — `2` параллельных входа AmneziaWG → `2` выхода AmneziaWG (основной + резервная единица).
+  1. `dual_awg` (**по умолчанию**, «Через резервные узлы (2×AWG)», алиасы `via_reserve`, `via_reserves`, `reserve_dual_awg`, `triple_awg`) — 3-уровневая схема: `hop 0 = @reserve ∥ @reserve2` (`default_reserve_carriers`, с авто-включением `parallel_nodes = true` и `reserve2.enabled = true` через `ensure_main_reserves()`) → `hop 1 = 2×AWG` (`reserve: true`, приватные копии AmneziaWG через `UdpBridgeMux` / `PrivateAWG`), с последующей ресинхронизацией резервов `apply_reserve_mode()` во избежание пересечения AWG-ключей.
+  2. `manual` (`Ручной`) — произвольная пользовательская конфигурация звеньев и сабцепочек.
+  3. `triple_vless_awg` (`3×VLESS → AWG`) — `3` параллельных входа VLESS (из `entry_sets` / набора прямых `Главный узел - прямые`) → `1` приватный выход AmneziaWG (`exit_sets`) через `UdpBridgeMux`.
+  4. `triple_awg_awg` (`3×AWG → AWG`) — `3` параллельных входа AmneziaWG → `1` выход AmneziaWG через `UdpBridgeMux`.
+  5. `dual_awg_dual_awg` (`2×AWG → 2×AWG`) — `2` параллельных входа AmneziaWG → `2` выхода AmneziaWG (основной + резервная единица).
 
 ### 1.3. Защита от самоперехвата (Hairpin Storm) и обход TUN для Резервных узлов (`gui.py`, `chains_model.py`)
 Для полного исключения рекурсивного попадания служебных прокси и фоновых проб обратно в `v2s-system` действуют три обязательных барьера:
@@ -104,12 +105,24 @@ stateDiagram-v2
 ---
 
 ### Requirement: Dual Main Node Slot Separation (`tun_slot` vs `chains_slot`) & Managed Modes
-Система SHALL поддерживать два слота Главного узла (`system_tun` на `:1888` и `system_tun_2` на `:1889`) с независимым выбором слота для системного адаптера (`tun_slot` → `tun_main_port()`) и для подсистемы цепочек (`chains_slot` → `chains_main_port()`), а также 4 режима каждого слота (`manual`, `triple_vless_awg`, `triple_awg_awg`, `dual_awg_dual_awg`).
+Система SHALL поддерживать два слота Главного узла (`system_tun` на `:1888` и `system_tun_2` на `:1889`) с независимым выбором слота для системного адаптера (`tun_slot` → `tun_main_port()`) и для подсистемы цепочек (`chains_slot` → `chains_main_port()`), а также 5 режимов каждого слота: **`dual_awg` по умолчанию («Через резервные узлы (2×AWG)»)**, `manual`, `triple_vless_awg`, `triple_awg_awg` и `dual_awg_dual_awg`.
 
 #### Scenario: Независимое разведение системного TUN и цепочек по двум Главным узлам
 - **GIVEN** `main2_enabled = true`, `tun_slot = 1` (`port = 1888`), `chains_slot = 2` (`port2 = 1889`)
 - **WHEN** запрашиваются `tun_main_port()` и `chains_main_port()`
 - **THEN** `v2s-system` направляет системный трафик в `127.0.0.1:1888`, а все цепочки с `Through Главный TUN` / `parallel_main` / `@main` направляются в `127.0.0.1:1889`
+
+---
+
+### Requirement: Default `dual_awg` («Через резервные узлы (2×AWG)») Mode & Auto-Enabled Reserve Carriers (`ensure_main_reserves`)
+1. Режимом по умолчанию Главного узла 1 и Главного узла 2 (`DEFAULT_MAIN_MODE`) MUST быть `dual_awg` («Через резервные узлы (2×AWG)», с нормализацией алиасов `via_reserve`, `via_reserves`, `reserve_dual_awg`, `triple_awg` → `dual_awg`).
+2. При включении или применении режима `dual_awg` (`host_web/settings.py:system_tun_set`, `gui.py:_system_tun_tick`, `chains_model.ensure_main_reserves`) система MUST автоматически включать `parallel_nodes = true` и `reserve2.enabled = true`, создавать `@reserve` и `@reserve2` в режиме по умолчанию `triple_vless_plus_awg` (`3×VLESS + AWG`, `tun_bypass = true`), строить Главный узел как `hop 0 = @reserve ∥ @reserve2` → `hop 1 = 2×AWG` (`reserve = true`) и пересинхронизировать резервные цепочки (`apply_reserve_mode`) после Главных узлов, исключая коллизии AWG-ключей.
+3. В `_build_mode_info()` (`entries` = резервы-несущие, `exits` = `2×AWG`) и WebUI (`MainTunModeBlock.tsx`, `ChainGraph.tsx`, `texts.ts`) режим `dual_awg` MUST отображаться как «Через резервные узлы (2×AWG)» с меткой `резерв-вход` на входе и отдельными бейджами параллельного режима резервов на графе цепочки.
+
+#### Scenario: Включение Главного узла в режиме по умолчанию `dual_awg` при ранее выключенных резервах
+- **GIVEN** `parallel_nodes = false`, `reserve2.enabled = false`, в пуле есть VLESS и >= 2 узла AWG
+- **WHEN** пользователь включает Главный узел (или переводит его в `dual_awg`) через `POST /api/main/settings/system-tun` либо тик `_system_tun_tick`
+- **THEN** `ensure_main_reserves()` автоматически включает `parallel_nodes = true` и `reserve2.enabled = true`, создаёт `@reserve` и `@reserve2` (`triple_vless_plus_awg`, `tun_bypass = true`), Главный узел получает `hop 0: @reserve ∥ @reserve2` → `hop 1: 2×AWG` (`reserve = true`), а резервные цепочки не забирают зарезервированные Главным узлом AWG-ключи
 
 ---
 

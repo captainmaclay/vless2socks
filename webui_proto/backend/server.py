@@ -54,7 +54,38 @@ _STUB.get_setting = lambda key, default=None: sb_get(key, default)
 _STUB.set_setting = lambda key, value: sb_set(key, value)
 
 
-_STUB_SYSTUN_MODES = ("manual", "triple_vless_awg", "triple_awg_awg", "dual_awg_dual_awg")
+_STUB_SYSTUN_MODES = (
+    "manual",
+    "dual_awg",
+    "triple_vless_plus_awg",
+    "triple_vless_awg",
+    "triple_awg_awg",
+    "dual_awg_dual_awg",
+)
+_STUB_SYSTUN_MODE_ALIASES = {
+    "2awg": "dual_awg",
+    "2xawg": "dual_awg",
+    "triple_awg": "dual_awg",
+    "3awg": "dual_awg",
+    "3xawg": "dual_awg",
+    "via_reserve": "dual_awg",
+    "via_reserves": "dual_awg",
+    "reserve_dual_awg": "dual_awg",
+    "3vless+awg": "triple_vless_plus_awg",
+    "3vless+1awg": "triple_vless_plus_awg",
+    "3vless_plus_awg": "triple_vless_plus_awg",
+    "triple_vless_plus_awg": "triple_vless_plus_awg",
+}
+_STUB_DEFAULT_SYSTUN_MODE = "dual_awg"
+
+
+def _stub_norm_mode(v: Any) -> str:
+    if isinstance(v, str):
+        s = v.strip().lower()
+        s = _STUB_SYSTUN_MODE_ALIASES.get(s, s)
+        if s in _STUB_SYSTUN_MODES:
+            return s
+    return _STUB_DEFAULT_SYSTUN_MODE
 
 
 def _stub_clean_sets(v: Any) -> list[str]:
@@ -93,8 +124,8 @@ def _stub_norm_systun(raw: Any) -> dict:
     ts = 2 if (m2 and not isinstance(raw.get("tun_slot"), bool) and raw.get("tun_slot") == 2) else 1
     cs = 2 if (m2 and not isinstance(raw.get("chains_slot"), bool) and raw.get("chains_slot") == 2) else 1
     name = str(raw.get("tun_name") or "").strip()
-    mode = raw.get("mode") if isinstance(raw.get("mode"), str) and raw.get("mode") in _STUB_SYSTUN_MODES else "manual"
-    mode2 = raw.get("mode2") if isinstance(raw.get("mode2"), str) and raw.get("mode2") in _STUB_SYSTUN_MODES else "manual"
+    mode = _stub_norm_mode(raw.get("mode"))
+    mode2 = _stub_norm_mode(raw.get("mode2"))
     return {"enabled": raw.get("enabled") is True, "port": p,
             "tun_name": name if name and len(name) <= 32 and all(ch.isalnum() or ch in "-_." for ch in name)
             else "v2s-system",
@@ -108,7 +139,7 @@ def _stub_norm_systun(raw: Any) -> dict:
 _STUB.SYSTEM_TUN_KEY = "system_tun"
 _STUB.DEFAULT_SYSTEM_TUN_PORT2 = 1889
 _STUB.SYSTEM_TUN_MODES = _STUB_SYSTUN_MODES
-_STUB.DEFAULT_SYSTEM_TUN_MODE = "manual"
+_STUB.DEFAULT_SYSTEM_TUN_MODE = _STUB_DEFAULT_SYSTUN_MODE
 _STUB.normalize_system_tun = _stub_norm_systun
 _STUB.get_system_tun = lambda: _stub_norm_systun(sb_get("system_tun"))
 _STUB.system_tun_enabled = lambda: _STUB.get_system_tun()["enabled"]
@@ -449,8 +480,11 @@ def load_data() -> dict:
             carriers[reserve_id(slot)] = rc
         s = systun_settings()
         mc = chains_main_chain(data)
+        mc2 = systun_chain(data, slot=2)
         m_on = bool(s.get("main2_enabled")) if _st_chains_slot(s) == 2 else bool(s.get("enabled"))
         carriers[MAIN_PARALLEL_ID] = mc
+        if _st_main2(s) and mc2 is not None:
+            carriers[MAIN2_PARALLEL_ID] = mc2
         B.rt.carrier_chains = carriers
         B.rt.sync_main(mc["id"] if mc else None, m_on, mc)
         B.rt.levels_fn = lambda ch: pool_levels_of(ch, None, {}, data=data)
@@ -493,15 +527,23 @@ def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[di
     hops = chain.get("hops") or []
     front = chain_front_runs(chain)
     plevels = pool_levels_of(chain, nodes, apps, data=data)
+    mslot = main_slot(chain, systun_ids)
+    rslot = reserve_slot(chain)
+    topo_mode, topo_mode_label, via_main_carriers, via_main_mode_label = _chain_topology_mode(
+        chain, data, mslot, rslot, systun_ids
+    )
     for i, h in enumerate(hops):
         carrier = is_carrier_hop(h)
         ref = str(h.get("ref") or "")
         node = cm._node(nodes, ref) if h.get("kind") == "proxy" and not carrier else None
         p = rt["hops"][i] if i < len(rt["hops"]) else rtm.unknown({"hops": [h]})["hops"][0]
         don = donors.get(str(i))
+        h_mode, h_mode_label = _hop_mode_info(chain, i, h, hops, nodes, apps, mslot, rslot, data, systun_ids)
         hops_out.append({
             "index": i, "id": h.get("id"), "kind": h.get("kind"), "ref": h.get("ref"),
             "carrier": ref if carrier else None,
+            "mode": h_mode,
+            "mode_label": h_mode_label,
             "label": _carrier_label(ref, nodes, apps, rsv) if carrier else cm.hop_title(h, nodes, apps),
             "type": _carrier_type(ref, h, nodes, apps) if carrier else (cm.hop_type(h, nodes, apps) or None),
             "country": rtm.flag_code((node or {}).get("flag") or "") or None, "flag": (node or {}).get("flag") or None,
@@ -546,11 +588,14 @@ def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[di
         exit_country = exit_rsv["country"]           # the last hop goes through its reserve: that is the real exit
     units = chains_failover.units(chain) if chains_failover.has_subs(chain) else []
     route = exit_route_of(chain, data, nodes)
-    mslot = main_slot(chain, systun_ids)
     st_set = systun_settings() if mslot else None
     return {
         "bridge": bridge_json(chain, data, nodes, apps),
         "id": chain["id"], "name": chain.get("name") or chain["id"], "owner": chain.get("owner") or "",
+        "topology_mode": topo_mode,
+        "topology_mode_label": topo_mode_label,
+        "via_main_carriers": via_main_carriers,
+        "via_main_mode_label": via_main_mode_label,
         # the main node: slot 1 switch IS settings "system_tun" "enabled", slot 2 IS "main2_enabled"; the
         # reserve node: settings "parallel_nodes" (18.11.2026)
         "enabled": (bool(st_set["enabled"]) if mslot == 1
@@ -617,13 +662,144 @@ def chain_json(chain: dict, data: dict, nodes: list, apps: dict, rt: Optional[di
 PARALLEL_DEFAULT_KEY = str(getattr(cm, "PARALLEL_MAIN_DEFAULT_KEY", "parallel_main_default"))
 #: runtime parallel level member id for Main Node on ordinary chains (never shown as a generic reserve card)
 MAIN_PARALLEL_ID = str(getattr(cm, "MAIN_PARALLEL_ID", "@main"))
+MAIN2_PARALLEL_ID = str(getattr(cm, "MAIN2_PARALLEL_ID", "@main2"))
+MAIN_CARRIER_IDS = (MAIN_PARALLEL_ID, MAIN2_PARALLEL_ID)
+
+_TOPO_MODE_LABELS: dict[str, str] = {
+    "manual": "Ручной",
+    "dual_awg": "2×AWG",
+    "triple_vless_plus_awg": "3×VLESS + AWG",
+    "triple_vless_awg": "3×VLESS → AWG",
+    "triple_awg_awg": "3×AWG → AWG",
+    "dual_awg_dual_awg": "2×AWG → 2×AWG",
+}
+
+
+def _mode_short_label(mode_id: str) -> str:
+    return _TOPO_MODE_LABELS.get(str(mode_id or ""), str(mode_id or "Ручной"))
+
+
+def _chain_topology_mode(chain: dict, data: dict, mslot: int, rslot: int,
+                         systun_ids: Optional[Any] = None) -> tuple[str, str, list[str], Optional[str]]:
+    """Compute (topology_mode, topology_mode_label, via_main_carriers, via_main_mode_label) for a chain."""
+    hops = chain.get("hops") or []
+    if mslot in (1, 2):
+        st = systun_settings()
+        m = _norm_systun_mode(st.get("mode2" if mslot == 2 else "mode"))
+        lbl = _mode_short_label(m)
+        if hops and is_carrier_hop(hops[0]):
+            c_refs = [str(hops[0].get("ref") or "")] + [
+                s for s in cm.hop_parallel(hops[0]) if is_carrier_ref(s)
+            ]
+            c_refs = [x for x in c_refs if x]
+            if c_refs:
+                if m == "dual_awg":
+                    lbl = f"Через резервы ({' ∥ '.join(c_refs)}) → 2×AWG"
+                else:
+                    lbl = f"{lbl} через {' ∥ '.join(c_refs)}"
+        return m, lbl, [], None
+    if rslot in (1, 2):
+        m = reserve_mode_settings(rslot)["mode"]
+        return m, _mode_short_label(m), [], None
+    ref0 = str(hops[0].get("ref") or "") if hops and isinstance(hops[0], dict) else ""
+    rides_main = (
+        ref0 in MAIN_CARRIER_IDS
+        or chain_parallel(chain)
+        or chain_through_main(chain, systun_ids)
+    )
+    if rides_main:
+        st = systun_settings()
+        fn_mc = getattr(cm, "default_main_carriers", None)
+        if callable(fn_mc):
+            mc_list = list(fn_mc(data, setting=st))
+        else:
+            mc_list = (
+                [MAIN_PARALLEL_ID, MAIN2_PARALLEL_ID]
+                if _st_main2(st) and systun_chain(data, systun_ids, slot=2) is not None
+                else [MAIN_PARALLEL_ID]
+            )
+        if ref0 == MAIN2_PARALLEL_ID and MAIN2_PARALLEL_ID in mc_list and len(mc_list) > 1:
+            mc_list = [MAIN2_PARALLEL_ID, MAIN_PARALLEL_ID]
+        m_main = _norm_systun_mode(st.get("mode2" if ref0 == MAIN2_PARALLEL_ID else "mode"))
+        via_lbl = f"{' ∥ '.join(mc_list)} · {_mode_short_label(m_main)}"
+        if chain_parallel(chain):
+            return "parallel_main", f"Параллельно {' ∥ '.join(mc_list)}", mc_list, via_lbl
+        return "through_main", f"Через {' ∥ '.join(mc_list)}", mc_list, via_lbl
+    if hops and is_carrier_hop(hops[0]):
+        c_refs = [ref0] + [s for s in cm.hop_parallel(hops[0]) if is_carrier_ref(s)]
+        c_refs = [x for x in c_refs if x]
+        return "carrier", f"Через {' ∥ '.join(c_refs)}", [], None
+    return "manual", "Ручной", [], None
+
+
+def _hop_mode_info(chain: dict, i: int, h: dict, hops: list, nodes: list, apps: dict,
+                   mslot: int, rslot: int, data: dict, systun_ids: Optional[Any] = None) -> tuple[str, str]:
+    """Compute (mode, mode_label) for a single hop in chain_json."""
+    if is_carrier_hop(h):
+        ref = str(h.get("ref") or "")
+        carriers = [ref] + [s for s in cm.hop_parallel(h) if is_carrier_ref(s)]
+        carriers = [x for x in carriers if x]
+        if ref in MAIN_CARRIER_IDS:
+            st = systun_settings()
+            if _st_main2(st) and systun_chain(data, systun_ids, slot=2) is not None:
+                other = MAIN2_PARALLEL_ID if ref == MAIN_PARALLEL_ID else MAIN_PARALLEL_ID
+                if other not in carriers:
+                    carriers.append(other)
+            t_mode = _norm_systun_mode(st.get("mode2" if ref == MAIN2_PARALLEL_ID else "mode"))
+            return "carrier", f"{' ∥ '.join(carriers)} · {_mode_short_label(t_mode)}"
+        slot_k = slot_of_id(ref) or 1
+        t_mode = reserve_mode_settings(slot_k)["mode"]
+        return "carrier", f"{' ∥ '.join(carriers)} · {_mode_short_label(t_mode)}"
+    managed_mode = ""
+    if mslot in (1, 2):
+        st = systun_settings()
+        managed_mode = _norm_systun_mode(st.get("mode2" if mslot == 2 else "mode"))
+    elif rslot in (1, 2):
+        managed_mode = reserve_mode_settings(rslot)["mode"]
+    if managed_mode and managed_mode != "manual":
+        if managed_mode == "triple_vless_plus_awg" and i == 0:
+            by_sid = {str(n.get("sid") or ""): n for n in (nodes or []) if isinstance(n, dict)}
+            all_sids = [str(h.get("ref") or "")] + [s for s in cm.hop_parallel_nodes(h) if s]
+            v_cnt = 0
+            a_cnt = 0
+            for sid in all_sids:
+                if not sid:
+                    continue
+                p = str((by_sid.get(sid) or {}).get("proto") or "").lower()
+                if not p and sid == str(h.get("ref") or ""):
+                    p = str(h.get("type") or "").lower()
+                if p == "amneziawg":
+                    a_cnt += 1
+                elif p == "vless":
+                    v_cnt += 1
+            if v_cnt > 0 and a_cnt > 0:
+                return managed_mode, f"{v_cnt}×VLESS + {a_cnt}×AWG (∥)"
+            if v_cnt > 0:
+                return managed_mode, f"{v_cnt}×VLESS (∥)" if v_cnt > 1 else "1×VLESS"
+            if a_cnt > 0:
+                return managed_mode, f"{a_cnt}×AWG (∥)" if a_cnt > 1 else "1×AWG"
+            return managed_mode, "3×VLESS + 1×AWG (∥)"
+        proto = str(h.get("type") or cm.hop_type(h, nodes, apps) or "").lower()
+        p_short = (
+            "AWG" if proto == "amneziawg"
+            else "VLESS" if proto == "vless"
+            else "WG" if proto == "wireguard"
+            else (proto.upper() if proto else "PROXY")
+        )
+        cnt = 1 + len(cm.hop_parallel_nodes(h))
+        lbl = f"{cnt}×{p_short} (∥)" if cnt > 1 else f"1×{p_short}"
+        return managed_mode, lbl
+    par_all = cm.hop_parallel(h)
+    if par_all:
+        return "manual", f"Ручной · {len(par_all) + 1}∥"
+    return "manual", "Ручной"
 
 
 def is_carrier_ref(ref: Any) -> bool:
     fn = getattr(cm, "is_carrier_ref", None)
     if callable(fn):
         return bool(fn(ref))
-    return str(ref or "") in (MAIN_PARALLEL_ID, RESERVE_ID, RESERVE2_ID)
+    return str(ref or "") in (MAIN_PARALLEL_ID, MAIN2_PARALLEL_ID, RESERVE_ID, RESERVE2_ID)
 
 
 def is_carrier_hop(hop_: Optional[dict]) -> bool:
@@ -641,6 +817,8 @@ def is_bridgeless(chain: Optional[dict]) -> bool:
 
 
 def _carrier_label(ref: str, nodes: list, apps: dict, rsv: Any = None) -> str:
+    if ref == MAIN2_PARALLEL_ID:
+        return f"{SYSTUN2_NAME} (TUN)"
     if ref == MAIN_PARALLEL_ID and _st_chains_slot(systun_settings()) == 2:
         return f"{SYSTUN2_NAME} (TUN)"
     try:
@@ -664,12 +842,15 @@ def _carrier_type(ref: str, h: dict, nodes: list, apps: dict) -> Optional[str]:
             return t_
     except Exception:                            # noqa: BLE001
         pass
-    return "tun" if ref == MAIN_PARALLEL_ID else "chain" if slot_of_id(ref) else None
+    return "tun" if ref in MAIN_CARRIER_IDS else "chain" if slot_of_id(ref) else None
 
 
 def _carrier_port(ref: str, rsv: Any = None) -> Optional[int]:
     if ref == MAIN_PARALLEL_ID:
         return int(chains_main_port() or 0) or None
+    if ref == MAIN2_PARALLEL_ID:
+        s = systun_settings()
+        return _st_port2(s) if _st_main2(s) else None
     slot = slot_of_id(ref)
     if slot:
         return (rinfo(rsv, slot) or {}).get("port") or None
@@ -682,6 +863,10 @@ def _carrier_running(ref: str, data: dict, systun_ids: Optional[Any] = None, rsv
         mc = chains_main_chain(data, systun_ids)
         on = bool(_st_main2(s)) if _st_chains_slot(s) == 2 else bool(s.get("enabled"))
         return bool(on and mc and rt_of(mc).get("running"))
+    if ref == MAIN2_PARALLEL_ID:
+        s = systun_settings()
+        mc2 = systun_chain(data, systun_ids, slot=2)
+        return bool(_st_main2(s) and mc2 and rt_of(mc2).get("running"))
     slot = slot_of_id(ref)
     if slot:
         info = rinfo(rsv, slot)
@@ -693,6 +878,10 @@ def _carrier_ping_ms(ref: str, data: dict, systun_ids: Optional[Any] = None, rsv
     if ref == MAIN_PARALLEL_ID:
         mc = chains_main_chain(data, systun_ids)
         ms = rt_of(mc).get("ping_ms") if mc else None
+        return int(ms) if isinstance(ms, int) else None
+    if ref == MAIN2_PARALLEL_ID:
+        mc2 = systun_chain(data, systun_ids, slot=2)
+        ms = rt_of(mc2).get("ping_ms") if mc2 else None
         return int(ms) if isinstance(ms, int) else None
     slot = slot_of_id(ref)
     if slot:
@@ -1394,7 +1583,7 @@ def reserve_mode_settings(slot: int = 1) -> dict:
         raw = None
     raw = raw if isinstance(raw, dict) else {}
     return {
-        "mode": _norm_systun_mode(raw.get("mode")),
+        "mode": _norm_systun_mode(raw.get("mode"), default=DEFAULT_RESERVE_MODE),
         "entry_sets": _norm_systun_sets(raw.get("entry_sets")),
         "exit_sets": _norm_systun_sets(raw.get("exit_sets")),
     }
@@ -1420,6 +1609,25 @@ def _reserve_mode_info(data: dict, nodes: list, slot: int = 1, cfg: Optional[dic
         "awg_count": awg_n,
         "modes": {
             "manual": {"ready": True, "degraded": False, "note": ""},
+            "dual_awg": {
+                "ready": awg_n >= 1,
+                "degraded": 1 <= awg_n < 2,
+                "note": "" if awg_n >= 2 else (f"узлов AWG: {awg_n} из 2" if awg_n >= 1 else "нужен минимум 1 узел AWG"),
+            },
+            "triple_vless_plus_awg": {
+                "ready": vless_n >= 1 or awg_n >= 1,
+                "degraded": (vless_n >= 1 or awg_n >= 1) and (vless_n < 3 or awg_n < 1),
+                "note": (
+                    "" if (vless_n >= 3 and awg_n >= 1)
+                    else (
+                        "нужен минимум 1 узел VLESS или AWG" if (vless_n < 1 and awg_n < 1)
+                        else (
+                            f"нет AWG (VLESS: {min(3, vless_n)} из 3)" if awg_n < 1
+                            else f"VLESS: {min(3, vless_n)} из 3, AWG: {min(1, awg_n)} из 1"
+                        )
+                    )
+                ),
+            },
             "triple_vless_awg": {"ready": vless_n >= 1 and awg_n >= 1, "degraded": False, "note": ""},
             "triple_awg_awg": {"ready": awg_n >= 2, "degraded": False, "note": ""},
             "dual_awg_dual_awg": {"ready": awg_n >= 2, "degraded": False, "note": ""},
@@ -1680,8 +1888,7 @@ def ensure_reserve(ctx: "Ctx", create: bool = True, slot: int = 1) -> Optional[d
     ctx.save()
     if slot == 1 and pool.get("nodes"):
         mig = cm.reserve_migrated(pool)
-        if rm["mode"] != "manual":
-            mig["mode"] = rm["mode"]
+        mig["mode"] = rm["mode"]
         if rm["entry_sets"]:
             mig["entry_sets"] = list(rm["entry_sets"])
         if rm["exit_sets"]:
@@ -1871,7 +2078,30 @@ SYSTUN_KEY = "system_tun"
 SYSTUN_SERVICE = str(getattr(cm, "SERVICE_SYSTEM_TUN", "system_tun"))
 SYSTUN2_SERVICE = str(getattr(cm, "SERVICE_SYSTEM_TUN_2", "system_tun_2"))
 SYSTUN2_NAME = str(getattr(cm, "SYSTEM_TUN_2_NAME", "Главный узел 2"))
-SYSTUN_MODES = ("manual", "triple_vless_awg", "triple_awg_awg", "dual_awg_dual_awg")
+SYSTUN_MODES = (
+    "manual",
+    "dual_awg",
+    "triple_vless_plus_awg",
+    "triple_vless_awg",
+    "triple_awg_awg",
+    "dual_awg_dual_awg",
+)
+_SYSTUN_MODE_ALIASES = {
+    "2awg": "dual_awg",
+    "2xawg": "dual_awg",
+    "triple_awg": "dual_awg",
+    "3awg": "dual_awg",
+    "3xawg": "dual_awg",
+    "via_reserve": "dual_awg",
+    "via_reserves": "dual_awg",
+    "reserve_dual_awg": "dual_awg",
+    "3vless+awg": "triple_vless_plus_awg",
+    "3vless+1awg": "triple_vless_plus_awg",
+    "3vless_plus_awg": "triple_vless_plus_awg",
+    "triple_vless_plus_awg": "triple_vless_plus_awg",
+}
+DEFAULT_SYSTUN_MODE = "dual_awg"
+DEFAULT_RESERVE_MODE = str(getattr(cm, "DEFAULT_RESERVE_MODE", "triple_vless_plus_awg"))
 SYSTUN_DEFAULTS = {
     "enabled": False,
     "port": 1888,
@@ -1880,10 +2110,10 @@ SYSTUN_DEFAULTS = {
     "port2": 1889,
     "tun_slot": 1,
     "chains_slot": 1,
-    "mode": "manual",
+    "mode": DEFAULT_SYSTUN_MODE,
     "entry_sets": [],
     "exit_sets": [],
-    "mode2": "manual",
+    "mode2": DEFAULT_SYSTUN_MODE,
     "entry_sets2": [],
     "exit_sets2": [],
 }
@@ -1922,10 +2152,13 @@ def _st_chains_slot(s: Optional[dict]) -> int:
     return 2 if (not isinstance(cs, bool) and cs == 2) else 1
 
 
-def _norm_systun_mode(v: Any) -> str:
-    if isinstance(v, str) and v in SYSTUN_MODES:
-        return v
-    return "manual"
+def _norm_systun_mode(v: Any, default: str = DEFAULT_SYSTUN_MODE) -> str:
+    if isinstance(v, str):
+        s = v.strip().lower()
+        s = _SYSTUN_MODE_ALIASES.get(s, s)
+        if s in SYSTUN_MODES:
+            return s
+    return default
 
 
 def _norm_systun_sets(v: Any) -> list[str]:
@@ -2095,6 +2328,27 @@ def _systun_mode_info(data: dict, nodes: list, s: dict, slot: int = 1) -> dict:
         "awg_count": awg_count,
         "modes": {
             "manual": {"ready": True, "degraded": False, "note": ""},
+            "dual_awg": {
+                "ready": awg_count >= 1,
+                "degraded": 1 <= awg_count < 2,
+                "note": "" if awg_count >= 2 else (
+                    f"узлов AWG: {awg_count} из 2" if awg_count >= 1 else "нужен минимум 1 узел AWG"
+                ),
+            },
+            "triple_vless_plus_awg": {
+                "ready": vless_count >= 1 or awg_count >= 1,
+                "degraded": (vless_count >= 1 or awg_count >= 1) and (vless_count < 3 or awg_count < 1),
+                "note": (
+                    "" if (vless_count >= 3 and awg_count >= 1)
+                    else (
+                        "нужен минимум 1 узел VLESS или AWG" if (vless_count < 1 and awg_count < 1)
+                        else (
+                            f"нет AWG (VLESS: {min(3, vless_count)} из 3)" if awg_count < 1
+                            else f"VLESS: {min(3, vless_count)} из 3, AWG: {min(1, awg_count)} из 1"
+                        )
+                    )
+                ),
+            },
             "triple_vless_awg": {
                 "ready": vless_count >= 1 and awg_count >= 1,
                 "degraded": 0 < vless_count < 3 and awg_count >= 1,
@@ -2583,7 +2837,7 @@ def _sb_probe_apply(data: dict, nodes: list) -> None:
 
 
 def _call_ensure_systun(ensure: Any, data: dict, nodes: list, *, port: int, enabled: bool,
-                        slot: int = 1, mode: str = "manual",
+                        slot: int = 1, mode: str = DEFAULT_SYSTUN_MODE,
                         entry_sets: Optional[list[str]] = None,
                         exit_sets: Optional[list[str]] = None) -> tuple[Optional[dict], bool]:
     """Call chains_model.ensure_system_tun_chain passing only supported keyword arguments."""
@@ -2600,7 +2854,7 @@ def _call_ensure_systun(ensure: Any, data: dict, nodes: list, *, port: int, enab
 
 
 def _ensure_main2(data: dict, nodes: list, port2: int, enabled: bool, *,
-                  mode: str = "manual", entry_sets: Optional[list[str]] = None,
+                  mode: str = DEFAULT_SYSTUN_MODE, entry_sets: Optional[list[str]] = None,
                   exit_sets: Optional[list[str]] = None,
                   warnings: Optional[list[str]] = None) -> tuple[Optional[dict], bool]:
     """Ensure slot 2 Main Node chain ("Главный узел 2", service="system_tun_2") exists when enabled and keeps port2.
@@ -2688,7 +2942,7 @@ def _systun_ensure(data: dict, nodes: list, s: dict) -> tuple[Optional[dict], bo
     try:
         c, changed = _call_ensure_systun(
             ensure, data, nodes, port=s["port"], enabled=s["enabled"], slot=1,
-            mode=s.get("mode", "manual"),
+            mode=s.get("mode", DEFAULT_SYSTUN_MODE),
             entry_sets=s.get("entry_sets"),
             exit_sets=s.get("exit_sets"),
         )
@@ -2699,7 +2953,7 @@ def _systun_ensure(data: dict, nodes: list, s: dict) -> tuple[Optional[dict], bo
     if _st_main2(s):
         _c2, ch2 = _ensure_main2(
             data, nodes, _st_port2(s), True,
-            mode=s.get("mode2", "manual"),
+            mode=s.get("mode2", DEFAULT_SYSTUN_MODE),
             entry_sets=s.get("entry_sets2"),
             exit_sets=s.get("exit_sets2"),
         )
@@ -4809,7 +5063,45 @@ def put_parallel_nodes(body: dict = Body(...)):
         on2 = slot_on(2)
         rc2 = ensure_reserve(Ctx(), slot=2) if on2 else reserve_chain_of(ctx.data, 2)
         _mock_switch(rc2, on2)
+        _resync_dual_awg_mains(Ctx())
         return {"enabled": parallel_nodes()}
+
+
+def _resync_dual_awg_mains(ctx: "Ctx") -> None:
+    """When Reserve 1/2 availability changes, keep Main 1/2 in `dual_awg` synced (carrier hops vs 1-hop fallback)."""
+    apply_mode = getattr(cm, "apply_system_tun_mode", None)
+    if not callable(apply_mode):
+        return
+    st = systun_settings()
+    changed = False
+    updated: list[dict] = []
+    for slot, mkey, en_k, ex_k in (
+        (1, "mode", "entry_sets", "exit_sets"),
+        (2, "mode2", "entry_sets2", "exit_sets2"),
+    ):
+        if st.get(mkey) != "dual_awg":
+            continue
+        mc = systun_chain(ctx.data, slot=slot)
+        if mc is None:
+            continue
+        try:
+            if apply_mode(
+                ctx.data, mc, ctx.nodes,
+                mode="dual_awg",
+                entry_sets=st.get(en_k) or [],
+                exit_sets=st.get(ex_k) or [],
+                slot=slot,
+            ):
+                changed = True
+                updated.append(mc)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("_resync_dual_awg_mains(slot=%s) failed: %s", slot, exc)
+    if changed:
+        ctx.save()
+        if not live():
+            for mc in updated:
+                if mc.get("hops") and B.rt.rt(mc)["state"] in ("up", "starting"):
+                    B.rt.set_up(mc["id"], mc)
 
 
 def _mock_switch(rc: Optional[dict], on: bool) -> None:
@@ -4849,6 +5141,7 @@ def put_reserve2_setting(body: dict = Body(...)):
         on2 = slot_on(2)
         rc2 = ensure_reserve(ctx, slot=2) if on2 else reserve_chain_of(ctx.data, 2)
         _mock_switch(rc2, on2)
+        _resync_dual_awg_mains(Ctx())
         return {"enabled": reserve2_settings()["enabled"]}
 
 
@@ -5389,9 +5682,12 @@ def _parse_systun_slot(v: Any, field: str) -> int:
 
 
 def _parse_systun_mode(v: Any, field: str) -> str:
-    if not isinstance(v, str) or v not in SYSTUN_MODES:
-        raise HTTPException(422, f"{field}: одно из {', '.join(SYSTUN_MODES)}")
-    return v
+    if isinstance(v, str):
+        s = v.strip().lower()
+        s = _SYSTUN_MODE_ALIASES.get(s, s)
+        if s in SYSTUN_MODES:
+            return s
+    raise HTTPException(422, f"{field}: одно из {', '.join(SYSTUN_MODES)}")
 
 
 def _parse_systun_sets(v: Any, field: str) -> list[str]:
@@ -5536,6 +5832,46 @@ def put_system_tun(body: dict = Body(...)):
             B.set_(SYSTUN_KEY, stored)
             after_write()
 
+        # Auto-enable & create Reserve 1 & Reserve 2 before building Main Node 1/2 in `dual_awg`
+        want_reserves = bool(
+            (new["enabled"] and new["mode"] == "dual_awg" and (
+                "enabled" in body or "mode" in body or not cur["enabled"] or slot1_mode_changed
+                or systun_chain(ctx.data, slot=1) is None
+            ))
+            or (new["main2_enabled"] and new["mode2"] == "dual_awg" and (
+                "main2_enabled" in body or "mode2" in body or not cur["main2_enabled"] or slot2_mode_changed
+                or systun_chain(ctx.data, slot=2) is None
+            ))
+            or (slot1_mode_changed and new["mode"] == "dual_awg")
+            or (slot2_mode_changed and new["mode2"] == "dual_awg")
+        )
+        reserves_touched = False
+        if want_reserves:
+            if not parallel_nodes():
+                B.set_(PARALLEL_NODES_KEY, True)
+                after_write()
+                reserves_touched = True
+            raw2 = B.get(RESERVE2_KEY, None)
+            stored2 = dict(raw2) if isinstance(raw2, dict) else {}
+            if stored2.get("enabled") is not True:
+                stored2["enabled"] = True
+                stored2.setdefault("default_all", False)
+                B.set_(RESERVE2_KEY, stored2)
+                after_write()
+                reserves_touched = True
+            for rslot in RESERVE_SLOTS:
+                rc_cur = reserve_chain_of(ctx.data, rslot)
+                if isinstance(rc_cur, dict) and not rc_cur.get("tun_bypass") and rc_cur.get("parallel_main") is not True:
+                    rc_cur["tun_bypass"] = True
+                    reserves_touched = True
+                rc_ens = ensure_reserve(ctx, create=True, slot=rslot)
+                if isinstance(rc_ens, dict) and not rc_ens.get("tun_bypass") and rc_ens.get("parallel_main") is not True:
+                    rc_ens["tun_bypass"] = True
+                    reserves_touched = True
+            rel_awg = getattr(cm, "release_reserve_extra_awg", None)
+            if callable(rel_awg) and rel_awg(ctx.data, ctx.nodes):
+                reserves_touched = True
+
         # Main Node 1: chains_model.ensure_system_tun_chain
         ensure = getattr(cm, "ensure_system_tun_chain", None)
         apply_mode = getattr(cm, "apply_system_tun_mode", None)
@@ -5588,7 +5924,27 @@ def put_system_tun(body: dict = Body(...)):
                     log.warning("put_system_tun(slot=2): apply_system_tun_mode(%s) failed: %s", new["mode2"], exc)
                     apply_warnings.append(f"Главный узел 2: не удалось применить режим {new['mode2']} ({exc})")
 
-        if changed1 or changed2 or filled:
+        # Re-sync Reserve 1 & 2 after Main 1/2 so reserves avoid AWG keys reserved by Main nodes
+        if want_reserves:
+            apply_rsv = getattr(cm, "apply_reserve_mode", None)
+            if callable(apply_rsv):
+                for rslot in RESERVE_SLOTS:
+                    rc_cur = reserve_chain_of(ctx.data, rslot)
+                    if rc_cur is not None:
+                        rm_cfg = reserve_mode_settings(rslot)
+                        try:
+                            if apply_rsv(
+                                ctx.data, rc_cur, ctx.nodes,
+                                mode=rm_cfg["mode"],
+                                entry_sets=rm_cfg["entry_sets"],
+                                exit_sets=rm_cfg["exit_sets"],
+                                slot=rslot,
+                            ):
+                                reserves_touched = True
+                        except Exception as exc:     # noqa: BLE001
+                            log.warning("put_system_tun: resync apply_reserve_mode(slot=%s) failed: %s", rslot, exc)
+
+        if changed1 or changed2 or filled or reserves_touched:
             ctx.save()
 
         # Re-read chains after save
@@ -5598,6 +5954,13 @@ def put_system_tun(body: dict = Body(...)):
         c2_id = c2["id"] if c2 else None
 
         if not live():
+            if want_reserves:
+                for rslot in RESERVE_SLOTS:
+                    rc_now = reserve_chain_of(ctx.data, rslot)
+                    if rc_now is not None:
+                        B.rt.reserve_cids[rslot] = rc_now["id"]
+                        if rc_now.get("hops"):
+                            B.rt.set_up(rc_now["id"], rc_now)
             if c1 is not None and slot1_mode_changed and c1.get("hops"):
                 if B.rt.rt(c1)["state"] in ("up", "starting"):
                     B.rt.set_up(c1["id"], c1)
@@ -5955,7 +6318,9 @@ def sandbox_donor(body: dict = Body(...)):
 
 # the main window web UI (/api/main/..., docs/main/API_MAIN.md) - before the SPA catch-all below
 import main_ui  # noqa: E402
+from main_ui import mod_profiles as _main_mod_profiles  # noqa: E402
 app.include_router(main_ui.router)
+app.include_router(_main_mod_profiles.backup_router)
 
 
 # SSE

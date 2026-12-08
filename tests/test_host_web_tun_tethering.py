@@ -315,7 +315,7 @@ class GuiTetheringTickTest(_TempSettings):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-        sm.save_settings({"system_tun": {"enabled": True, "port": 1888}})
+        sm.save_settings({"system_tun": {"enabled": True, "port": 1888, "mode": "manual"}})
 
     def wait(self):
         for t in list(self.threads.enumerate()):

@@ -16,6 +16,8 @@ import type {
 } from "@/types";
 
 const MODES: SystemTunMode[] = [
+  "dual_awg",
+  "triple_vless_plus_awg",
   "manual",
   "triple_vless_awg",
   "triple_awg_awg",
@@ -160,6 +162,8 @@ function ChainTopologyModeBlock({
   prefix,
   slot,
   cur,
+  defaultMode = "dual_awg",
+  isMain = false,
   info,
   entrySets,
   exitSets,
@@ -173,6 +177,8 @@ function ChainTopologyModeBlock({
   prefix: string;
   slot: 1 | 2;
   cur: SystemTunMode;
+  defaultMode?: SystemTunMode;
+  isMain?: boolean;
   info?: SystemTunModeInfo;
   entrySets: string[];
   exitSets: string[];
@@ -182,7 +188,9 @@ function ChainTopologyModeBlock({
   onClearSets: () => void;
   compact?: boolean;
 }) {
-  const entryProto = cur === "triple_vless_awg" ? "vless" : "amneziawg";
+  const entryProto = (cur === "triple_vless_awg" || cur === "triple_vless_plus_awg") ? "vless" : "amneziawg";
+  const showExitsLine = cur !== "triple_vless_plus_awg" && (cur !== "dual_awg" || (info?.exits?.length ?? 0) > 0);
+  const isMainViaReserve = Boolean(isMain && cur === "dual_awg" && (info?.exits?.length ?? 0) > 0);
   const userSets = sets.filter((s) => !s.builtin);
   const entryOptions = userSets.filter((s) => (s.size > 0 && matchesProto(s, entryProto)) || entrySets.includes(s.id));
   const exitOptions = userSets.filter((s) => (s.size > 0 && matchesProto(s, "amneziawg")) || exitSets.includes(s.id));
@@ -217,9 +225,13 @@ function ChainTopologyModeBlock({
           const active = cur === m;
           const opt = info?.modes?.[m];
           const notReady = !!opt && !opt.ready;
-          const badge = T.systun_mode_badges[m];
-          const label = T.systun_mode_labels[m] ?? m;
-          const sub = T.systun_mode_subs[m] ?? "";
+          const badge = m === defaultMode
+            ? "По умолчанию"
+            : (m === "dual_awg" || m === "triple_vless_plus_awg")
+              ? undefined
+              : T.systun_mode_badges[m];
+          const label = (isMain ? T.systun_main_mode_labels[m] : undefined) ?? T.systun_mode_labels[m] ?? m;
+          const sub = (isMain ? T.systun_main_mode_subs[m] : undefined) ?? T.systun_mode_subs[m] ?? "";
           return (
             <button
               key={m}
@@ -286,10 +298,20 @@ function ChainTopologyModeBlock({
 
       {cur !== "manual" && (
         <div className="flex flex-col gap-2 pt-0.5">
-          {info && (info.entries.length > 0 || info.exits.length > 0) && (
+          {info && (info.entries.length > 0 || (showExitsLine && info.exits.length > 0)) && (
             <div className="flex flex-col gap-1 rounded-lg border bg-background/50 px-2.5 py-2">
-              <SlotLine label={T.systun_mode_entry} nodes={info.entries} testid={`${prefix}-mode-entries`} />
-              <SlotLine label={T.systun_mode_exit} nodes={info.exits} testid={`${prefix}-mode-exits`} />
+              <SlotLine
+                label={isMainViaReserve ? T.systun_mode_entry_reserves : T.systun_mode_entry}
+                nodes={info.entries}
+                testid={`${prefix}-mode-entries`}
+              />
+              {showExitsLine && (
+                <SlotLine
+                  label={isMainViaReserve ? T.systun_mode_exit_awg : T.systun_mode_exit}
+                  nodes={info.exits}
+                  testid={`${prefix}-mode-exits`}
+                />
+              )}
             </div>
           )}
 
@@ -305,19 +327,21 @@ function ChainTopologyModeBlock({
 
           <div className="flex flex-col gap-2">
             <SetChipsRow
-              title={T.systun_mode_entry_sets}
+              title={isMainViaReserve ? T.systun_mode_awg_sets : T.systun_mode_entry_sets}
               testid={`${prefix}-entry-sets`}
               options={entryOptions}
               selected={entrySets}
               onChange={(next) => onSets("entry", next)}
             />
-            <SetChipsRow
-              title={T.systun_mode_exit_sets}
-              testid={`${prefix}-exit-sets`}
-              options={exitOptions}
-              selected={exitSets}
-              onChange={(next) => onSets("exit", next)}
-            />
+            {cur !== "dual_awg" && (
+              <SetChipsRow
+                title={cur === "triple_vless_plus_awg" ? T.systun_mode_extra_awg_sets : T.systun_mode_exit_sets}
+                testid={`${prefix}-exit-sets`}
+                options={exitOptions}
+                selected={exitSets}
+                onChange={(next) => onSets("exit", next)}
+              />
+            )}
           </div>
         </div>
       )}
@@ -337,7 +361,7 @@ export function MainTunModeBlock({
   compact?: boolean;
 }) {
   const act = useAct();
-  const cur: SystemTunMode = (slot === 2 ? st.mode2 : st.mode) ?? "manual";
+  const cur: SystemTunMode = (slot === 2 ? st.mode2 : st.mode) ?? "dual_awg";
   const info = slot === 2 ? st.mode_info2 : st.mode_info;
   const entrySets = (slot === 2 ? st.entry_sets2 : st.entry_sets) ?? [];
   const exitSets = (slot === 2 ? st.exit_sets2 : st.exit_sets) ?? [];
@@ -346,7 +370,7 @@ export function MainTunModeBlock({
   const setMode = (m: SystemTunMode) => {
     if (m === cur) return;
     const payload = slot === 2 ? { mode2: m } : { mode: m };
-    const saved = T.systun_mode_saved(slot, T.systun_mode_labels[m] ?? m);
+    const saved = T.systun_mode_saved(slot, T.systun_main_mode_labels[m] ?? T.systun_mode_labels[m] ?? m);
     void act(
       () => api.putSystemTun(payload),
       (r) => {
@@ -385,6 +409,8 @@ export function MainTunModeBlock({
       prefix={prefix}
       slot={slot}
       cur={cur}
+      defaultMode="dual_awg"
+      isMain
       info={info}
       entrySets={entrySets}
       exitSets={exitSets}
@@ -411,7 +437,7 @@ export function ReserveModeBlock({
   const act = useAct();
   const qc = useQueryClient();
   const rm = state.reserve_modes?.[String(slot)];
-  const cur: SystemTunMode = rm?.mode ?? "manual";
+  const cur: SystemTunMode = rm?.mode ?? "triple_vless_plus_awg";
   const info = rm?.mode_info;
   const entrySets = rm?.entry_sets ?? [];
   const exitSets = rm?.exit_sets ?? [];
@@ -458,6 +484,8 @@ export function ReserveModeBlock({
       prefix={prefix}
       slot={slot}
       cur={cur}
+      defaultMode="triple_vless_plus_awg"
+      isMain={false}
       info={info}
       entrySets={entrySets}
       exitSets={exitSets}

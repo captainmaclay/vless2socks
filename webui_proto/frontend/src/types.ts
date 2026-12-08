@@ -57,8 +57,12 @@ export interface Hop {
   /** "Донор прокси вне очереди" (RESERVE2_DONOR_CONTRACT.md §2.4): a live proxy of another chain borrowed for this dead
    * level - the last member of the ladder (after the hop and its reserves); null - none */
   donor?: DonorRow | null;
-  /** Bridgeless On-Bridge carrier ref ("@main" | "@reserve" | "@reserve2") when hop 0 rides a service chain directly */
+  /** Bridgeless On-Bridge carrier ref ("@main" | "@main2" | "@reserve" | "@reserve2") when hop 0 rides a service chain directly */
   carrier?: string | null;
+  /** Selected mode id for this hop (e.g. "dual_awg", "triple_vless_awg", "carrier", "manual") */
+  mode?: string | null;
+  /** Human-readable mode badge for this hop (e.g. "@reserve ∥ @reserve2 · 3×VLESS → AWG", "2×AWG (∥)", "Ручной") */
+  mode_label?: string | null;
 }
 
 /** "Резервный узел" in parallel with a hop (Hop.parallel, 18.11.2026): a proxy that runs at the same time as the hop
@@ -232,11 +236,12 @@ export interface ParallelPath { alive: boolean; ms: number | null }
 /** The id of "Резервный узел" in Hop.parallel / Unit.parallel / candidates?mode=parallel (RESERVE_CHAIN_CONTRACT.md,
  * 18.11.2026): the level's reserve goes through the local SOCKS of the reserve service chain. */
 export const MAIN_SID = "@main";
+export const MAIN2_SID = "@main2";
 export const RESERVE_SID = "@reserve";
 /** "Резервный узел 2" (RESERVE2_DONOR_CONTRACT.md §1): the second reserve service chain, the same as the first */
 export const RESERVE2_SID = "@reserve2";
 export const RESERVE_SIDS = [RESERVE_SID, RESERVE2_SID] as const;
-export const CARRIER_SIDS = [MAIN_SID, RESERVE_SID, RESERVE2_SID] as const;
+export const CARRIER_SIDS = [MAIN_SID, MAIN2_SID, RESERVE_SID, RESERVE2_SID] as const;
 export type ReserveSlot = 1 | 2;
 
 /** GET /api/reserve: "Резервный узел" - the reserve service chain (Chain.reserve_node) and where "@reserve" stands. */
@@ -426,6 +431,14 @@ export interface Chain {
   bridge?: BridgeInfo | null;
   /** true when the sole bridge1 of a service On-Bridge chain was removed so exit rides @main / @reserve directly */
   bridgeless?: boolean;
+  /** Selected topology mode id on this chain */
+  topology_mode?: string | null;
+  /** Human-readable topology mode label on this chain */
+  topology_mode_label?: string | null;
+  /** Active parallel Main carriers when this chain rides Main (e.g. ["@main", "@main2"]) */
+  via_main_carriers?: string[];
+  /** Human-readable label for Main carriers (e.g. "@main ∥ @main2 · 2×AWG") */
+  via_main_mode_label?: string | null;
   mock?: boolean;
   // live runtime extras
   running?: boolean | null;
@@ -484,7 +497,13 @@ export interface Meta {
   hop_types?: string[];
 }
 
-export type SystemTunMode = "manual" | "triple_vless_awg" | "triple_awg_awg" | "dual_awg_dual_awg";
+export type SystemTunMode =
+  | "manual"
+  | "dual_awg"
+  | "triple_vless_plus_awg"
+  | "triple_vless_awg"
+  | "triple_awg_awg"
+  | "dual_awg_dual_awg";
 
 export interface SystemTunModeOption {
   ready: boolean;

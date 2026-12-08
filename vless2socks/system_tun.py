@@ -52,15 +52,22 @@ from .paths import APP_DIR
 
 log = get_logger("system_tun")
 
-__all__ = ["SystemTunSpec", "SystemTunError", "SystemTunManager", "TUN_NAME", "TUN_MTU", "MAIN_PROXY",
+__all__ = ["SystemTunSpec", "SystemTunError", "SystemTunManager", "TUN_NAME", "TUN_MTU", "TUN_MTU_SAFE",
+           "TUN_MTU_DUAL_AWG", "QUIC_REJECT_RULE", "MAIN_PROXY",
            "MAIN_PRIMARY_PROXY", "DIRECT_PROXY", "MAIN_FALLBACK_URL", "MAIN_FALLBACK_INTERVAL",
            "MAIN_FALLBACK_TIMEOUT", "RELOAD_HOSTS_COOLDOWN_S",
            "ERR_NO_EGRESS", "NO_EGRESS_ERROR_PREFIX", "is_no_egress_error",
+           "detect_conflicting_tuns", "format_conflict_warning",
            "build_config", "start", "stop", "status", "reload", "wait_started", "write_leakguard_state", "leakguard_state_path",
            "manager", "runtime_dir"]
 
 TUN_NAME = "v2s-system"
 TUN_MTU = 1500
+#: Безопасный MTU для одиночного AWG/VLESS в TUN (избегает фрагментации) и для dual_awg_dual_awg (двойной AWG overhead)
+TUN_MTU_SAFE = 1360
+TUN_MTU_DUAL_AWG = 1280
+#: Блокировка QUIC (UDP :443): браузеры мгновенно переходят на TCP/TLS вместо зависания в двойном UDP-туннеле
+QUIC_REJECT_RULE = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
 ERR_NO_EGRESS = "no_egress"
 NO_EGRESS_ERROR_PREFIX = "не найден физический интерфейс (Wi-Fi / Ethernet) с выходом в интернет"
 TUN_FAKE_RANGE = "198.19.0.1/16"  # адрес TUN = первые /30 этого диапазона (mihomo берёт его из dns.fake-ip-range)
@@ -112,6 +119,12 @@ class SystemTunSpec:
     app_rules: list[AppRule] = field(default_factory=list)
     #: резервные локальные SOCKS5-порты (Р1 / Р2 / Главный узел 2) для fallback-группы v2s-main
     fallback_ports: list[int] = field(default_factory=list)
+    #: внешние IPv4-адреса серверов прямых/пуловых узлов -> IP-CIDR,<ip>/32,v2s-direct (защита от петли xray.exe/pythonw.exe)
+    direct_server_ips: list[str] = field(default_factory=list)
+    #: MTU адаптера TUN (0 -> TUN_MTU; для AWG рекомендуется 1360, для dual_awg_dual_awg — 1280)
+    mtu: int = 0
+    #: резать QUIC (UDP :443 -> REJECT), чтобы браузеры не зависали на двойной UDP-инкапсуляции
+    block_quic: bool = False
 
 
 # ── конфиг ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -176,6 +189,95 @@ def _is_ip(text: str) -> bool:
         return text.count(".") == 3
     except OSError:
         return False
+
+
+def _server_ips(ips: Any) -> list[str]:
+    """Валидные публичные IPv4-адреса прямых серверов (без LAN/loopback/мусора), по возрастанию."""
+    if not isinstance(ips, (list, tuple, set, frozenset)):
+        return []
+    lan_nets = [ipaddress.IPv4Network(n) for n in LAN_NETS]
+    acc: set[ipaddress.IPv4Address] = set()
+    for raw in ips:
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip().strip("[]")
+        if "/" in text:
+            text = text.split("/", 1)[0].strip()
+        try:
+            ip = ipaddress.IPv4Address(text)
+        except ValueError:
+            continue
+        if ip.is_unspecified or any(ip in net for net in lan_nets):
+            continue
+        acc.add(ip)
+    return [str(ip) for ip in sorted(acc)]
+
+
+def _effective_mtu(mtu: Any) -> int:
+    """MTU адаптера TUN: явное значение 1200..1500, иначе TUN_MTU (обратная совместимость)."""
+    if isinstance(mtu, bool):
+        return TUN_MTU
+    try:
+        val = int(mtu or 0)
+    except (TypeError, ValueError):
+        return TUN_MTU
+    return val if 1200 <= val <= 1500 else TUN_MTU
+
+
+_FOREIGN_TUN_HINTS = (
+    "happ", "wintun", "sing-tun", "singbox", "sing-box", "nekoray", "hiddify",
+    "amneziavpn", "clash", "mihomo", "meta tunnel", "wireguard", "tun2socks", "utun",
+)
+
+
+def detect_conflicting_tuns(*, own_names: Any = None, query: Any = None) -> list[dict[str, Any]]:
+    """Найти активные сторонние VPN/TUN-адаптеры (например, happ-xray), которые конфликтуют с v2s-system
+    по маршрутам или WFP DNS-фильтрам. Безопасна на любой ОС, никогда не бросает исключений."""
+    if sys.platform != "win32" and query is None:
+        return []
+    own = {str(x).strip().lower() for x in (own_names or (TUN_NAME, "v2s-apps")) if str(x).strip()}
+    try:
+        if query is not None:
+            adapters, _routes = query()
+        else:
+            from .amneziawg import _query_netinfo
+            adapters, _routes = _query_netinfo()
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for a in adapters or ():
+        if not isinstance(a, dict):
+            continue
+        status = str(a.get("Status") or "").strip().lower()
+        if status and status != "up":
+            continue
+        name = str(a.get("Name") or "").strip()
+        desc = str(a.get("InterfaceDescription") or "").strip()
+        low_n, low_d = name.lower(), desc.lower()
+        if not name or low_n in own or low_n in seen:
+            continue
+        if any(h in low_n or h in low_d for h in _FOREIGN_TUN_HINTS):
+            seen.add(low_n)
+            wfp_dns_risk = "happ" in low_n or "happ" in low_d
+            out.append({"name": name, "description": desc, "wfp_dns_risk": wfp_dns_risk})
+    return out
+
+
+def format_conflict_warning(conflicts: Any) -> str:
+    """Человекочитаемое предупреждение о стороннем активном TUN (особенно Happ с WFP DNS Protection)."""
+    items = [c for c in (conflicts or ()) if isinstance(c, dict) and c.get("name")]
+    if not items:
+        return ""
+    happ = next((c for c in items if c.get("wfp_dns_risk")), None)
+    if happ:
+        desc = f" ({happ['description']})" if happ.get("description") else ""
+        return (
+            f"Активен сторонний TUN «{happ['name']}»{desc} — его WFP-фильтры DNS Protection "
+            f"блокируют DNS v2s-system (198.19.0.2). Отключите Happ для работы Системного TUN."
+        )
+    names = ", ".join(str(c["name"]) for c in items[:3])
+    return f"Обнаружен активный сторонний VPN/TUN ({names}) — возможен конфликт маршрутов и DNS с v2s-system."
 
 
 def _fallback_ports(ports: Any, primary_port: int) -> list[int]:
@@ -312,8 +414,11 @@ def build_config(spec: SystemTunSpec) -> dict[str, Any]:
             seen_apps.add(key)
             app_lines.append(f"PROCESS-NAME,{app},{target}")
     rules = [f"IP-CIDR,{net},{DIRECT_PROXY},no-resolve" for net in LAN_NETS]
+    rules += [f"IP-CIDR,{ip}/32,{DIRECT_PROXY},no-resolve" for ip in _server_ips(spec.direct_server_ips)]
     rules += [f"PROCESS-PATH,{p},{DIRECT_PROXY}" for p in _program_paths(spec.direct_programs)]
     rules += app_lines
+    if spec.block_quic:
+        rules.append(QUIC_REJECT_RULE)
     rules.append(f"MATCH,{MAIN_PROXY}")
 
     dns: dict[str, Any] = {
@@ -373,7 +478,7 @@ def build_config(spec: SystemTunSpec) -> dict[str, Any]:
             "dns-hijack": ["any:53", "tcp://any:53"],
             "route-address": list(ROUTES),
             "route-exclude-address": [n for n in LAN_NETS if not n.startswith("127.")],
-            "mtu": TUN_MTU,
+            "mtu": _effective_mtu(spec.mtu),
         },
         "dns": dns,
         "proxies": proxies,
@@ -527,6 +632,7 @@ class SystemTunManager:
         self._clock: Callable[[], float] = clock
         self._last_reload_at: float = -1e9
         self._reload_deferred: bool = False
+        self._conflict_cache: tuple[float, list[dict[str, Any]]] = (-1e9, [])
         #: подменяется в тестах: (url, body, headers, timeout) -> (код ответа, текст)
         self.http_put: Callable[[str, bytes, dict[str, str], float], tuple[int, str]] = _http_put
         self._reload_lock = threading.Lock()
@@ -574,10 +680,17 @@ class SystemTunManager:
             error_code = ""
         port = int(spec.get("socks_port") or 0)
         running = state == "running"
+        tun_name_cur = str(spec.get("tun_name") or TUN_NAME)
+        conflicts: list[dict[str, Any]] = []
+        if running and probe:
+            now_m = self._clock()
+            if now_m - self._conflict_cache[0] >= 5.0:
+                self._conflict_cache = (now_m, detect_conflicting_tuns(own_names=(tun_name_cur, "v2s-apps")))
+            conflicts = list(self._conflict_cache[1])
         return {
             "running": running,
             "state": state,
-            "tun": str(spec.get("tun_name") or TUN_NAME),
+            "tun": tun_name_cur,
             "socks_port": port,
             "egress": str(spec.get("egress") or ""),
             "error": error,
@@ -586,6 +699,8 @@ class SystemTunManager:
             "pid": pid,
             # главный узел не слушает - трафик ПК ждёт (killswitch); UI показывает это как проблему
             "socks_alive": _socks_alive(port) if (running and probe) else False,
+            "conflict_tuns": conflicts,
+            "conflict_warning": format_conflict_warning(conflicts),
         }
 
     # ── запуск ──
@@ -622,7 +737,13 @@ class SystemTunManager:
                              direct_hosts=dict(spec.direct_hosts or {}),
                              controller_port=spec.controller_port, controller_secret=spec.controller_secret,
                              app_rules=list(spec.app_rules or []),
-                             fallback_ports=_fallback_ports(spec.fallback_ports, int(spec.socks_port)))
+                             fallback_ports=_fallback_ports(spec.fallback_ports, int(spec.socks_port)),
+                             direct_server_ips=list(spec.direct_server_ips or []),
+                             mtu=_effective_mtu(spec.mtu),
+                             block_quic=bool(spec.block_quic))
+        conflicts = detect_conflicting_tuns(own_names=(spec.tun_name, "v2s-apps"))
+        if conflicts:
+            log.warning("системный TUN: %s", format_conflict_warning(conflicts))
         if not _controller(spec)[0]:
             # контроллер для reload(): свободный локальный порт и случайный секрет (в журнал не пишется)
             try:
@@ -648,6 +769,7 @@ class SystemTunManager:
             (self.dir / "spec.json").write_text(json.dumps({
                 "socks_port": spec.socks_port, "tun_name": spec.tun_name, "egress": egress, "started": time.time(),
                 "controller_port": spec.controller_port, "controller_secret": spec.controller_secret,
+                "mtu": _effective_mtu(spec.mtu),
             }, ensure_ascii=False), encoding="utf-8")
         except OSError as exc:
             return self._fail(f"не удалось подготовить {self.dir}: {exc}")
@@ -742,6 +864,10 @@ class SystemTunManager:
         run.direct_hosts = dict(spec.direct_hosts or {})
         run.app_rules = list(spec.app_rules or [])
         run.fallback_ports = _fallback_ports(spec.fallback_ports, run.socks_port)
+        run.direct_server_ips = list(spec.direct_server_ips or [])
+        run.block_quic = bool(spec.block_quic)
+        # Сохраняем текущий MTU работающего адаптера, чтобы mihomo не пересоздавал Wintun на горячем reload
+        run.mtu = int(cur.get("mtu") or 0)
         new_cfg = build_config(run)
         text = json.dumps(new_cfg, ensure_ascii=False, indent=1)
         path = self.dir / "config.yaml"

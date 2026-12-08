@@ -31,6 +31,27 @@
 - **WSL2 Proxy Isolation (`vless2socks/wsl_watchdog.py`, `wsl-proxy-isolation/`):** настраивает маршрутизацию и переменные прокси внутри дистрибутива WSL2 с возможностью чистой деизоляции (включая режим полной очистки).
 - **Страж эфемерных портов (`vless2socks/ephemeral_guard.py`):** раз в `30 с` (`10 с` при нагрузке) снимает снимок `GetExtendedTcpTable` для динамического диапазона Windows (`49152–65535`); при порогах `act (75%)` / `critical (90%)` с правами администратора точечно закрывает зависшие старше `5 мин` внутренние loopback-соединения `ESTABLISHED` между собственными процессами `xray` (оставляя 64 самых свежих на пару и никогда не трогая внешние IP, порты IPC `10199`, `10198` и WebUI `8765`), а без прав передаёт отчёт `Watcher` для штатного рестарта самого «жадного» процесса.
 
+### 1.5. Универсальные пакеты модов (`.v2smod`), портативные бэкапы (`.v2smodbak`) и CLI (`vless2socks/mod_package.py`, `tools/mod_cli.py`, `main.py --mod-cli`)
+- **Единый формат пакетов `.v2smod` для всех 3 модов (`chains`, `apps`, `profiles`):**
+  - Готовые дистрибутивные архивы (`C:\proj\vless2socks_mods_pkg\dist\vless2socks-{chains,apps,profiles}-mod.v2smod`) на 100% совместимы с **обоими хостами** (`compatible_hosts: ["vless2socks", "vless2socksLite"]`).
+  - Состав архива: `mod_manifest.json` (`id`, `name`, `version`, `compatible_hosts`, `entry: "main.py"`, `backup_files`), `checksums.json` (SHA-256 каждого файла) и `<mod_id>/*` (строго без `__pycache__`, `*.pyc`, `*.pyo`, пользовательских JSON, логов и секретов).
+  - При упаковке `chains_console.py` / `apps_console.py` нормализуются в памяти (без изменения файлов на диске), чтобы `APP_ID` и `CONSOLE_PORT` вычислялись динамически от `DEFAULT_IPC_PORT`, а в `<mod_id>/manifest.json` сохраняется канонический `control_port` (`10196`/`10197`/`10198`, который `vless2socksLite/mod_host.py` автоматически сдвигает на `+100`).
+  - Установка (`install_mod_package`) проверяет архив, контрольные суммы SHA-256, защиту от path traversal / симлинков и отсутствие секретов, штатно останавливает запущенный мод через `QUIT` на control port (без убийства процессов по имени образа) и атомарно распаковывает в `<app_dir>/mods/<mod_id>/` (включая полностью пустой каталог `mods/`).
+  - Удаление (`uninstall_mod`) штатно останавливает мод, удаляет `<app_dir>/mods/<mod_id>/`; при `keep_data=True` сохраняет пользовательские данные и кладёт резервную `.v2smodbak`-копию в `<app_dir>/runtime/mod_backups/`, при `--purge-data` очищает данные мода.
+- **Двунаправленный Zero-Export бэкап настроек модов (`.v2smodbak`, `vless2socks` ↔ `vless2socksLite`):**
+  - Формат `v2s-mod-backup-v1` поддерживает выгрузку/перенос отдельно для `chains` (`settings.json["chains"]`, `split_probe_targets`, `system_tun`), `apps` (`settings.json["apps"]`), `profiles` (`system_profiles.json` + `logs/profile_tails.log`, полностью совместим с `.v2sprof`) и `all` (все 3 мода вместе).
+  - Строгий **Zero-Export**: любые `url`, `vless://`, `amneziawg://`, `wireguard://`, `pk`, `peer_pk`, `PrivateKey`, `secret`, `token`, `password`, `vault` вырезаются до сериализации.
+  - Шифрование `V2SBAK1` (PBKDF2-HMAC-SHA256 `200_000` итераций + AES-256-GCM + gzip) при заданном пароле и открытый UTF-8 JSON без пароля (автоопределение при импорте по магику `b"V2SBAK1"`).
+  - Импорт (`import_mod_settings`) автоматически распознаёт `.v2smodbak` и `.v2sprof`, перед записью создаёт страховочную копию (`settings.pre_import.json` / `system_profiles.pre_import.json`), поддерживает режимы `merge` (по умолчанию) и `replace`, а также сверяет привязанные прокси с локальными узлами (`unbound_proxies` + предупреждения на русском языке, без падения при переносе между Full и Lite).
+- **Единый CLI (`tools/mod_cli.py` и `main.py --mod-cli` / `vless2socks.exe --mod-cli`):**
+  - `list [--app-dir <dir>] [--no-ping] [--json]`
+  - `pack <chains|apps|profiles|all> [--app-dir <dir>] [--out <dir|file>] [--version <ver>] [--verify] [--json]`
+  - `verify <pkg.v2smod> [--json]`
+  - `install <pkg.v2smod|chains|apps|profiles|all> [--app-dir <dir>] [--pkg-dir <dir>] [--host-app <host>] [--force|--no-force] [--json]`
+  - `uninstall <chains|apps|profiles|all> [--app-dir <dir>] [--keep-data|--purge-data] [--json]`
+  - `backup <chains|apps|profiles|all> --out <file> [--app-dir <dir>] [--password <str>|--password-env <ENV>] [--source-app <name>] [--json]`
+  - `import <file> [--mod <chains|apps|profiles|all>] [--app-dir <dir>] [--mode merge|replace] [--password <str>|--password-env <ENV>] [--json]`
+
 ---
 
 ## Requirements

@@ -401,7 +401,7 @@ class NetworkChangeWakeupAndPriorityTest(_IsolatedSettingsCase):
             {"M_HOP": True, "R_HOP": True, "V_CAND": True},
             [{"sid": s, "proto": "vless"} for s in ("M_HOP", "R_HOP", "V_CAND", "D_DONOR")],
         )
-        main_c, _ = cm.ensure_system_tun_chain(data, app._system_tun_nodes(), port=1888, enabled=True)
+        main_c, _ = cm.ensure_system_tun_chain(data, app._system_tun_nodes(), port=1888, enabled=True, mode="manual")
         main_c["hops"][0]["ref"] = "M_HOP"
         data["chains"].append({
             "id": "chain-30",
@@ -413,7 +413,7 @@ class NetworkChangeWakeupAndPriorityTest(_IsolatedSettingsCase):
         states = {
             main_c["id"]: {"running": True, "ok": False, "donor": {"0": {"sid": "D_DONOR", "ok": True}}},
         }
-        sm.set_system_tun(enabled=True, port=1888)
+        sm.set_system_tun(enabled=True, port=1888, mode="manual")
         with mock.patch.object(cm, "load", lambda get=None: data), \
                 mock.patch.object(cm, "load_cached", lambda: data), \
                 mock.patch.object(cm, "load_state", lambda: states):
@@ -554,7 +554,7 @@ class SystemTunDirectAndLeakGuardInvariantsTest(_IsolatedSettingsCase):
                 "donor": {"0": {"sid": "V_MEM_DONOR", "ok": True}},
             },
         }
-        sm.set_system_tun(enabled=True, port=1888)
+        sm.set_system_tun(enabled=True, port=1888, mode="manual")
         with mock.patch.object(cm, "load", lambda get=None: data), \
                 mock.patch.object(cm, "load_cached", lambda: data), \
                 mock.patch.object(cm, "load_state", lambda: states), \

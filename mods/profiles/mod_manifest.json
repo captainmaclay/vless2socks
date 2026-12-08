@@ -1,0 +1,8 @@
+{
+  "id": "profiles",
+  "name": "Профили",
+  "version": "1.0.0",
+  "compatible_hosts": ["vless2socks", "vless2socksLite"],
+  "entry": "main.py",
+  "backup_files": ["system_profiles.json", "logs/profile_tails.log"]
+}
