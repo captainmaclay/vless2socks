@@ -3183,20 +3183,34 @@ class Watcher:
                 data = self.__dict__.get("_step_data")
         chains = [c for c in (data or {}).get("chains", []) if isinstance(c, dict)]
         cleared_cids: list[str] = []
+        onbridge_cids: list[str] = []
         with self._dlock():
+            self._net_gen = int(self.__dict__.get("_net_gen", 0)) + 1
             self._reset_dead_exit_streak(None, clear_retry=True)
             self.__dict__.get("_hop1_fail_events", {}).clear()
             self.__dict__.get("_hop1_shared_cooldown", {}).clear()
+            bad_carrier = self.__dict__.get("_carrier_bad_until") or {}
+            pending_nc = self.__dict__.setdefault("_net_changed_pending", set())
             for ch in chains:
                 cid = str(ch.get("id") or "")
                 if not cid:
                     continue
-                if self._is_main_tun_chain(ch) or self._is_main_or_reserve(ch):
+                is_mr = self._is_main_tun_chain(ch) or self._is_main_or_reserve(ch)
+                is_ob = chains_model.is_bridgeless_onbridge(ch)
+                if is_mr or is_ob:
                     self.__dict__.setdefault("_retry_at", {}).pop(cid, None)
                     self.__dict__.setdefault("_fails", {}).pop(cid, None)
                     self.__dict__.setdefault("_checked_at", {}).pop(cid, None)
+                    self.__dict__.setdefault("_node_fast_n", {}).pop(cid, None)
+                    self.__dict__.setdefault("_node_fast_at", {}).pop(cid, None)
                     self.__dict__.setdefault("_force", set()).add(cid)
-                    cleared_cids.append(cid)
+                    if is_mr:
+                        cleared_cids.append(cid)
+                    else:
+                        onbridge_cids.append(cid)
+                        pending_nc.add(cid)
+                        for k in [k for k in list(bad_carrier) if isinstance(k, tuple) and k and k[0] == cid]:
+                            bad_carrier.pop(k, None)
         if hasattr(self, "units"):
             for rcid, rrun in list(self.units.runs.items()):
                 if self._is_main_tun_chain(rrun.chain) or self._is_main_or_reserve(rrun.chain):
@@ -3210,9 +3224,121 @@ class Watcher:
                     except Exception:                      # noqa: BLE001
                         pass
         ts_label = marker[1] or str(marker[0])
+        extra_ob = f" (+ On-Bridge: {', '.join(onbridge_cids)})" if onbridge_cids else ""
         self.log(f"network change detected ({ts_label}): cleared backoffs for"
-                 f" {', '.join(cleared_cids) or 'Main/Reserve'} and prioritized Main recovery; reason=net_changed")
+                 f" {', '.join(cleared_cids) or 'Main/Reserve'}{extra_ob} and prioritized Main recovery; reason=net_changed")
         return True
+
+    def _wg_clock_guard(self):
+        """Return injected or singleton WgClockGuard."""
+        g = self.__dict__.get("clock_guard")
+        if g is not None:
+            return g
+        from vless2socks import wg_clock_guard
+        return wg_clock_guard.get_guard()
+
+    def _exit_node_url(self, sid: str) -> str:
+        """Cached NODE_CONF URL of a WireGuard/AmneziaWG exit node (never logged)."""
+        sid_s = str(sid or "").strip()
+        if not sid_s:
+            return ""
+        cache = self.__dict__.setdefault("_wg_url_cache", {})
+        if sid_s in cache:
+            return cache[sid_s]
+        host = self.__dict__.get("host")
+        if host is None or not callable(getattr(host, "node_conf", None)):
+            return ""
+        try:
+            conf = host.node_conf(sid_s) or {}
+        except Exception:                                  # noqa: BLE001
+            return ""
+        url = str(conf.get("url") or "").strip() if conf.get("ok") else ""
+        if url:
+            cache[sid_s] = url
+        return url
+
+    def _wg_clock_check_for_chain(self, chain: dict, nodes: list):
+        """Check Clock Guard status for a chain whose exit node is WireGuard/AmneziaWG."""
+        try:
+            ni = chains_model.node_index(chain)
+            if ni is None or not (0 <= ni < len(chain.get("hops") or [])):
+                return None
+            sid = str((chain["hops"][ni] or {}).get("ref") or "")
+            if _proto(nodes or [], sid) not in ("wireguard", "amneziawg"):
+                return None
+            url = self._exit_node_url(sid)
+            if not url:
+                return None
+            return self._wg_clock_guard().check_peer_status(url)
+        except Exception:                                  # noqa: BLE001
+            return None
+
+    def _note_wg_chain_ok(self, chain: dict, nodes: list) -> None:
+        """Notify Clock Guard that a WireGuard/AmneziaWG exit chain succeeded (updates/clears TAI64N watermark)."""
+        try:
+            ni = chains_model.node_index(chain)
+            if ni is None or not (0 <= ni < len(chain.get("hops") or [])):
+                return
+            sid = str((chain["hops"][ni] or {}).get("ref") or "")
+            if _proto(nodes or [], sid) not in ("wireguard", "amneziawg"):
+                return
+            url = self._exit_node_url(sid)
+            if url:
+                self._wg_clock_guard().note_peer_ok(url)
+        except Exception:                                  # noqa: BLE001
+            pass
+
+    def _carrier_ref_of_chain(self, chain: Optional[dict]) -> Optional[str]:
+        if not chain:
+            return None
+        if self._is_main_tun_chain(chain):
+            return MAIN_PAR_ID
+        rslot = chains_model.reserve_slot(chain)
+        if rslot == 1:
+            return "@reserve"
+        if rslot and int(rslot) >= 2:
+            return f"@reserve{int(rslot)}"
+        return None
+
+    def _notify_dependents_on_carrier_up(self, carrier_cid: str, carrier_chain: dict, restarted: bool) -> None:
+        """When Main/Reserve recovers (or restarts cleanly), wake dependent On-Bridge chains that are
+        unhealthy or awaiting post-net_changed refresh so stale WireGuard UDP sockets recover immediately."""
+        cref = self._carrier_ref_of_chain(carrier_chain)
+        if not cref:
+            return
+        data = self.__dict__.get("_step_data") or {}
+        chains = [c for c in data.get("chains", []) if isinstance(c, dict)]
+        if not chains:
+            return
+        ov_map = self.__dict__.get("_carrier_override") or {}
+        pending_nc = self.__dict__.setdefault("_net_changed_pending", set())
+        woke: list[str] = []
+        with self._dlock():
+            for ch in chains:
+                ocid = str(ch.get("id") or "")
+                if not ocid or ocid == carrier_cid or not chains_model.is_bridgeless_onbridge(ch):
+                    continue
+                primary = str(((ch.get("hops") or [{}])[0]).get("ref") or "")
+                active_ref = ov_map.get(ocid) or primary
+                if active_ref != cref:
+                    continue
+                st_ok = (self.chain_state.get(ocid) or {}).get("ok") is True
+                need_wake = (not st_ok) or (ocid in pending_nc) or restarted
+                if not need_wake:
+                    continue
+                self.__dict__.setdefault("_retry_at", {}).pop(ocid, None)
+                self.__dict__.setdefault("_fails", {}).pop(ocid, None)
+                self.__dict__.setdefault("_checked_at", {}).pop(ocid, None)
+                self.__dict__.setdefault("_node_fast_n", {}).pop(ocid, None)
+                self.__dict__.setdefault("_node_fast_at", {}).pop(ocid, None)
+                self.__dict__.setdefault("_force", set()).add(ocid)
+                woke.append(ocid)
+        if woke:
+            self.log(f"{carrier_cid}: carrier {cref} up -> waking dependent On-Bridge chains: {', '.join(woke)}")
+            try:
+                self.wake()
+            except Exception:                              # noqa: BLE001
+                pass
 
     def _prioritize_jobs_for_net_change(self, data: Optional[dict], jobs: list[str]) -> list[str]:
         """Order step jobs so Main/System-TUN chains probe/recover FIRST, then Reserve chains, then others."""
@@ -4433,6 +4559,9 @@ class Watcher:
         return False, None
 
     def _check(self, cid: str, chain: dict, via: int, restarted: bool, hosts: tuple = ()) -> None:
+        _net_gen_start = int(self.__dict__.get("_net_gen", 0))
+        _cg_dec = None
+        _prev_ok = (self.chain_state.get(cid) or {}).get("ok") is True
         n = len(chain["hops"])
         port = int(chain["port"])
         ok, ms = self._probe(port, hosts=hosts)  # one timeout is not "the chain is down": _probe tries again
@@ -4525,7 +4654,13 @@ class Watcher:
                             error += " - автоподбор выхода: нет другого свободного узла в пуле"
                     with self._lock:
                         _already_forced = cid in self._force
-                    if (not _already_forced and not _nh_issue and all(hops[:ni_cur])
+                    _cg_dec = self._wg_clock_check_for_chain(chain, _ni_nodes)
+                    _cg_blocks_restart = bool(_cg_dec and _cg_dec.reason in ("clock_ahead", "clock_unverified", "tai64n_rollback"))
+                    if _cg_blocks_restart and _cg_dec is not None and _cg_dec.message:
+                        error = f"{chains_model.role(bad, n)} не отвечает - {_cg_dec.message}"
+                    _net_changed_mid = int(self.__dict__.get("_net_gen", 0)) != _net_gen_start
+                    if (not _already_forced and not _nh_issue and not _cg_blocks_restart
+                            and not _net_changed_mid and all(hops[:ni_cur])
                             and (_proto(_ni_nodes, _nh_sid) in ("wireguard", "amneziawg")
                                  or chains_model.is_bridgeless_onbridge(chain))):
                         _nobj = next((x for x in _ni_nodes if str(x.get("sid") or "") == _nh_sid), None)
@@ -4552,6 +4687,7 @@ class Watcher:
                                 else:
                                     error += " - быстрый перезапуск узла не помог"
                         if (not ok and chains_model.is_bridgeless_onbridge(chain)
+                                and int(self.__dict__.get("_net_gen", 0)) == _net_gen_start
                                 and (_fn.get(cid, 0) >= NODE_FAST_RESTART_MAX or self._in_dead_exit_backoff(cid))):
                             new_carrier = self._failover_carrier(cid, chain, via, bad_for_exit=True)
                             if new_carrier:
@@ -4613,11 +4749,31 @@ class Watcher:
             self._retry_at.pop(cid, None)
             self._reset_dead_exit_streak(cid)
             self._clear_hop1_e2e_failure(cid)
+            self.__dict__.get("_net_changed_pending", set()).discard(cid)
+            self._note_wg_chain_ok(chain, self.nodes or [])
+            if (self._is_main_tun_chain(chain) or self._is_main_or_reserve(chain)) and (restarted or not _prev_ok):
+                try:
+                    self._notify_dependents_on_carrier_up(cid, chain, restarted=restarted)
+                except Exception as e:
+                    self.log(f"{cid}: carrier wake dependents: {type(e).__name__}: {e}")
             try:
                 self._fast_hops(cid, chain)
             except Exception as e:
                 self.log(f"{cid}: fast: {type(e).__name__}: {e}")
         else:
+            if int(self.__dict__.get("_net_gen", 0)) != _net_gen_start:
+                # Network switched while this step was running: do not enter backoff on stale pre-switch probes
+                self._retry_at.pop(cid, None)
+                self._fails.pop(cid, None)
+                self.__dict__.get("_node_fast_n", {}).pop(cid, None)
+                self.__dict__.get("_node_fast_at", {}).pop(cid, None)
+                with self._lock:
+                    self._force.add(cid)
+                try:
+                    self.wake()
+                except Exception:
+                    pass
+                return
             self._check_user_edit_streak_reset(cid, chain)
             with self._lock:
                 repicked = cid in self._force
@@ -4625,6 +4781,10 @@ class Watcher:
                 self.sigs.pop(cid, None)
                 self._restart_why.setdefault(cid, f"reason=check_failed: the chain did not answer ({error})")
                 self._put(cid, error=error)
+            elif _cg_dec is not None and _cg_dec.reason in ("clock_ahead", "clock_unverified", "tai64n_rollback"):
+                # Clock Guard active: keep chain process alive, do not thrash restarts, re-check gently
+                cg_delay = 120.0 if _cg_dec.reason == "tai64n_rollback" else 30.0
+                self._failed(cid, error, delay_override=cg_delay)
             else:
                 streaks = self.__dict__.setdefault("_dead_exit_streak", {})
                 streak = int(streaks.get(cid, 0)) + 1
@@ -5051,6 +5211,14 @@ class Watcher:
         """After a (re)start of the chain: the running exit node is restarted (NODE_RESTART) and waited for, so that
         its WireGuard session goes through the new chain process. A stopped node is left alone (NODE_START starts it
         on the running chain). The log names `why` and the SystemProfiles the restart cuts (11.11.2026)."""
+        if _proto(self.nodes or [], sid) in ("wireguard", "amneziawg"):
+            url = self._exit_node_url(sid)
+            if url:
+                dec = self._wg_clock_guard().check_peer_status(url)
+                if not dec.allowed:
+                    self.log((f"{cid}: " if cid else "")
+                             + f"NODE_RESTART {sid} :{port} blocked by Clock Guard ({dec.reason}): {dec.message}")
+                    return False
         node = self._wait_node(sid, lambda x: not x.get("transitioning"))
         if node is None or not node.get("running") or node.get("transitioning"):
             return False

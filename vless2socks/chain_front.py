@@ -225,6 +225,7 @@ def build_front_config(port: int, units: list, active: Optional[str], api_port: 
                 "sampling": PAR_PROBE_SAMPLING, "timeout": PAR_PROBE_TIMEOUT}}
     out = {
         "log": {"loglevel": "warning", "access": "none"},
+        "policy": chain_runtime.chain_policy(),
         "api": {"tag": API_TAG, "listen": f"127.0.0.1:{api_port}", "services": list(API_SERVICES)},
         "inbounds": inbounds,
         "outbounds": outbounds,

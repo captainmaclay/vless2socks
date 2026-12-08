@@ -550,25 +550,31 @@ class ChainsConsole:
 
     def _ephemeral_pressure(self, report: dict) -> None:
         """ephemeral_guard (19.11.2026): at critical (90 % of the dynamic ports) restart the greediest chain xray the
-        standard way (Watcher.restart_chains) - one chain per call, the same chain at most every 15 min; xray-direct
-        :NNNN belongs to gui.py and is only reported. Without admin rights the guard closes nothing itself."""
-        if report.get("level") != "critical":
+        standard way (Watcher.restart_chains); also at warn / act if a single chain xray holds >= RUNAWAY_CULPRIT_PORTS
+        (a runaway port storm like chain-30 holding 13k+ rows while overall pct is below 90 %). One chain per call, the
+        same chain at most every 15 min; xray-direct :NNNN belongs to gui.py and is only reported."""
+        level = str(report.get("level") or "")
+        if level not in ("warn", "act", "critical"):
             return
         watcher = getattr(self, "watcher", None)
         if watcher is None:
             return
         now = time.monotonic()
         last = self.__dict__.setdefault("_eph_restart_at", {})
+        runaway_min = int(getattr(ephemeral_guard, "RUNAWAY_CULPRIT_PORTS", 3000))
         for c in report.get("culprits") or []:
             role = str(c.get("role") or "")
             if not role.startswith("chain-"):
+                continue
+            ports = int(c.get("ports") or 0)
+            if level != "critical" and ports < runaway_min:
                 continue
             cid = role.split(".", 1)[0]               # chain-35.front / chain-35.unit-2 -> chain-35
             if now - last.get(cid, -1e9) < 900:
                 continue
             last[cid] = now
-            watcher.restart_chains([cid], why=f"reason=ephemeral: {report.get('pct')}% ports, {role} pid "
-                                              f"{c.get('pid')} holds {c.get('ports')}")
+            watcher.restart_chains([cid], why=f"reason=ephemeral: {report.get('pct')}% ports ({level}), {role} pid "
+                                              f"{c.get('pid')} holds {ports}")
             break
 
     def _start_watcher(self) -> None:

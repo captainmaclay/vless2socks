@@ -356,5 +356,10 @@ async def _http_exchange(reader, writer, host: str, path: str, timeout: float):
         raise Socks5ClientError("туннель открылся, но ответа не пришло")
 
     head, _, body = raw.partition(b"\r\n\r\n")
+    try:
+        from . import wg_clock_guard
+        wg_clock_guard.record_http_head(host, head)
+    except Exception:  # noqa: BLE001 - never breaks HTTP probes
+        pass
     status = head.split(b"\r\n", 1)[0].decode("latin-1").strip()
     return status, body.decode("utf-8", "replace").strip()

@@ -139,9 +139,29 @@ def _socket_outbound(tag: str, port: int) -> dict:
     return {"tag": tag, "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": int(port)}]}}
 
 
-def _socks_in(tag: str, port: int, udp: bool, sniff: bool = True) -> dict:
+CHAIN_CONN_IDLE_S = 45
+PROBE_CONN_IDLE_S = 15
+PROBE_USER_LEVEL = 1
+
+
+def chain_policy() -> dict:
+    """Xray policy levels for chain processes: cut idle connIdle from Xray's 300 s default so
+    observatory / probe keep-alive sockets do not accumulate into hundreds of ESTABLISHED ports
+    on shared chains (:1914 / :1906), while keeping real user traffic (WG 25 s, Discord ~41 s) intact."""
+    return {
+        "levels": {
+            "0": {"handshake": 4, "connIdle": CHAIN_CONN_IDLE_S, "uplinkOnly": 2, "downlinkOnly": 5},
+            str(PROBE_USER_LEVEL): {"handshake": 4, "connIdle": PROBE_CONN_IDLE_S, "uplinkOnly": 1, "downlinkOnly": 2},
+        }
+    }
+
+
+def _socks_in(tag: str, port: int, udp: bool, sniff: bool = True, user_level: Optional[int] = None) -> dict:
+    settings: dict = {"auth": "noauth", "udp": bool(udp), "ip": "127.0.0.1"}
+    if user_level is not None:
+        settings["userLevel"] = int(user_level)
     inbound = {"tag": tag, "listen": "127.0.0.1", "port": int(port), "protocol": "socks",
-               "settings": {"auth": "noauth", "udp": bool(udp), "ip": "127.0.0.1"}}
+               "settings": settings}
     if sniff:
         inbound["sniffing"] = copy.deepcopy(_SNIFFING)
     return inbound
@@ -373,7 +393,7 @@ def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports
         inbounds.append(_socks_in(tag, bp, True, sniff=False))
         bridge_rules += _bridge_rules(tag, f"hop{i}", _bridge_dests_of(bridge_dests, i))
     for k, p in enumerate(probe_ports, 1):
-        inbounds.append(_socks_in(f"probe-{k}", p, False))
+        inbounds.append(_socks_in(f"probe-{k}", p, False, user_level=PROBE_USER_LEVEL))
         rules.append({"type": "field", "inboundTag": [f"probe-{k}"], "outboundTag": f"hop{k}"})
     for i, items in sorted((candidates or {}).items()):
         i = int(i)
@@ -389,7 +409,7 @@ def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports
                 out = _hop_outbound(i + 1, url)
             out["tag"] = f"hop{i + 1}c{j}"                      # dialled through hop<i> like the hop itself
             outbounds.append(out)
-            inbounds.append(_socks_in(f"cand-{i + 1}-{j}", int(cport), False))
+            inbounds.append(_socks_in(f"cand-{i + 1}-{j}", int(cport), False, user_level=PROBE_USER_LEVEL))
             rules.append({"type": "field", "inboundTag": [f"cand-{i + 1}-{j}"], "outboundTag": out["tag"]})
     observatory = _add_levels(parallel, n, ni if exit_mode else -1, sockets, inbounds, outbounds, rules)
     if bridge_rules:
@@ -407,6 +427,7 @@ def build_chain_config(chain: dict, hop1_port: int, urls: list[str], probe_ports
     out = {
         # no access log: it would list every site visited; warnings only
         "log": {"loglevel": "warning", "access": "none"},
+        "policy": chain_policy(),
         "inbounds": inbounds,
         "outbounds": outbounds,
         "routing": {"domainStrategy": "AsIs", "rules": rules},
@@ -493,10 +514,10 @@ def _add_levels(parallel: Optional[dict], n: int, ni: int, sockets: dict, inboun
             out = _socket_outbound(par_tag(k, j), sp) if sp else _hop_outbound(k, url)
             out["tag"] = par_tag(k, j)                   # dialled through hop<k-1> - the level before, too
             outbounds.append(out)
-            inbounds.append(_socks_in(f"par-{k}-{j}", int(pport), False))
+            inbounds.append(_socks_in(f"par-{k}-{j}", int(pport), False, user_level=PROBE_USER_LEVEL))
             rules.append({"type": "field", "inboundTag": [f"par-{k}-{j}"], "outboundTag": par_tag(k, j)})
         if spec.get("probe"):
-            inbounds.append(_socks_in(f"par-{k}-0", int(spec["probe"]), False))
+            inbounds.append(_socks_in(f"par-{k}-0", int(spec["probe"]), False, user_level=PROBE_USER_LEVEL))
             rules.append({"type": "field", "inboundTag": [f"par-{k}-0"], "outboundTag": par_tag(k, 0)})
         outbounds.append({"tag": f"hop{k}", "protocol": "loopback", "settings": {"inboundTag": level_tag(k)}})
         m = len(members)

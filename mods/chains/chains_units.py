@@ -214,6 +214,7 @@ class BridgeClaims:
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self.clock = clock
         self._lock = threading.RLock()
+        self._sweep_lock = threading.Lock()
         self._by_sid: dict[str, list[_Claim]] = {}
         self._resv: dict[str, list[_Claim]] = {}    # sid -> sweeps probing it now (`since` - deadline)
 
@@ -2030,13 +2031,15 @@ class Units:
             return False
 
     def _warming(self, run: _Run, failed: list) -> set:
-        """The units of `failed` whose failure is not counted: within warmup_s of the runner's start and their own
-        bridge (hop 1, its local socket) does not answer generate_204 either - the pool is still starting. A bridge
-        that answers means the failure is past it: counted as usual. After the warm-up - nothing."""
+        """The units of `failed` whose failure is not counted: within warmup_s of the runner's start, the unit has
+        never answered yet (`last_ok is None`), and its own bridge (hop 1, its local socket) does not answer
+        generate_204 either - the pool is still starting. A unit that already worked once, a bridge that answers,
+        or the end of the warm-up: counted as usual."""
         if not failed or self.warmup_s <= 0 or run.born is None or self.w.clock() - run.born >= self.warmup_s:
             return set()
         with run.lock:
-            via = {uid: run.units[uid].via for uid in failed if uid in run.units and run.units[uid].via}
+            via = {uid: run.units[uid].via for uid in failed
+                   if uid in run.units and run.units[uid].via and run.units[uid].last_ok is None}
         if not via:
             return set()
         res = self._many(list(via.values()), ("probe", 0))
@@ -2476,30 +2479,33 @@ class Units:
             self.log(f"{cid}: {uid}: pool: {e}")
             pool = full = []
         if not pool:
-            self._start_more(run, uid, full, bad)
-            with run.lock:
-                if held and not full:
-                    h.error = f"killswitch: {ALL_BUSY} ({len(held)}) - ждёт свободный" + (
-                        f"; {ur.ref}: {hold} - вне пула до снятия блока" if hold else "")
-                    self._say(run, uid, f"{R_POOL_EMPTY}:busy",
-                              f"{cid}: {uid} repick: all {len(held)} bridges of its pool are held by other chains /"
-                              f" units - none taken, stays in killswitch; reason={R_POOL_EMPTY}")
-                else:
-                    why_rejected = ""
-                    if not hold and not full and not held and ur.ref:
-                        why_rejected = chains_failover.bridge_reject_reason(
-                            chain, ur.ref, nodes, apps, data, uid=uid, keep_taken=mine
-                        )
-                    h.error = "killswitch: нет живого моста в пуле" + (
-                        f" ({len(held)} заняты другими цепочками - запускает свободные)" if held else "") + (
-                        f"; {ur.ref}: {hold} - вне пула до снятия блока" if hold else "") + (
-                        f"; {why_rejected}" if why_rejected else "")
-                    self._say(run, uid, R_POOL_EMPTY, f"{cid}: {uid} repick: no running free bridge in its pool"
-                                                      + (f" ({len(held)} held by other chains / units)" if held
-                                                         else "")
-                                                      + (f" ({why_rejected})" if why_rejected else "")
-                                                      + f"; reason={R_POOL_EMPTY}")
-            return False
+            resv_others = (self.claims.reserved_by_others(cid, uid, shared_sids=shared_sids, rank=ur_rank)
+                           if _claims_on(chain) else set())
+            if not (resv_others & {c["sid"] for c in held if c["running"]}):
+                self._start_more(run, uid, full, bad)
+                with run.lock:
+                    if held and not full:
+                        h.error = f"killswitch: {ALL_BUSY} ({len(held)}) - ждёт свободный" + (
+                            f"; {ur.ref}: {hold} - вне пула до снятия блока" if hold else "")
+                        self._say(run, uid, f"{R_POOL_EMPTY}:busy",
+                                  f"{cid}: {uid} repick: all {len(held)} bridges of its pool are held by other chains /"
+                                  f" units - none taken, stays in killswitch; reason={R_POOL_EMPTY}")
+                    else:
+                        why_rejected = ""
+                        if not hold and not full and not held and ur.ref:
+                            why_rejected = chains_failover.bridge_reject_reason(
+                                chain, ur.ref, nodes, apps, data, uid=uid, keep_taken=mine
+                            )
+                        h.error = "killswitch: нет живого моста в пуле" + (
+                            f" ({len(held)} заняты другими цепочками - запускает свободные)" if held else "") + (
+                            f"; {ur.ref}: {hold} - вне пула до снятия блока" if hold else "") + (
+                            f"; {why_rejected}" if why_rejected else "")
+                        self._say(run, uid, R_POOL_EMPTY, f"{cid}: {uid} repick: no running free bridge in its pool"
+                                                          + (f" ({len(held)} held by other chains / units)" if held
+                                                             else "")
+                                                          + (f" ({why_rejected})" if why_rejected else "")
+                                                          + f"; reason={R_POOL_EMPTY}")
+                return False
         # a server target: the handshake through the candidate's own socket; else generate_204 through it
         cand_target = target if target and target[0] == "server" else ("probe", 0)
         # Main/Reserve shared VLESS preference: signaled Reserve / working peer VLESS proxies tried before full sweep
@@ -2535,23 +2541,45 @@ class Units:
                 good = [(res_pref.get(int(c["port"]), (False, None))[1], c) for c in pref_cands
                         if res_pref.get(int(c["port"]), (False, None))[0]]
         if not good:
-            # the free bridges are reserved for this sweep: no other unit / chain probes or takes them meanwhile
-            if _claims_on(chain):
-                mine_now = set(self.claims.reserve([c["sid"] for c in pool], cid, uid, self._who(run, uid),
-                                                   shared_sids=shared_sids, rank=ur_rank))
-                others = len(pool) - len(mine_now)
-                pool = [c for c in pool if c["sid"] in mine_now]
-                if not pool:
-                    with run.lock:
-                        h.error = f"killswitch: все {others} свободных мостов пула сейчас проверяют другие узлы - ждёт"
-                        self._say(run, uid, f"{R_POOL_EMPTY}:resv",
-                                  f"{cid}: {uid} repick: all {others} free bridges of its pool are being probed by other"
-                                  f" units now - waits for them (no competition); reason={R_POOL_EMPTY}")
-                    return False
-            with _POOL_SWEEP:               # never many sweeps at once: they starve each other past PROBE_S
-                res = self._many([int(c["port"]) for c in pool], cand_target, workers=POOL_WORKERS)
-            good = [(res.get(int(c["port"]), (False, None))[1], c) for c in pool
-                    if res.get(int(c["port"]), (False, None))[0]]
+            sweep_lock = self.claims._sweep_lock if _claims_on(chain) else None
+            if sweep_lock is not None:
+                sweep_lock.acquire()
+            try:
+                with _POOL_SWEEP:               # serialize sweeps AND recompute free pool inside so queued units see freed bridges
+                    if _claims_on(chain):
+                        resv_now = self.claims.reserved_by_others(cid, uid, shared_sids=shared_sids, rank=ur_rank)
+                        busy_now = self.claims.busy_set(cid, uid, shared_sids=shared_sids, rank=ur_rank)
+                        held_only = busy_now - resv_now
+                        cand_running = [c for c in raw if c["running"] and c["sid"] not in held_only]
+                        mine_now = set(self.claims.reserve([c["sid"] for c in cand_running], cid, uid, self._who(run, uid),
+                                                           shared_sids=shared_sids, rank=ur_rank))
+                        others = len(cand_running) - len(mine_now)
+                        pool = [c for c in cand_running if c["sid"] in mine_now]
+                        if not pool:
+                            with run.lock:
+                                h.error = f"killswitch: все {others} свободных мостов пула сейчас проверяют другие узлы - ждёт"
+                                self._say(run, uid, f"{R_POOL_EMPTY}:resv",
+                                          f"{cid}: {uid} repick: all {others} free bridges of its pool are being probed by other"
+                                          f" units now - waits for them (no competition); reason={R_POOL_EMPTY}")
+                            return False
+                    res = self._many([int(c["port"]) for c in pool], cand_target, workers=POOL_WORKERS)
+                    good = [(res.get(int(c["port"]), (False, None))[1], c) for c in pool
+                            if res.get(int(c["port"]), (False, None))[0]]
+                    if _claims_on(chain):
+                        # Release the rest of the pool before releasing _sweep_lock so the next queued unit
+                        # can sweep all remaining free bridges instead of seeing 0/1; reserve only the top pick
+                        # we are about to test end-to-end (subsequent fallback picks re-check via _claim).
+                        self.claims.unreserve(cid, uid)
+                        if good:
+                            good.sort(key=lambda x: (x[1]["sid"] in bad, x[1]["sid"] in cooled_sids,
+                                                     x[1]["sid"] not in pref_rank,
+                                                     pref_rank.get(x[1]["sid"], 10 ** 9),
+                                                     x[0] if x[0] is not None else 10 ** 9))
+                            self.claims.reserve([good[0][1]["sid"]], cid, uid, self._who(run, uid),
+                                                shared_sids=shared_sids, rank=ur_rank)
+            finally:
+                if sweep_lock is not None:
+                    sweep_lock.release()
         answered = f"{len(good)}/{len(pool)}"
         if not good:
             self._start_more(run, uid, full, bad)

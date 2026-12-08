@@ -3374,6 +3374,18 @@ class ProxyInstance:
             self._fetch_xray_then_start()
             return
 
+        try:
+            from vless2socks import wg_clock_guard
+            if wg_clock_guard.is_wg_url(url):
+                _cg_dec = wg_clock_guard.get_guard().check_start(url, bridge_port=self._wg_bridge_port())
+                if not _cg_dec.allowed:
+                    self._on_clock_guard_hold(_cg_dec)
+                    return
+                if _cg_dec.reason == "tai64n_rollback":
+                    self._log(f"⏰ [CLOCK GUARD] {_cg_dec.message}")
+        except Exception:
+            pass
+
         cmd = proxy_command(self.config_path)
         try:
             self.process = subprocess.Popen(
@@ -3385,6 +3397,12 @@ class ProxyInstance:
             self._log(f"Launch error: {e}")
             self._set_state("error")
             return
+        try:
+            from vless2socks import wg_clock_guard
+            if wg_clock_guard.is_wg_url(url):
+                wg_clock_guard.get_guard().note_peer_started(url)
+        except Exception:
+            pass
 
         self.running = True
         self.healthy = False
@@ -3484,12 +3502,32 @@ class ProxyInstance:
                     if not download_xray(emit):
                         raise RuntimeError("Failed to download xray-core")
 
+                try:
+                    from vless2socks import wg_clock_guard
+                    if wg_clock_guard.is_wg_url(url):
+                        _cg_dec = wg_clock_guard.get_guard().check_start(
+                            url, bridge_port=self._wg_bridge_port()
+                        )
+                        if not _cg_dec.allowed:
+                            self._dispatch_ui(lambda dec=_cg_dec: self._on_clock_guard_hold(dec, callback))
+                            return
+                        if _cg_dec.reason == "tai64n_rollback":
+                            self._safe_log(f"⏰ [CLOCK GUARD] {_cg_dec.message}")
+                except Exception:
+                    pass
+
                 cmd = proxy_command(self.config_path)
                 proc = subprocess.Popen(
                     cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     cwd=str(ROOT_DIR),
                     creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
                 )
+                try:
+                    from vless2socks import wg_clock_guard
+                    if wg_clock_guard.is_wg_url(url):
+                        wg_clock_guard.get_guard().note_peer_started(url)
+                except Exception:
+                    pass
                 self._dispatch_ui(lambda: self._on_start_success(proc, callback))
                 # queued after the success above, so the GUI sees "started" before any exit
                 threading.Thread(target=self._reader, args=(proc,), daemon=True).start()
@@ -3534,6 +3572,48 @@ class ProxyInstance:
         if self.is_reserved():                    # reserved while this start was on its way: down again
             self._log(f"🔒 [Reserve] {self.reserve_reason()} - остановка")
             self.stop_async()
+
+    def _wg_bridge_port(self) -> Optional[int]:
+        """Local SOCKS5 bridge port for an On-Bridge WireGuard/AmneziaWG node, if configured."""
+        try:
+            cb = self.cfg.get("chain_bridge")
+            if isinstance(cb, dict) and cb.get("port"):
+                p = int(cb["port"])
+                if 1 <= p <= 65535:
+                    return p
+            bv = str(self.cfg.get("bridgeVia") or "").strip()
+            if ":" in bv:
+                p = int(bv.rsplit(":", 1)[1])
+                if 1 <= p <= 65535:
+                    return p
+        except (TypeError, ValueError):
+            pass
+        return None
+
+    def _on_clock_guard_hold(self, decision, callback=None):
+        """Hold WireGuard/AmneziaWG launch while Windows UTC is ahead of real UTC (prevents TAI64N lockouts).
+        Does not count against node_backoff; auto-retries every 15s until UTC is aligned."""
+        self.is_transitioning = False
+        msg = getattr(decision, "message", "") or "запуск WireGuard/AmneziaWG приостановлен из-за сдвига часов"
+        self._log(f"⏰ [CLOCK GUARD] {msg}")
+        self._set_state("error")
+        self.app.update_overview_card(self)
+        if callback:
+            try:
+                callback(False)
+            except Exception:
+                pass
+        if self._should_run and not self._manual_stop and not self.running:
+            self._cancel_reconnect()
+            try:
+                self._reconnect_timer_id = self.app.after(15000, self._clock_guard_retry)
+            except Exception:
+                pass
+
+    def _clock_guard_retry(self):
+        self._reconnect_timer_id = None
+        if self._should_run and not self._manual_stop and not self.running and not self.is_transitioning:
+            self.start_async()
 
     def _on_start_failed(self, err, callback=None):
         self.is_transitioning = False
@@ -4001,6 +4081,11 @@ class ProxyInstance:
             self._was_healthy = True
             self._awg_fallback_tried.clear()
             self._in_awg_fallback = False
+            try:
+                from vless2socks import wg_clock_guard
+                wg_clock_guard.get_guard().note_peer_ok(self.cfg.get("url") or "")
+            except Exception:
+                pass
             self._set_state("running")
             udp_mark = "✓" if res.get("udp_ok") is True else ("✕" if res.get("udp_ok") is False else "—")
             eng_txt = self.awg_active_engine or "auto"

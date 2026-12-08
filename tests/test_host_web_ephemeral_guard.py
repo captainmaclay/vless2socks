@@ -256,6 +256,52 @@ class GuardPassTest(unittest.TestCase):
         for key in ("pct", "level", "by_state", "culprits", "used", "size", "admin", "dry_run"):
             self.assertIn(key, s)
 
+    def test_warn_runaway_chain_triggers_on_pressure(self):
+        # 65% overall (warn level < ACT_PCT), but one chain xray holds >= RUNAWAY_CULPRIT_PORTS rows
+        n = eg.RUNAWAY_CULPRIT_PORTS + 50
+        rows = listens() + [Conn(4, E, "127.0.0.1", 50000 + i, "127.0.0.1", 1916, FRONT) for i in range(n)]
+        g = self.make(rows, admin=False, size=int(n / 0.65))
+        s = g.pass_once()
+        self.assertEqual(s["level"], "warn")
+        self.assertTrue(eg.has_runaway_chain(s["culprits"]))
+        self.assertEqual(len(self.reports), 1)
+        self.assertEqual(self.reports[0]["culprits"][0]["role"], "chain-1.front")
+        self.assertEqual(self.reports[0]["culprits"][0]["ports"], n)
+
+    def test_chains_console_ephemeral_pressure_restarts_runaway_at_warn(self):
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "mods", "chains")))
+        import chains_console
+
+        restarted = []
+
+        class _FakeWatcher:
+            def restart_chains(self, ids, why=""):
+                restarted.append((list(ids), why))
+
+        fake = chains_console.ChainsConsole.__new__(chains_console.ChainsConsole)
+        fake.watcher = _FakeWatcher()
+        # Non-runaway at warn -> ignored
+        fake._ephemeral_pressure({
+            "level": "warn", "pct": 65.0,
+            "culprits": [{"role": "chain-30", "pid": 100, "ports": 500}],
+        })
+        self.assertEqual(restarted, [])
+        # Runaway at warn -> restarted
+        fake._ephemeral_pressure({
+            "level": "warn", "pct": 73.1,
+            "culprits": [{"role": "chain-30", "pid": 100, "ports": eg.RUNAWAY_CULPRIT_PORTS}],
+        })
+        self.assertEqual(len(restarted), 1)
+        self.assertEqual(restarted[0][0], ["chain-30"])
+        self.assertIn("reason=ephemeral:", restarted[0][1])
+        # Non-runaway at critical -> still restarted (different chain, not rate-limited)
+        fake._ephemeral_pressure({
+            "level": "critical", "pct": 92.0,
+            "culprits": [{"role": "chain-35.unit-1", "pid": 101, "ports": 400}],
+        })
+        self.assertEqual(len(restarted), 2)
+        self.assertEqual(restarted[1][0], ["chain-35"])
+
 
 class LiveReadOnlyTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32", "Windows only")

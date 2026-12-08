@@ -186,6 +186,20 @@ class PrivateAWG:
             self.route = (f"bridge {via}" if via else f"interface «{self.interface}»" if self.interface else "routes")
 
         self.port = int(port or free_port())
+        from . import wg_clock_guard
+        _cg_dec = wg_clock_guard.get_guard().check_start(
+            url,
+            bridge_port=int(via_port) if via_port else None,
+            extra_socks_ports=mux_ports,
+        )
+        if not _cg_dec.allowed:
+            mux, self._mux = self._mux, None
+            if mux is not None:
+                try:
+                    mux.stop()
+                except Exception:
+                    pass
+            raise PrivateAWGError(_cg_dec.message or "запуск AmneziaWG приостановлен: системные часы спешат") from None
         self.dir.mkdir(parents=True, exist_ok=True)
         cfg = build_mihomo_config(server, self.port, via=via, interface=self.interface, resolved_ips=resolved_ips)
         cfg["log-level"] = "warning"
@@ -205,6 +219,7 @@ class PrivateAWG:
                     pass
             _unlink(self.dir / CONFIG_NAME)
             raise PrivateAWGError(f"mihomo не запустился: {err.strerror or err}") from None
+        wg_clock_guard.get_guard().note_peer_started(url)
         self.pid = getattr(self._proc, "pid", None)
         try:
             (self.dir / PID_NAME).write_text(str(self.pid or ""), encoding="utf-8")

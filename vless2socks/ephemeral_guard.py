@@ -52,13 +52,15 @@ try:
 except Exception:  # noqa: BLE001 - imported outside the package
     APP_DIR = Path(__file__).resolve().parent.parent
 
-__all__ = ["WARN_PCT", "ACT_PCT", "CRITICAL_PCT", "Conn", "Guard", "start", "stop", "snapshot", "level_for",
-           "parse_dynamic_range", "classify", "pick_candidates", "RateLimiter", "read_tcp_table"]
+__all__ = ["WARN_PCT", "ACT_PCT", "CRITICAL_PCT", "RUNAWAY_CULPRIT_PORTS", "Conn", "Guard", "start", "stop",
+           "snapshot", "level_for", "has_runaway_chain", "parse_dynamic_range", "classify", "pick_candidates",
+           "RateLimiter", "read_tcp_table"]
 
 # ---- constants -----------------------------------------------------------------------------------------------
 WARN_PCT = 60.0
 ACT_PCT = 75.0
 CRITICAL_PCT = 90.0
+RUNAWAY_CULPRIT_PORTS = 3000    # one chain xray holding this many dynamic-range rows is a storm even at warn
 
 INTERVAL_S = 30.0               # normal pass
 FAST_INTERVAL_S = 10.0          # at warn and above
@@ -222,6 +224,15 @@ def culprits(stats: dict, ours: dict[int, dict], top: int = TOP_N) -> list[dict]
         res.append({"pid": pid, "role": info.get("role", ""), "image": info.get("image", ""), "ports": n,
                     "established": info.get("est", 0), "bound": info.get("bound", 0)})
     return res
+
+
+def has_runaway_chain(culprits_list: Iterable[dict], threshold: int = RUNAWAY_CULPRIT_PORTS) -> bool:
+    """True when a single chain xray holds at least `threshold` dynamic-range rows (a storm even below ACT_PCT)."""
+    for c in culprits_list or ():
+        role = str(c.get("role") or "")
+        if role.startswith("chain-") and int(c.get("ports") or 0) >= threshold:
+            return True
+    return False
 
 
 class RateLimiter:
@@ -550,7 +561,8 @@ class Guard:
         action: dict = {}
         if not self.read_only:
             self._log_level(stats)
-            if level in ("act", "critical") and self._act_rl.hit("act"):
+            runaway = level == "warn" and has_runaway_chain(stats["culprits"])
+            if (level in ("act", "critical") or runaway) and self._act_rl.hit("act"):
                 action = self._act(rows, ours, stats, now)
         stats["action"] = action
         with self._lock:
@@ -595,7 +607,9 @@ class Guard:
         report = {"level": stats["level"], "pct": stats["pct"], "mode": mode, "candidates": len(cands),
                   "closed": closed, "failed": failed, "culprits": stats["culprits"],
                   "time_wait": stats["by_state"].get("TIME_WAIT", 0), "admin": self.admin and not self.denied}
-        if self.on_pressure is not None and (mode != "close" or stats["level"] == "critical"):
+        if self.on_pressure is not None and (
+            mode != "close" or stats["level"] == "critical" or has_runaway_chain(stats["culprits"])
+        ):
             try:
                 self.on_pressure(report)
             except Exception as e:  # noqa: BLE001

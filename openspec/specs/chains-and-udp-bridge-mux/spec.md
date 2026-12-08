@@ -64,6 +64,19 @@ flowchart LR
 - **Мгновенная реакция на физическую смену сети (`runtime/mods/chains/net_changed.ts`):** `Watcher` проверяет `mtime` и содержимое файла `net_changed.ts` в `runtime/mods/chains/` в начале каждого шага и во время паузы цикла (`NET_CHANGED_POLL_S = 1.0 с`). При поступлении нового штампа времени немедленно сбрасываются retry-backoff таймеры Главного и Резервных узлов, очищаются серии dead-exit отказов, а цепочка Главного узла переносится в самое начало очереди шага с немедленным сохранением `state.json` сразу после её восстановления.
 - **Экспоненциальный backoff при затяжном отказе выхода (`DEAD_CHAIN_FAST_CYCLES = 3`, `DEAD_CHAIN_RETRY_CAP_S = 600.0`):** для цепочек, не достигающих `ok=True` в последовательных циклах проверки, первые `3` цикла сохраняют быстрое восстановление (`NODE_RESTART` до `NODE_FAST_RESTART_MAX` и failover несущей), после чего включается экспоненциальный backoff `15 с → 30 с → 60 с → 120 с → 300 с → 600 с` (потолок `600.0 с`) с пропуском избыточных `NODE_RESTART` и перезапусков живого `xray`. Счётчик серии мгновенно сбрасывается при первом `ok=True`, ручном запуске/проверке/правке звеньев пользователем, восстановлении несущей или сигнале `net_changed.ts`.
 
+### 1.7. Защита часов WireGuard / AmneziaWG (`wg_clock_guard.py`, `TAI64N` anti-replay), восстановление `On-Bridge` при смене сети и контроль сокетов (`chain_policy`, `ephemeral_guard`, `chains_units`)
+В протоколах WireGuard и AmneziaWG каждое рукопожатие (`Noise_IKpsk2`) содержит зашифрованную UTC-метку `TAI64N`. Сервер хранит в памяти максимальный `TAI64N` каждого пира и молча отбрасывает пакеты с меньшим временем до наступления этого времени или перезапуска WG на сервере. Если системный UTC Windows прыгает вперёд (например, на `+8 ч` при расхождении аппаратных часов RTC и пояса Windows без `RealTimeIsUniversal = 1`), а затем откатывается службой `w32time`, пир оказывается заблокирован на сервере на часы.
+
+| Компонент / константа | Значение / файл | Назначение |
+| --- | --- | --- |
+| `WgClockGuard` | `vless2socks/wg_clock_guard.py` | Потокобезопасный страж часов: детектор скачка `wall` vs `monotonic` (`JUMP_THRESHOLD_S = 30.0 с`), кворум реального UTC по HTTP `Date:` (`QUORUM_MIN_PROVIDERS = 2` независимых домена, согласие `<= 15.0 с`, `SAMPLE_TTL_S = 300.0 с`), хранение `max_sent_utc` по пирам в `runtime/wg_clock_guard.json` (без приватных ключей) |
+| Пассивный сбор `Date:` | `vless2socks/socks_client.py` (`_http_exchange`) | Извлекает HTTP-заголовок `Date:` из каждого ответа существующих проб цепочек (`record_http_head`) без лишнего сетевого трафика; работает даже при блокировке NTP `UDP/123` |
+| Pre-flight блок спешащих часов | `FUTURE_SKEW_BLOCK_S = 45.0 с` (`gui.py`, `chain_awg.py`, `chains_watcher.py`) | При `local_utc - real_utc > 45.0 с` (`clock_ahead`) или неподтверждённом скачке вперёд (`clock_unverified`) запуск `xray`/`mihomo` и `NODE_RESTART` **блокируются** до выравнивания UTC; `gui.py` инициирует `w32tm /resync /force` (троттлинг `60 с`) и ставит мягкий автоповтор через `15 с` (`_reconnect_timer_id`) без накрутки `node_backoff` |
+| Диагностика отката `TAI64N` | `ROLLBACK_TOLERANCE_S = 5.0 с` (`chains_watcher.py`) | При `now_utc < max_sent_utc - 5.0 с` (`tai64n_rollback`) `Watcher._check` подавляет шторм `NODE_RESTART` и failover несущей, выводит в UI точное время разблокировки и проверяет выход мягко раз в `120 с`; при первом `ok=True` (рестарт WG на сервере) `note_peer_ok` немедленно сбрасывает `max_sent_utc` |
+| Восстановление `On-Bridge` по `net_changed.ts` | `_poll_net_changed`, `_net_gen`, `_notify_dependents_on_carrier_up` (`chains_watcher.py`) | При смене Wi-Fi очищаются `_retry_at`, `_fails`, `_checked_at`, `_node_fast_n/_at`, `_carrier_bad_until` и для `bridgeless On-Bridge` цепочек (приоритет `Main → Reserve → On-Bridge`); инкремент `_net_gen` отменяет stale-повтор и backoff, если сеть сменилась посреди долгого шага; при подъёме `@main`/`@reserve`/`@reserve2` зависимые `On-Bridge` цепочки немедленно пробуждаются |
+| Тайм-ауты сокетов и страж портов | `chain_runtime.chain_policy()`, `chain_front.py`, `ephemeral_guard.py` (`RUNAWAY_CULPRIT_PORTS = 3000`), `chains_units.BridgeClaims._sweep_lock` | Политика `connIdle = 45 с` (трафик) / `15 с` (пробы `userLevel: 1`), авто-рестарт одиночной цепочки-виновника уже на `warn` при `>= 3000` эфемерных портов, атомарный захват свободного пула под `_sweep_lock` без голодания `0/1` и защита `_warming()` от ложного прогрева после уже успешного `last_ok` |
+| Рекомендация уровня ОС | `HKLM\...\TimeZoneInformation\RealTimeIsUniversal = 1` (DWORD) | Хранение RTC в UTC исключает сам скачок системных часов ±8 часов при расхождении локальной таймзоны Windows и аппаратных часов |
+
 ---
 
 ## Requirements
@@ -140,3 +153,40 @@ flowchart LR
 - **GIVEN** Главный и Резервный узлы находятся в retry-backoff, а `chain-21` имеет постоянно недоступный выходной узел `Proxy-305`
 - **WHEN** `chain-21` проходит более `3` неудачных циклов подряд, а затем физическая смена сети записывает новый штамп времени в `runtime/mods/chains/net_changed.ts`
 - **THEN** до смены сети `chain-21` увеличивает интервал повтора по лестнице `15 → 30 → 60 → 120 → 300 → 600 с` без лишних `NODE_RESTART`, а после записи `net_changed.ts` серия и backoff Главного/Резервного узлов мгновенно сбрасываются и Главный узел проверяется первым в шаге
+
+---
+
+### Requirement: WireGuard / AmneziaWG Clock Guard (`TAI64N` Anti-Replay Protection)
+1. `socks_client._http_exchange()` MUST пассивно передавать заголовок `Date:` из HTTP-ответов в `wg_clock_guard.record_http_head()`, формируя кворум реального UTC при согласии `>= 2` независимых провайдеров в пределах `QUORUM_AGREE_S = 15.0 с`.
+2. Перед запуском любого WireGuard / AmneziaWG процесса (`gui.ProxyInstance.start()` / `start_async()`, `chain_awg.PrivateAWG.launch()`) и перед `Watcher._restart_exit_node()` MUST выполняться проверка `wg_clock_guard`:
+   - Если локальный UTC опережает кворум реального UTC более чем на `FUTURE_SKEW_BLOCK_S = 45.0 с` (`clock_ahead`) либо зафиксирован живой скачок часов вперёд (`>= 30.0 с`) без подтверждённого кворума (`clock_unverified`), запуск/рестарт WG/AWG MUST быть заблокирован (ни один пакет с «будущим» `TAI64N` не отправляется на сервер), в `gui.py` без накрутки `node_backoff` планируется автоповтор через `15 с`, и инициируется троттленный `w32tm /resync /force`.
+   - Максимальный отправленный `max_sent_utc` MUST сохраняться в `runtime/wg_clock_guard.json` без записи приватных ключей. При откате `now_utc < max_sent_utc - 5.0 с` (`tai64n_rollback`) `Watcher._check` MUST подавлять быстрые `NODE_RESTART` и failover несущей, выводить точный диагноз с временем разблокировки и проверять узел мягко раз в `120 с`, сбрасывая `max_sent_utc` при первом успешном `note_peer_ok()`.
+
+#### Scenario: Блокировка запуска `WorkProxy` при скачке Windows на `+8 ч` и автостарт после синхронизации NTP
+- **GIVEN** системные часы Windows спешат на `+8 ч` относительно реального UTC, а пробы `www.gstatic.com` и `cp.cloudflare.com` вернули HTTP `Date:` с реальным UTC
+- **WHEN** `gui.ProxyInstance.start_async()`, `PrivateAWG.launch()` или `Watcher._restart_exit_node()` пытаются запустить WireGuard/AmneziaWG узел
+- **THEN** `WgClockGuard` возвращает `allowed=False, reason="clock_ahead"`, процесс `xray`/`mihomo` не запускается, `max_sent_utc` не отравляется, `w32tm /resync /force` вызывается с кулдауном `60 с`, а после возврата системного времени к реальному UTC узел автоматически стартует на ближайшем 15-секундном тике
+
+#### Scenario: Диагностика отката часов назад (`tai64n_rollback`) и мгновенный сброс после перезапуска WG-сервера
+- **GIVEN** в `runtime/wg_clock_guard.json` для `Proxy-7` сохранён `max_sent_utc = T + 3 ч`, системные часы откатились на `T`, и `chain-26` получает `выход не отвечает`
+- **WHEN** `Watcher._check` проверяет `chain-26`, а позже сервер WG перезапускают и следующая проба проходит (`ok=True`)
+- **THEN** во время отката `Watcher` не вызывает `host.node_restart`, пишет в `error` точную причину `TAI64N` и ставит мягкую задержку `120 с`; как только проба возвращает `ok=True`, `note_peer_ok()` сбрасывает `max_sent_utc` до текущего времени
+
+---
+
+### Requirement: On-Bridge Network-Change Recovery (`_poll_net_changed`, `_net_gen` & Carrier Wake)
+1. При поступлении нового `runtime/mods/chains/net_changed.ts` метод `Watcher._poll_net_changed()` MUST инкрементировать поколение сети `_net_gen`, сбрасывать `_retry_at`, `_fails`, `_checked_at`, `_node_fast_n`, `_node_fast_at` и `_carrier_bad_until` не только для `Main/Reserve`, но и для всех `bridgeless On-Bridge` цепочек (сохраняя порядок исполнения `Main → Reserve → On-Bridge`).
+2. Если `_net_gen` изменился во время выполнения `Watcher._check` (смена Wi-Fi посреди долгого шага), `_check` MUST не выполнять stale `NODE_RESTART`, не увеличивать `_dead_exit_streak` и не ставить цепочку в retry-backoff, а немедленно вернуть её в `_force` и вызвать `wake()`.
+3. При выходе несущей (`@main` / `@reserve` / `@reserve2`) в `ok=True` после сбоя или перезапуска `Watcher._notify_dependents_on_carrier_up()` MUST пробуждать зависимые `bridgeless On-Bridge` цепочки (сбрасывая их задержки и счётчики быстрых рестартов), чтобы немедленно обновить протухший SOCKS5 UDP-сокет выходного WireGuard/AmneziaWG узла.
+
+#### Scenario: Смена Wi-Fi во время занятого шага `chain-26` (`WorkProxy`) и мгновенное пробуждение после подъёма `@main`
+- **GIVEN** `chain-26` (`bridgeless On-Bridge` на `@main`) выполняет долгую пробу на старом Wi-Fi, и в этот момент приходит новый `net_changed.ts`
+- **WHEN** `_poll_net_changed` увеличивает `_net_gen`, старый шаг `chain-26` завершается с отказом, а затем `chain-38` (`@main`) поднимается в `ok=True`
+- **THEN** старый шаг `chain-26` не делает `NODE_RESTART` на старой сети и не уходит в backoff, а подъём `chain-38` немедленно пробуждает `chain-26` (`_force` + сброс `_retry_at` и `_node_fast_n`) для чистого переподключения на новой сети
+
+---
+
+### Requirement: Chain Socket Idle Policy, Runaway Ephemeral Port Guard & Atomic Pool Sweep
+1. `chain_runtime.build_chain_config()` и `chain_front.build_front_config()` MUST включать `policy` (`connIdle = 45 с` на уровне `0`, `15 с` на уровне `1` для пробных inbound-ов `probe-*`, `cand-*`, `par-*`).
+2. `ephemeral_guard` MUST распознавать одиночную цепочку-виновника (`RUNAWAY_CULPRIT_PORTS = 3000`) и инициировать её точечный рестарт через `chains_console._ephemeral_pressure()` уже на уровне `warn`/`act`, не дожидаясь исчерпания всего 16k пула.
+3. `chains_units.BridgeClaims` MUST сериализовать расчёт свободного пула и резервирование кандидатов под `_sweep_lock` (освобождая всех неподходящих кандидатов до снятия лока), а `Units._warming()` MUST возвращать `True` только пока `last_ok is None`.
