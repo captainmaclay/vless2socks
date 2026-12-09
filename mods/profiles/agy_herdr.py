@@ -6,9 +6,10 @@ herdr server, not in a Windows Terminal tab, so a closed window or Windows Termi
 (explorer / SystemTray.dll crash) no longer kills agy - reopen the window and the same session is there.
 
     open_profile(pid, cmd, cwd)  - server of SESSION up (headless, detached), workspace "agy-pN" (created once), the
-                                   launcher command typed into its first pane when no launcher of the profile runs,
-                                   else into a new tab "agy K" (one more chat, 19.11.2026), the workspace focused, a
-                                   client window opened when ours is not open.
+                                   launcher command typed into its first pane when no launcher of the profile runs
+                                   (and the pane was not just typed into within BUSY_GRACE_S), else into a new tab
+                                   "agy K" (one more chat), the workspace focused, a client window opened when ours
+                                   is not open.
 
 herdr not installed -> available() is False and profiles_console starts the launcher in a plain console as before.
 """
@@ -19,12 +20,15 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 SESSION = "v2s-agy"                                  # own named herdr session: never the user's default one
 LABEL = "agy-p{pid}"                                 # one workspace per profile
+BUSY_GRACE_S = 5.0                                   # a pane we just typed into counts as busy before the launcher marker appears
+_LOCK = threading.Lock()                             # two clicks at once must not reuse first_pane or open two client windows
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
 _BREAKAWAY = 0x01000000                              # CREATE_BREAKAWAY_FROM_JOB: survive the console / mod job
@@ -168,27 +172,72 @@ def open_client(exe: str, state_dir: Path, popen: Callable[..., Any] = subproces
     (state_dir / "herdr_client.json").write_text(json.dumps(process_marker(p.pid)), encoding="utf-8")
 
 
+def _recent_path(state_dir: Path) -> Path:
+    return state_dir / "herdr_agy_panes.json"
+
+
+def _recent(state_dir: Path) -> dict[str, float]:
+    try:
+        data = json.loads(_recent_path(state_dir).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _pane_recently_used(state_dir: Path, pane_id: str, now: float) -> bool:
+    ts = _recent(state_dir).get(pane_id)
+    if ts is None:
+        return False
+    try:
+        return (now - float(ts)) < BUSY_GRACE_S
+    except (TypeError, ValueError):
+        return False
+
+
+def _mark_recent(state_dir: Path, pane_id: str, now: float) -> None:
+    rec: dict[str, float] = {}
+    for k, v in _recent(state_dir).items():
+        try:
+            if now - float(v) < BUSY_GRACE_S:
+                rec[k] = float(v)
+        except (TypeError, ValueError):
+            pass
+    rec[pane_id] = now
+    state_dir.mkdir(parents=True, exist_ok=True)
+    _recent_path(state_dir).write_text(json.dumps(rec), encoding="utf-8")
+
+
 def open_profile(pid: int, cmd: list[str], cwd: str, state_dir: Path, launcher_running: bool,
                  exe: Optional[str] = None, api_call: Callable[..., dict] = api,
                  popen: Callable[..., Any] = subprocess.Popen,
-                 ensure: Optional[Callable[[str], None]] = None) -> str:
+                 ensure: Optional[Callable[[str], None]] = None,
+                 clock: Callable[[], float] = time.time) -> str:
     """The agy button with herdr. Returns what was done: "started" (the launcher typed into the first pane) |
-    "new_chat" (a launcher of the profile already runs: one more chat in a new tab of the same workspace, the
-    launcher joins the running sign-in and kills nothing - 19.11.2026)."""
+    "new_chat" (a launcher of the profile already runs or first_pane was just started within BUSY_GRACE_S:
+    one more chat in a new tab of the same workspace)."""
     exe = exe or herdr_exe()
     if not exe:
         raise HerdrError("not_installed")
-    (ensure or (lambda x: ensure_server(x, api_call=api_call, popen=popen)))(exe)
+    with _LOCK:
+        (ensure or (lambda x: ensure_server(x, api_call=api_call, popen=popen)))(exe)
+        return _open_locked(pid, cmd, cwd, state_dir, launcher_running, exe, api_call, popen, clock)
+
+
+def _open_locked(pid: int, cmd: list[str], cwd: str, state_dir: Path, launcher_running: bool,
+                 exe: str, api_call: Callable[..., dict], popen: Callable[..., Any],
+                 clock: Callable[[], float]) -> str:
     label = LABEL.format(pid=int(pid))
+    now = clock()
     ws = find_workspace(label, exe, api_call)
     if ws is None:
         res = api_call(["workspace", "create", "--label", label, "--cwd", cwd, "--no-focus"], exe)
         ws_id, pane = res["workspace"]["workspace_id"], res["root_pane"]["pane_id"]
-        launcher_running = False                         # a launcher outside herdr (plain console): pane 1 is empty
+        busy = False                                     # a launcher outside herdr (plain console): pane 1 is empty
     else:
         ws_id, pane = ws["workspace_id"], first_pane(ws["workspace_id"], exe, api_call)
+        busy = bool(launcher_running) or _pane_recently_used(state_dir, pane, now)
     tab_id = None
-    if launcher_running:
+    if busy:
         n = int((ws or {}).get("tab_count") or 1) + 1
         res = api_call(["tab", "create", "--workspace", ws_id, "--label", f"agy {n}", "--cwd", cwd, "--no-focus"],
                        exe)
@@ -197,6 +246,7 @@ def open_profile(pid: int, cmd: list[str], cwd: str, state_dir: Path, launcher_r
     else:
         done = "started"
     api_call(["pane", "run", pane, ps_command(cmd)], exe)
+    _mark_recent(state_dir, pane, now)
     api_call(["workspace", "focus", ws_id], exe)
     if tab_id:
         api_call(["tab", "focus", tab_id], exe)

@@ -2,26 +2,24 @@
 # -*- coding: utf-8 -*-
 """
 Antigravity CLI (agy) of SystemProfile N in a console (SYSTEM_PROFILE_SPEC.md 18.3): the "agy" button of the
-profiles console starts it in a new console window.
+profiles console starts it in a herdr pane (or a new console window).
 
     python mods/profiles/agy_launch.py --profile N [agy args...]
 
 1. The classic IP check of the pinned SystemProxy (verify_and_notify.py, toast; failure -> [BLOCKED]).
-2. No other agy and no Antigravity desktop app may run: agy keeps its Google sign-in in ONE Windows credential
-   (Credential Manager "gemini:antigravity") shared by every agy and the desktop app, so only one may use it.
-   Exception - a second chat of the SAME profile (19.11.2026): the credential already holds profile N's sign-in
-   (state.json "active" = N with live "holders"), so this launcher joins - kills nothing, swaps nothing, adds itself
-   to "holders"; on exit only the last holder gives the credential back (step 3), the others just save the token.
-3. The sign-in of profile N goes into that credential for the session: the credential found there (the desktop
-   app's) is saved aside, profile N's own (DPAPI-encrypted in .agy-N) is put in; after agy exits profile N's
-   sign-in is saved back and the desktop app's restored. A session cut short (console closed) is repaired at the
-   next start (state.json names the profile whose sign-in is in the credential).
+2. Per-profile OAuth token file (09.12.2026): agy runs with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1, so each profile
+   keeps its Google sign-in in %USERPROFILE%\\.agy-N\\.gemini\\antigravity-cli\\antigravity-oauth-token. Multiple
+   agy profiles, multiple chats of one profile and the desktop Antigravity app run in parallel without killing
+   each other or touching Windows Credential Manager.
+3. One-time migration: if the profile has no token file yet, ensure_file_token() migrates its saved DPAPI sign-in
+   from .agy-N\\vless2socks-signin.bin (or from legacy state.json / Credential Manager if it was active) and, once
+   no legacy holders remain, restores desktop.bin back to Credential Manager and removes legacy state.json.
 4. agy runs only through 127.0.0.1:P (HTTP(S)_PROXY / ALL_PROXY), USERPROFILE = %USERPROFILE%\\.agy-N (its own
    ~/.gemini), in C:\\Vendor-C-Profiles\\Agy-Profile-N. The first sign-in uses the copy-the-link flow: open the
    link in "◎ Chrome" of the profile (same IP), paste the code back.
-5. agy fell (exit code != 0, not closed by another agy launch) -> restarted after 5 s with the same conversation
-   (--conversation <id> of the main session, else --continue), at most 3 times in 10 min (18.11.2026). Every exit
-   goes to .agy-N\\vless2socks-launcher.log. The button runs this launcher in a herdr pane (agy_herdr.py).
+5. agy fell (exit code != 0) -> restarted after 5 s with the same conversation (--conversation <id> of the main
+   session, else --continue), at most 3 times in 10 min (18.11.2026). Every exit goes to
+   .agy-N\\vless2socks-launcher.log. The button runs this launcher in a herdr pane (agy_herdr.py).
 """
 
 from __future__ import annotations
@@ -66,7 +64,6 @@ VERIFY = _PRIMARY_VERIFY if _PRIMARY_VERIFY.exists() else (
 SKILLS_REPO = Path(r"C:\myFiles\mainSkill-claude")   # Gemini skills + hooks.json auto-deploy (SPEC 18.3)
 BYPASS = "--dangerously-skip-permissions"            # bypass-permissions always on (SPEC 18.3, 12.11.2026)
 EFFORT = ("--effort", "high")                        # reasoning effort high by default (SPEC 18.3, 12.11.2026)
-OTHERS = ("agy.exe", "antigravity.exe")              # anything that reads / writes the shared credential
 RESTART_MAX = 3                                      # restarts of a fallen agy within RESTART_WINDOW_S
 RESTART_WINDOW_S = 600
 RESTART_PAUSE_S = 5
@@ -246,136 +243,160 @@ class state_lock:
         return False
 
 
-def me_marker() -> dict[str, int]:
-    return agy_herdr.process_marker(os.getpid())
-
-
 def live_holders(st: dict[str, Any], alive: Callable[[Optional[dict]], bool] = None) -> list[dict]:
-    """state.json "holders" (launchers whose agy uses the credential now) without dead ones."""
+    """Legacy state.json "holders" (launchers whose agy used the shared credential) without dead ones."""
     alive = alive or agy_herdr.marker_alive
     return [h for h in (st.get("holders") or []) if isinstance(h, dict) and alive(h)]
 
 
-def try_join(pid: int, me: dict, alive: Callable[[Optional[dict]], bool] = None) -> bool:
-    """A chat of profile N is already running with N's sign-in in the credential: join it (call under state_lock)."""
-    st = read_state()
-    if st.get("active") is None or int(st["active"]) != int(pid):
+# ── per-profile file token storage and legacy migration (09.12.2026) ──
+
+def token_path(pid: int) -> Path:
+    """Per-profile OAuth token file used when AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1."""
+    return sp.agy_home(pid) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+
+
+def _has_token(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
         return False
-    holders = [h for h in live_holders(st, alive) if h.get("pid") != me.get("pid")]
-    if not holders:
+
+
+def _write_token_file(path: Path, data: bytes) -> None:
+    """Atomically write OAuth token bytes to path."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".antigravity-oauth-token.{os.getpid()}.tmp"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_load_slot(slot_pid: Optional[int], log_pid: int) -> Optional[dict[str, Any]]:
+    try:
+        return load_slot(slot_pid)
+    except (OSError, ValueError, TypeError) as e:
+        label = "desktop.bin" if slot_pid is None else f"Profile-{slot_pid} {SLOT_NAME}"
+        log_event(log_pid, f"failed to read {label}: {e}")
+        return None
+
+
+def _migrate_record(pid: int, rec: Optional[dict[str, Any]], dst: Path, source: str) -> bool:
+    if not isinstance(rec, dict) or not isinstance(rec.get("blob"), str):
+        if rec is not None:
+            log_event(pid, f"token migration from {source} skipped: missing blob")
         return False
-    st["holders"] = holders + [me]
-    write_state(st)
+    try:
+        raw = base64.b64decode(rec["blob"])
+        obj = json.loads(raw.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError("token payload is not a JSON object")
+        _write_token_file(dst, raw)
+    except (OSError, ValueError, TypeError) as e:
+        log_event(pid, f"token migration from {source} failed: {e}")
+        return False
+    log_event(pid, f"migrated token from {source} to {dst}")
     return True
 
 
-def leave(pid: int, me: dict, cred: Cred, alive: Callable[[Optional[dict]], bool] = None) -> bool:
-    """Drop this launcher from "holders" (call under state_lock). True = it was the last one: the caller gives the
-    credential back (end). Others are still running: keep the credential, save the current token to .agy-N."""
-    st = read_state()
-    if st.get("active") is None or int(st["active"]) != int(pid):
-        return True                                       # not ours any more (taken over / repaired) - end() as before
-    rest = [h for h in live_holders(st, alive) if h.get("pid") != me.get("pid")]
-    if not rest:
-        return True
-    st["holders"] = rest
-    write_state(st)
-    cur = cred.read()
-    if cur is not None and not same(cur, load_slot(None)):
-        save_slot(pid, cur)
-    return False
+def ensure_file_token(pid: int, cred: Optional[Cred] = None,
+                      alive: Optional[Callable[[Optional[dict]], bool]] = None) -> bool:
+    """Ensure profile N has its own file token (migrating once from legacy DPAPI slot / Credential Manager)
+    and safely clean up legacy state.json when no old launchers remain. Call under state_lock() after verify_ip.
+    Never instantiates Cred() when legacy state.json does not exist."""
+    pid = int(pid)
+    dst = token_path(pid)
+    state_file = STATE_DIR / "state.json"
+    has_state = state_file.exists()
+    st = read_state() if has_state else {}
+    active_pid = _int_or_none(st.get("active")) if has_state else None
 
+    def _get_cred() -> Cred:
+        nonlocal cred
+        if cred is None:
+            cred = Cred()
+        return cred
 
-def begin(pid: int, cred: Cred) -> bool:
-    """Put profile N's sign-in into the shared credential. True = it has one, False = first sign-in."""
-    cur = cred.read()
-    st = read_state()
-    if st.get("active") is not None:                   # an earlier session was cut short: cur is that profile's,
-        if cur is not None and not same(cur, load_slot(None)):     # unless the desktop app wrote its own since
-            save_slot(int(st["active"]), cur)
-    else:                                                # cur is the desktop app's (or nobody's)
-        save_slot(None, cur)
-    write_state({"active": int(pid), "at": int(time.time()), "holders": [me_marker()]})
-    mine = load_slot(pid)
-    if mine is not None:
-        cred.write(mine)
-    else:
-        cred.delete()
-    return mine is not None
+    def _load_desktop() -> tuple[Optional[dict[str, Any]], bool]:
+        desk_path = slot_path(None)
+        if not desk_path.exists():
+            return None, True
+        try:
+            return load_slot(None), True
+        except (OSError, ValueError, TypeError) as e:
+            log_event(pid, f"failed to read desktop.bin during legacy migration: {e}")
+            return None, False
 
+    tried_cur_for: set[int] = set()
 
-def end(pid: int, cred: Cred) -> None:
-    """Save profile N's sign-in back to .agy-N and give the credential back to the desktop app."""
-    desk = load_slot(None)
-    cur = cred.read()
-    if not same(cur, desk):                              # never keep the desktop app's sign-in as profile N's
-        save_slot(pid, cur)
-    if desk is not None:
-        cred.write(desk)
-    else:
-        cred.delete()
-    write_state(None)
+    if not _has_token(dst):
+        migrated = False
+        if has_state and active_pid == pid:
+            try:
+                cur = _get_cred().read()
+            except OSError as e:
+                log_event(pid, f"failed to read credential during migration: {e}")
+                cur = None
+            desk, desk_ok = _load_desktop()
+            if desk_ok and cur is not None and not same(cur, desk):
+                tried_cur_for.add(pid)
+                migrated = _migrate_record(pid, cur, dst, "credential")
+        if not migrated:
+            rec = _safe_load_slot(pid, pid)
+            if rec is not None:
+                _migrate_record(pid, rec, dst, SLOT_NAME)
 
+    if has_state:
+        holders = live_holders(st, alive)
+        if not holders:
+            try:
+                cur = _get_cred().read()
+            except OSError as e:
+                log_event(pid, f"failed to read credential for legacy cleanup: {e}")
+                return _has_token(dst)
+            desk, desk_ok = _load_desktop()
+            if desk_ok and active_pid is not None and cur is not None and not same(cur, desk):
+                prev_dst = token_path(active_pid)
+                if not _has_token(prev_dst) and active_pid not in tried_cur_for:
+                    _migrate_record(active_pid, cur, prev_dst, "legacy credential")
+            if desk_ok:
+                try:
+                    if desk is not None:
+                        _get_cred().write(desk)
+                    else:
+                        _get_cred().delete()
+                except OSError as e:
+                    log_event(pid, f"failed to restore desktop credential: {e}")
+                else:
+                    write_state(None)
+                    takeover = STATE_DIR / "takeover.json"
+                    try:
+                        if takeover.exists():
+                            takeover.unlink()
+                    except OSError:
+                        pass
+                    log_event(pid, "cleaned legacy state.json and restored desktop credential")
 
-# ── checks ──
-
-def running_others(tasklist=None) -> list[str]:
-    """agy / Antigravity processes now running ("name pid")."""
-    try:
-        out = (tasklist or (lambda: subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True,
-                                                   text=True, errors="replace").stdout))()
-    except OSError:
-        return []
-    found = []
-    for line in out.splitlines():
-        parts = [x.strip('"') for x in line.split('","')]
-        if len(parts) > 1 and parts[0].lower() in OTHERS:
-            found.append(f"{parts[0]} {parts[1]}")
-    return found
-
-
-def wait_key_or_timeout(seconds: int = 5, kbhit=None, getch=None, sleep=time.sleep) -> None:
-    """Countdown on one line; any key ends it at once."""
-    if kbhit is None:
-        import msvcrt
-        kbhit, getch = msvcrt.kbhit, msvcrt.getwch
-    for left in range(int(seconds), 0, -1):
-        print(f"\r  {left}... ", end="", flush=True)
-        for _ in range(10):
-            if kbhit():
-                getch()
-                print()
-                return
-            sleep(0.1)
-    print()
-
-
-def kill_others(found: list[str], run=subprocess.run, others=None, sleep=time.sleep) -> list[str]:
-    """taskkill /T /F every "name pid" in found; wait until none is left (5 s). Returns what is still running."""
-    for item in found:
-        pid = item.rsplit(" ", 1)[-1]
-        if pid.isdigit():
-            run(["taskkill", "/PID", pid, "/T", "/F"], capture_output=True)
-    left = found
-    for _ in range(50):
-        left = (others or running_others)()
-        if not left:
-            break
-        sleep(0.1)
-    return left
-
-
-def wait_session_handback(seconds: float = 8.0, sleep=time.sleep) -> None:
-    """The launcher of a killed agy gives the shared credential back in its finally (end() clears state.json):
-    wait for it; a launcher killed too leaves state.json - begin() repairs that."""
-    for _ in range(int(seconds * 10)):
-        if not read_state():
-            return
-        sleep(0.1)
+    return _has_token(dst)
 
 
 def agy_env(pid: int, port: int, base: Optional[dict[str, str]] = None) -> dict[str, str]:
-    """agy only through the profile's node (I1), its own home, the copy-the-link sign-in."""
+    """agy only through the profile's node (I1), its own home, per-profile file token, copy-the-link sign-in."""
     env = dict(base if base is not None else os.environ)
     url = f"http://127.0.0.1:{int(port)}"
     for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
@@ -386,6 +407,7 @@ def agy_env(pid: int, port: int, base: Optional[dict[str, str]] = None) -> dict[
     env["USERPROFILE"] = env["HOME"] = home
     env.setdefault("KEYBRIDGE_HOME", str(sp.USER_HOME / "AppData" / "Roaming" / "keyBridge"))
     env["ANTIGRAVITY_REMOTE_OOB_AUTH"] = "1"
+    env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
     for k in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"):
         env.pop(k, None)
     return env
@@ -448,22 +470,42 @@ def launcher_marker(pid: int, launcher_pid: Optional[int] = None) -> Path:
     return STATE_DIR / f"launcher_{int(pid)}_{int(launcher_pid or os.getpid())}.json"
 
 
+def prune_dead_markers(pid: Optional[int] = None, alive: Optional[Callable[[Optional[dict]], bool]] = None,
+                       min_age_s: float = 5.0, now: Callable[[], float] = time.time) -> int:
+    """Remove stale or broken launcher_*.json markers in STATE_DIR older than min_age_s."""
+    if not STATE_DIR.is_dir():
+        return 0
+    alive_fn = alive or agy_herdr.marker_alive
+    if pid is None:
+        paths = list(STATE_DIR.glob("launcher_*.json"))
+    else:
+        single = STATE_DIR / f"launcher_{int(pid)}.json"
+        paths = ([single] if single.exists() else []) + list(STATE_DIR.glob(f"launcher_{int(pid)}_*.json"))
+    removed = 0
+    cur_now = now()
+    for p in paths:
+        try:
+            age = cur_now - p.stat().st_mtime
+        except OSError:
+            continue
+        if age < min_age_s:
+            continue
+        rec = _read_json(p)
+        if rec is None or not alive_fn(rec):
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def launcher_running(pid: int, alive: Callable[[Optional[dict]], bool] = agy_herdr.marker_alive) -> bool:
     """A launcher of profile N is running now (one of its markers names a live process; launcher_N.json - the
     single marker of launchers started before 19.11.2026)."""
+    prune_dead_markers(pid, alive=alive)
     paths = [STATE_DIR / f"launcher_{int(pid)}.json", *STATE_DIR.glob(f"launcher_{int(pid)}_*.json")]
     return any(alive(_read_json(p)) for p in paths)
-
-
-def mark_takeover(pid: int, now: Callable[[], float] = time.time) -> None:
-    """Written right before other agy are killed: their launchers must not restart them."""
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    (STATE_DIR / "takeover.json").write_text(json.dumps({"by": int(pid), "at": now()}), encoding="utf-8")
-
-
-def taken_over(since: float) -> bool:
-    rec = _read_json(STATE_DIR / "takeover.json")
-    return bool(rec) and float(rec.get("at") or 0) >= since
 
 
 def log_event(pid: int, text: str) -> None:
@@ -513,14 +555,10 @@ def resume_args(extra: list[str], conversation: Optional[str]) -> list[str]:
     return out + (["--conversation", conversation] if conversation else ["--continue"])
 
 
-def restart_verdict(rc: int, started: float, history: list[float], now: float,
-                    taken: Callable[[float], bool] = taken_over) -> tuple[bool, str]:
-    """(restart?, why not). Not after a normal exit, not when another launch closed agy, not more than RESTART_MAX
-    times in RESTART_WINDOW_S."""
+def restart_verdict(rc: int, started: float, history: list[float], now: float) -> tuple[bool, str]:
+    """(restart?, why not). Not after a normal exit, not more than RESTART_MAX times in RESTART_WINDOW_S."""
     if rc == 0:
         return False, "agy завершился штатно"
-    if taken(started):
-        return False, "agy закрыт другим запуском agy (общий вход Google) - не перезапускаю"
     recent = [t for t in history if now - t < RESTART_WINDOW_S]
     if len(recent) >= RESTART_MAX:
         return False, f"agy падал {len(recent)} раза за {RESTART_WINDOW_S // 60} мин - больше не перезапускаю"
@@ -528,7 +566,7 @@ def restart_verdict(rc: int, started: float, history: list[float], now: float,
 
 
 def run_agy(pid: int, port: int, extra: list[str], workdir: Path, popen=subprocess.Popen, sleep=time.sleep,
-            now: Callable[[], float] = time.time, taken: Callable[[float], bool] = taken_over,
+            now: Callable[[], float] = time.time,
             log: Callable[[int, str], None] = log_event) -> int:
     """agy until it ends normally; a fallen agy comes back with its conversation (see restart_verdict)."""
     args = list(extra)
@@ -548,7 +586,7 @@ def run_agy(pid: int, port: int, extra: list[str], workdir: Path, popen=subproce
         log(pid, f"agy {proc.pid} exited rc={rc} conversation={conv or '?'}")
         if not interactive(args):
             return rc
-        ok, why = restart_verdict(rc, started, history, now(), taken)
+        ok, why = restart_verdict(rc, started, history, now())
         if not ok:
             if rc != 0:
                 print(f"\n[agy] код выхода {rc}: {why}")
@@ -561,9 +599,6 @@ def run_agy(pid: int, port: int, extra: list[str], workdir: Path, popen=subproce
             sleep(RESTART_PAUSE_S)
         except KeyboardInterrupt:
             log(pid, "restart cancelled by Ctrl+C")
-            return rc
-        if taken(started):
-            log(pid, "taken over during the pause - no restart")
             return rc
         args = resume_args(args, conv)
         log(pid, f"restart {len(history)}/{RESTART_MAX} with {' '.join(args[-2:])}")
@@ -589,21 +624,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
     pid, extra = int(argv[1]), argv[2:]
     os.system(f"title Antigravity CLI - Profile-{pid}")
-    marker = launcher_marker(pid)
-    try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps(agy_herdr.process_marker(os.getpid())), encoding="utf-8")
-    except OSError:
-        pass
-    log_event(pid, "launcher started" + (" in herdr" if os.environ.get("HERDR_ENV") == "1" else ""))
-    try:
-        return _main(pid, extra)
-    finally:
-        try:
-            if (_read_json(marker) or {}).get("pid") == os.getpid():
-                marker.unlink()
-        except OSError:
-            pass
+    return _main(pid, extra)
 
 
 def _main(pid: int, extra: list[str]) -> int:
@@ -615,61 +636,37 @@ def _main(pid: int, extra: list[str]) -> int:
         return blocked(f"нет {AGY_EXE} (установка: https://antigravity.google/cli/install.ps1)")
     if verify_ip(pid, port) != 0:
         return blocked("IP verification failed. Launch aborted to prevent leak!")
-    me = me_marker()
-    with state_lock():
-        joined = try_join(pid, me)
-    if joined:
-        log_event(pid, "joined: another chat of this profile is running - nothing killed")
-        print(f"Ещё один чат agy Profile-{pid}: вход Google уже у этого профиля, другие чаты не трогаю.")
-        return _session(pid, port, extra, me, signed_in=True)
-    others = running_others()
-    if others:
-        print("Запущены другие agy / Antigravity (у них общий вход Google с этим agy): " + ", ".join(others))
-        print("Чтобы убить другие agy - нажми любую кнопку или подожди 5 сек (Ctrl+C - отмена)")
-        try:
-            wait_key_or_timeout(5)
-        except KeyboardInterrupt:
-            return blocked("отменено - другие agy не тронуты")
-        mark_takeover(pid)                               # their launchers must not restart them
-        log_event(pid, "killing other agy: " + ", ".join(others))
-        left = kill_others(others)
-        if left:
-            return blocked("не удалось завершить: " + ", ".join(left))
-        print("Другие agy / Antigravity завершены.")
-        wait_session_handback()
     sp.agy_home(pid).mkdir(parents=True, exist_ok=True)
-    ensure_skills(pid)
-    with state_lock():
-        signed_in = begin(pid, Cred())
-    return _session(pid, port, extra, me, signed_in)
+    log_event(pid, "launcher started" + (" in herdr" if os.environ.get("HERDR_ENV") == "1" else ""))
+    marker = launcher_marker(pid)
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps(agy_herdr.process_marker(os.getpid())), encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        prune_dead_markers()
+        ensure_skills(pid)
+        with state_lock():
+            signed_in = ensure_file_token(pid)
+        return _session(pid, port, extra, signed_in)
+    finally:
+        try:
+            if (_read_json(marker) or {}).get("pid") == os.getpid():
+                marker.unlink()
+        except OSError:
+            pass
 
 
-def _session(pid: int, port: int, extra: list[str], me: dict, signed_in: bool) -> int:
-    """agy of this launcher; on exit the last chat of the profile gives the credential back."""
+def _session(pid: int, port: int, extra: list[str], signed_in: bool) -> int:
+    """Run agy of this launcher (each profile keeps its own OAuth token file)."""
     workdir = sp.agy_workdir(pid)
     workdir.mkdir(parents=True, exist_ok=True)
-    cred = Cred()
-    try:
-        if not signed_in:
-            print(f"Первый вход agy для Profile-{pid}: откройте ссылку, которую покажет agy, в «◎ Chrome» этого "
-                  f"профиля (IP узла :{port}), войдите почтой профиля и вставьте код сюда.\n"
-                  "Если вдруг откроется обычный браузер Windows - закройте его, не входите.")
-        rc = run_agy(pid, port, extra, workdir)
-    finally:
-        with state_lock():
-            last = leave(pid, me, cred)
-            if last:
-                for _ in range(10):                      # agy's children may hold the credential a moment
-                    if not running_others():
-                        break
-                    time.sleep(0.5)
-                end(pid, cred)
-        log_event(pid, "credential given back" if last else "left, other chats of this profile keep the credential")
-    if last:
-        left = running_others()
-        if left:
-            print(f"[WARN] после выхода ещё работают: {', '.join(left)}")
-    return rc
+    if not signed_in:
+        print(f'Первый вход agy для Profile-{pid}: откройте ссылку, которую покажет agy, в "◎ Chrome" этого '
+              f"профиля (IP узла :{port}), войдите почтой профиля и вставьте код сюда.\n"
+              "Если вдруг откроется обычный браузер Windows - закройте его, не входите.")
+    return run_agy(pid, port, extra, workdir)
 
 
 if __name__ == "__main__":

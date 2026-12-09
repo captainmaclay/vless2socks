@@ -561,10 +561,10 @@ def console_python() -> str:
 
 
 def open_agy(pid: int, popen=subprocess.Popen, herdr=None) -> None:
-    """agy of the profile: agy_launch.py does the IP check, the sign-in swap and agy (SPEC 18.3). With herdr
-    installed it runs in the herdr workspace "agy-pN" (a closed window / dead Windows Terminal does not kill it; a
-    second press opens one more chat of the profile in a new tab - the launcher joins the running sign-in and
-    kills nothing, 19.11.2026), else in a new console as before."""
+    """agy of the profile: agy_launch.py does the IP check, per-profile file token setup and agy (SPEC 18.3).
+    Multiple profiles and chats run in parallel without interfering with each other or the desktop Antigravity app.
+    With herdr installed it runs in the herdr workspace "agy-pN" (a closed window / dead Windows Terminal does not
+    kill it; a second press opens one more chat of the profile in a new tab), else in a new console as before."""
     cmd = [console_python(), str(MOD_DIR / "agy_launch.py"), "--profile", str(int(pid))]
     if herdr is None:
         import agy_herdr as herdr
