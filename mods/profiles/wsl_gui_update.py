@@ -22,10 +22,9 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
 import system_profiles
 
@@ -264,103 +263,3 @@ def confirm_text(pids, data: Optional[dict] = None) -> tuple[str, bool]:
     if skipped:
         lines += ["", f"Без WSL GUI, пропускаются: {', '.join(skipped)}"]
     return "\n".join(lines), True
-
-
-# ── Tk: confirmation + progress window (main GUI and Пульт) ──
-AUTO_CLOSE_S = 10        # the progress window closes itself this many seconds after the result
-
-
-def _make_modal(win, master) -> None:
-    """The progress window is modal: over its owner, on top of other windows, input to the rest of the app blocked."""
-    import tkinter as tk
-    try:
-        if master is not None and master.winfo_viewable():
-            win.transient(master)
-        win.attributes("-topmost", True)
-        win.wait_visibility()
-        win.grab_set()
-        win.focus_force()
-    except tk.TclError:
-        pass
-
-
-def run_with_window(master, pids, colors: Optional[dict] = None, on_done: Optional[Callable[[Result], Any]] = None,
-                    data: Optional[dict] = None):
-    """Ask, then update in a thread with a small log window; returns the window or None (cancelled)."""
-    import tkinter as tk
-    from tkinter import messagebox
-    pids = [int(p) for p in pids]
-    try:
-        text, ok = confirm_text(pids, data)
-    except Exception as e:
-        messagebox.showerror(TITLE, str(e), parent=master)
-        return None
-    if not ok:
-        messagebox.showinfo(TITLE, text, parent=master)
-        return None
-    if not messagebox.askokcancel(TITLE, text, parent=master):
-        return None
-    c = {"bg": "#1e1e2e", "surface": "#181825", "text": "#cdd6f4", "muted": "#6c7086", "green": "#a6e3a1",
-         "red": "#f38ba8", "purple": "#cba6f7"}
-    c.update(colors or {})
-    win = tk.Toplevel(master)
-    win.title(TITLE)
-    win.configure(bg=c["bg"])
-    win.geometry("640x360")
-    head = tk.Label(win, text=f"⬆ {TITLE}…", bg=c["bg"], fg=c["purple"], font=("Segoe UI", 10, "bold"), anchor="w")
-    head.pack(fill=tk.X, padx=10, pady=(8, 4))
-    box = tk.Text(win, bg=c["surface"], fg=c["text"], relief="flat", font=("Consolas", 9), wrap="word",
-                  insertbackground=c["text"], height=14)
-    box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 6))
-    close = tk.Button(win, text="Закрыть", state=tk.DISABLED, command=win.destroy, relief="flat",
-                      bg=c["surface"], fg=c["text"], activebackground=c["surface"], padx=14)
-    close.pack(anchor="e", padx=10, pady=(0, 8))
-    _make_modal(win, master)
-
-    def add(line: str) -> None:
-        def put():
-            try:
-                box.insert(tk.END, line + "\n")
-                box.see(tk.END)
-            except tk.TclError:
-                pass
-        try:
-            win.after(0, put)
-        except (tk.TclError, RuntimeError):
-            pass
-
-    def finish(res: Result) -> None:
-        try:
-            head.configure(text=("✓ " if res.ok else "✗ ") + TITLE + (": готово" if res.ok else ": ошибка"),
-                           fg=c["green"] if res.ok else c["red"])
-            box.insert(tk.END, "\n" + "\n".join(res.lines) + "\n")
-            box.see(tk.END)
-            close.configure(state=tk.NORMAL)
-            tick(AUTO_CLOSE_S)
-        except tk.TclError:
-            pass
-        if on_done is not None:
-            on_done(res)
-
-    def tick(left: int) -> None:
-        """After the result: «Закрыть (N)» counts down, the window closes itself at 0."""
-        try:
-            if left <= 0:
-                win.destroy()
-                return
-            close.configure(text=f"Закрыть ({left})")
-            win.after(1000, lambda: tick(left - 1))
-        except tk.TclError:
-            pass
-
-    def work():
-        try:
-            res = update(pids, add, data=data)
-        except Exception as e:                       # never leave the window hanging
-            res = Result(ok=False, lines=[f"Ошибка: {e}"])
-        try:
-            win.after(0, lambda: finish(res))
-        except (tk.TclError, RuntimeError):
-            pass
-    threading.Thread(target=work, daemon=True, name="wsl-gui-update").start()
-    return win

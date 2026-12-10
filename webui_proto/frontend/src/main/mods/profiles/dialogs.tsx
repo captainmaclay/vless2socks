@@ -10,13 +10,17 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { errText } from "../../api";
-import { api, copyText, PROF_KEY, type Candidate, type JobBrief, type ProfilesBackupImportResult } from "./api";
+import {
+  api, copyText, ENV_COMPONENTS, PROF_KEY,
+  type Candidate, type EnvComponent, type EnvInstallPrompt, type JobBrief, type ProfilesBackupImportResult, type Row,
+} from "./api";
 
 type Spec =
   | { kind: "prompt"; title: string; text?: string; value: string; testid: string; submit: (v: string) => Promise<string | null> }
   | { kind: "confirm"; title: string; text: string; yes: string; destructive?: boolean; testid: string; resolve: (v: boolean) => void }
   | { kind: "info"; title: string; text: string; testid: string }
   | { kind: "repin"; id: number }
+  | { kind: "env_builder"; row: Row }
   | { kind: "picker"; title?: string; onPick: (c: Candidate) => void }
   | { kind: "delete"; ids: number[] }
   | { kind: "tails" }
@@ -38,6 +42,7 @@ export const dlg = {
     new Promise<boolean>((resolve) => useDlg.getState().push({ kind: "confirm", title, text, yes, destructive, testid, resolve })),
   info: (title: string, text: string, testid = "prof-info") => useDlg.getState().push({ kind: "info", title, text, testid }),
   repin: (id: number) => useDlg.getState().push({ kind: "repin", id }),
+  envBuilder: (row: Row) => useDlg.getState().push({ kind: "env_builder", row }),
   picker: (onPick: (c: Candidate) => void, title?: string) => useDlg.getState().push({ kind: "picker", onPick, title }),
   remove: (ids: number[]) => useDlg.getState().push({ kind: "delete", ids }),
   tails: () => useDlg.getState().push({ kind: "tails" }),
@@ -69,6 +74,7 @@ function One({ spec, top, close }: { spec: Spec; top: boolean; close: () => void
               <DialogFooter><Button onClick={close} data-testid={`${spec.testid}-ok`}>OK</Button></DialogFooter>
             </DialogContent>
           ) : spec.kind === "repin" ? <RepinBody id={spec.id} close={close} />
+            : spec.kind === "env_builder" ? <EnvBuilderBody row={spec.row} close={close} />
             : spec.kind === "picker" ? <PickerBody title={spec.title} onPick={spec.onPick} close={close} />
               : spec.kind === "delete" ? <DeleteBody ids={spec.ids} close={close} />
                 : spec.kind === "tails" ? <TailsBody close={close} />
@@ -189,6 +195,194 @@ function RepinBody({ id, close }: { id: number; close: () => void }) {
         </div>
       )}
       <DialogFooter><Button variant="outline" onClick={close} data-testid="prof-repin-close">Закрыть</Button></DialogFooter>
+    </DialogContent>
+  );
+}
+
+function isEnvInstalled(row: Row, k: EnvComponent): boolean {
+  if (k === "claude_win") return row.installed.cli;
+  if (k === "claude_gui_wsl") return row.installed.gui;
+  if (k === "claude_cli_wsl") return row.installed.wslcli;
+  if (k === "agy") return row.agy;
+  return row.installed.chrome;
+}
+
+function envStatusLabel(row: Row, k: EnvComponent): { text: string; ok: boolean } {
+  const ok = isEnvInstalled(row, k);
+  if (k === "agy") return { text: ok ? "включён ✓" : "не включён", ok };
+  if (k === "chrome") return { text: ok ? "готов ✓" : "нужен SystemProxy", ok };
+  return { text: ok ? "установлен ✓" : "не установлен", ok };
+}
+
+function nowStamp(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** ⚙ Environment install prompt builder for a SystemProfile: checkboxes -> Apply -> Prompt modal with Back to Builder. */
+function EnvBuilderBody({ row, close }: { row: Row; close: () => void }) {
+  const missingKeys = ENV_COMPONENTS.filter((c) => !isEnvInstalled(row, c.key)).map((c) => c.key);
+  const [selected, setSelected] = useState<Set<EnvComponent>>(
+    () => new Set(missingKeys.length > 0 ? missingKeys : ENV_COMPONENTS.map((c) => c.key)),
+  );
+  const [picked, setPicked] = useState<Candidate | null>(null);
+  const [step, setStep] = useState<"builder" | "prompt">("builder");
+  const [result, setResult] = useState<EnvInstallPrompt | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [copied, setCopied] = useState(false);
+
+  const toggle = (k: EnvComponent) => {
+    setErr("");
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(k)) next.delete(k);
+      else next.add(k);
+      return next;
+    });
+  };
+
+  const orderedSelected = ENV_COMPONENTS.map((c) => c.key).filter((k) => selected.has(k));
+
+  const apply = async () => {
+    if (busy || orderedSelected.length === 0) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const res = await api.installPrompt(row.id, {
+        components: orderedSelected,
+        port: row.port == null ? (picked?.port ?? null) : null,
+        now: nowStamp(),
+      });
+      setResult(res);
+      setCopied(false);
+      setStep("prompt");
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const curProxyText = row.port != null
+    ? `${row.node_sid ? `${row.node_sid} ` : ""}${row.node ? `"${row.node}" ` : ""}:${row.port}${row.ip ? ` (${row.ip})` : ""}`
+    : "не закреплён";
+
+  if (step === "prompt" && result) {
+    return (
+      <DialogContent data-testid="prof-env-modal" data-step="prompt" className="sm:max-w-3xl max-h-[92vh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle data-testid="prof-env-prompt-title">{`📋 ${result.title}`}</DialogTitle>
+          <DialogDescription className="whitespace-pre-line" data-testid="prof-env-prompt-meta">
+            {`Сейчас закреплён: ${result.current}${result.target ? `\nВыбран SystemProxy: ${result.target}` : ""}\nАккаунт: ${result.email}`}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="grid min-w-0 gap-3">
+          <div className="flex flex-wrap items-center gap-1.5" data-testid="prof-env-badges">
+            {result.labels.map((lbl, i) => (
+              <span key={result.components[i] ?? lbl}
+                className="rounded-md border bg-secondary/70 px-2 py-0.5 text-xs font-semibold text-foreground">
+                {lbl}
+              </span>
+            ))}
+          </div>
+          <Pre text={result.prompt} testid="prof-env-prompt" mark={result.placeholder} className="max-h-[42vh]" />
+          {!result.ready && (
+            <div className="text-xs text-slow" data-testid="prof-env-unpinned-hint">
+              Профиль не закреплён за SystemProxy — вернитесь в билдер и выберите прокси кнопкой «Выбрать прокси…».
+            </div>
+          )}
+          <p className="text-[13px] text-peach">{result.warning}</p>
+        </div>
+        <DialogFooter className="flex-row flex-wrap justify-between gap-2">
+          <Button type="button" variant="outline" data-testid="prof-env-back"
+            onClick={() => { setStep("builder"); setCopied(false); setErr(""); }}>
+            ← Назад в билдер
+          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" disabled={!result.ready} data-testid="prof-env-copy"
+              onClick={() => { void copyText(result.prompt, "Промпт установки окружения"); setCopied(true); }}>
+              {copied ? "✓ Промпт скопирован" : "📋 Скопировать промпт"}
+            </Button>
+            <Button type="button" variant="outline" onClick={close} data-testid="prof-env-close">Закрыть</Button>
+          </div>
+        </DialogFooter>
+      </DialogContent>
+    );
+  }
+
+  return (
+    <DialogContent data-testid="prof-env-modal" data-step="builder" className="sm:max-w-xl max-h-[92vh] overflow-y-auto">
+      <DialogHeader>
+        <DialogTitle data-testid="prof-env-title">{`⚙ Билдер окружения — {${row.logical}} · ${row.name}`}</DialogTitle>
+        <DialogDescription className="whitespace-pre-line" data-testid="prof-env-meta">
+          {`Выберите компоненты, которые нужно установить для ${row.sid}.\nSystemProxy: ${curProxyText}${row.email ? `\nАккаунт: ${row.email}` : ""}`}
+        </DialogDescription>
+      </DialogHeader>
+      <div className="grid min-w-0 gap-3">
+        {row.port == null && (
+          <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/40 p-2 text-sm">
+            <span className="font-medium">SystemProxy:</span>
+            <Button type="button" size="xs" data-testid="prof-env-pick"
+              onClick={() => dlg.picker((c) => { setPicked(c); setErr(""); })}>
+              🧭 Выбрать прокси…
+            </Button>
+            <span data-testid="prof-env-choice" className={cn("min-w-0 break-words text-xs", picked ? "text-foreground" : "text-muted-foreground")}>
+              {picked ? picked.target : "не выбран (нужен для закрепления)"}
+            </span>
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <span className="text-muted-foreground">Компоненты:</span>
+          <Button type="button" size="xs" variant="ghost" data-testid="prof-env-all"
+            onClick={() => { setSelected(new Set(ENV_COMPONENTS.map((c) => c.key))); setErr(""); }}>Выбрать все</Button>
+          {missingKeys.length > 0 && missingKeys.length < ENV_COMPONENTS.length && (
+            <Button type="button" size="xs" variant="ghost" data-testid="prof-env-missing"
+              onClick={() => { setSelected(new Set(missingKeys)); setErr(""); }}>Недостающие</Button>
+          )}
+          <Button type="button" size="xs" variant="ghost" data-testid="prof-env-none"
+            onClick={() => { setSelected(new Set()); setErr(""); }}>Снять все</Button>
+        </div>
+        <div className="grid gap-1.5" role="group" aria-label="Компоненты окружения">
+          {ENV_COMPONENTS.map((item) => {
+            const checked = selected.has(item.key);
+            const st = envStatusLabel(row, item.key);
+            return (
+              <label key={item.key} data-testid={`prof-env-item-${item.key}`}
+                className={cn("flex cursor-pointer items-start gap-2.5 rounded-md border px-3 py-2 transition-colors",
+                  checked ? "border-primary/60 bg-primary/5" : "hover:bg-muted/40")}>
+                <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-[var(--primary)]"
+                  checked={checked} onChange={() => toggle(item.key)}
+                  data-testid={`prof-env-chk-${item.key}`} />
+                <span className="min-w-0 flex-1">
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold">{item.label}</span>
+                    <span className={cn("rounded px-1.5 py-0.5 text-[11px]",
+                      st.ok ? "bg-ok/15 text-ok" : "bg-muted text-muted-foreground")}>
+                      {st.text}
+                    </span>
+                  </span>
+                  <span className="mt-0.5 block text-xs text-muted-foreground">{item.desc}</span>
+                </span>
+              </label>
+            );
+          })}
+        </div>
+        {orderedSelected.length === 0 && (
+          <div className="text-xs text-muted-foreground" data-testid="prof-env-empty-hint">
+            Отметьте хотя бы один компонент, чтобы сформировать промпт.
+          </div>
+        )}
+        {err && <div className="text-[13px] whitespace-pre-line text-destructive" data-testid="prof-env-error">{err}</div>}
+      </div>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={close} data-testid="prof-env-cancel">Отмена</Button>
+        <Button type="button" disabled={orderedSelected.length === 0 || busy} data-testid="prof-env-apply"
+          onClick={() => void apply()}>
+          {busy ? "Формирование…" : "Применить"}
+        </Button>
+      </DialogFooter>
     </DialogContent>
   );
 }

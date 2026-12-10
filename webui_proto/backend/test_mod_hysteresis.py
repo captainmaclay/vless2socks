@@ -147,32 +147,4 @@ def test_start_refused_when_disabled_or_watchdog_off(live, starter):  # noqa: F8
     assert live.c.post("/api/mod/start", json={"auto": True}).json()["reason"] == "watchdog_off"
     live.set_("mods_disabled", ["chains"])
     assert live.c.post("/api/mod/start", json={}).json()["reason"] == "disabled"
-    assert live.c.post("/api/mod/show_tk").status_code == 503
     assert calls == []
-
-
-def test_show_tk_starts_a_stopped_mod_first(live, monkeypatch):  # noqa: F811
-    port = live.mod.port
-    live.mod.close()
-    server.B.rt.poll_once()
-    assert server.B.rt.mod_up is False
-    from test_live import FakeMod
-    holder = {}
-
-    def start():                                               # the mod comes up on its port
-        m = FakeMod.__new__(FakeMod)
-        m.lines, m.views, m.state = [], {}, {}
-        m.sock = socket.socket()
-        m.sock.bind(("127.0.0.1", port))
-        m.sock.listen(16)
-        m.port, m.alive = port, True
-        threading.Thread(target=m._serve, daemon=True).start()
-        holder["m"] = m
-        return True
-    monkeypatch.setattr(server, "MOD_STARTER", start)
-    r = live.c.post("/api/mod/show_tk")
-    try:
-        assert r.status_code == 200, r.text
-        assert "SHOW_TK" in holder["m"].lines
-    finally:
-        holder["m"].close()

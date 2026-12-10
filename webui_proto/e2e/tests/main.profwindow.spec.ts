@@ -28,7 +28,7 @@ test("profiles window: /profiles shows the cards without the shell, title, no er
   await page.getByTestId("prof-gear").click();
   await expect(page.getByTestId("prof-gear-menu")).toBeVisible();
   await expect(page.getByTestId("prof-gear-separate")).toHaveCount(0);
-  await expect(page.getByTestId("prof-gear-window")).toBeVisible();
+  await expect(page.getByTestId("prof-gear-window")).toHaveCount(0);
   await page.keyboard.press("Escape");
   expect(errs).toEqual([]);
 });
@@ -94,7 +94,7 @@ test("profiles window: ⚙ 'Отдельное окно' in #/mods/profiles post
   await page.goto("/main#/mods/profiles");
   await expect(page.getByTestId("prof-card-1")).toBeVisible();
   await page.getByTestId("prof-gear").click();
-  await expect(page.getByTestId("prof-gear-window")).toBeVisible();
+  await expect(page.getByTestId("prof-gear-window")).toHaveCount(0);
   await page.getByTestId("prof-gear-separate").click();
   await expect(page.getByText("Пульт профилей: отдельное окно открывается")).toBeVisible();
   expect(posts).toEqual(["POST"]);

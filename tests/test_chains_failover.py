@@ -30,7 +30,10 @@ if str(MOD_DIR) not in sys.path:
 import apps_model  # noqa: E402
 import chains_failover as cf  # noqa: E402
 import chains_model  # noqa: E402
-import chains_subs_ui  # noqa: E402
+try:
+    import chains_subs_ui  # noqa: E402
+except ImportError:
+    chains_subs_ui = None  # removed with Tkinter UI
 import chains_units  # noqa: E402
 import chains_watcher  # noqa: E402
 from vless2socks import chain_front, chain_runtime  # noqa: E402

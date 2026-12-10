@@ -57,8 +57,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "autostart_proxies": True,
     "force_restart": True,
     "start_minimized_tray": False,
-    # the web view of the main window opens by default (host_web/launch.py wants_web, 15.11.2026)
-    "webui_default": True,
     # Моды -> ⚙: the host keeps the enabled service mods up - starts the ones not answering (mod_host.ServiceWatch,
     # WATCHDOG_KEY, 16.11.2026); off - no restarts
     "mods_watchdog": True,
@@ -76,10 +74,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "work_proxy": "127.0.0.1:1030",
     "System_Proxy": True,
     "Work_Proxy": True,
-    "restart_wsl": True,
+    "restart_wsl": False,
     "restart_work_proxy": True,
     "restart_system_proxy": True,
-    "wsl_watchdog_enabled": True,
+    "wsl_watchdog_enabled": False,
     "wsl_watchdog_auto_recover": True,
     "wsl_watchdog_recover_gui": False,
     "proxy_start_port": 1080,
@@ -316,7 +314,7 @@ def is_work_proxy_enabled() -> bool:
 def get_restart_services_flags() -> dict[str, bool]:
     """Get active flags for RestartServices."""
     return {
-        "wsl": bool(get_setting("restart_wsl", True)),
+        "wsl": bool(get_setting("restart_wsl", False)),
         "work_proxy": bool(get_setting("restart_work_proxy", True)),
         "system_proxy": bool(get_setting("restart_system_proxy", True)),
         "telegram_proxy": bool(get_setting("restart_telegram_proxy", True)),

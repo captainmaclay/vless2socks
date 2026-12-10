@@ -22,16 +22,13 @@ export const TRAY_KEY: Record<string, string> = {
   rs_system: "restart_system_proxy", rs_telegram: "restart_telegram_proxy",
 };
 
-/** "show" of the host tray shows the Tk window (app.show = gui._do_show): in the web it is the explicit way to the
- * old view (15.11.2026: windows open the web view by default), so it says so instead of the host's "Показать окно". */
-export const SHOW_TK_TEXT = "🪟 Старый вид (Tk): показать окно";
-const label = (it: TrayItem) => (it.id === "show" ? SHOW_TK_TEXT : it.text);
+const label = (it: TrayItem) => it.text;
 
 const ICON_CLS: Record<string, string> = { green: "bg-ok", yellow: "bg-slow", red: "bg-dead", gray: "bg-unknown" };
 
 export const EXIT_ASK = (onYes: () => void): Ask => ({
   title: "Выйти из vless2socks?",
-  text: "Все прокси будут остановлены, окно Tk и трей закроются. Веб-вид потеряет связь с приложением.",
+  text: "Все прокси будут остановлены, фоновый хост и трей закроются. Веб-интерфейс потеряет связь с приложением.",
   yes: "Выйти", danger: true, onYes,
 });
 
@@ -49,8 +46,7 @@ export function useTrayActions() {
   const action = async (id: string) => {
     try {
       const r = await mpost<{ which?: string[]; opened?: string }>("/tray/action", { id });
-      if (id === "show") toast.success("Окно Tk (старый вид) показано");
-      else if (r.which) toast.success(`RestartServices: ${r.which.join(", ")}`);
+      if (r.which) toast.success(`RestartServices: ${r.which.join(", ")}`);
       else if (r.opened) toast.success(`Мод ${r.opened} открыт`);
       qc.invalidateQueries({ queryKey: QK.app });
     } catch (e) { toast.error(errText(e)); }
@@ -65,7 +61,7 @@ export function useTrayActions() {
 }
 
 function Row({ it, depth, onToggle, onAction }: { it: TrayItem; depth: number; onToggle: (id: string, on: boolean) => void; onAction: (id: string) => void }) {
-  if (!it.visible) return null;
+  if (!it.visible || it.id === "show") return null;
   const checkable = it.checked !== undefined;
   const parent = !!it.children;
   return (
@@ -117,7 +113,7 @@ export function TrayMenu() {
   const [ask, setAsk] = useState<Ask | null>(null);
   const items = tray.data?.items ?? [];
   const item = (it: TrayItem): React.ReactNode => {
-    if (!it.visible) return null;
+    if (!it.visible || it.id === "show") return null;
     if (it.children) {
       return [
         <DropdownMenuLabel key={`${it.id}-l`}>{label(it)}</DropdownMenuLabel>,

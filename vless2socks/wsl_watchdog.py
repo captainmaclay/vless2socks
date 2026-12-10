@@ -201,6 +201,8 @@ class WslWatchdog:
     def start(self) -> None:
         if sys.platform != "win32":
             return
+        if not self.enabled:
+            return
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
@@ -215,7 +217,12 @@ class WslWatchdog:
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = bool(enabled)
         self._failures = 0
-        self._wake_event.set()
+        if self.enabled:
+            self.start()
+            self._wake_event.set()
+        else:
+            self._set_state(STATUS_IDLE, "watchdog disabled")
+            self.stop()
 
     def poke(self) -> None:
         """Probe now (a caller saw wsl.exe misbehave) instead of waiting for the next rare healthy tick."""

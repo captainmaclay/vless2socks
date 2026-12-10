@@ -388,15 +388,8 @@ class OnDemandPlainChainTest(tf.RunnerBase):
 class OptionsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import tkinter as tk
         from tests import test_host_web_settings as base
         cls.base = base
-        cls.root = tk.Tk()
-        cls.root.withdraw()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.root.destroy()
 
     def setUp(self):
         import tempfile
@@ -411,7 +404,7 @@ class OptionsTest(unittest.TestCase):
                         mock.patch.object(hs, "tg_dispatcher", return_value=self.base.FakeDisp())]
         for p in self.patches:
             p.start()
-        self.app = self.base.FakeApp(self.root)
+        self.app = self.base.FakeApp()
 
     def tearDown(self):
         for p in reversed(self.patches):

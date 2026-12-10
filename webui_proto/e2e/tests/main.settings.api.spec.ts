@@ -31,7 +31,7 @@ test("options API: GET shape (values, meta ranges, parsed, tg), no secrets", asy
   expect(o.meta.tg_port).toEqual({ min: 1024, max: 65535, default: 9910 });
   expect(o.meta.rotation).toMatchObject({ min: 0, max: 200 });
   expect(o.meta.layouts.length).toBeGreaterThan(0);
-  for (const k of ["window_aspect_lock", "sp_pin_top", "sp_chain_geo_block", "proxy_start_port", "force_port_takeover",
+  for (const k of ["sp_pin_top", "sp_chain_geo_block", "proxy_start_port", "force_port_takeover",
     "launch_at_startup", "start_minimized_tray", "reconnect_intervals", "auto_rotation_vless_count", "auto_rotation_awg_count",
     "telegram_proxy_port", "restart_wsl", "restart_work_proxy", "restart_system_proxy", "restart_telegram_proxy", "wsl_watchdog_enabled"]) {
     expect(o.values, k).toHaveProperty(k);
@@ -120,6 +120,11 @@ test("tray API: shape, PATCH only tray keys (422 otherwise), actions show / mod 
   expect(t.items.find((i: { id: string }) => i.id === "exit").danger).toBe(true);
   for (const data of [{ proxy_start_port: 2000 }, {}, { launch_at_startup: "yes" }])
     expect((await request.patch("/api/main/tray", { data })).status(), JSON.stringify(data)).toBe(422);
+  const pOn = await body(await request.patch("/api/main/tray", { data: { wsl_watchdog_enabled: true, restart_wsl: true } }));
+  expect(pOn.values).toMatchObject({ wsl_watchdog_enabled: true, restart_wsl: true });
+  expect(pOn.applied).toEqual({ wsl_watchdog_enabled: "host", restart_wsl: "host" });
+  expect((await body(await request.get("/api/main/app/services/flags"))).flags.wsl).toBe(true);
+  expect((await body(await request.get("/api/main/app/state"))).watchdog).toMatchObject({ enabled: true, text: "ok" });
   const p = await body(await request.patch("/api/main/tray", { data: { wsl_watchdog_enabled: false, restart_wsl: false } }));
   expect(p.values).toMatchObject({ wsl_watchdog_enabled: false, restart_wsl: false });
   expect(p.applied).toEqual({ wsl_watchdog_enabled: "host", restart_wsl: "host" });
@@ -153,18 +158,18 @@ test("tray API: the «Моды» submenu = enabled mods in the tab order; hidden
   expect(m.children).toEqual([]);
 });
 
-test("app API: state shape, show / hide, exit needs confirm, flags 422, restart codes, workspaces 404, log paging", async ({ request }) => {
+test("app API: state shape, exit needs confirm, flags 422, restart codes, workspaces 404, log paging", async ({ request }) => {
   const st = await body(await request.get("/api/main/app/state"));
   for (const k of ["version", "lang", "hidden", "counts", "workspace", "update", "services", "watchdog", "tray", "frozen", "log_seq"])
     expect(st, k).toHaveProperty(k);
   expect(st.counts.total).toBe(st.counts.all);
-  expect((await body(await request.post("/api/main/app/show"))).hidden).toBe(false);
-  expect((await body(await request.post("/api/main/app/hide"))).hidden).toBe(true);
+  expect([404, 405]).toContain((await request.post("/api/main/app/show")).status());
+  expect([404, 405]).toContain((await request.post("/api/main/app/hide")).status());
   expect((await body(await request.post("/api/main/app/refresh"))).mock).toBe(true);
   for (const data of [{}, { confirm: false }, { confirm: "true" }]) expect((await request.post("/api/main/app/exit", { data })).status()).toBe(422);
   for (const data of [{}, { wsl: "no" }, { nope: true }]) expect((await request.put("/api/main/app/services/flags", { data })).status(), JSON.stringify(data)).toBe(422);
   expect((await body(await request.put("/api/main/app/services/flags", { data: { work: false } }))).flags)
-    .toEqual({ wsl: true, work: false, system: true, telegram: true });
+    .toEqual({ wsl: false, work: false, system: true, telegram: true });
   expect((await body(await request.get("/api/main/options"))).values.restart_work_proxy).toBe(false);
   expect((await request.post("/api/main/app/services/restart", { data: { only: "dns" } })).status()).toBe(422);
   await request.put("/api/main/app/services/flags", { data: { wsl: false, work: false, system: false, telegram: false } });

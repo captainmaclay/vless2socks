@@ -18,7 +18,6 @@ RELEASE_DIR = ROOT / "release" / "vless2socks"
 COPY_FILES = [
     "main.py",
     "gui.py",
-    "tray_widget.py",
     "i18n.py",
     "settings_manager.py",
     "autostart.py",
@@ -34,7 +33,6 @@ COPY_FILES = [
     "build.bat",
     "gui.bat",
     "run.bat",
-    "tray.bat",
     "check.bat",
     "checkip.bat",
     "doctor.bat",

@@ -146,6 +146,22 @@ def repin(pid: str, port: Optional[int] = None, now: Optional[str] = None):
     return op("repin", **args)
 
 
+@router.post("/mod/profiles/{pid}/install_prompt")
+def install_prompt(pid: str, body: dict = Body(...)):
+    comps = body.get("components")
+    if not isinstance(comps, list) or not comps:
+        raise HTTPException(422, "components: выберите хотя бы один компонент")
+    args: dict = {"id": _pid(pid), "components": [str(x) for x in comps]}
+    if body.get("port") not in (None, ""):
+        try:
+            args["port"] = int(body["port"])
+        except (TypeError, ValueError):
+            raise HTTPException(422, "port: число")
+    if body.get("now"):
+        args["now"] = str(body["now"])
+    return op("install_prompt", **args)
+
+
 @router.get("/mod/profiles/{pid}/unpin_check")
 def unpin_check(pid: str):
     return op("unpin_check", id=_pid(pid))

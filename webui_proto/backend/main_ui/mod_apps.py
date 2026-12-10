@@ -51,6 +51,8 @@ LANG = "ru"
 # application gives the app its own copy of it (clone_chain, owner = the app, its own port; clone_of finds it again)
 # instead of sharing the chosen chain. Service On-Bridge chains are copied always, whatever the switch says.
 CLONE_KEY = "apps_chain_clone"
+# ⚙ of the section "Проверять IP при запуске приложений" (settings.json, bool, no key - on by default)
+LAUNCH_IP_CHECK_KEY = "apps_launch_ip_check"
 
 
 def t(key: str, **kw) -> str:
@@ -250,6 +252,15 @@ def chain_clone_on(s) -> bool:
         return False
 
 
+def launch_ip_check_on(s) -> bool:
+    """The switch "Проверять IP при запуске приложений" (settings LAUNCH_IP_CHECK_KEY): true by default."""
+    try:
+        v = s.get(LAUNCH_IP_CHECK_KEY, True)
+        return True if v is None else bool(v)
+    except Exception:                               # noqa: BLE001
+        return True
+
+
 def gives_copy(chain: dict, sys_name: str, clone_on: bool) -> bool:
     """Choosing `chain` for the application `sys_name` gives the app a copy, not the chain itself: a service On-Bridge
     chain - always; an ordinary one - when the switch is on and the chain is not the app's own already."""
@@ -383,6 +394,7 @@ def build_state(s) -> dict:
         "chain_protos": list(cm.CHAIN_PROTOS),
         "chains_n": len([c for c in d.chains.get("chains") or [] if isinstance(c, dict)]),
         "chain_clone": chain_clone_on(s),
+        "launch_ip_check": launch_ip_check_on(s),
         "runtime": s.runtime(),
     }
 
@@ -424,6 +436,76 @@ def put_chain_clone(body: Any = Body(...)):
             s.set(CLONE_KEY, body["enabled"])
             s.after_write()
         return {"enabled": chain_clone_on(s)}
+
+
+@router.get("/mod/apps/launch_ip_check")
+def get_launch_ip_check():
+    """⚙ "Проверять IP при запуске приложений": settings "apps_launch_ip_check" -> {enabled} (no key - true)."""
+    with store() as s:
+        return {"enabled": launch_ip_check_on(s)}
+
+
+@router.put("/mod/apps/launch_ip_check")
+def put_launch_ip_check(body: Any = Body(...)):
+    """{enabled: bool} - settings "apps_launch_ip_check"; 422 - not a bool."""
+    if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+        raise HTTPException(422, "enabled: true или false")
+    with store() as s:
+        if launch_ip_check_on(s) != body["enabled"]:
+            s.set(LAUNCH_IP_CHECK_KEY, body["enabled"])
+            s.after_write()
+        return {"enabled": launch_ip_check_on(s)}
+
+
+@router.post("/mod/apps/verify_ip")
+def verify_ip(body: dict = Body(...)):
+    """On-demand IP check for one configured app: {sys, toast?} -> VerifyResult dict."""
+    sys_name = str(body.get("sys") or "").strip()
+    want_toast = bool(body.get("toast", False))
+    if not sys_name:
+        raise HTTPException(422, "нужен sys")
+    with store() as s:
+        d = Data(s)
+        inst, app = apps_model.find_app(d.apps, sys_name)
+        if inst is None or app is None:
+            raise HTTPException(404, f"нет программы {sys_name}")
+        if not s.live:
+            rt = s.runtime()
+            snap = (rt.get("snapshot") or {}) if isinstance(rt, dict) else {}
+            tun_ok = bool(d.apps.get("watcher")) and bool(inst.get("auto", True)) and snap.get("tun") == "running"
+            rules = apps_model.rules(d.apps, d.nodes, only_auto=False, chains=d.chains)
+            rule = next((r for r in rules if any(a.lower() == app["exe"].lower() for a in r.apps)), None)
+            port = int(rule.ports[0]) if (rule and rule.ports) else 0
+            ok = bool(tun_ok and port)
+            return {
+                "ok": ok,
+                "app_sys": app["sys"],
+                "app_name": app["name"],
+                "exe": app["exe"],
+                "port": port,
+                "target_name": (d.app_chain(app) or {}).get("name") or (f":{port}" if port else ""),
+                "detected_ip": "203.0.113.200" if ok else "",
+                "expected_ip": "203.0.113.200" if ok else "",
+                "country": "Germany" if ok else "",
+                "tun_name": "v2s-system" if tun_ok else "",
+                "tun_ok": tun_ok,
+                "title": "IP: 203.0.113.200 (Germany)" if ok else ("TUN не активен!" if not tun_ok else "Прокси не назначен"),
+                "detail": "IP совпадает · TUN v2s-system (песочница)" if ok else "Проверьте Watcher / прокси (песочница)",
+            }
+        apps_snap = copy.deepcopy(d.apps)
+        chains_snap = copy.deepcopy(d.chains)
+        nodes_snap = copy.deepcopy(d.nodes)
+        inst_snap = copy.deepcopy(inst)
+        app_snap = copy.deepcopy(app)
+    from vless2socks.app_ip_guard import spawn_detached_toast, verify_app_ip
+    try:
+        chain_state = cm.load_state()
+    except Exception:
+        chain_state = {}
+    res = verify_app_ip(inst_snap, app_snap, apps_snap, nodes_snap, chains_snap, chain_state)
+    if want_toast:
+        spawn_detached_toast(res)
+    return res.to_dict()
 
 
 @router.get("/mod/apps/log")

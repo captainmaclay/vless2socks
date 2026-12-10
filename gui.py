@@ -1,26 +1,23 @@
 #!/usr/bin/env python3
-"""vless2socks — Professional Multi-Proxy GUI Manager.
+"""vless2socks — Headless Multi-Proxy Daemon & IPC Host.
 
-Features:
-- Main Overview Dashboard with real-time status and detected country flags
-- Unlimited SOCKS5 proxy instances with 10-per-page pagination
-- IP Geo-location & Country Zone detection on every page and in overview
-- Hidden VLESS URL field with eye toggle (👁️ / 🙈) and copy button (📋)
-- Options tab: Force Port Takeover, Auto-start on launch, Start minimized to tray
-- Bilingual Localization (English by default, Russian toggle with original phrasing)
-- AES-256-GCM Encrypted Backup (.hbak) with Master Password and SHA-256 fingerprint
-- Danger Zone / Factory Reset with two-step safety confirmation
-- System tray minimization and auto-recovery
+Pure headless Python daemon:
+- Pure-Python thread-safe event loop (heapq + threading.Condition + itertools.count)
+- Unlimited VLESS / SOCKS5 / WireGuard / AmneziaWG / OpenVPN proxy instances
+- Watcher, Auto-Rotation, Failover Chains, System TUN, WSL Watchdog, TelegramProxy
+- Single-instance IPC server & host_web API backend for WebView2 UI
+- System tray icon (pystray + Pillow) and native Win32 toast notifications
 """
 
 from __future__ import annotations
 
 import contextlib
 import functools
+import heapq
 import io
+import itertools
 import json
 import os
-import queue
 import re
 import shutil
 import socket
@@ -28,13 +25,10 @@ import subprocess
 import sys
 import threading
 import time
-import tkinter as tk
-import tkinter.font as tkfont
 import traceback
 import weakref
 from collections import deque
 from pathlib import Path
-from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import quote
 
@@ -42,14 +36,12 @@ import autostart
 import backup_manager
 import geo_ip
 import globe_check                    # manual reachability check by a click on a globe (08.11.2026)
-import onbridge_dialog                # On-Bridge via chains (stage 2): bridge setup and move windows
 import ipaddress
 import proxy_groups
 import apps_model                    # mod "Приложения": data model (settings.json "apps"), no tkinter
 import chrome_launch
 import ordering
 import overview_filter               # Overview filter / sort by type, group, favorites set (no tkinter)
-from tooltip import Tooltip
 import service_names
 from vless2socks import __version__ as APP_VERSION
 import mod_host                       # mods: separate processes, known by manifest only (MODS_CONTRACT.md)
@@ -57,7 +49,6 @@ import mod_cards                      # overview cards pushed by mods (MODS_CONT
 import mod_nodes                      # node tags pushed by mods (MODS_STAGE4_PLAN.md 5.0)
 import ip_history
 import workspaces
-import tab_drag
 import settings_manager
 import subscriptions
 import proxy_watcher
@@ -65,13 +56,10 @@ import auto_rotation                  # Watcher mode Auto-Rotation (auto_rotatio
 import node_backoff                   # Watcher stop-list + back-off pause (runtime/watcher_backoff.json)
 import server_health
 import updater
-from macui import MAC, MacButton, MacCheckRow, MacDivider, MacSegmented, MacTabChip, refresh_icon, ui_font
 import responsive
-from responsive import Adaptive, AdaptiveRow, variants
-from overview_view import Button as OverviewButton, CardModel, HeaderModel, HintModel, OverviewView, TopologyModel
+from overview_view import Button as OverviewButton, CardModel, HeaderModel, HintModel, TopologyModel
 from i18n import get_current_language, load_language_preference, save_language_preference, t
-from entry_clipboard import attach_clipboard_and_context_menu as _attach_clipboard, clipboard_text
-from openvpn_dialog import open_openvpn_dialog, profile_dir as openvpn_profile_dir, summary as openvpn_summary
+from vless2socks.openvpn import profile_dir as openvpn_profile_dir, summary as openvpn_summary
 from vless2socks.paths import APP_DIR, FROZEN, bundled, instance_config_path, migrate_instance_configs, unpack_bundled_bin
 from vless2socks.power_watcher import PowerBroadcastWatcher
 from vless2socks.wsl_watchdog import WSL_OPERATION_LOCK, WslWatchdog
@@ -249,6 +237,27 @@ C = {
 #: Check / radio marks of every context menu: bright orange (user's choice 03.11.2026; the default was dim)
 MENU_CHECK_COLOR = C["orange"]
 
+
+MAC = {
+    "accent":      "#0a84ff",
+    "green":       "#2fb350",
+    "red":         "#ff453a",
+    "orange":      "#ff9f0a",
+    "control":     "#3a3a40",
+    "control_hi":  "#4a4a52",
+    "track":       "#2a2a31",
+    "segment_on":  "#5b5b64",
+    "label":       "#f2f2f7",
+    "label_2":     "#a1a1aa",
+    "label_3":     "#6c6c75",
+    "separator":   "#3f3f47",
+    "chip_border": "#4a4a54",
+    "dark_btn":    "#2c2c33",
+    "dark_btn_hi": "#3a3a42",
+    "start_fg":    "#8fd19e",
+    "stop_fg":     "#f0959d",
+    "busy_fg":     "#f5c07a",
+}
 
 # ── Port Utilities ─────────────────────────────────────────────
 def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
@@ -1015,18 +1024,6 @@ def make_telegram_icon(size: int) -> Optional["Image.Image"]:
     return img.resize((size, size), Image.LANCZOS)
 
 
-def telegram_photo(widget: tk.Misc, size: int):
-    """Tk image of the Telegram logo (kept alive by the caller), or None."""
-    img = make_telegram_icon(size)
-    if img is None:
-        return None
-    try:
-        from PIL import ImageTk
-        return ImageTk.PhotoImage(img, master=widget)
-    except Exception:
-        return None
-
-
 def _log_via_ref(ref, msg: str) -> None:
     """UI-queue callback of _run_bg workers (GUI thread): log if the app is still alive."""
     app = ref()
@@ -1062,9 +1059,6 @@ def make_tray_icon(color: str = "green") -> "Image.Image":
 
 
 # ── Context Menu & Clipboard Helper ────────────────────────────
-def attach_clipboard_and_context_menu(widget: tk.Entry) -> None:
-    """Enable Ctrl+V (EN/RU layout) and right-click context menu."""
-    _attach_clipboard(widget, C)
 
 
 # ── Proxy Instance Controller ──────────────────────────────────
@@ -1084,10 +1078,9 @@ class ProxyInstance:
         self.running = False
         self.healthy = False
         self.is_transitioning = False
+        self.state: str = "stopped"
         self.log_lines: deque[str] = deque(maxlen=LOG_WIDGET_MAX_LINES)
-        self._pending_log: list[str] = []
         self._log_lock = threading.Lock()
-        self._log_flush_scheduled = False
         self.config_path = instance_config_path(global_id, ROOT_DIR)
 
         # Geo status
@@ -1098,44 +1091,6 @@ class ProxyInstance:
             "verified": False,
         }
         self._init_geo_from_url()
-
-        # UI references (when tab is active in view)
-        self.frame: Optional[tk.Frame] = None
-        self.url_entry: Optional[tk.Entry] = None
-        self.host_entry: Optional[tk.Entry] = None
-        self.port_entry: Optional[tk.Entry] = None
-        self.status_dot: Optional[tk.Label] = None
-        self.status_label: Optional[tk.Label] = None
-        self.toggle_btn: Optional[tk.Button] = None
-        self.log_text: Optional[scrolledtext.ScrolledText] = None
-        self.geo_card_label: Optional[tk.Label] = None
-        self.eye_btn: Optional[tk.Button] = None
-        self._url_revealed = False
-
-        # Protocol & Upstream UI
-        self.proto_var: Optional[tk.StringVar] = None
-        self.vless_container: Optional[tk.Frame] = None
-        self.socks_container: Optional[tk.Frame] = None
-        self.socks_summary_lbl: Optional[tk.Label] = None
-        self.wireguard_container: Optional[tk.Frame] = None
-        self.wireguard_summary_lbl: Optional[tk.Label] = None
-        self.amneziawg_container: Optional[tk.Frame] = None
-        self.amneziawg_summary_lbl: Optional[tk.Label] = None
-        self.openvpn_container: Optional[tk.Frame] = None
-        self.openvpn_summary_lbl: Optional[tk.Label] = None
-
-        # Killswitch state & UI
-        self.killswitch_var: Optional[tk.BooleanVar] = None
-        self.ks_badge: Optional[tk.Label] = None
-
-        # Name & Order UI references
-        self.name_label: Optional[tk.Label] = None
-        self.order_label: Optional[tk.Label] = None
-
-        # Group selector (Proxies tab)
-        self.group_menu_btn: Optional[tk.Menubutton] = None
-        self.group_menu: Optional[tk.Menu] = None
-        self._group_menu_vars: dict[str, tk.BooleanVar] = {}
 
         # Reconnect state
         #: True once the proxy was started (or adopted) and until the user stops it
@@ -1175,15 +1130,6 @@ class ProxyInstance:
         self._awg_verify_gen: int = 0
         self._awg_tun_bypass_applied: Optional[bool] = None
 
-        # Flags: System_Proxy & Work_Proxy & TelegramProxy
-        self.system_proxy_var: Optional[tk.BooleanVar] = None
-        self.work_proxy_var: Optional[tk.BooleanVar] = None
-        self.telegram_proxy_var: Optional[tk.BooleanVar] = None
-        self.bridge_node_var: Optional[tk.BooleanVar] = None
-        self.on_bridge_var: Optional[tk.BooleanVar] = None
-        self.onbridge_chain_var: Optional[tk.BooleanVar] = None
-
-
         # Ensure port 1015 / 1016 / 1030 defaults
         _, port = self.get_listen()
         if str(port) == "1015":
@@ -1211,8 +1157,6 @@ class ProxyInstance:
 
     def is_system_proxy(self) -> bool:
         """Check if instance is flagged as System_Proxy."""
-        if self.system_proxy_var is not None:
-            return bool(self.system_proxy_var.get())
         if "system_proxy" in self.cfg:
             return bool(self.cfg["system_proxy"])
         if "System_Proxy" in self.cfg:
@@ -1222,8 +1166,6 @@ class ProxyInstance:
 
     def is_work_proxy(self) -> bool:
         """Check if instance is flagged as Work_Proxy."""
-        if self.work_proxy_var is not None:
-            return bool(self.work_proxy_var.get())
         if "work_proxy" in self.cfg:
             return bool(self.cfg["work_proxy"])
         if "Work_Proxy" in self.cfg:
@@ -1235,13 +1177,12 @@ class ProxyInstance:
         """Dynamically set System_Proxy flag and persist."""
         b = bool(val)
         if not b and self._route_lock_reason():
-            messagebox.showerror("vless2socks", self._route_lock_reason())
+            reason = self._route_lock_reason()
+            self._log(f"⚠️ {reason}")
             self.app.update_overview_card(self)
             return
         self.cfg["system_proxy"] = b
         self.cfg["System_Proxy"] = b
-        if self.system_proxy_var is not None:
-            self.system_proxy_var.set(b)
         self.app.save_all()
         self.app.update_overview_card(self)
 
@@ -1250,23 +1191,9 @@ class ProxyInstance:
         b = bool(val)
         self.cfg["work_proxy"] = b
         self.cfg["Work_Proxy"] = b
-        if self.work_proxy_var is not None:
-            self.work_proxy_var.set(b)
         self.app.save_all()
         self.app.update_overview_card(self)
 
-    def _on_system_proxy_toggled(self) -> None:
-        val = bool(self.system_proxy_var.get() if self.system_proxy_var else False)
-        if not val and self._route_lock_reason():
-            self.system_proxy_var.set(True)          # a pinned node keeps its flag (I4)
-            messagebox.showerror("vless2socks", self._route_lock_reason())
-            return
-        self.cfg["system_proxy"] = val
-        self.cfg["System_Proxy"] = val
-        if hasattr(self, "claude_info_lbl") and self.claude_info_lbl:
-            self.refresh_route_lock()
-        self.app.save_all()
-        self.app.update_overview_card(self)
 
     def _route_lock_reason(self) -> str:
         """'' when the node's route may change; otherwise why not: a mod protects it (node tag ``protected``,
@@ -1274,78 +1201,9 @@ class ProxyInstance:
         reason = getattr(self.app, "_node_lock_reason", None)
         return reason(self) if callable(reason) else ""
 
-    def _confirm_pinned_url_change(self, new_url: str) -> bool:
-        """SYSTEM_PROFILE_SPEC.md 7.9: a new vless link of a protected node changes its exit IP (and the exit
-        IP of what a mod pinned to it) - ask first. True: go on with new_url; False: the old link is put back
-        in the field and stays. Free nodes, or an unchanged link, pass without a question."""
-        old_url = str(self.cfg.get("url", "")).strip()
-        new_url = (new_url or "").strip()
-        reason = self._route_lock_reason() if old_url and new_url != old_url else ""
-        if not reason:
-            return True
-        if threading.current_thread() is not threading.main_thread():
-            return False                 # no dialogs off the GUI thread: keep the saved link
-        ok = messagebox.askyesno(
-            t("node_ip_change_title"),
-            t("node_ip_change_warn", name=self.get_display_name(), reason=reason),
-            icon=messagebox.WARNING, parent=self.app,
-        )
-        if ok:
-            self._log(f"🧩 [Node] new vless link of a protected node: exit IP will change ({reason})")
-            return True
-        if self.url_entry is not None:
-            try:
-                self.url_entry.delete(0, tk.END)
-                self.url_entry.insert(0, old_url)
-            except Exception:
-                pass
-        return False
-
-    def refresh_route_lock(self) -> None:
-        """A protected node (a mod's node tag, e.g. pinned to a SystemProfile - SPEC I4, 7.9) keeps its route:
-        host, port and the System_Proxy flag are read-only in its tab (and typed values go back to the saved
-        ones); the node's label line from the mods' tags follows."""
-        locked = bool(self._route_lock_reason())
-        if locked:
-            h, p = self.get_listen()
-            for entry, value in ((self.host_entry, h), (self.port_entry, p)):
-                if entry is not None:
-                    try:
-                        entry.config(state=tk.NORMAL)
-                        entry.delete(0, tk.END)
-                        entry.insert(0, value)
-                    except tk.TclError:
-                        pass
-        for w in (self.host_entry, self.port_entry, getattr(self, "sp_chk", None)):
-            if w is not None:
-                try:
-                    w.config(state=tk.DISABLED if locked else tk.NORMAL)
-                except tk.TclError:
-                    pass
-        lbl = getattr(self, "claude_info_lbl", None)
-        label = getattr(self.app, "_node_tag_label", None)
-        if lbl is not None and callable(label):
-            text, color = label(self)
-            try:
-                lbl.config(text=text, fg=color)
-                if text and not lbl.winfo_manager():
-                    lbl.pack(side=tk.LEFT, padx=(0, 12), after=self.sp_chk)
-                elif not text and lbl.winfo_manager():
-                    lbl.pack_forget()
-            except (tk.TclError, AttributeError):
-                pass
-
-    def _on_work_proxy_toggled(self) -> None:
-        val = bool(self.work_proxy_var.get() if self.work_proxy_var else False)
-        self.cfg["work_proxy"] = val
-        self.cfg["Work_Proxy"] = val
-        self.app.save_all()
-        self.app.update_overview_card(self)
 
     def is_telegram_proxy(self) -> bool:
         """Check if instance is flagged as TelegramProxy."""
-        if self.telegram_proxy_var is not None:
-            return bool(self.telegram_proxy_var.get())
         if "telegram_proxy" in self.cfg:
             return bool(self.cfg["telegram_proxy"])
         if "TelegramProxy" in self.cfg:
@@ -1372,26 +1230,12 @@ class ProxyInstance:
         b = bool(val)
         self.cfg["telegram_proxy"] = b
         self.cfg["TelegramProxy"] = b
-        if self.telegram_proxy_var is not None:
-            self.telegram_proxy_var.set(b)
         self.app.save_all()
         if hasattr(self.app, "_update_telegram_dispatcher_pool"):
             self.app._update_telegram_dispatcher_pool()
         if hasattr(self.app, "watcher_refresh"):
             self.app.watcher_refresh()
         self.app.update_overview_card(self)
-
-    def _on_telegram_proxy_toggled(self) -> None:
-        val = bool(self.telegram_proxy_var.get() if self.telegram_proxy_var else False)
-        self.cfg["telegram_proxy"] = val
-        self.cfg["TelegramProxy"] = val
-        self.app.save_all()
-        if hasattr(self.app, "_update_telegram_dispatcher_pool"):
-            self.app._update_telegram_dispatcher_pool()
-        if hasattr(self.app, "watcher_refresh"):
-            self.app.watcher_refresh()
-        self.app.update_overview_card(self)
-
 
 
     def get_order(self) -> float:
@@ -1432,14 +1276,7 @@ class ProxyInstance:
         self.app.save_all()
         self.app.update_overview_card(self)
         self.app.refresh_current_page_tabs()
-        if self.name_label and self.name_label.winfo_exists():
-            self.name_label.config(text=self.get_display_name())
 
-    def prompt_rename(self) -> None:
-        self.app.prompt_rename_proxy(self)
-
-    def prompt_reorder(self) -> None:
-        self.app.prompt_reorder_proxy(self)
 
     def get_group_ids(self, known_ids: Optional[set[str]] = None) -> list[str]:
         """Ids of the groups this proxy is in (empty list = Unsorted)."""
@@ -1457,7 +1294,6 @@ class ProxyInstance:
         if changed:
             self.app.save_all()
             self.app.refresh_overview()
-        self._sync_group_selector()
 
     def clear_groups(self) -> None:
         """Take the proxy out of every group (it becomes Unsorted)."""
@@ -1465,43 +1301,7 @@ class ProxyInstance:
             proxy_groups.set_group_ids(self.cfg, [])
             self.app.save_all()
             self.app.refresh_overview()
-        self._sync_group_selector()
 
-    def _sync_group_selector(self) -> None:
-        """Refresh the Proxies-tab group menu: its title and one checkbox per group."""
-        btn = getattr(self, "group_menu_btn", None)
-        if btn is None:
-            return
-        try:
-            if not btn.winfo_exists():
-                return
-        except Exception:
-            return
-        groups = proxy_groups.load_groups()
-        member_of = set(self.get_group_ids({g["id"] for g in groups}))
-        names = [g["name"] for g in groups if g["id"] in member_of]
-        btn.config(text=(f"📁 {', '.join(names)}" if names else f"📂 {t('group_unsorted')}") + "  ▾")
-
-        menu = self.group_menu
-        menu.delete(0, tk.END)
-        self._group_menu_vars = {}
-        for g in groups:
-            var = tk.BooleanVar(value=g["id"] in member_of)
-            self._group_menu_vars[g["id"]] = var
-            menu.add_checkbutton(
-                label=g["name"], variable=var,
-                command=lambda gid=g["id"], v=var: self.set_group_membership(gid, bool(v.get())),
-            )
-        if groups:
-            menu.add_separator()
-        menu.add_command(label=f"📂 {t('group_menu_clear')}", command=self.clear_groups)
-        menu.add_command(label=t("group_menu_new"), command=self._create_group_from_tab)
-
-    def _create_group_from_tab(self) -> None:
-        group = self.app.prompt_new_group(self.app, suggested=self.app.suggest_group_name())
-        if group is not None:
-            self.app.on_groups_changed()
-            self.set_group_membership(group["id"], True)
 
     def _cancel_reconnect(self):
         if self._reconnect_timer_id:
@@ -1580,527 +1380,6 @@ class ProxyInstance:
         except ValueError:
             return 11081
 
-    def build_tab_ui(self, parent: ttk.Notebook) -> tk.Frame:
-        """Build the Tkinter frame for this instance tab."""
-        bg = C["bg"]
-        fg = C["text"]
-        px = 12
-
-        self.frame = tk.Frame(parent, bg=bg)
-
-        # 1. Top Panel: Status + Toggle + Close
-        top = tk.Frame(self.frame, bg=bg)
-        top.pack(fill=tk.X, padx=px, pady=(10, 4))
-
-        self.status_dot = tk.Label(top, text="●", font=("Segoe UI", 16), fg=C["red"], bg=bg)
-        self.status_dot.pack(side=tk.LEFT, padx=(0, 6))
-
-        self.status_label = tk.Label(
-            top, text=t("status_stopped"), font=("Segoe UI", 11, "bold"), fg=fg, bg=bg
-        )
-        self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        self.toggle_btn = tk.Button(
-            top, text=t("btn_on"), font=("Segoe UI", 10, "bold"),
-            bg=MAC["control"], fg=MAC["start_fg"], activebackground=MAC["control_hi"],
-            activeforeground=MAC["start_fg"],
-            relief=tk.FLAT, padx=14, pady=3, command=self.toggle_async,
-        )
-        self.toggle_btn.pack(side=tk.RIGHT, padx=(8, 0))
-
-        close_btn = tk.Button(
-            top, text="✕", font=("Segoe UI", 9, "bold"),
-            bg=C["overlay"], fg=C["red"], activebackground=C["hover"],
-            relief=tk.FLAT, padx=8, pady=2, command=self.close_instance,
-        )
-        close_btn.pack(side=tk.RIGHT, padx=(4, 0))
-
-        # 1.5. Name & Order Bar inside Proxy Tab
-        name_bar = tk.Frame(self.frame, bg=bg)
-        name_bar.pack(fill=tk.X, padx=px, pady=(2, 4))
-
-        tk.Label(name_bar, text=t("lbl_proxy_name"), font=("Segoe UI", 9), fg=C["subtext"], bg=bg).pack(side=tk.LEFT, padx=(0, 4))
-        self.name_label = tk.Label(name_bar, text=self.get_display_name(), font=("Segoe UI", 10, "bold"), fg=fg, bg=bg)
-        self.name_label.pack(side=tk.LEFT, padx=(0, 4))
-        tk.Button(
-            name_bar, text="✎", font=("Segoe UI", 9),
-            bg=bg, fg=C["subtext"], activebackground=C["hover"], activeforeground=C["text"],
-            relief=tk.FLAT, bd=0, padx=4, pady=0, cursor="hand2",
-            command=self.prompt_rename
-        ).pack(side=tk.LEFT, padx=(0, 14))
-
-        tk.Label(name_bar, text=t("lbl_proxy_order"), font=("Segoe UI", 9), fg=C["subtext"], bg=bg).pack(side=tk.LEFT, padx=(0, 4))
-        self.order_label = tk.Label(name_bar, text=f"#{format_order(self.get_order())}", font=("Consolas", 10, "bold"), fg=C["blue"], bg=bg)
-        self.order_label.pack(side=tk.LEFT, padx=(0, 4))
-        tk.Button(
-            name_bar, text="🔢", font=("Segoe UI", 9),
-            bg=bg, fg=C["subtext"], activebackground=C["hover"], activeforeground=C["text"],
-            relief=tk.FLAT, bd=0, padx=4, pady=0, cursor="hand2",
-            command=self.prompt_reorder
-        ).pack(side=tk.LEFT)
-
-        # 2. Geo IP & Country Zone Card
-        geo_box = tk.Frame(self.frame, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        geo_box.pack(fill=tk.X, padx=px, pady=4)
-
-        geo_left = tk.Frame(geo_box, bg=C["card"])
-        geo_left.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8, pady=6)
-
-        tk.Label(
-            geo_left, text=t("lbl_geo_zone"), font=("Segoe UI", 9, "bold"),
-            fg=C["blue"], bg=C["card"]
-        ).pack(anchor="w")
-
-        self.geo_card_label = tk.Label(
-            geo_left, text=self._format_geo_text(), font=("Segoe UI", 10),
-            fg=C["text"], bg=C["card"]
-        )
-        self.geo_card_label.pack(anchor="w", pady=(2, 0))
-        # IP history line (16): globe (green - confirmed in this run), last confirmed IP, date, stable days
-        ip_row = tk.Frame(geo_left, bg=C["card"])
-        ip_row.pack(anchor="w", pady=(2, 0))
-        # click on the globe: the manual check of this node (globe_check.py; wheel while it runs, red 2 s on failure)
-        self.ip_globe_label = globe_check.GlobeCanvas(ip_row, bg=C["card"], fg=C["muted"], font=("Segoe UI", 10),
-                                                      spin_color=C["blue"],
-                                                      on_click=lambda: self.app._globe_check_node(self))
-        self.ip_globe_label.pack(side=tk.LEFT)
-        Tooltip(self.ip_globe_label.widget, t("globe_check_tip"))
-        self.ip_history_label = tk.Label(ip_row, text="", font=("Segoe UI", 9), fg=C["subtext"], bg=C["card"],
-                                         cursor="hand2")
-        self.ip_history_label.pack(side=tk.LEFT, padx=(4, 0))
-        self.ip_history_label.bind("<Button-1>", lambda e: self.app.copy_proxy_ip(self))   # click copies the IP
-        self.refresh_ip_labels()
-
-        check_geo_btn = tk.Button(
-            geo_box, text=t("btn_check_geo"), font=("Segoe UI", 9),
-            bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
-            relief=tk.FLAT, padx=10, pady=3, command=self.check_geo_now,
-        )
-        check_geo_btn.pack(side=tk.RIGHT, padx=8, pady=6)
-        tk.Button(
-            geo_box, text=t("btn_ip_history"), font=("Segoe UI", 9),
-            bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
-            relief=tk.FLAT, padx=10, pady=3, command=lambda: IpHistoryDialog(self.app, self),
-        ).pack(side=tk.RIGHT, padx=(8, 0), pady=6)
-
-        # 3. Network Settings (Host / Port / Free Port)
-        settings = tk.Frame(self.frame, bg=bg)
-        settings.pack(fill=tk.X, padx=px, pady=4)
-
-        tk.Label(settings, text=t("lbl_host"), font=("Segoe UI", 9), fg=C["subtext"], bg=bg).grid(row=0, column=0, sticky="w", padx=(0, 4))
-        self.host_entry = tk.Entry(
-            settings, font=("Consolas", 10), width=15,
-            bg=C["overlay"], fg=fg, insertbackground=fg, relief=tk.FLAT, borderwidth=3,
-        )
-        self.host_entry.grid(row=0, column=1, sticky="w", padx=(0, 12))
-        h, p = self.get_listen()
-        self.host_entry.insert(0, h)
-        attach_clipboard_and_context_menu(self.host_entry)
-
-        tk.Label(settings, text=t("lbl_port"), font=("Segoe UI", 9), fg=C["subtext"], bg=bg).grid(row=0, column=2, sticky="w", padx=(0, 4))
-        self.port_entry = tk.Entry(
-            settings, font=("Consolas", 10), width=7,
-            bg=C["overlay"], fg=fg, insertbackground=fg, relief=tk.FLAT, borderwidth=3,
-        )
-        self.port_entry.grid(row=0, column=3, sticky="w")
-        self.port_entry.insert(0, p)
-        attach_clipboard_and_context_menu(self.port_entry)
-
-        free_port_btn = tk.Button(
-            settings, text=t("btn_free_port"), font=("Segoe UI", 9),
-            bg=C["overlay"], fg=C["yellow"], activebackground=C["hover"],
-            relief=tk.FLAT, padx=8, pady=2, command=self.free_port,
-        )
-        free_port_btn.grid(row=0, column=4, sticky="w", padx=(10, 0))
-
-        # 3.5. Killswitch & IP Leak Protection
-        ks_frame = tk.Frame(self.frame, bg=bg)
-        ks_frame.pack(fill=tk.X, padx=px, pady=(2, 4))
-
-        default_ks = True if str(p) == "1015" else False
-        self.killswitch_var = tk.BooleanVar(value=bool(self.cfg.get("killswitch", default_ks)))
-
-        ks_chk = tk.Checkbutton(
-            ks_frame, text=f" {t('lbl_killswitch')}", variable=self.killswitch_var,
-            font=("Segoe UI", 9, "bold"), fg=C["text"], bg=bg,
-            selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
-            command=self._on_killswitch_toggled,
-        )
-        ks_chk.pack(side=tk.LEFT)
-
-        self.ks_badge = tk.Label(
-            ks_frame,
-            text=f"[{t('ks_active')}]" if self.killswitch_var.get() else f"[{t('ks_off')}]",
-            font=("Segoe UI", 8, "bold"),
-            fg=C["green"] if self.killswitch_var.get() else C["muted"],
-            bg=bg,
-        )
-        self.ks_badge.pack(side=tk.LEFT, padx=(6, 12))
-
-        verify_ks_btn = tk.Button(
-            ks_frame, text=t("btn_verify_leak"), font=("Segoe UI", 8),
-            bg=C["overlay"], fg=C["subtext"], activebackground=C["hover"], activeforeground=C["text"],
-            relief=tk.FLAT, padx=8, pady=1, command=lambda: self.verify_killswitch(manual=True),
-        )
-        verify_ks_btn.pack(side=tk.LEFT)
-
-        # 3.6. Proxy Role Flags: System_Proxy, Work_Proxy
-        flags_frame = tk.Frame(self.frame, bg=bg)
-        flags_frame.pack(fill=tk.X, padx=px, pady=(2, 4))
-
-        tk.Label(
-            flags_frame, text=t("lbl_proxy_flags"), font=("Segoe UI", 9, "bold"),
-            fg=C["subtext"], bg=bg
-        ).pack(side=tk.LEFT, padx=(0, 8))
-
-        self.system_proxy_var = tk.BooleanVar(value=self.is_system_proxy())
-        sp_chk = tk.Checkbutton(
-            flags_frame, text=f" {t('lbl_system_proxy')}", variable=self.system_proxy_var,
-            font=("Segoe UI", 9, "bold"), fg=C["yellow"], bg=bg,
-            selectcolor=C["card"], activebackground=bg, activeforeground=C["yellow"],
-            command=self._on_system_proxy_toggled,
-        )
-        sp_chk.pack(side=tk.LEFT, padx=(0, 12))
-        self.sp_chk = sp_chk
-
-        # the node's label from the mods' node tags (e.g. its SystemProfile, SPEC 8.3), shown by
-        # refresh_route_lock below when a mod labels the node
-        self.claude_info_lbl = tk.Label(flags_frame, text="", font=("Segoe UI", 9, "bold"), fg=C["subtext"], bg=bg)
-        self.refresh_route_lock()
-
-        self.work_proxy_var = tk.BooleanVar(value=self.is_work_proxy())
-        wp_chk = tk.Checkbutton(
-            flags_frame, text=f" {t('lbl_work_proxy')}", variable=self.work_proxy_var,
-            font=("Segoe UI", 9, "bold"), fg=C["teal"], bg=bg,
-            selectcolor=C["card"], activebackground=bg, activeforeground=C["teal"],
-            command=self._on_work_proxy_toggled,
-        )
-        wp_chk.pack(side=tk.LEFT, padx=(0, 12))
-
-        self.telegram_proxy_var = tk.BooleanVar(value=self.is_telegram_proxy())
-        tp_chk = tk.Checkbutton(
-            flags_frame, text=f" {t('lbl_telegram_proxy')}", variable=self.telegram_proxy_var,
-            font=("Segoe UI", 9, "bold"), fg=C["peach"], bg=bg,
-            selectcolor=C["card"], activebackground=bg, activeforeground=C["peach"],
-            command=self._on_telegram_proxy_toggled,
-        )
-        tp_chk.pack(side=tk.LEFT, padx=(0, 12))
-
-        # 3.6. Bridge (other proxies may go through this one) / On-Bridge (go through a bridge) - 15
-        self.bridge_node_var = tk.BooleanVar(value=self.is_bridge_node())
-        tk.Checkbutton(
-            flags_frame, text=f" 🌉 {t('lbl_bridge')}", variable=self.bridge_node_var,
-            font=("Segoe UI", 9, "bold"), fg=C["blue"], bg=bg,
-            selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
-            command=lambda: self.set_bridge_node(bool(self.bridge_node_var.get())),
-        ).pack(side=tk.LEFT, padx=(0, 12))
-        # On-Bridge via the node's own service chain (stage 2); the classic "↪ On-Bridge" (set_on_bridge) stays in
-        # the code for a roll back, not in the UI
-        self.onbridge_chain_var = tk.BooleanVar(value=self.has_onbridge_chain())
-        ob_why = self.onbridge_refusal()
-        ob_chk = tk.Checkbutton(
-            flags_frame, text=f" ⛓ {t('lbl_onbridge_chain')}", variable=self.onbridge_chain_var,
-            font=("Segoe UI", 9, "bold"), fg=C["blue"], bg=bg,
-            selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
-            state=tk.DISABLED if ob_why and not self.has_onbridge_chain() else tk.NORMAL,
-            command=lambda: self.app._onbridge_set_many([self], bool(self.onbridge_chain_var.get())),
-        )
-        ob_chk.pack(side=tk.LEFT, padx=(0, 12))
-        if ob_why:                                  # OpenVPN: On-Bridge is not available (15.8 A3) - say why
-            Tooltip(ob_chk, ob_why)
-        # the node rides a chain (exit node of the mod "Цепочки"): "⛓ On-Bridge · <chain>", a click opens it;
-        # its service chain: "→ <bridge now> :<port>", a click opens the bridge setup
-        self.chain_bridge_label = tk.Label(flags_frame, text="", font=("Segoe UI", 9, "bold"), fg=C["blue"],
-                                           bg=bg, cursor="hand2")
-        self.chain_bridge_label.bind("<Button-1>", lambda _e: self._open_my_chain())
-        self._chain_bridge_tip = Tooltip(self.chain_bridge_label, "")
-        self.refresh_chain_bridge_label()
-
-        # 3.7. Group membership
-        group_frame = tk.Frame(self.frame, bg=bg)
-        group_frame.pack(fill=tk.X, padx=px, pady=(2, 4))
-
-        tk.Label(
-            group_frame, text=t("lbl_group"), font=("Segoe UI", 9, "bold"),
-            fg=C["subtext"], bg=bg
-        ).pack(side=tk.LEFT, padx=(0, 8))
-
-        # A proxy can be in several groups: a menu of checkboxes, not a single choice
-        self.group_menu_btn = tk.Menubutton(
-            group_frame, text="", font=("Segoe UI", 9, "bold"), relief=tk.FLAT,
-            bg=C["overlay"], fg=C["text"], activebackground=C["hover"], activeforeground=C["blue"],
-            padx=10, pady=3, cursor="hand2", anchor="w",
-        )
-        self.group_menu = tk.Menu(
-            self.group_menu_btn, tearoff=0, bg=C["surface"], fg=C["text"],
-            activebackground=C["hover"], activeforeground=C["blue"], font=("Segoe UI", 9),
-            selectcolor=MENU_CHECK_COLOR,
-        )
-        self.group_menu_btn.config(menu=self.group_menu)
-        self.group_menu_btn.pack(side=tk.LEFT)
-        self._sync_group_selector()
-
-        # 4. Upstream Protocol & Server Configuration
-        proto_frame = tk.Frame(self.frame, bg=bg)
-        proto_frame.pack(fill=tk.X, padx=px, pady=4)
-
-        # Protocol selector row
-        proto_row = tk.Frame(proto_frame, bg=bg)
-        proto_row.pack(fill=tk.X, pady=(0, 4))
-
-        tk.Label(
-            proto_row, text=t("lbl_protocol"), font=("Segoe UI", 9, "bold"),
-            fg=C["subtext"], bg=bg
-        ).pack(side=tk.LEFT, padx=(0, 10))
-
-        current_url = self.cfg.get("url", "").strip()
-        is_socks = current_url.startswith(("socks5://", "socks://"))
-        is_wg = current_url.startswith(("wireguard://", "wg://")) or self.cfg.get("protocol") in ("wireguard", "wg")
-        is_ovpn = current_url.startswith(("openvpn://", "ovpn://"))
-        is_awg = current_url.startswith(AWG_SCHEMES)
-        initial_proto = "openvpn" if is_ovpn else ("amneziawg" if is_awg else ("wireguard" if is_wg else ("socks5" if is_socks else "vless")))
-        self.proto_var = tk.StringVar(value=initial_proto)
-
-        rb_vless = tk.Radiobutton(
-            proto_row, text=t("proto_vless"), variable=self.proto_var, value="vless",
-            font=("Segoe UI", 9, "bold"), fg=C["text"], bg=bg,
-            selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
-            command=self._on_proto_changed,
-        )
-        rb_vless.pack(side=tk.LEFT, padx=(0, 14))
-
-        rb_socks = tk.Radiobutton(
-            proto_row, text=t("proto_socks5"), variable=self.proto_var, value="socks5",
-            font=("Segoe UI", 9, "bold"), fg=C["text"], bg=bg,
-            selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
-            command=self._on_proto_changed,
-        )
-        rb_socks.pack(side=tk.LEFT, padx=(0, 14))
-
-        rb_wg = tk.Radiobutton(
-            proto_row, text=t("proto_wireguard"), variable=self.proto_var, value="wireguard",
-            font=("Segoe UI", 9, "bold"), fg=C["text"], bg=bg,
-            selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
-            command=self._on_proto_changed,
-        )
-        rb_wg.pack(side=tk.LEFT, padx=(0, 14))
-
-        rb_awg = tk.Radiobutton(
-            proto_row, text=t("proto_amneziawg"), variable=self.proto_var, value="amneziawg",
-            font=("Segoe UI", 9, "bold"), fg=C["text"], bg=bg,
-            selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
-            command=self._on_proto_changed,
-        )
-        rb_awg.pack(side=tk.LEFT, padx=(0, 14))
-
-        rb_ovpn = tk.Radiobutton(
-            proto_row, text=t("proto_openvpn"), variable=self.proto_var, value="openvpn",
-            font=("Segoe UI", 9, "bold"), fg=C["text"], bg=bg,
-            selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"],
-            command=self._on_proto_changed,
-        )
-        rb_ovpn.pack(side=tk.LEFT)
-
-        # VLESS Container
-        self.vless_container = tk.Frame(proto_frame, bg=bg)
-        url_header = tk.Frame(self.vless_container, bg=bg)
-        url_header.pack(fill=tk.X)
-        tk.Label(url_header, text=t("lbl_vless_url"), font=("Segoe UI", 9, "bold"), fg=C["subtext"], bg=bg).pack(side=tk.LEFT)
-
-        input_row = tk.Frame(self.vless_container, bg=bg)
-        input_row.pack(fill=tk.X, pady=(2, 4))
-
-        self.url_entry = tk.Entry(
-            input_row, font=("Consolas", 9),
-            bg=C["overlay"], fg=fg, insertbackground=fg,
-            relief=tk.FLAT, borderwidth=5, show="•",
-        )
-        self.url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
-        self.url_entry.insert(0, current_url if (not is_socks and not is_wg and not is_ovpn) else "")
-        attach_clipboard_and_context_menu(self.url_entry)
-
-        self.eye_btn = tk.Button(
-            input_row, text="👁️", font=("Segoe UI", 10),
-            bg=C["overlay"], fg=fg, activebackground=C["hover"],
-            relief=tk.FLAT, padx=8, pady=2, command=self.toggle_url_visibility,
-        )
-        self.eye_btn.pack(side=tk.LEFT, padx=(0, 4))
-
-        copy_btn = tk.Button(
-            input_row, text="📋", font=("Segoe UI", 10),
-            bg=C["overlay"], fg=fg, activebackground=C["hover"],
-            relief=tk.FLAT, padx=8, pady=2, command=self.copy_url,
-        )
-        copy_btn.pack(side=tk.LEFT)
-
-        # SOCKS5 Container
-        self.socks_container = tk.Frame(proto_frame, bg=bg)
-
-        socks_card = tk.Frame(self.socks_container, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        socks_card.pack(fill=tk.X, pady=(2, 4))
-
-        socks_info = tk.Frame(socks_card, bg=C["card"])
-        socks_info.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=10, pady=8)
-
-        tk.Label(
-            socks_info, text=t("lbl_socks_summary"), font=("Segoe UI", 9, "bold"),
-            fg=C["blue"], bg=C["card"]
-        ).pack(anchor="w")
-
-        self.socks_summary_lbl = tk.Label(
-            socks_info, text=self._format_socks_summary(), font=("Consolas", 9),
-            fg=C["text"], bg=C["card"], justify=tk.LEFT, wraplength=480
-        )
-        self.socks_summary_lbl.pack(anchor="w", pady=(2, 0))
-
-        socks_btns = tk.Frame(socks_card, bg=C["card"])
-        socks_btns.pack(side=tk.RIGHT, padx=8, pady=8)
-
-        edit_socks_btn = tk.Button(
-            socks_btns, text=t("btn_edit_socks"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
-            relief=tk.FLAT, padx=10, pady=4, command=self.open_socks_dialog,
-        )
-        edit_socks_btn.pack(side=tk.LEFT, padx=(0, 6))
-
-        socks_copy_btn = tk.Button(
-            socks_btns, text="📋", font=("Segoe UI", 10),
-            bg=C["overlay"], fg=fg, activebackground=C["hover"],
-            relief=tk.FLAT, padx=8, pady=3, command=self.copy_url,
-        )
-        socks_copy_btn.pack(side=tk.LEFT)
-
-        # WireGuard Container
-        self.wireguard_container = tk.Frame(proto_frame, bg=bg)
-
-        wg_card = tk.Frame(self.wireguard_container, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        wg_card.pack(fill=tk.X, pady=(2, 4))
-
-        wg_info = tk.Frame(wg_card, bg=C["card"])
-        wg_info.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=10, pady=8)
-
-        tk.Label(
-            wg_info, text=t("lbl_wireguard_summary"), font=("Segoe UI", 9, "bold"),
-            fg=C["blue"], bg=C["card"]
-        ).pack(anchor="w")
-
-        self.wireguard_summary_lbl = tk.Label(
-            wg_info, text=self._format_wireguard_summary(), font=("Consolas", 9),
-            fg=C["text"], bg=C["card"], justify=tk.LEFT, wraplength=480
-        )
-        self.wireguard_summary_lbl.pack(anchor="w", pady=(2, 0))
-
-        wg_btns = tk.Frame(wg_card, bg=C["card"])
-        wg_btns.pack(side=tk.RIGHT, padx=8, pady=8)
-
-        edit_wg_btn = tk.Button(
-            wg_btns, text=t("btn_edit_wireguard"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
-            relief=tk.FLAT, padx=10, pady=4, command=self.open_wireguard_dialog,
-        )
-        edit_wg_btn.pack(side=tk.LEFT, padx=(0, 6))
-
-        wg_copy_btn = tk.Button(
-            wg_btns, text="📋", font=("Segoe UI", 10),
-            bg=C["overlay"], fg=fg, activebackground=C["hover"],
-            relief=tk.FLAT, padx=8, pady=3, command=self.copy_url,
-        )
-        wg_copy_btn.pack(side=tk.LEFT)
-
-        # AmneziaWG Container: the WireGuard card, own summary and dialog with obfuscation params
-        self.amneziawg_container = tk.Frame(proto_frame, bg=bg)
-        awg_card = tk.Frame(self.amneziawg_container, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        awg_card.pack(fill=tk.X, pady=(2, 4))
-        awg_info = tk.Frame(awg_card, bg=C["card"])
-        awg_info.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=10, pady=8)
-        tk.Label(
-            awg_info, text=t("lbl_amneziawg_summary"), font=("Segoe UI", 9, "bold"),
-            fg=C["blue"], bg=C["card"]
-        ).pack(anchor="w")
-        self.amneziawg_summary_lbl = tk.Label(
-            awg_info, text=self._format_amneziawg_summary(), font=("Consolas", 9),
-            fg=C["text"], bg=C["card"], justify=tk.LEFT, wraplength=480
-        )
-        self.amneziawg_summary_lbl.pack(anchor="w", pady=(2, 0))
-        awg_btns = tk.Frame(awg_card, bg=C["card"])
-        awg_btns.pack(side=tk.RIGHT, padx=8, pady=8)
-        tk.Button(
-            awg_btns, text=t("btn_edit_amneziawg"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
-            relief=tk.FLAT, padx=10, pady=4, command=self.open_amneziawg_dialog,
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        tk.Button(
-            awg_btns, text="📋", font=("Segoe UI", 10),
-            bg=C["overlay"], fg=fg, activebackground=C["hover"],
-            relief=tk.FLAT, padx=8, pady=3, command=self.copy_url,
-        ).pack(side=tk.LEFT)
-
-        # OpenVPN Container
-        self.openvpn_container = tk.Frame(proto_frame, bg=bg)
-        ovpn_card = tk.Frame(self.openvpn_container, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        ovpn_card.pack(fill=tk.X, pady=(2, 4))
-        ovpn_info = tk.Frame(ovpn_card, bg=C["card"])
-        ovpn_info.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=10, pady=8)
-        tk.Label(
-            ovpn_info, text=t("lbl_openvpn_summary"), font=("Segoe UI", 9, "bold"),
-            fg=C["blue"], bg=C["card"]
-        ).pack(anchor="w")
-        self.openvpn_summary_lbl = tk.Label(
-            ovpn_info, text=openvpn_summary(self.cfg.get("url", "")), font=("Consolas", 9),
-            fg=C["text"], bg=C["card"], justify=tk.LEFT, wraplength=480
-        )
-        self.openvpn_summary_lbl.pack(anchor="w", pady=(2, 0))
-        ovpn_btns = tk.Frame(ovpn_card, bg=C["card"])
-        ovpn_btns.pack(side=tk.RIGHT, padx=8, pady=8)
-        tk.Button(
-            ovpn_btns, text=t("btn_edit_openvpn"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
-            relief=tk.FLAT, padx=10, pady=4, command=self.open_openvpn_dialog,
-        ).pack(side=tk.LEFT)
-
-        # Show active container
-        if initial_proto == "openvpn":
-            self.openvpn_container.pack(fill=tk.X)
-        elif initial_proto == "amneziawg":
-            self.amneziawg_container.pack(fill=tk.X)
-        elif initial_proto == "wireguard":
-            self.wireguard_container.pack(fill=tk.X)
-        elif initial_proto == "socks5":
-            self.socks_container.pack(fill=tk.X)
-        else:
-            self.vless_container.pack(fill=tk.X)
-
-        # Common Save & Apply button
-        apply_btn = tk.Button(
-            proto_frame, text=t("btn_save_apply"), font=("Segoe UI", 9, "bold"),
-            bg=C["hover"], fg=fg, activebackground="#585b70",
-            relief=tk.FLAT, padx=12, pady=3, command=self.apply,
-        )
-        apply_btn.pack(anchor="w", pady=(4, 0))
-
-        # 5. Connection Log
-        sep = tk.Frame(self.frame, height=1, bg=C["border"])
-        sep.pack(fill=tk.X, padx=px, pady=6)
-
-        tk.Label(self.frame, text=t("lbl_log"), font=("Segoe UI", 8), fg=C["muted"], bg=bg).pack(anchor="w", padx=px)
-
-        self.log_text = scrolledtext.ScrolledText(
-            self.frame, font=("Consolas", 9),
-            bg=C["log_bg"], fg=C["log_fg"], insertbackground=C["log_fg"],
-            relief=tk.FLAT, borderwidth=4, state=tk.DISABLED, height=7,
-        )
-        self.log_text.pack(fill=tk.BOTH, expand=True, padx=px, pady=(2, 8))
-
-        # Populate previous logs
-        self.log_text.config(state=tk.NORMAL)
-        for line in self.log_lines:
-            self.log_text.insert(tk.END, line + "\n")
-        self.log_text.see(tk.END)
-        self.log_text.config(state=tk.DISABLED)
-
-        # Restore visual status
-        self._update_status_ui()
-        return self.frame
 
     def _format_geo_text(self) -> str:
         flag = self.geo_info.get("flag", "🌐")
@@ -2127,18 +1406,11 @@ class ProxyInstance:
         except Exception:
             return url
 
-    def _update_socks_summary(self):
-        if self.socks_summary_lbl:
-            self.socks_summary_lbl.config(text=self._format_socks_summary())
 
     def set_killswitch(self, val: bool) -> None:
-        """Turn the killswitch on/off from anywhere (Overview menu, Proxies tab checkbox)."""
-        if self.killswitch_var is not None:
-            self.killswitch_var.set(bool(val))
+        """Turn the killswitch on/off."""
         self._apply_killswitch(bool(val))
 
-    def _on_killswitch_toggled(self):
-        self._apply_killswitch(bool(self.killswitch_var.get() if self.killswitch_var else False))
 
     def set_tun_bypass(self, on: bool) -> None:
         """"Напрямую, мимо TUN" (instances.json "tun_bypass"): while the System TUN is on the node runs
@@ -2157,11 +1429,6 @@ class ProxyInstance:
 
     def _apply_killswitch(self, val: bool) -> None:
         self.cfg["killswitch"] = val
-        if self.ks_badge:
-            self.ks_badge.config(
-                text=f"[{t('ks_active')}]" if val else f"[{t('ks_off')}]",
-                fg=C["green"] if val else C["muted"],
-            )
         self.app.save_all()
         self.app.update_overview_card(self)
         status_msg = f"Killswitch {'АКТИВИРОВАН (весь трафик привязан к прокси, утечки блокируются)' if val else 'ВЫКЛЮЧЕН'}."
@@ -2172,9 +1439,7 @@ class ProxyInstance:
     def verify_killswitch(self, manual: bool = False, sync: bool = False):
         """Active leak verification: compare real ISP IP vs proxy exit IP."""
         if not self.running:
-            if manual:
-                messagebox.showinfo("Killswitch", "Запустите прокси перед проверкой утечки.", parent=self.app)
-            return
+            return None
 
         host, port_str = self.get_listen()
         try:
@@ -2184,12 +1449,9 @@ class ProxyInstance:
 
         def worker():
             from vless2socks.ipcheck import check_ip_leak, is_system_tun_active
-            # A handful at a time: with dozens of killswitch proxies starting together, every
-            # check at once meant a burst of connections and route lookups
             with _LEAK_CHECK_SLOTS:
                 self._log("🛡️ [KILLSWITCH] Проверка защиты от утечек...")
                 is_leak, direct_ip, tunnel_ip, msg = check_ip_leak(host, port)
-                # Looked up here, in the worker: on_done runs on the GUI thread
                 system_tun = is_system_tun_active() if is_leak else False
 
             def on_done():
@@ -2202,25 +1464,13 @@ class ProxyInstance:
                     self.stop_async(callback=lambda *_: self._set_state("error"))
                 elif tunnel_ip and direct_ip and tunnel_ip != direct_ip:
                     self._log(f"✓ [KILLSWITCH SAFE] Реальный IP: {direct_ip} != Выходной IP: {tunnel_ip}. Утечек нет.")
-                    if manual:
-                        messagebox.showinfo(
-                            "Killswitch",
-                            t("killswitch_verified_safe", real_ip=direct_ip, exit_ip=tunnel_ip),
-                            parent=self.app,
-                        )
                 else:
                     self._log(f"ℹ️ [KILLSWITCH] Статус проверки: {msg}")
-                    if manual:
-                        messagebox.showinfo("Killswitch", f"Статус проверки:\n{msg}", parent=self.app)
 
             if sync:
                 on_done()
             else:
-                target = self.frame if self.frame else self.app
-                try:
-                    target.after(0, on_done)
-                except Exception:
-                    on_done()
+                self._dispatch_ui(on_done)
 
         if sync:
             worker()
@@ -2246,9 +1496,6 @@ class ProxyInstance:
         except Exception:
             return url
 
-    def _update_wireguard_summary(self):
-        if self.wireguard_summary_lbl:
-            self.wireguard_summary_lbl.config(text=self._format_wireguard_summary())
 
     def _format_amneziawg_summary(self) -> str:
         url = self.cfg.get("url", "").strip()
@@ -2266,72 +1513,22 @@ class ProxyInstance:
         except Exception:
             return url
 
-    def _update_amneziawg_summary(self):
-        if self.amneziawg_summary_lbl:
-            self.amneziawg_summary_lbl.config(text=self._format_amneziawg_summary())
-
-    def open_openvpn_dialog(self):
-        open_openvpn_dialog(self.app, C, self.cfg, openvpn_profile_dir(ROOT_DIR, self.global_id),
-                            self._apply_openvpn_server)
 
     def _apply_openvpn_server(self, srv) -> None:
         """Use `srv` (vless2socks.url.OpenVPNServer) as this proxy's upstream."""
         self.cfg["url"] = srv.to_url()
         if srv.remark:
             self.cfg["name"] = srv.remark
-        if self.proto_var:
-            self.proto_var.set("openvpn")
-        if self.openvpn_summary_lbl:
-            self.openvpn_summary_lbl.config(text=openvpn_summary(self.cfg["url"]))
         self._init_geo_from_url()
         self.app.save_all()
         self.app.refresh_current_page_tabs()
         self.app.refresh_overview()
         self._log(f"Configured OpenVPN: {srv.describe()}")
 
-    def _show_proto_container(self, val: str) -> None:
-        """Show only the upstream card of protocol `val`."""
-        boxes = {
-            "vless": self.vless_container, "socks5": self.socks_container,
-            "wireguard": self.wireguard_container, "amneziawg": self.amneziawg_container,
-            "openvpn": self.openvpn_container,
-        }
-        for name, box in boxes.items():
-            if box and name != val:
-                box.pack_forget()
-        box = boxes.get(val) or self.vless_container
-        if box:
-            box.pack(fill=tk.X)
-        if val == "wireguard":
-            self._update_wireguard_summary()
-        elif val == "amneziawg":
-            self._update_amneziawg_summary()
-        elif val == "socks5":
-            self._update_socks_summary()
-
-    def _on_proto_changed(self):
-        val = self.proto_var.get() if self.proto_var else "vless"
-        self._show_proto_container(val)
-        curr_url = self.cfg.get("url", "").strip()
-        if val == "openvpn":
-            if not curr_url.startswith(("openvpn://", "ovpn://")):
-                self.open_openvpn_dialog()
-        elif val == "wireguard":
-            if not (curr_url.startswith(("wireguard://", "wg://")) or self.cfg.get("protocol") in ("wireguard", "wg")):
-                self.open_wireguard_dialog()
-        elif val == "amneziawg":
-            if not curr_url.startswith(AWG_SCHEMES):
-                self.open_amneziawg_dialog()
-        elif val == "socks5":
-            if not curr_url.startswith(("socks5://", "socks://")):
-                self.open_socks_dialog()
 
     def _apply_socks_server(self, srv) -> None:
         """Use `srv` (vless2socks.url.SocksServer) as this proxy's SOCKS5 upstream."""
         self.cfg["url"] = srv.to_url()
-        if self.proto_var:
-            self.proto_var.set("socks5")
-        self._update_socks_summary()
         self._init_geo_from_url()
         self.app.save_all()
         self.app.refresh_current_page_tabs()
@@ -2348,783 +1545,6 @@ class ProxyInstance:
         self._apply_socks_server(srv)
         return None
 
-    def open_socks_dialog(self):
-        """"Configure SOCKS5": first a choice - 1) paste a socks5:// link, 2) the field editor."""
-        dlg = tk.Toplevel(self.app)
-        self._socks_choice_dlg = dlg
-        dlg.title(t("dlg_socks_choose_title"))
-        dlg.resizable(False, False)
-        dlg.configure(bg=C["bg"])
-        dlg.transient(self.app)
-        dlg.grab_set()
-
-        # 1. Paste a link
-        grp_link = tk.LabelFrame(
-            dlg, text=f" {t('socks_opt_link')} ", font=("Segoe UI", 9, "bold"),
-            bg=C["bg"], fg=C["text"], bd=1, relief=tk.GROOVE,
-        )
-        grp_link.pack(fill=tk.X, padx=14, pady=(12, 6))
-        tk.Label(grp_link, text=t("socks_opt_link_hint"), font=("Segoe UI", 8), fg=C["subtext"],
-                 bg=C["bg"], justify=tk.LEFT).pack(anchor="w", padx=12, pady=(8, 4))
-        link_ent = tk.Entry(grp_link, font=("Consolas", 10), bg=C["overlay"], fg=C["text"],
-                            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=46)
-        link_ent.pack(fill=tk.X, padx=12, pady=(0, 4))
-        attach_clipboard_and_context_menu(link_ent)
-        self._socks_link_entry = link_ent
-        err_lbl = tk.Label(grp_link, text="", font=("Segoe UI", 8), fg=C["red"], bg=C["bg"],
-                           justify=tk.LEFT, wraplength=440)
-        err_lbl.pack(anchor="w", padx=12)
-        self._socks_link_error = err_lbl
-
-        # grey example while the field is empty and not focused
-        placeholder = SOCKS_LINK_PLACEHOLDER
-        state = {"ph": False}
-
-        def show_placeholder(_e=None):
-            if not link_ent.get():
-                state["ph"] = True
-                link_ent.insert(0, placeholder)
-                link_ent.config(fg=C["muted"])
-
-        def hide_placeholder(_e=None):
-            if state["ph"]:
-                state["ph"] = False
-                link_ent.delete(0, tk.END)
-                link_ent.config(fg=C["text"])
-
-        def link_text() -> str:
-            text = link_ent.get()
-            if state["ph"]:
-                # text added next to the example without clearing it first: drop the example
-                return text.replace(placeholder, "", 1).strip() if text != placeholder else ""
-            return text
-
-        # any way of starting to type or paste removes the example first (a paste from the
-        # right-click menu does not always move the focus into the field)
-        for seq in ("<FocusIn>", "<Button-1>", "<Button-3>", "<<Paste>>", "<Key>"):
-            link_ent.bind(seq, hide_placeholder, add="+")
-        link_ent.bind("<FocusOut>", show_placeholder, add="+")
-        self._socks_link_text = link_text
-
-        def apply_link(_e=None):
-            error = self.apply_socks_link(link_text())
-            if error:
-                err_lbl.config(text=t("msg_socks_link_bad", err=error))
-                link_ent.focus_set()
-                return
-            dlg.destroy()
-
-        tk.Button(
-            grp_link, text=t("btn_socks_apply_link"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"], relief=tk.FLAT,
-            padx=14, pady=3, command=apply_link,
-        ).pack(anchor="e", padx=12, pady=(4, 10))
-        link_ent.bind("<Return>", apply_link)
-
-        # 2. The field editor (the old dialog)
-        grp_manual = tk.LabelFrame(
-            dlg, text=f" {t('socks_opt_manual')} ", font=("Segoe UI", 9, "bold"),
-            bg=C["bg"], fg=C["text"], bd=1, relief=tk.GROOVE,
-        )
-        grp_manual.pack(fill=tk.X, padx=14, pady=6)
-
-        def open_manual():
-            dlg.destroy()
-            self.open_socks_manual_dialog()
-
-        tk.Label(grp_manual, text=t("socks_opt_manual_hint"), font=("Segoe UI", 8), fg=C["subtext"],
-                 bg=C["bg"], justify=tk.LEFT).pack(side=tk.LEFT, padx=12, pady=10)
-        tk.Button(
-            grp_manual, text=t("btn_socks_manual"), font=("Segoe UI", 9),
-            bg=C["card"], fg=C["text"], activebackground=C["hover"], relief=tk.GROOVE, bd=1,
-            padx=12, pady=3, command=open_manual,
-        ).pack(side=tk.RIGHT, padx=12, pady=10)
-
-        btn_bar = tk.Frame(dlg, bg=C["bg"])
-        btn_bar.pack(fill=tk.X, padx=14, pady=(6, 12))
-        tk.Button(
-            btn_bar, text=t("btn_cancel"), font=("Segoe UI", 9), bg=C["card"], fg=C["text"],
-            activebackground=C["hover"], relief=tk.GROOVE, bd=1, padx=16, pady=4, command=dlg.destroy,
-        ).pack(side=tk.RIGHT)
-        dlg.bind("<Escape>", lambda e: dlg.destroy())
-
-        # a socks link already on the clipboard is offered right away
-        clip = ""
-        try:
-            clip = clipboard_text(self.app).strip()
-        except Exception:
-            pass
-        if clip.lower().startswith(("socks5://", "socks5h://", "socks://")) and "\n" not in clip:
-            link_ent.insert(0, clip)
-            link_ent.focus_set()
-            link_ent.select_range(0, tk.END)
-        else:
-            show_placeholder()
-            btn_bar.focus_set()
-
-        dlg.update_idletasks()
-        try:
-            x = self.app.winfo_x() + (self.app.winfo_width() - dlg.winfo_reqwidth()) // 2
-            y = self.app.winfo_y() + (self.app.winfo_height() - dlg.winfo_reqheight()) // 2
-            dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
-        except Exception:
-            pass
-
-    def open_socks_manual_dialog(self):
-        """SOCKS5 field editor: name, address, port, version, login, password."""
-        from vless2socks.url import parse_socks_url, SocksServer
-
-        url = self.cfg.get("url", "").strip()
-        init_name = ""
-        init_addr = ""
-        init_port = ""
-        init_ver = "5"
-        init_user = ""
-        init_pass = ""
-
-        if url.startswith(("socks5://", "socks://")):
-            try:
-                srv = parse_socks_url(url)
-                init_name = srv.remark
-                init_addr = srv.address
-                init_port = str(srv.port) if srv.port else ""
-                init_ver = str(srv.version or 5)
-                init_user = srv.username
-                init_pass = srv.password
-            except Exception:
-                pass
-
-        dlg = tk.Toplevel(self.app)
-        dlg.title(t("dlg_socks_title"))
-        dlg.geometry("420x460")
-        dlg.resizable(False, False)
-        dlg.configure(bg=C["bg"])
-        dlg.transient(self.app)
-        dlg.grab_set()
-
-        try:
-            x = self.app.winfo_x() + (self.app.winfo_width() - 420) // 2
-            y = self.app.winfo_y() + (self.app.winfo_height() - 460) // 2
-            dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
-        except Exception:
-            pass
-
-        # ── Group: Common ─────────────────────────────────────────────
-        grp_common = tk.LabelFrame(
-            dlg, text=f" {t('grp_common')} ", font=("Segoe UI", 9, "bold"),
-            bg=C["bg"], fg=C["text"], bd=1, relief=tk.GROOVE
-        )
-        grp_common.pack(fill=tk.X, padx=14, pady=(12, 6))
-
-        tk.Label(grp_common, text=t("lbl_name"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=0, column=0, sticky="w", padx=(12, 10), pady=(10, 4)
-        )
-        name_ent = tk.Entry(grp_common, font=("Consolas", 10), bg=C["overlay"], fg=C["text"],
-                            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=30)
-        name_ent.grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=(10, 4))
-        name_ent.insert(0, init_name)
-        attach_clipboard_and_context_menu(name_ent)
-
-        tk.Label(grp_common, text=t("lbl_address"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=1, column=0, sticky="w", padx=(12, 10), pady=4
-        )
-        addr_ent = tk.Entry(grp_common, font=("Consolas", 10), bg=C["overlay"], fg=C["text"],
-                            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=30)
-        addr_ent.grid(row=1, column=1, sticky="ew", padx=(0, 12), pady=4)
-        addr_ent.insert(0, init_addr)
-        attach_clipboard_and_context_menu(addr_ent)
-
-        tk.Label(grp_common, text=t("lbl_port_field"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=2, column=0, sticky="w", padx=(12, 10), pady=4
-        )
-        port_ent = tk.Entry(grp_common, font=("Consolas", 10), bg=C["overlay"], fg=C["text"],
-                            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=30)
-        port_ent.grid(row=2, column=1, sticky="ew", padx=(0, 12), pady=4)
-        port_ent.insert(0, init_port)
-        attach_clipboard_and_context_menu(port_ent)
-
-        adv_btn = tk.Button(
-            grp_common, text=t("btn_advanced_settings"), font=("Segoe UI", 9),
-            bg=C["card"], fg=C["subtext"], activebackground=C["hover"], activeforeground=C["text"],
-            relief=tk.GROOVE, bd=1, padx=10, pady=3,
-            command=lambda: messagebox.showinfo("vless2socks", "Advanced Settings:\nStandard SOCKS5 with full TCP & UDP stream tunneling via Xray.", parent=dlg),
-        )
-        adv_btn.grid(row=3, column=0, columnspan=2, sticky="ew", padx=12, pady=(8, 12))
-
-        # ── Group: Socks ──────────────────────────────────────────────
-        grp_socks = tk.LabelFrame(
-            dlg, text=f" {t('grp_socks')} ", font=("Segoe UI", 9, "bold"),
-            bg=C["bg"], fg=C["text"], bd=1, relief=tk.GROOVE
-        )
-        grp_socks.pack(fill=tk.X, padx=14, pady=6)
-
-        tk.Label(grp_socks, text=t("lbl_version"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=0, column=0, sticky="w", padx=(12, 10), pady=(10, 4)
-        )
-        ver_cb = ttk.Combobox(grp_socks, values=["5"], state="readonly", font=("Consolas", 10), width=28)
-        ver_cb.set(init_ver if init_ver == "5" else "5")
-        ver_cb.grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=(10, 4))
-
-        tk.Label(grp_socks, text=t("lbl_username"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=1, column=0, sticky="w", padx=(12, 10), pady=4
-        )
-        user_ent = tk.Entry(grp_socks, font=("Consolas", 10), bg=C["overlay"], fg=C["text"],
-                            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=30)
-        user_ent.grid(row=1, column=1, sticky="ew", padx=(0, 12), pady=4)
-        user_ent.insert(0, init_user)
-        attach_clipboard_and_context_menu(user_ent)
-
-        tk.Label(grp_socks, text=t("lbl_password"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=2, column=0, sticky="w", padx=(12, 10), pady=(4, 12)
-        )
-        pass_ent = tk.Entry(grp_socks, font=("Consolas", 10), bg=C["overlay"], fg=C["text"],
-                            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=30)
-        pass_ent.grid(row=2, column=1, sticky="ew", padx=(0, 12), pady=(4, 12))
-        pass_ent.insert(0, init_pass)
-        attach_clipboard_and_context_menu(pass_ent)
-
-        # ── Buttons: OK & Cancel ──────────────────────────────────────
-        btn_bar = tk.Frame(dlg, bg=C["bg"])
-        btn_bar.pack(side=tk.BOTTOM, fill=tk.X, padx=14, pady=14)
-
-        def on_ok():
-            addr = addr_ent.get().strip()
-            p_val = port_ent.get().strip()
-            name_val = name_ent.get().strip()
-            user_val = user_ent.get().strip()
-            pass_val = pass_ent.get().strip()
-
-            if not addr:
-                messagebox.showwarning("vless2socks", t("msg_addr_required"), parent=dlg)
-                addr_ent.focus_set()
-                return
-
-            try:
-                p_int = int(p_val)
-                if not (1 <= p_int <= 65535):
-                    raise ValueError()
-            except ValueError:
-                messagebox.showwarning("vless2socks", t("msg_port_required"), parent=dlg)
-                port_ent.focus_set()
-                return
-
-            srv = SocksServer(
-                address=addr,
-                port=p_int,
-                username=user_val,
-                password=pass_val,
-                version=5,
-                remark=name_val,
-            )
-            self._apply_socks_server(srv)
-            dlg.destroy()
-
-        cancel_btn = tk.Button(
-            btn_bar, text=t("btn_cancel"), font=("Segoe UI", 9),
-            bg=C["card"], fg=C["text"], activebackground=C["hover"],
-            relief=tk.GROOVE, bd=1, padx=16, pady=4, command=dlg.destroy,
-        )
-        cancel_btn.pack(side=tk.RIGHT, padx=(8, 0))
-
-        ok_btn = tk.Button(
-            btn_bar, text=t("btn_ok"), font=("Segoe UI", 9, "bold"),
-            bg=C["card"], fg=C["blue"], activebackground=C["hover"],
-            relief=tk.GROOVE, bd=2, highlightthickness=1, highlightbackground=C["blue"],
-            padx=20, pady=4, command=on_ok,
-        )
-        ok_btn.pack(side=tk.RIGHT)
-
-        dlg.bind("<Return>", lambda e: on_ok())
-        dlg.bind("<Escape>", lambda e: dlg.destroy())
-        addr_ent.focus_set()
-
-    def open_amneziawg_dialog(self, prefill=None):
-        """AmneziaWG editor: the WireGuard dialog plus the obfuscation parameters (Jc, S1, H1...)."""
-        self.open_wireguard_dialog(kind="amneziawg", prefill=prefill)
-
-    def open_wireguard_dialog(self, kind: str = "wireguard", prefill=None):
-        """Open WireGuard / AmneziaWG configuration editor and .conf importer dialog."""
-        from vless2socks.url import (
-            AmneziaWGServer, WireGuardServer, parse_awg_text, parse_proxy_url,
-            parse_wireguard_conf, parse_wireguard_url, server_from_mapping,
-        )
-        import tkinter.filedialog as fd
-
-        is_awg = kind == "amneziawg"
-        dlg_name = "AmneziaWG" if is_awg else "WireGuard"
-
-        url = self.cfg.get("url", "").strip()
-        init_name = self.cfg.get("name", "")
-        init_addr = ""
-        init_port = "51820"
-        init_priv = ""
-        init_peer_pub = ""
-        init_local_ip = "10.0.0.2/32"
-        init_allowed_ips = ""
-        init_keepalive = ""
-        init_dns = ""
-        init_psk = ""
-        init_mtu = "1420"
-
-        init_awg = ""
-        srv = prefill
-        if srv is None:
-            try:
-                if url.startswith(("wireguard://", "wg://") + AWG_SCHEMES) or "[interface]" in url.lower():
-                    srv = parse_proxy_url(url, strict=False)
-                elif self.cfg.get("protocol") in ("wireguard", "wg"):
-                    srv = server_from_mapping(self.cfg)
-            except Exception:
-                srv = None
-        # The other WireGuard flavour's keys and addresses are kept when switching the protocol.
-        if isinstance(srv, WireGuardServer):
-            init_name = srv.remark or init_name
-            init_addr = srv.address
-            init_port = str(srv.port or 51820)
-            init_priv = srv.secret_key
-            init_peer_pub = srv.peer_public_key
-            init_local_ip = ",".join(srv.local_address) if srv.local_address else "10.0.0.2/32"
-            init_allowed_ips = ",".join(srv.allowed_ips) if srv.allowed_ips else ""
-            init_keepalive = str(srv.keep_alive) if srv.keep_alive else ""
-            init_dns = ",".join(srv.dns) if srv.dns else ""
-            init_psk = srv.preshared_key
-            init_mtu = str(srv.mtu or 1420)
-            if isinstance(srv, AmneziaWGServer):
-                init_awg = srv.awg_text()
-
-        dlg = tk.Toplevel(self.app)
-        dlg.title(t("dlg_amneziawg_title") if is_awg else t("dlg_wireguard_title"))
-        dlg_h = 680
-        if is_awg:
-            try:
-                dlg_h = min(780, max(680, dlg.winfo_screenheight() - 80))
-            except Exception:
-                dlg_h = 780
-        dlg.geometry(f"520x{dlg_h}")
-        dlg.resizable(False, False)
-        dlg.configure(bg=C["bg"])
-        dlg.transient(self.app)
-        dlg.grab_set()
-
-        try:
-            x = self.app.winfo_x() + (self.app.winfo_width() - 520) // 2
-            y = self.app.winfo_y() + (self.app.winfo_height() - dlg_h) // 2
-            dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
-        except Exception:
-            pass
-
-        # ── Group: Interface (Local Client) ───────────────────────────
-        grp_iface = tk.LabelFrame(
-            dlg, text=f" {t('grp_wireguard_interface')} ", font=("Segoe UI", 9, "bold"),
-            bg=C["bg"], fg=C["text"], bd=1, relief=tk.GROOVE
-        )
-        grp_iface.pack(fill=tk.X, padx=14, pady=(10, 4))
-
-        tk.Label(grp_iface, text=t("lbl_private_key"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=0, column=0, sticky="w", padx=(10, 8), pady=(6, 2)
-        )
-        priv_ent = tk.Entry(grp_iface, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-                            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=34)
-        priv_ent.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(6, 2))
-        priv_ent.insert(0, init_priv)
-        attach_clipboard_and_context_menu(priv_ent)
-
-        tk.Label(grp_iface, text=t("lbl_local_ip"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=1, column=0, sticky="w", padx=(10, 8), pady=2
-        )
-        lip_ent = tk.Entry(grp_iface, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-                           insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=34)
-        lip_ent.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=2)
-        lip_ent.insert(0, init_local_ip)
-        attach_clipboard_and_context_menu(lip_ent)
-
-        tk.Label(grp_iface, text=t("lbl_dns"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=2, column=0, sticky="w", padx=(10, 8), pady=2
-        )
-        dns_ent = tk.Entry(grp_iface, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-                           insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=34)
-        dns_ent.grid(row=2, column=1, sticky="ew", padx=(0, 10), pady=2)
-        dns_ent.insert(0, init_dns)
-        attach_clipboard_and_context_menu(dns_ent)
-
-        tk.Label(grp_iface, text=t("lbl_mtu"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=3, column=0, sticky="w", padx=(10, 8), pady=(2, 6)
-        )
-        mtu_ent = tk.Entry(grp_iface, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-                           insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=34)
-        mtu_ent.grid(row=3, column=1, sticky="ew", padx=(0, 10), pady=(2, 6))
-        mtu_ent.insert(0, init_mtu)
-        attach_clipboard_and_context_menu(mtu_ent)
-
-        # ── Group: Peer (WireGuard Server) ───────────────────────────
-        grp_peer = tk.LabelFrame(
-            dlg, text=f" {t('grp_wireguard_peer')} ", font=("Segoe UI", 9, "bold"),
-            bg=C["bg"], fg=C["text"], bd=1, relief=tk.GROOVE
-        )
-        grp_peer.pack(fill=tk.X, padx=14, pady=4)
-
-        tk.Label(grp_peer, text=t("lbl_peer_public_key"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=0, column=0, sticky="w", padx=(10, 8), pady=(6, 2)
-        )
-        pub_ent = tk.Entry(grp_peer, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-                           insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=34)
-        pub_ent.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(6, 2))
-        pub_ent.insert(0, init_peer_pub)
-        attach_clipboard_and_context_menu(pub_ent)
-
-        tk.Label(grp_peer, text=t("lbl_endpoint_address"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=1, column=0, sticky="w", padx=(10, 8), pady=2
-        )
-        addr_ent = tk.Entry(grp_peer, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-                            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=34)
-        addr_ent.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=2)
-        addr_ent.insert(0, init_addr)
-        attach_clipboard_and_context_menu(addr_ent)
-
-        tk.Label(grp_peer, text=t("lbl_endpoint_port"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=2, column=0, sticky="w", padx=(10, 8), pady=2
-        )
-        port_ent = tk.Entry(grp_peer, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-                            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=34)
-        port_ent.grid(row=2, column=1, sticky="ew", padx=(0, 10), pady=2)
-        port_ent.insert(0, init_port)
-        attach_clipboard_and_context_menu(port_ent)
-
-        tk.Label(grp_peer, text=t("lbl_preshared_key"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=3, column=0, sticky="w", padx=(10, 8), pady=2
-        )
-        psk_ent = tk.Entry(grp_peer, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-                           insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=34)
-        psk_ent.grid(row=3, column=1, sticky="ew", padx=(0, 10), pady=2)
-        psk_ent.insert(0, init_psk)
-        attach_clipboard_and_context_menu(psk_ent)
-
-        tk.Label(grp_peer, text=t("lbl_allowed_ips"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=4, column=0, sticky="w", padx=(10, 8), pady=2
-        )
-        allowed_ent = tk.Entry(grp_peer, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-                               insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=34)
-        allowed_ent.grid(row=4, column=1, sticky="ew", padx=(0, 10), pady=2)
-        allowed_ent.insert(0, init_allowed_ips)
-        attach_clipboard_and_context_menu(allowed_ent)
-
-        tk.Label(grp_peer, text=t("lbl_persistent_keepalive"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).grid(
-            row=5, column=0, sticky="w", padx=(10, 8), pady=(2, 6)
-        )
-        keepalive_ent = tk.Entry(grp_peer, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-                                 insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=34)
-        keepalive_ent.grid(row=5, column=1, sticky="ew", padx=(0, 10), pady=(2, 6))
-        keepalive_ent.insert(0, init_keepalive)
-        attach_clipboard_and_context_menu(keepalive_ent)
-
-        # ── Group: AmneziaWG obfuscation ──────────────────────────────
-        awg_txt = None
-        if is_awg:
-            grp_awg = tk.LabelFrame(
-                dlg, text=f" {t('grp_amneziawg_obfs')} ", font=("Segoe UI", 9, "bold"),
-                bg=C["bg"], fg=C["text"], bd=1, relief=tk.GROOVE
-            )
-            grp_awg.pack(fill=tk.X, padx=14, pady=4)
-            tk.Label(grp_awg, text=t("lbl_amneziawg_hint"), font=("Segoe UI", 8), fg=C["subtext"],
-                     bg=C["bg"], justify=tk.LEFT, wraplength=470).pack(anchor="w", padx=10, pady=(4, 2))
-            awg_txt = tk.Text(grp_awg, height=6, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-                              insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=60, wrap=tk.NONE)
-            awg_txt.pack(fill=tk.X, padx=10, pady=(0, 6))
-            awg_txt.insert("1.0", init_awg)
-            try:
-                attach_clipboard_and_context_menu(awg_txt)
-            except Exception:
-                pass
-
-        # ── Group: Common & Actions ────────────────────────────────────
-        grp_cmn = tk.Frame(dlg, bg=C["bg"])
-        grp_cmn.pack(fill=tk.X, padx=14, pady=(6, 2))
-
-        tk.Label(grp_cmn, text=t("lbl_name"), font=("Segoe UI", 9), fg=C["subtext"], bg=C["bg"]).pack(side=tk.LEFT, padx=(4, 6))
-        name_ent = tk.Entry(grp_cmn, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-                            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, width=16)
-        name_ent.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-        name_ent.insert(0, init_name)
-        attach_clipboard_and_context_menu(name_ent)
-
-        def make_srv(**kw) -> WireGuardServer:
-            if is_awg:
-                return AmneziaWGServer(awg=parse_awg_text(awg_txt.get("1.0", tk.END)), **kw)
-            return WireGuardServer(**kw)
-
-        def switch_to_awg(s) -> bool:
-            """An AmneziaWG .conf in the WireGuard dialog: reopen it as AmneziaWG (plain WG can't talk to it)."""
-            if is_awg or not isinstance(s, AmneziaWGServer):
-                return False
-            messagebox.showinfo(dlg_name, t("msg_awg_detected"), parent=dlg)
-            dlg.destroy()
-            if self.proto_var:
-                self.proto_var.set("amneziawg")
-            self._show_proto_container("amneziawg")
-            self.open_amneziawg_dialog(prefill=s)
-            return True
-
-        def populate_from_srv(s: WireGuardServer):
-            if awg_txt is not None and isinstance(s, AmneziaWGServer) and s.awg:
-                awg_txt.delete("1.0", tk.END)
-                awg_txt.insert("1.0", s.awg_text())
-            if s.secret_key:
-                priv_ent.delete(0, tk.END)
-                priv_ent.insert(0, s.secret_key)
-            if s.local_address:
-                lip_ent.delete(0, tk.END)
-                lip_ent.insert(0, ",".join(s.local_address))
-            if getattr(s, "dns", None):
-                dns_ent.delete(0, tk.END)
-                dns_ent.insert(0, ",".join(s.dns))
-            if s.mtu:
-                mtu_ent.delete(0, tk.END)
-                mtu_ent.insert(0, str(s.mtu))
-            if s.peer_public_key:
-                pub_ent.delete(0, tk.END)
-                pub_ent.insert(0, s.peer_public_key)
-            if s.address:
-                addr_ent.delete(0, tk.END)
-                addr_ent.insert(0, s.address)
-            if s.port:
-                port_ent.delete(0, tk.END)
-                port_ent.insert(0, str(s.port))
-            if s.preshared_key:
-                psk_ent.delete(0, tk.END)
-                psk_ent.insert(0, s.preshared_key)
-            if getattr(s, "allowed_ips", None):
-                allowed_ent.delete(0, tk.END)
-                allowed_ent.insert(0, ",".join(s.allowed_ips))
-            if getattr(s, "keep_alive", None):
-                keepalive_ent.delete(0, tk.END)
-                keepalive_ent.insert(0, str(s.keep_alive))
-            if s.remark and not name_ent.get().strip():
-                name_ent.delete(0, tk.END)
-                name_ent.insert(0, s.remark)
-
-        def build_current_srv() -> WireGuardServer:
-            addr = addr_ent.get().strip()
-            p_val = port_ent.get().strip()
-            priv = priv_ent.get().strip()
-            pub = pub_ent.get().strip()
-            lip = lip_ent.get().strip()
-            psk = psk_ent.get().strip()
-            mtu_val = mtu_ent.get().strip()
-            keep_val = keepalive_ent.get().strip()
-            dns_val = dns_ent.get().strip()
-            name_val = name_ent.get().strip()
-
-            p_int = int(p_val) if p_val.isdigit() else 51820
-            mtu_int = int(mtu_val) if mtu_val.isdigit() else 1420
-            keep_int = int(keep_val) if keep_val.isdigit() else 0
-            addrs = [a.strip() for a in lip.split(",") if a.strip()] or ["10.0.0.2/32"]
-            allowed_list = [a.strip() for a in allowed_ent.get().strip().split(",") if a.strip()]
-            dns_list = [d.strip() for d in dns_val.split(",") if d.strip()]
-
-            return make_srv(
-                address=addr,
-                port=p_int,
-                secret_key=priv,
-                peer_public_key=pub,
-                local_address=addrs,
-                allowed_ips=allowed_list,
-                preshared_key=psk,
-                mtu=mtu_int,
-                keep_alive=keep_int,
-                dns=dns_list,
-                remark=name_val,
-            )
-
-        def import_conf():
-            file_path = fd.askopenfilename(
-                title=f"{dlg_name} .conf",
-                filetypes=[(f"{dlg_name} Config (*.conf)", "*.conf"), ("All files", "*.*")],
-                parent=dlg,
-            )
-            if not file_path:
-                return
-            try:
-                s = parse_wireguard_conf(file_path, strict=False)
-                if switch_to_awg(s):
-                    return
-                populate_from_srv(s)
-                if not name_ent.get().strip():
-                    name_ent.insert(0, Path(file_path).stem)
-            except Exception as e:
-                messagebox.showerror(dlg_name, f"{t('msg_invalid_conf')}:\n{e}", parent=dlg)
-
-        def paste_conf():
-            try:
-                raw_text = clipboard_text(dlg).strip()
-            except Exception:
-                messagebox.showwarning(dlg_name, "Буфер обмена пуст или недоступен", parent=dlg)
-                return
-            if not raw_text:
-                return
-            try:
-                if "[interface]" in raw_text.lower():
-                    s = parse_wireguard_conf(raw_text, strict=False)
-                elif raw_text.startswith(("wireguard://", "wg://") + AWG_SCHEMES):
-                    s = parse_proxy_url(raw_text, strict=False)
-                else:
-                    p = Path(raw_text.strip('"').strip("'"))
-                    if p.exists() and p.is_file():
-                        s = parse_wireguard_conf(p, strict=False)
-                    else:
-                        s = parse_wireguard_conf(raw_text, strict=False)
-                if switch_to_awg(s):
-                    return
-                populate_from_srv(s)
-            except Exception as e:
-                messagebox.showerror(dlg_name, f"Не удалось разобрать конфигурацию:\n{e}", parent=dlg)
-
-        def export_conf():
-            try:
-                s = build_current_srv()
-                conf_text = s.to_conf()
-                dlg.clipboard_clear()
-                dlg.clipboard_append(conf_text)
-                messagebox.showinfo(dlg_name, f"Конфигурация в формате {dlg_name} .conf скопирована в буфер обмена!", parent=dlg)
-            except Exception as e:
-                messagebox.showerror(dlg_name, f"Ошибка экспорта:\n{e}", parent=dlg)
-
-        # ── Toolbar: Import / Paste / Export ───────────────────────────
-        toolbar = tk.Frame(dlg, bg=C["bg"])
-        toolbar.pack(fill=tk.X, padx=14, pady=(4, 6))
-
-        imp_btn = tk.Button(
-            toolbar, text=t("btn_import_conf"), font=("Segoe UI", 9),
-            bg=C["card"], fg=C["text"], activebackground=C["hover"],
-            relief=tk.GROOVE, bd=1, padx=8, pady=3, command=import_conf,
-        )
-        imp_btn.pack(side=tk.LEFT, padx=(0, 6))
-
-        paste_btn = tk.Button(
-            toolbar, text=t("btn_paste_conf"), font=("Segoe UI", 9),
-            bg=C["card"], fg=C["text"], activebackground=C["hover"],
-            relief=tk.GROOVE, bd=1, padx=8, pady=3, command=paste_conf,
-        )
-        paste_btn.pack(side=tk.LEFT, padx=(0, 6))
-
-        exp_btn = tk.Button(
-            toolbar, text=t("btn_export_conf"), font=("Segoe UI", 9),
-            bg=C["card"], fg=C["subtext"], activebackground=C["hover"],
-            relief=tk.GROOVE, bd=1, padx=8, pady=3, command=export_conf,
-        )
-        exp_btn.pack(side=tk.LEFT)
-
-        # ── Buttons: OK & Cancel ──────────────────────────────────────
-        btn_bar = tk.Frame(dlg, bg=C["bg"])
-        btn_bar.pack(side=tk.BOTTOM, fill=tk.X, padx=14, pady=12)
-
-        def on_ok():
-            addr = addr_ent.get().strip()
-            p_val = port_ent.get().strip()
-            priv = priv_ent.get().strip()
-            pub = pub_ent.get().strip()
-            lip = lip_ent.get().strip()
-            psk = psk_ent.get().strip()
-            mtu_val = mtu_ent.get().strip()
-            keep_val = keepalive_ent.get().strip()
-            dns_val = dns_ent.get().strip()
-            name_val = name_ent.get().strip()
-
-            if not priv:
-                messagebox.showwarning(dlg_name, t("msg_private_key_required"), parent=dlg)
-                priv_ent.focus_set()
-                return
-            if not pub:
-                messagebox.showwarning(dlg_name, t("msg_public_key_required"), parent=dlg)
-                pub_ent.focus_set()
-                return
-            if not addr:
-                messagebox.showwarning(dlg_name, t("msg_addr_required"), parent=dlg)
-                addr_ent.focus_set()
-                return
-
-            try:
-                p_int = int(p_val)
-                if not (1 <= p_int <= 65535):
-                    raise ValueError()
-            except ValueError:
-                messagebox.showwarning(dlg_name, t("msg_port_required"), parent=dlg)
-                port_ent.focus_set()
-                return
-
-            mtu_int = int(mtu_val) if mtu_val.isdigit() else 1420
-            keep_int = int(keep_val) if keep_val.isdigit() else 0
-            addrs = [a.strip() for a in lip.split(",") if a.strip()] or ["10.0.0.2/32"]
-            allowed_list = [a.strip() for a in allowed_ent.get().strip().split(",") if a.strip()]
-            dns_list = [d.strip() for d in dns_val.split(",") if d.strip()]
-
-            srv = make_srv(
-                address=addr,
-                port=p_int,
-                secret_key=priv,
-                peer_public_key=pub,
-                local_address=addrs,
-                allowed_ips=allowed_list,
-                preshared_key=psk,
-                mtu=mtu_int,
-                keep_alive=keep_int,
-                dns=dns_list,
-                remark=name_val,
-            )
-            wg_url = srv.to_url()
-            self.cfg["url"] = wg_url
-            if self.proto_var:
-                self.proto_var.set(kind)
-            self._update_wireguard_summary()
-            self._update_amneziawg_summary()
-            self._init_geo_from_url()
-            self.app.save_all()
-            self.app.refresh_current_page_tabs()
-            self.app.refresh_overview()
-            self._log(f"Configured {dlg_name} upstream: {srv.describe()}")
-            dlg.destroy()
-
-        cancel_btn = tk.Button(
-            btn_bar, text=t("btn_cancel"), font=("Segoe UI", 9),
-            bg=C["card"], fg=C["text"], activebackground=C["hover"],
-            relief=tk.GROOVE, bd=1, padx=16, pady=4, command=dlg.destroy,
-        )
-        cancel_btn.pack(side=tk.RIGHT, padx=(8, 0))
-
-        ok_btn = tk.Button(
-            btn_bar, text=t("btn_ok"), font=("Segoe UI", 9, "bold"),
-            bg=C["card"], fg=C["blue"], activebackground=C["hover"],
-            relief=tk.GROOVE, bd=2, highlightthickness=1, highlightbackground=C["blue"],
-            padx=20, pady=4, command=on_ok,
-        )
-        ok_btn.pack(side=tk.RIGHT)
-
-        dlg.bind("<Return>", lambda e: on_ok())
-        dlg.bind("<Escape>", lambda e: dlg.destroy())
-        priv_ent.focus_set()
-
-    def toggle_url_visibility(self):
-        if not self.url_entry:
-            return
-        self._url_revealed = not self._url_revealed
-        if self._url_revealed:
-            self.url_entry.config(show="")
-            if self.eye_btn:
-                self.eye_btn.config(text="🙈", bg=C["hover"])
-        else:
-            self.url_entry.config(show="•")
-            if self.eye_btn:
-                self.eye_btn.config(text="👁️", bg=C["overlay"])
-
-    def copy_url(self):
-        val = self.proto_var.get() if self.proto_var else "vless"
-        if val == "vless" and self.url_entry:
-            url = self.url_entry.get().strip()
-        else:
-            url = self.cfg.get("url", "").strip()
-        if url:
-            self.app.clipboard_clear()
-            self.app.clipboard_append(url)
-            self._log(f"URL {t('copied_toast')}")
 
     def check_geo_now(self, with_bridge: Optional[bool] = None):
         """Perform live IP and Geo probe. with_bridge (15.4): also check the IP of the bridge this On-Bridge
@@ -3143,41 +1563,23 @@ class ProxyInstance:
             self.geo_info["verified"] = False
             self._ip_confirmed_at = 0.0          # this run has no confirmed IP yet (gray globe)
             self._bridge_ip_confirmed = None     # nor a confirmed bridge IP (gray bridge icon)
-            self._dispatch_ui(self.refresh_ip_labels)
             self.geo_info["ip"] = ""
-            if self.frame and self.geo_card_label:
-                try:
-                    self.geo_card_label.config(text=f"{self._format_geo_text()} ({t('status_stopped')})")
-                except Exception:
-                    pass
             self._log(f"Geo IP: {t('status_stopped')} (порт {port} не отвечает)")
 
         if not self.running:
             _mark_stopped()
             return
 
-        if self.geo_card_label:
-            try:
-                self.geo_card_label.config(text=t("geo_checking"))
-            except Exception:
-                pass
-
-        url = self.url_entry.get().strip() if self.url_entry else self.cfg.get("url", "")
+        url = self.cfg.get("url", "")
 
         def _on_result(data: dict[str, Any]):
             self.geo_info.update(data)
             self._record_ip_check(data)
-            self._dispatch_ui(self.refresh_ip_labels)
             self._log(f"Geo IP: {self.geo_info.get('flag')} {self.geo_info.get('country')} ({self.geo_info.get('ip') or 'no IP'})")
-            if self.frame and self.geo_card_label:
-                try:
-                    self.app.after(0,lambda: self.geo_card_label.config(text=self._format_geo_text()))
-                except Exception:
-                    pass
             self.app.update_overview_card(self)
 
         def _probe():
-            # The port probe can take up to its full timeout, so it must not run on the GUI thread
+            # The port probe can take up to its full timeout, so it must not run on the main thread
             if not is_port_alive(host, port):
                 self._dispatch_ui(_mark_stopped)
                 return
@@ -3233,23 +1635,6 @@ class ProxyInstance:
         parts.append(t("ip_stable_days", n=v["stable_days"]))
         return " · ".join(parts)
 
-    def refresh_ip_labels(self) -> None:
-        """Proxy tab: the IP line (globe color, last confirmed IP, date, stable days)."""
-        lbl, globe = getattr(self, "ip_history_label", None), getattr(self, "ip_globe_label", None)
-        if lbl is None or globe is None:
-            return
-        try:
-            v = self.ip_view()
-            state = self.app._globe_state(self) if hasattr(self.app, "_globe_state") else "idle"
-            idle = C["green"] if v["confirmed"] else C["muted"]
-            if hasattr(globe, "show"):
-                globe.show(state, C, idle)               # wheel while a manual check runs, red after a failure
-            else:
-                globe.config(fg=globe_check.color_of(state, C, idle))
-            lbl.config(text=t("ip_line", summary=self.ip_summary()) if v["ip"] else t("ip_never_confirmed"))
-        except tk.TclError:
-            pass
-        self.refresh_chain_bridge_label()       # the chain may have been renamed in the mod
 
     def _dispatch_ui(self, fn):
         """Safely schedule a function on the main thread, or invoke directly if not in Tk mainloop or test environment."""
@@ -3268,7 +1653,7 @@ class ProxyInstance:
         if blocking:
             if self.running or (self.process and self.process.poll() is None):
                 self.stop(blocking=True)
-            elif not self._tell_reserved():
+            elif not self._refuse_reserved():
                 self._user_start()
                 self.start(blocking=True)
         else:
@@ -3279,16 +1664,16 @@ class ProxyInstance:
             return
         if self.running or (self.process and self.process.poll() is None):
             self.stop_async()
-        elif not self._tell_reserved():          # reserved by a chain: the reason, no start
+        elif not self._refuse_reserved():          # reserved by a chain: the reason, no start
             self._user_start()
             self.start_async()
 
     def free_port(self):
-        port_str = self.port_entry.get().strip() if self.port_entry else self.get_listen()[1]
+        port_str = self.get_listen()[1]
         try:
             port = int(port_str or "1081")
         except ValueError:
-            messagebox.showwarning("vless2socks", t("port_invalid"))
+            self._log(f"⚠️ {t('port_invalid')}")
             return
 
         if self.running:
@@ -3299,10 +1684,7 @@ class ProxyInstance:
         kill_processes_on_port(port + 10000)
         self._log(msg)
         if ok:
-            messagebox.showinfo("vless2socks", msg)
             self._set_state("stopped")
-        else:
-            messagebox.showwarning("vless2socks", msg)
 
     def start(self, blocking: bool = True):
         """Start proxy instance. If blocking=True, executes synchronously (test compatible)."""
@@ -3320,24 +1702,16 @@ class ProxyInstance:
         if self.process and self.process.poll() is None:
             return
 
-        val = self.proto_var.get() if self.proto_var else ("wireguard" if self.cfg.get("url", "").startswith(("wireguard://", "wg://")) else ("socks5" if self.cfg.get("url", "").startswith(("socks5://", "socks://")) else "vless"))
-        if val == "vless" and self.url_entry:
-            url = self.url_entry.get().strip()
-            if not self._confirm_pinned_url_change(url):
-                url = self.cfg.get("url", "").strip()
-        else:
-            url = self.cfg.get("url", "").strip()
-
-        host = self.host_entry.get().strip() if self.host_entry else self.get_listen()[0]
-        port = self.port_entry.get().strip() if self.port_entry else self.get_listen()[1]
+        url = str(self.cfg.get("url", "") or "").strip()
+        host, port = self.get_listen()
         host = host or "127.0.0.1"
         port = port or "1081"
 
         if not url:
-            messagebox.showwarning("vless2socks", t("msg_url_required"))
+            self._log(f"⚠️ {t('msg_url_required')}")
             return
         if not (url.startswith("vless://") or url.startswith("socks5://") or url.startswith("socks://") or url.startswith("wireguard://") or url.startswith("wg://") or url.startswith(("openvpn://", "ovpn://", "amneziawg://", "awg://"))):
-            messagebox.showwarning("vless2socks", t("msg_url_prefix_any"))
+            self._log(f"⚠️ {t('msg_url_prefix_any')}")
             return
 
         # Force Port Takeover if enabled in Options
@@ -3355,8 +1729,6 @@ class ProxyInstance:
         self.cfg["url"] = url
         if not self._route_lock_reason():         # a pinned node keeps its saved host:port (I4)
             self.cfg["listen"] = f"{host}:{port}"
-        if self.killswitch_var is not None:
-            self.cfg["killswitch"] = bool(self.killswitch_var.get())
         self._ensure_fallback_proxy()
         # Only now, with a valid URL: from here on the proxy is expected to stay up until stopped
         self._should_run = True
@@ -3440,32 +1812,31 @@ class ProxyInstance:
         self._manual_stop = False
         self._cancel_reconnect()
 
-        # Gather inputs safely on the main thread
-        val = self.proto_var.get() if self.proto_var else ("wireguard" if self.cfg.get("url", "").startswith(("wireguard://", "wg://")) else ("socks5" if self.cfg.get("url", "").startswith(("socks5://", "socks://")) else "vless"))
-        if val == "vless" and self.url_entry:
-            url = self.url_entry.get().strip()
-            if not self._confirm_pinned_url_change(url):
-                url = self.cfg.get("url", "").strip()
-        else:
-            url = self.cfg.get("url", "").strip()
-
-        host = self.host_entry.get().strip() if self.host_entry else self.get_listen()[0]
-        port = self.port_entry.get().strip() if self.port_entry else self.get_listen()[1]
+        url = str(self.cfg.get("url", "") or "").strip()
+        host, port = self.get_listen()
         host = host or "127.0.0.1"
         port = port or "1081"
 
         if not url:
-            messagebox.showwarning("vless2socks", t("msg_url_required"))
+            self._log(f"⚠️ {t('msg_url_required')}")
+            if callback:
+                try:
+                    callback(False)
+                except Exception:
+                    pass
             return
         if not (url.startswith("vless://") or url.startswith("socks5://") or url.startswith("socks://") or url.startswith("wireguard://") or url.startswith("wg://") or url.startswith(("openvpn://", "ovpn://", "amneziawg://", "awg://"))):
-            messagebox.showwarning("vless2socks", t("msg_url_prefix_any"))
+            self._log(f"⚠️ {t('msg_url_prefix_any')}")
+            if callback:
+                try:
+                    callback(False)
+                except Exception:
+                    pass
             return
 
         self.cfg["url"] = url
         if not self._route_lock_reason():         # a pinned node keeps its saved host:port (I4)
             self.cfg["listen"] = f"{host}:{port}"
-        if self.killswitch_var is not None:
-            self.cfg["killswitch"] = bool(self.killswitch_var.get())
         self._ensure_fallback_proxy()
         # Only now, with a valid URL: from here on the proxy is expected to stay up until stopped
         self._should_run = True
@@ -3729,13 +2100,7 @@ class ProxyInstance:
         self.geo_info["verified"] = False
         self._ip_confirmed_at = 0.0          # this run has no confirmed IP yet (gray globe)
         self._bridge_ip_confirmed = None     # nor a confirmed bridge IP (gray bridge icon)
-        self._dispatch_ui(self.refresh_ip_labels)
         self.geo_info["ip"] = ""
-        if self.frame and self.geo_card_label:
-            try:
-                self.geo_card_label.config(text=self._format_geo_text())
-            except Exception:
-                pass
 
         self.process = None
         self.running = False
@@ -3835,13 +2200,7 @@ class ProxyInstance:
         self.geo_info["verified"] = False
         self._ip_confirmed_at = 0.0          # this run has no confirmed IP yet (gray globe)
         self._bridge_ip_confirmed = None     # nor a confirmed bridge IP (gray bridge icon)
-        self._dispatch_ui(self.refresh_ip_labels)
         self.geo_info["ip"] = ""
-        if self.frame and self.geo_card_label:
-            try:
-                self.geo_card_label.config(text=self._format_geo_text())
-            except Exception:
-                pass
         self._set_state("stopped")
         self._log("Stopped")
         self.app.update_tray_icon()
@@ -3856,12 +2215,7 @@ class ProxyInstance:
     def restart(self, blocking: bool = True):
         """Cleanly restart this proxy instance."""
         if blocking:
-            url = self.cfg.get("url", "").strip()
-            if not url and self.url_entry:
-                try:
-                    url = self.url_entry.get().strip()
-                except Exception:
-                    pass
+            url = str(self.cfg.get("url", "") or "").strip()
             if not url:
                 return
             if self.running or (self.process and self.process.poll() is None):
@@ -3878,12 +2232,7 @@ class ProxyInstance:
                 self.stop_async()
             self._refuse_reserved(callback)
             return
-        url = self.cfg.get("url", "").strip()
-        if not url and self.url_entry:
-            try:
-                url = self.url_entry.get().strip()
-            except Exception:
-                pass
+        url = str(self.cfg.get("url", "") or "").strip()
         if not url:
             if callback:
                 try:
@@ -3897,41 +2246,15 @@ class ProxyInstance:
             self.start_async(callback=callback)
 
     def apply(self):
-        val = self.proto_var.get() if self.proto_var else "vless"
-        if val == "vless" and self.url_entry:
-            raw_url = self.url_entry.get().strip()
-            if not self._confirm_pinned_url_change(raw_url):
-                raw_url = str(self.cfg.get("url", "")).strip()
-            if "[interface]" in raw_url.lower() or raw_url.startswith(("wireguard://", "wg://") + AWG_SCHEMES) or (raw_url.lower().endswith(".conf") and "\n" not in raw_url):
-                try:
-                    from vless2socks.url import parse_proxy_url, AmneziaWGServer, WireGuardServer
-                    srv = parse_proxy_url(raw_url)
-                    if isinstance(srv, WireGuardServer):
-                        self.cfg["url"] = srv.to_url()
-                        if self.proto_var:
-                            self.proto_var.set("amneziawg" if isinstance(srv, AmneziaWGServer) else "wireguard")
-                        self._on_proto_changed()
-                    else:
-                        self.cfg["url"] = raw_url
-                except Exception:
-                    self.cfg["url"] = raw_url
-            else:
-                self.cfg["url"] = raw_url
-        if self.host_entry and self.port_entry and not self._route_lock_reason():
-            h = self.host_entry.get().strip() or "127.0.0.1"
-            p = self.port_entry.get().strip() or "1081"
-            self.cfg["listen"] = f"{h}:{p}"
-            if p == "1015":
-                if "killswitch" not in self.cfg:
-                    self.cfg["killswitch"] = True
-                    if self.killswitch_var is not None:
-                        self.killswitch_var.set(True)
-                if not self.cfg.get("name"):
-                    self.cfg["name"] = "System Proxy"
-                if "order" not in self.cfg:
-                    self.cfg["order"] = 0
-        if self.killswitch_var is not None:
-            self.cfg["killswitch"] = bool(self.killswitch_var.get())
+        raw_url = str(self.cfg.get("url", "") or "").strip()
+        if raw_url and ("[interface]" in raw_url.lower() or raw_url.startswith(("wireguard://", "wg://") + AWG_SCHEMES) or (raw_url.lower().endswith(".conf") and "\n" not in raw_url)):
+            try:
+                from vless2socks.url import parse_proxy_url, WireGuardServer
+                srv = parse_proxy_url(raw_url)
+                if isinstance(srv, WireGuardServer):
+                    self.cfg["url"] = srv.to_url()
+            except Exception:
+                pass
         self._init_geo_from_url()
         self.app.save_all()
         self.app.refresh_current_page_tabs()
@@ -3948,9 +2271,6 @@ class ProxyInstance:
 
     def close_instance(self):
         if len(self.app.instances) <= 1:
-            messagebox.showinfo("vless2socks", t("msg_cannot_close_last"))
-            return
-        if not messagebox.askyesno(t("msg_confirm_delete_title"), t("msg_confirm_delete")):
             return
         self.destroy()
         self.app.remove_instance(self)
@@ -4008,6 +2328,7 @@ class ProxyInstance:
         )
 
     def _consume_output_line(self, line: str, proc=None) -> None:
+        """Process one stdout/stderr line from the proxy child process."""
         m_eng = re.search(r"AWG_ENGINE=([a-z0-9_-]+)", line)
         if m_eng:
             eng = m_eng.group(1).strip().lower()
@@ -4023,8 +2344,7 @@ class ProxyInstance:
                 self.healthy = True
                 self._reconnect_attempt = 0
                 self.app.after(0, self._notify_bridge_up)
-                if self.frame:
-                    self.app.after(0, lambda: self._set_state("running"))
+                self.app.after(0, lambda: self._set_state("running"))
 
     def _schedule_awg_startup_verify(self, proc=None) -> None:
         if getattr(self, "_awg_probe_inflight", False):
@@ -4203,8 +2523,7 @@ class ProxyInstance:
         except Exception:
             pass
         try:
-            if self.frame:
-                self.app.after(0,lambda: self._set_state("error"))
+            self.app.after(0, lambda: self._set_state("error"))
             self.app.after(0, self.app.update_tray_icon)
             self.app.update_overview_card(self)
 
@@ -4489,31 +2808,7 @@ class ProxyInstance:
             self.app._update_header_stats()
 
     def _set_state(self, state: str):
-        if threading.current_thread() is not threading.main_thread():
-            self._dispatch_ui(lambda s=state: self._set_state(s))
-            return
-        h, port = self.get_listen()
-        http_port = self.get_http_port()
-        states = {
-            # last column: the label color of the calm gray Start / Stop button (MAC start_fg / stop_fg)
-            "stopped":  (C["red"],    t("status_stopped"), t("btn_on"),  MAC["start_fg"]),
-            "starting": (C["yellow"], t("status_starting"), "⏳ ...",    MAC["busy_fg"]),
-            "running":  (C["green"],  t("status_running", port=port, http_port=http_port), t("btn_off"), MAC["stop_fg"]),
-            "stopping": (C["yellow"], "Остановка...",      "⏳ ...",    MAC["busy_fg"]),
-            "error":    (C["red"],    t("status_error"),   t("btn_on"),  MAC["start_fg"]),
-        }
-        dot_color, label_text, btn_text, btn_color = states.get(state, states["stopped"])
-        btn_state = tk.DISABLED if state in ("starting", "stopping") else tk.NORMAL
-        try:
-            if self.status_dot and self.status_dot.winfo_exists():
-                self.status_dot.config(fg=dot_color)
-            if self.status_label and self.status_label.winfo_exists():
-                self.status_label.config(text=label_text)
-            if self.toggle_btn and self.toggle_btn.winfo_exists():
-                self.toggle_btn.config(text=btn_text, bg=MAC["control"], fg=btn_color,
-                                       activeforeground=btn_color, disabledforeground=btn_color, state=btn_state)
-        except Exception:
-            pass
+        self.state = state
 
     def _update_status_ui(self):
         if self.running and self.healthy:
@@ -4526,107 +2821,32 @@ class ProxyInstance:
     def _log(self, msg: str):
         ts = time.strftime("%H:%M:%S")
         line = f"[{ts}] {msg}"
-        self.log_lines.append(line)
-        if self.frame and self.log_text:
-            with self._log_lock:
-                self._pending_log.append(line)
-                schedule = not self._log_flush_scheduled
-                self._log_flush_scheduled = True
-            if schedule:
-                try:
-                    self.app.after(LOG_FLUSH_MS, self._flush_log)
-                except Exception:
-                    with self._log_lock:
-                        self._log_flush_scheduled = False
-
-    def _flush_log(self):
-        """Write the lines collected since the last flush in one go and drop everything but the tail."""
         with self._log_lock:
-            lines = self._pending_log[-LOG_WIDGET_MAX_LINES:]
-            self._pending_log = []
-            self._log_flush_scheduled = False
-        if not self.log_text or not lines:
-            return
-        shown = getattr(self.app, "_tk_shown", None)
-        if shown is not None and not shown():
-            # 19.11.2026 (CPU): the window is hidden - keep the tail and write it in one go much later
-            with self._log_lock:
-                self._pending_log = (lines + self._pending_log)[-LOG_WIDGET_MAX_LINES:]
-                schedule = not self._log_flush_scheduled
-                self._log_flush_scheduled = True
-            if schedule:
-                try:
-                    self.app.after(LOG_FLUSH_HIDDEN_MS, self._flush_log)
-                except Exception:
-                    with self._log_lock:
-                        self._log_flush_scheduled = False
-            return
-        try:
-            follow = self.log_text.yview()[1] >= 0.999  # do not yank the view while the user reads older lines
-            self.log_text.config(state=tk.NORMAL)
-            self.log_text.insert(tk.END, "\n".join(lines) + "\n")
-            extra = int(self.log_text.index("end-1c").split(".")[0]) - 1 - LOG_WIDGET_MAX_LINES
-            if extra > 0:
-                self.log_text.delete("1.0", f"{extra + 1}.0")
-            if follow:
-                self.log_text.see(tk.END)
-            self.log_text.config(state=tk.DISABLED)
-        except Exception:
-            pass
+            self.log_lines.append(line)
+
 
     def get_config(self) -> dict:
         cfg = dict(self.cfg)
-        val = self.proto_var.get() if self.proto_var else "vless"
-        if val == "vless" and self.url_entry:
-            typed = self.url_entry.get().strip()
-            # Pinned node: a typed but not yet confirmed link (Apply / Start ask, 7.9) is not saved
-            if not (self._route_lock_reason() and self.cfg.get("url") and typed != str(self.cfg.get("url")).strip()):
-                cfg["url"] = typed
-        if self.host_entry and self.port_entry and not self._route_lock_reason():
-            h = self.host_entry.get().strip() or "127.0.0.1"
-            p = self.port_entry.get().strip() or "1081"
-            cfg["listen"] = f"{h}:{p}"
-        if self.killswitch_var is not None:
-            cfg["killswitch"] = bool(self.killswitch_var.get())
-        if self.system_proxy_var is not None:
-            sp_val = bool(self.system_proxy_var.get())
-            cfg["system_proxy"] = sp_val
-            cfg["System_Proxy"] = sp_val
-        elif "system_proxy" in self.cfg or "System_Proxy" in self.cfg:
+        if "system_proxy" in self.cfg or "System_Proxy" in self.cfg:
             sp_val = bool(self.cfg.get("system_proxy", self.cfg.get("System_Proxy", False)))
-            cfg["system_proxy"] = sp_val
-            cfg["System_Proxy"] = sp_val
         else:
             sp_val = self.is_system_proxy()
-            cfg["system_proxy"] = sp_val
-            cfg["System_Proxy"] = sp_val
+        cfg["system_proxy"] = sp_val
+        cfg["System_Proxy"] = sp_val
 
-        if self.work_proxy_var is not None:
-            wp_val = bool(self.work_proxy_var.get())
-            cfg["work_proxy"] = wp_val
-            cfg["Work_Proxy"] = wp_val
-        elif "work_proxy" in self.cfg or "Work_Proxy" in self.cfg:
+        if "work_proxy" in self.cfg or "Work_Proxy" in self.cfg:
             wp_val = bool(self.cfg.get("work_proxy", self.cfg.get("Work_Proxy", False)))
-            cfg["work_proxy"] = wp_val
-            cfg["Work_Proxy"] = wp_val
         else:
             wp_val = self.is_work_proxy()
-            cfg["work_proxy"] = wp_val
-            cfg["Work_Proxy"] = wp_val
+        cfg["work_proxy"] = wp_val
+        cfg["Work_Proxy"] = wp_val
 
-        if self.telegram_proxy_var is not None:
-            tp_val = bool(self.telegram_proxy_var.get())
-            cfg["telegram_proxy"] = tp_val
-            cfg["TelegramProxy"] = tp_val
-        elif "telegram_proxy" in self.cfg or "TelegramProxy" in self.cfg:
+        if "telegram_proxy" in self.cfg or "TelegramProxy" in self.cfg:
             tp_val = bool(self.cfg.get("telegram_proxy", self.cfg.get("TelegramProxy", False)))
-            cfg["telegram_proxy"] = tp_val
-            cfg["TelegramProxy"] = tp_val
         else:
             tp_val = self.is_telegram_proxy()
-            cfg["telegram_proxy"] = tp_val
-            cfg["TelegramProxy"] = tp_val
-
+        cfg["telegram_proxy"] = tp_val
+        cfg["TelegramProxy"] = tp_val
 
         if "name" in self.cfg:
             cfg["name"] = self.cfg["name"]
@@ -4646,8 +2866,6 @@ class ProxyInstance:
         if b == self.is_bridge_node():
             return
         self.cfg["bridge"] = b
-        if self.bridge_node_var is not None:
-            self.bridge_node_var.set(b)
         self.app.save_all()
         self._log(f"🌉 [Bridge] {'is a bridge now' if b else 'is no longer a bridge'}")
         if b and self.is_on_bridge() and self.running and not self.is_transitioning:
@@ -4672,8 +2890,6 @@ class ProxyInstance:
         if b == self.is_on_bridge():
             return
         self.cfg["on_bridge"] = b
-        if self.on_bridge_var is not None:
-            self.on_bridge_var.set(b)
         self._bridge_failed = set()
         self._bridge_direct = False
         self.app.save_all()
@@ -4745,7 +2961,6 @@ class ProxyInstance:
         elif changed and self.is_transitioning:
             self._chain_bridge_recheck()
         self.app.update_overview_card(self)
-        self.refresh_chain_bridge_label()
         return restart
 
     CHAIN_RECHECK_MS = 3000
@@ -4778,46 +2993,15 @@ class ProxyInstance:
         return f" {chain_bridge_text(cb, self.app)} " if cb else ""
 
     def _open_my_chain(self) -> None:
-        """Click on the On-Bridge badge / label: the service chain -> its bridge setup; another chain -> the mod."""
-        if self.has_onbridge_chain() and hasattr(self.app, "_onbridge_open_dialog"):
-            self.app._onbridge_open_dialog(self)
+        """Open the mod chains focused on the node's service or explicit chain."""
+        ob = self.onbridge_chain()
+        if ob and hasattr(self.app, "open_chains_mod"):
+            self.app.open_chains_mod(ob.get("id", ""))
             return
         cb = self.chain_bridge()
         if cb and hasattr(self.app, "open_chains_mod"):
             self.app.open_chains_mod(cb["chain"])
 
-    def refresh_chain_bridge_label(self) -> None:
-        """Proxy tab: the "⛓ On-Bridge · <chain>" label is shown only while the node rides a chain."""
-        lbl = getattr(self, "chain_bridge_label", None)
-        if lbl is None:
-            return
-        cb = self.chain_bridge()
-        ob = self.onbridge_chain()
-        var = getattr(self, "onbridge_chain_var", None)
-        if var is not None:
-            try:
-                var.set(ob is not None)
-            except tk.TclError:
-                pass
-        try:
-            if cb is None and ob is None:
-                lbl.pack_forget()
-                return
-            tip = getattr(self, "_chain_bridge_tip", None)
-            if ob is not None:
-                text = onbridge_text(self.app, ob)
-                lbl.config(text=text.replace("⛓ On-Bridge · ", "→ ", 1))
-                if tip is not None:
-                    tip.text = t("onbridge_tip", name=ob.get("name") or ob.get("id", ""),
-                                 bridge=text.replace("⛓ On-Bridge · ", "", 1))
-            else:
-                lbl.config(text=chain_bridge_text(cb, self.app))
-                if tip is not None:
-                    tip.text = t("chain_bridge_tip", name=chain_name_of(cb["chain"]) or cb["chain"], port=cb["port"])
-            if not lbl.winfo_ismapped():
-                lbl.pack(side=tk.LEFT, padx=(0, 12))
-        except tk.TclError:
-            pass
 
     # ── reserved exit of a chain (MODS_CONTRACT.md "Fastest favorites with reserved exits") ──
     # The chain runs private copies of this WireGuard / AmneziaWG tunnel (one key = one session): while the
@@ -4914,7 +3098,7 @@ class ProxyInstance:
             pass
 
     def _refuse_reserved(self, callback=None) -> bool:
-        """Every start path: a reserved node is not started; the reason goes to the log and the status line.
+        """Every start path: a reserved node is not started; the reason goes to the log.
         True: refused (callback(False) called)."""
         why = self.reserve_reason()
         if not why:
@@ -4922,12 +3106,6 @@ class ProxyInstance:
         self._should_run = False
         self._cancel_reconnect()
         self._log(f"🔒 [Reserve] Не запущен: {why}")
-        if threading.current_thread() is threading.main_thread():
-            try:
-                if self.status_label and self.status_label.winfo_exists():
-                    self.status_label.config(text=f"🔒 {why}")
-            except Exception:
-                pass
         if callback:
             try:
                 callback(False)
@@ -4935,15 +3113,6 @@ class ProxyInstance:
                 pass
         return True
 
-    def _tell_reserved(self) -> bool:
-        """Start button / menu (a user's click): the reason in a dialog. True: the node is reserved."""
-        why = self.reserve_reason()
-        if not why:
-            return False
-        self._refuse_reserved()
-        messagebox.showinfo("vless2socks", f"{self.get_display_name()}: {why}.\n"
-                            "Пока цепочка держит этот выход, прокси нельзя запустить.")
-        return True
 
     def reserve_badge(self) -> str:
         """" 🔒 резерв цепочки <name> " while reserved, else ""."""
@@ -5263,18 +3432,6 @@ class ProxyInstance:
                 cfg["bridgeVia"] = bridge.via_value(port)
                 self._safe_log(f"🌉 [Bridge] route through bridge :{port}")
         return cfg
-
-
-def _center_over(win: tk.Toplevel, parent: tk.Misc) -> None:
-    """Place a dialog at the center of its parent window, using the dialog's natural size."""
-    try:
-        win.update_idletasks()
-        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
-        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
-        y = parent.winfo_rooty() + (parent.winfo_height() - h) // 3
-        win.geometry(f"+{max(0, x)}+{max(0, y)}")
-    except Exception:
-        pass
 
 
 def geo_text_of(inst: "ProxyInstance") -> str:
@@ -5602,1277 +3759,27 @@ def bridge_color_of(inst: "ProxyInstance") -> str:
 
 
 # ── New WorkSpace dialog (workspaces.py, SYSTEM_PROFILE_SPEC.md 17) ──
-class WorkspaceCreateDialog(tk.Toplevel):
-    """"+" next to the header WorkSpace selector: a name, the source shown ("Display": all proxies or one
-    WorkSpace), then groups and proxies picked with mass selection. "Create" makes the WorkSpace and shows it."""
-
-    def __init__(self, app: "VlessApp", show: bool = True):
-        super().__init__(app)
-        self.app = app
-        bg = C["bg"]
-        self.title(t("ws_create_title"))
-        self.configure(bg=bg)
-        self.transient(app)
-        fam = ui_font(app).cget("family")
-        number = max((w["number"] for w in workspaces.load()), default=0) + 1
-
-        top = tk.Frame(self, bg=bg)
-        top.pack(fill=tk.X, padx=12, pady=(12, 4))
-        tk.Label(top, text=t("ws_create_name"), font=(fam, 9), fg=C["subtext"], bg=bg).grid(row=0, column=0, sticky="w")
-        self.name_var = tk.StringVar(master=self, value=f"WorkSpace{number}")
-        tk.Entry(top, textvariable=self.name_var, font=(fam, 10), width=28, bg=C["overlay"], fg=C["text"],
-                 insertbackground=C["text"], relief=tk.FLAT).grid(row=0, column=1, sticky="w", padx=(8, 0), ipady=2)
-        tk.Label(top, text=t("ws_create_source"), font=(fam, 9), fg=C["subtext"], bg=bg).grid(
-            row=1, column=0, sticky="w", pady=(6, 0))
-        self._sources = [("", t("ws_all_proxies"))] + [(w["id"], w["name"]) for w in workspaces.load()]
-        self.source_var = tk.StringVar(master=self, value=self._sources[0][1])
-        src = ttk.Combobox(top, textvariable=self.source_var, values=[n for _, n in self._sources],
-                           state="readonly", width=26)
-        src.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=(6, 0))
-        src.bind("<<ComboboxSelected>>", lambda e: self._fill())
-
-        mass = tk.Frame(self, bg=bg)
-        mass.pack(fill=tk.X, padx=12, pady=(6, 4))
-        for text, cmd in ((t("btn_select_all"), self.select_all), (t("btn_clear_selection"), self.clear_all),
-                          (t("filter_updated_today"), self.select_updated_today)):
-            MacButton(mass, text=text, variant="secondary", command=cmd).pack(side=tk.LEFT, padx=(0, 6))
-
-        box = tk.Frame(self, bg=bg)
-        box.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 6))
-        self._canvas = tk.Canvas(box, bg=bg, highlightthickness=0, width=560, height=380)
-        sb = ttk.Scrollbar(box, orient="vertical", command=self._canvas.yview)
-        self._canvas.configure(yscrollcommand=sb.set)
-        self._canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        sb.pack(side=tk.RIGHT, fill=tk.Y)
-        self._inner = tk.Frame(self._canvas, bg=bg)
-        self._canvas.create_window((0, 0), window=self._inner, anchor="nw")
-        self._inner.bind("<Configure>", lambda e: self._canvas.configure(scrollregion=self._canvas.bbox("all")))
-
-        bottom = tk.Frame(self, bg=bg)
-        bottom.pack(fill=tk.X, padx=12, pady=(0, 12))
-        self.count_lbl = tk.Label(bottom, text="", font=(fam, 9), fg=C["subtext"], bg=bg)
-        self.count_lbl.pack(side=tk.LEFT)
-        MacButton(bottom, text=t("btn_cancel_dialog"), variant="secondary", command=self.destroy).pack(side=tk.RIGHT)
-        MacButton(bottom, text=t("ws_create_btn"), variant="primary", command=self.create).pack(side=tk.RIGHT, padx=(0, 6))
-
-        self.group_vars: dict = {}
-        self.proxy_vars: dict = {}
-        self._fill()
-        self.bind("<Escape>", lambda e: self.destroy())
-        if show:
-            _center_over(self, app)
-            try:
-                self.grab_set()
-            except tk.TclError:
-                pass
-        else:
-            self.withdraw()
-
-    def source_pool(self) -> list:
-        """Proxies offered: all, or those of the WorkSpace picked as "Display"."""
-        ws_id = next((i for i, n in self._sources if n == self.source_var.get()), "")
-        ws = workspaces.get(ws_id) if ws_id else None
-        return workspaces.members(ws, self.app.instances) if ws is not None else list(self.app.instances)
-
-    def _fill(self) -> None:
-        for w in self._inner.winfo_children():
-            w.destroy()
-        bg, fam = C["bg"], ui_font(self.app).cget("family")
-        pool = self.source_pool()
-        groups = proxy_groups.load_groups()
-        known = {g["id"] for g in groups}
-        self.group_vars, self.proxy_vars = {}, {}
-
-        def check(text, var, color):
-            tk.Checkbutton(self._inner, text=text, variable=var, font=(fam, 9), fg=color, bg=bg,
-                           selectcolor=C["overlay"], activebackground=bg, activeforeground=C["blue"],
-                           anchor="w", command=self._update_count).pack(fill=tk.X, anchor="w")
-
-        tk.Label(self._inner, text=t("ws_create_groups"), font=(fam, 8, "bold"), fg=C["subtext"], bg=bg).pack(
-            anchor="w", pady=(2, 2))
-        for g in groups:
-            n = sum(1 for i in pool if g["id"] in i.get_group_ids(known))
-            if not n:
-                continue
-            var = tk.BooleanVar(master=self, value=False)
-            self.group_vars[g["id"]] = var
-            check(f"📁 {g['name']}   ({n})", var, C["text"])
-        tk.Label(self._inner, text=t("ws_create_proxies"), font=(fam, 8, "bold"), fg=C["subtext"], bg=bg).pack(
-            anchor="w", pady=(8, 2))
-        for inst in pool:
-            var = tk.BooleanVar(master=self, value=False)
-            self.proxy_vars[inst] = var
-            check(f"{inst.get_display_name()}   :{inst.get_listen()[1]}", var, C["text"])
-        self._update_count()
-
-    def _update_count(self) -> None:
-        try:
-            self.count_lbl.config(text=t("ws_create_count", groups=sum(v.get() for v in self.group_vars.values()),
-                                         proxies=sum(v.get() for v in self.proxy_vars.values())))
-        except tk.TclError:
-            pass
-
-    def select_all(self) -> None:
-        for v in list(self.group_vars.values()) + list(self.proxy_vars.values()):
-            v.set(True)
-        self._update_count()
-
-    def clear_all(self) -> None:
-        for v in list(self.group_vars.values()) + list(self.proxy_vars.values()):
-            v.set(False)
-        self._update_count()
-
-    def select_updated_today(self) -> None:
-        """Mass selection: only the proxies whose IP was confirmed today (groups are left as they are)."""
-        for inst, v in self.proxy_vars.items():
-            v.set(self.app._ip_updated_today(inst))
-        self._update_count()
-
-    def create(self) -> Optional[dict]:
-        ws = workspaces.create()
-        workspaces.rename(ws["id"], self.name_var.get())
-        for gid, v in self.group_vars.items():
-            if v.get():
-                workspaces.set_group(ws["id"], gid, True)
-        for inst, v in self.proxy_vars.items():
-            if v.get():
-                workspaces.set_proxy(inst.cfg, ws["id"], True)
-        ws = workspaces.get(ws["id"])
-        self.app._log(f"🗂 [WorkSpace] created {ws['name']}: {len(workspaces.members(ws, self.app.instances))} proxies")
-        self.destroy()
-        self.app._ws_changed()
-        self.app.set_current_workspace(ws["id"])
-        return ws
 
 
 # ── Bridge setup dialog (vless2socks/bridge.py, SYSTEM_PROFILE_SPEC.md 15.4) ──
-class BridgeSetupDialog(tk.Toplevel):
-    """Right click on an On-Bridge proxy (or on a profile card whose pinned node is On-Bridge) ->
-    "Bridge setup": which bridge (a proxy with the 🌉 Bridge flag) this proxy goes through.
-
-    "Auto" - the first working bridge in Overview order (as before). A chosen bridge is tried first and,
-    when it does not carry the proxy, the others follow; "only this bridge" - no others (then direct).
-    Each row: state, name, port and the last IP of that bridge. "Save" applies (a running proxy restarts)."""
-
-    AUTO = "auto"
-
-    def __init__(self, app: "VlessApp", inst: "ProxyInstance", show: bool = True):
-        super().__init__(app)
-        self.app, self.inst = app, inst
-        bg = C["bg"]
-        self.title(t("bridge_setup_title", name=inst.get_display_name()))
-        self.configure(bg=bg)
-        self.resizable(False, False)
-        self.transient(app)
-        fam = ui_font(app).cget("family")
-        pref, strict = inst.bridge_choice()
-        try:
-            own = int(inst.get_listen()[1])
-        except ValueError:
-            own = 0
-        self.bridges = [b for b in app._bridge_nodes() if int(b.get_listen()[1]) != own]
-        ports = [int(b.get_listen()[1]) for b in self.bridges]
-
-        tk.Label(self, text=t("bridge_setup_head", name=inst.get_display_name(), port=own), font=(fam, 10, "bold"),
-                 fg=C["text"], bg=bg).pack(anchor="w", padx=12, pady=(10, 2))
-        v = inst.bridge_view()
-        now_text = (t("bridge_setup_now_via", port=v["via"]) if v["via"] else
-                    t("bridge_setup_now_direct") if v["direct"] else t("bridge_setup_now_stopped"))
-        if v["ip"]:
-            now_text += " · " + t("bridge_setup_last_ip", ip=v["ip"], when=time.strftime(
-                "%d.%m.%y %H:%M", time.localtime(v["checked_at"])) if v["checked_at"] else "")
-        self.now_label = tk.Label(self, text=now_text, font=(fam, 9), fg=C["subtext"], bg=bg)
-        self.now_label.pack(anchor="w", padx=12, pady=(0, 8))
-
-        self.choice_var = tk.StringVar(master=self, value=str(pref) if pref in ports else self.AUTO)
-        box = tk.Frame(self, bg=C["card"])
-        box.pack(fill=tk.X, padx=12)
-        self.radios = {}
-        self._radio(box, self.AUTO, t("bridge_setup_auto"), C["text"], fam)
-        for b, port in zip(self.bridges, ports):
-            state = app._bridge_state(port)
-            mark = {"up": ("●", C["green"]), "starting": ("●", C["yellow"])}.get(state, ("●", C["red"]))
-            last = ip_history.last(port)        # 18.11.2026: scalar fields only, no copy of the records
-            ip = last.get("last_ip", "")
-            label = f"{b.get_display_name()} :{port}" + (f" · {ip}" if ip else "")
-            self._radio(box, str(port), label, C["text"], fam, mark=mark)
-        if not self.bridges:
-            tk.Label(box, text=t("bridge_setup_none"), font=(fam, 9), fg=C["muted"], bg=C["card"],
-                     justify=tk.LEFT).pack(anchor="w", padx=10, pady=6)
-        if pref is not None and pref not in ports:
-            tk.Label(self, text=t("bridge_setup_pref_gone", port=pref), font=(fam, 8), fg=C["yellow"],
-                     bg=bg).pack(anchor="w", padx=12, pady=(4, 0))
-
-        self.strict_var = tk.BooleanVar(master=self, value=bool(strict and pref in ports))
-        self.strict_check = tk.Checkbutton(
-            self, text=t("bridge_setup_strict"), variable=self.strict_var, font=(fam, 9), fg=C["text"], bg=bg,
-            selectcolor=C["overlay"], activebackground=bg, activeforeground=C["text"], anchor="w")
-        self.strict_check.pack(anchor="w", padx=8, pady=(8, 0))
-        tk.Label(self, text=t("bridge_setup_hint"), font=(fam, 8), fg=C["subtext"], bg=bg, justify=tk.LEFT,
-                 wraplength=420).pack(anchor="w", padx=12, pady=(2, 8))
-        self.choice_var.trace_add("write", lambda *_: self._sync_strict())
-        self._sync_strict()
-
-        bar = tk.Frame(self, bg=bg)
-        bar.pack(fill=tk.X, padx=12, pady=(0, 10))
-        self.btn_check = tk.Button(bar, text=f"🌐🌉 {t('ctx_check_ip_bridge')}", font=(fam, 9), bg=C["overlay"],
-                                   fg=C["text"], relief=tk.FLAT, padx=10, pady=3,
-                                   command=lambda: app._check_ip_many([inst], with_bridge=True),
-                                   state=tk.NORMAL if inst.running else tk.DISABLED)
-        self.btn_check.pack(side=tk.LEFT)
-        tk.Button(bar, text=t("btn_cancel"), font=(fam, 9), bg=C["overlay"], fg=C["text"], relief=tk.FLAT,
-                  padx=12, pady=3, command=self.destroy).pack(side=tk.RIGHT)
-        tk.Button(bar, text=t("bridge_btn_save"), font=(fam, 9, "bold"), bg=C["blue"], fg=C["bg"], relief=tk.FLAT,
-                  padx=12, pady=3, command=self.save).pack(side=tk.RIGHT, padx=(0, 6))
-        self.bind("<Escape>", lambda e: self.destroy())
-        self.bind("<Return>", lambda e: self.save())
-        if show:
-            _center_over(self, app)
-            try:
-                self.grab_set()
-            except tk.TclError:
-                pass
-        else:
-            self.withdraw()
-
-    def _radio(self, parent, value: str, label: str, fg: str, fam: str, mark=None) -> None:
-        row = tk.Frame(parent, bg=C["card"])
-        row.pack(fill=tk.X, padx=6, pady=1)
-        if mark is not None:
-            tk.Label(row, text=mark[0], fg=mark[1], bg=C["card"], font=(fam, 9)).pack(side=tk.LEFT, padx=(4, 0))
-        rb = tk.Radiobutton(row, text=label, value=value, variable=self.choice_var, font=(fam, 9), fg=fg,
-                            bg=C["card"], selectcolor=C["overlay"], activebackground=C["card"],
-                            activeforeground=C["text"], anchor="w")
-        rb.pack(side=tk.LEFT, fill=tk.X)
-        self.radios[value] = rb
-
-    def _sync_strict(self) -> None:
-        auto = self.choice_var.get() == self.AUTO
-        if auto:
-            self.strict_var.set(False)
-        try:
-            self.strict_check.configure(state=tk.DISABLED if auto else tk.NORMAL)
-        except tk.TclError:
-            pass
-
-    def selected(self) -> tuple:
-        """(chosen bridge port or None for auto, strict)."""
-        value = self.choice_var.get()
-        if value == self.AUTO:
-            return None, False
-        return int(value), bool(self.strict_var.get())
-
-    def save(self) -> bool:
-        pref, strict = self.selected()
-        changed = self.inst.set_bridge_choice(pref, strict)
-        self.destroy()
-        return changed
 
 
 # ── IP history dialog (ip_history.py, SYSTEM_PROFILE_SPEC.md 16) ──
-class IpHistoryDialog(tk.Toplevel):
-    """Proxy tab -> "Connection history": the IP checks of the last 60 days, newest first.
-    Consecutive checks with the same outcome are one row (from - to, number of checks)."""
-
-    def __init__(self, app: "VlessApp", inst: "ProxyInstance", show: bool = True):
-        super().__init__(app)
-        self.app, self.inst = app, inst
-        bg = C["bg"]
-        self.title(t("ip_history_title", name=inst.get_display_name()))
-        self.configure(bg=bg)
-        self.transient(app)
-        v = inst.ip_view()
-        head = t("ip_line", summary=inst.ip_summary()) if v["ip"] else t("ip_never_confirmed")
-        tk.Label(self, text=head, font=("Segoe UI", 10, "bold"), fg=C["text"], bg=bg).pack(anchor="w", padx=12, pady=(10, 2))
-        tk.Label(self, text=t("ip_history_hint", days=ip_history.RETENTION_DAYS), font=("Segoe UI", 8),
-                 fg=C["subtext"], bg=bg).pack(anchor="w", padx=12, pady=(0, 6))
-        cols = ("from", "to", "n", "result", "ip", "info")
-        frame = tk.Frame(self, bg=bg)
-        frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 6))
-        self.tree = ttk.Treeview(frame, columns=cols, show="headings", height=14)
-        widths = {"from": 120, "to": 120, "n": 60, "result": 70, "ip": 130, "info": 260}
-        for c in cols:
-            self.tree.heading(c, text=t(f"ip_col_{c}"))
-            self.tree.column(c, width=widths[c], anchor="w", stretch=(c == "info"))
-        sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        sb.pack(side=tk.RIGHT, fill=tk.Y)
-        self.rows = []
-        try:
-            port = int(inst.get_listen()[1])
-        except ValueError:
-            port = 0
-        fmt = lambda ts: time.strftime("%d.%m.%y %H:%M", time.localtime(ts)) if ts else ""
-        items = [("ip", r) for r in (ip_history.history(port) if port else [])]
-        # On-Bridge (15.4): bridge IP checks and On-Bridge on / off / choice events, kept after On-Bridge is off
-        items += [("bridge", r) for r in (ip_history.bridge_history(port) if port else [])]
-        items.sort(key=lambda kr: kr[1].get("to", 0), reverse=True)
-        for kind, r in items:
-            if kind == "bridge" and "event" in r:
-                text = t(f"ip_bridge_event_{r['event']}") if r["event"] in ("on", "off") else (
-                    t("ip_bridge_event_auto") if r.get("port") is None else
-                    t("ip_bridge_event_choice", port=r["port"]) + (f" ({t('bridge_strict_short')})" if r.get("strict") else ""))
-                row = (fmt(r.get("at")), "", "", "🌉", "", text)
-            elif kind == "bridge":
-                ok = bool(r.get("ok"))
-                where = f"🌉 :{r.get('port', '')} {r.get('name', '')}".rstrip()
-                row = (fmt(r.get("from")), fmt(r.get("to")), str(r.get("n", 1)),
-                       "🌉✓" if ok else "🌉✗", r.get("ip", "") if ok else "",
-                       f"{where} · " + (r.get("country", "") if ok else r.get("error", "")))
-            else:
-                ok = bool(r.get("ok"))
-                row = (fmt(r.get("from")), fmt(r.get("to")), str(r.get("n", 1)),
-                       "✓" if ok else "✗", r.get("ip", "") if ok else "",
-                       r.get("country", "") if ok else r.get("error", ""))
-            self.rows.append(row)
-            self.tree.insert("", tk.END, values=row)
-        if not self.rows:
-            self.tree.insert("", tk.END, values=("", "", "", "", "", t("ip_history_empty")))
-        tk.Button(self, text=t("btn_close_dialog"), font=("Segoe UI", 9), bg=C["overlay"], fg=C["text"],
-                  relief=tk.FLAT, padx=12, pady=3, command=self.destroy).pack(anchor="e", padx=12, pady=(0, 10))
-        self.bind("<Escape>", lambda e: self.destroy())
-        if show:
-            _center_over(self, app)
-            try:
-                self.grab_set()
-            except tk.TclError:
-                pass
-        else:
-            self.withdraw()
 
 
 # ── Proxy Groups Manager Dialog ───────────────────────────────
-class GroupsManagerDialog(tk.Toplevel):
-    """Modal list of proxy groups (10 per page): create, rename with ✎, delete with ✕.
-
-    The window has no fixed size: it takes exactly the room its rows need, and the
-    page switcher is shown only when there are at least two pages.
-    """
-
-    def __init__(self, app: "VlessApp"):
-        super().__init__(app)
-        self.app = app
-        self.page = 0
-        bg = C["bg"]
-        self.title(t("dlg_groups_title"))
-        self.configure(bg=bg)
-        self.resizable(False, False)
-        self.transient(app)
-
-        header = tk.Frame(self, bg=bg)
-        header.pack(fill=tk.X, padx=16, pady=(14, 8))
-        tk.Label(
-            header, text=f"📁 {t('dlg_groups_title')}", font=("Segoe UI", 12, "bold"), fg=C["text"], bg=bg,
-        ).pack(side=tk.LEFT)
-        tk.Button(
-            header, text=t("btn_new_group"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["green"], activebackground=MAC["dark_btn_hi"], activeforeground=C["green"], highlightthickness=1, highlightbackground=C["green"], highlightcolor=C["green"],
-            relief=tk.FLAT, padx=10, pady=3, cursor="hand2", command=self._create,
-        ).pack(side=tk.RIGHT, padx=(24, 0))
-
-        self.rows_frame = tk.Frame(self, bg=bg)
-        self.rows_frame.pack(fill=tk.X, padx=16)
-
-        self.pager = tk.Frame(self, bg=bg)
-        self.prev_btn = tk.Button(
-            self.pager, text="◀", font=("Segoe UI", 9, "bold"), bg=C["overlay"], fg=C["text"],
-            activebackground=C["hover"], relief=tk.FLAT, padx=10, pady=1, cursor="hand2",
-            command=lambda: self._go(-1),
-        )
-        self.prev_btn.pack(side=tk.LEFT)
-        self.page_lbl = tk.Label(self.pager, text="", font=("Segoe UI", 9, "bold"), fg=C["text"], bg=bg)
-        self.page_lbl.pack(side=tk.LEFT, padx=10)
-        self.next_btn = tk.Button(
-            self.pager, text="▶", font=("Segoe UI", 9, "bold"), bg=C["overlay"], fg=C["text"],
-            activebackground=C["hover"], relief=tk.FLAT, padx=10, pady=1, cursor="hand2",
-            command=lambda: self._go(1),
-        )
-        self.next_btn.pack(side=tk.LEFT)
-
-        self.footer = tk.Frame(self, bg=bg)
-        self.footer.pack(fill=tk.X, padx=16, pady=(10, 14))
-        tk.Button(
-            self.footer, text=t("btn_close_dialog"), font=("Segoe UI", 9),
-            bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
-            relief=tk.FLAT, padx=12, pady=3, cursor="hand2", command=self.destroy,
-        ).pack(side=tk.RIGHT)
-
-        self.bind("<Escape>", lambda e: self.destroy())
-        self.render()
-        _center_over(self, app)
-        self._regrab()
-
-    def _regrab(self):
-        """Nested dialogs take the grab away; take it back so this window stays modal."""
-        try:
-            if self.winfo_exists():
-                self.grab_set()
-                self.focus_force()
-        except Exception:
-            pass
-
-    def render(self):
-        bg = C["bg"]
-        for w in self.rows_frame.winfo_children():
-            w.destroy()
-
-        groups = proxy_groups.load_groups()
-        counts = proxy_groups.member_counts(inst.cfg for inst in self.app.instances)
-
-        rows, self.page = proxy_groups.page_slice(groups, self.page)
-        if not groups:
-            tk.Label(
-                self.rows_frame, text=t("groups_empty"), font=("Segoe UI", 9, "italic"),
-                fg=C["muted"], bg=bg, pady=10,
-            ).pack(anchor="w")
-
-        for g in rows:
-            row = tk.Frame(self.rows_frame, bg=C["card"])
-            row.pack(fill=tk.X, pady=2)
-            tk.Label(
-                row, text=f"📁 {g['name']}", font=("Segoe UI", 10, "bold"), fg=C["text"], bg=C["card"],
-                width=28, anchor="w",
-            ).pack(side=tk.LEFT, padx=(10, 6), pady=6)
-            tk.Label(
-                row, text=t("group_proxy_count", count=counts.get(g["id"], 0)), font=("Segoe UI", 9),
-                fg=C["subtext"], bg=C["card"], width=11, anchor="w",
-            ).pack(side=tk.LEFT, padx=(0, 6))
-            tk.Button(
-                row, text="✕", font=("Segoe UI", 10, "bold"), bg=C["card"], fg=C["red"],
-                activebackground=C["hover"], activeforeground=C["red"], relief=tk.FLAT, bd=0,
-                padx=8, cursor="hand2", command=lambda grp=g: self._delete(grp),
-            ).pack(side=tk.RIGHT, padx=(0, 6))
-            tk.Button(
-                row, text="✎", font=("Segoe UI", 9), bg=C["card"], fg=C["subtext"],
-                activebackground=C["hover"], activeforeground=C["text"], relief=tk.FLAT, bd=0,
-                padx=6, cursor="hand2", command=lambda grp=g: self._rename(grp),
-            ).pack(side=tk.RIGHT)
-
-        pages = proxy_groups.page_count(len(groups))
-        if pages >= 2:
-            self.page_lbl.config(text=t("groups_page_info", page=self.page + 1, pages=pages))
-            self.prev_btn.config(state=tk.NORMAL if self.page > 0 else tk.DISABLED)
-            self.next_btn.config(state=tk.NORMAL if self.page < pages - 1 else tk.DISABLED)
-            if not self.pager.winfo_manager():
-                self.pager.pack(padx=16, pady=(8, 0), before=self.footer)
-        else:
-            self.pager.pack_forget()
-
-        # Drop any previous size so the window shrinks or grows to its content
-        self.geometry("")
-
-    def _go(self, delta: int):
-        self.page += delta
-        self.render()
-
-    def _create(self):
-        group = self.app.prompt_new_group(self)
-        if group is not None:
-            self.page = proxy_groups.page_count(len(proxy_groups.load_groups())) - 1
-            self.app.on_groups_changed()
-            self.render()
-        self._regrab()
-
-    def _rename(self, group: dict):
-        if self.app.prompt_rename_group(group, self):
-            self.app.on_groups_changed()
-            self.render()
-        self._regrab()
-
-    def _delete(self, group: dict):
-        if self.app.delete_group_flow(group, self):
-            self.render()
-        self._regrab()
 
 
 # ── Group Tab Picker Dialog ───────────────────────────────────
-class GroupTabPickerDialog(tk.Toplevel):
-    """Modal checklist of groups (10 per page); every checked group opens as an Overview tab.
-
-    Groups that already have a tab are shown checked and disabled. Like the groups
-    manager, the window takes only the room its rows need and shows the page switcher
-    only from two pages on.
-    """
-
-    def __init__(self, app: "VlessApp"):
-        super().__init__(app)
-        self.app = app
-        self.page = 0
-        self.chosen: list[str] = []
-        self._vars: dict[str, tk.BooleanVar] = {}
-        bg = C["bg"]
-        self.title(t("dlg_pick_groups_title"))
-        self.configure(bg=bg)
-        self.resizable(False, True)
-        self.transient(app)
-
-        header = tk.Frame(self, bg=bg)
-        header.pack(fill=tk.X, padx=16, pady=(14, 2))
-        tk.Label(
-            header, text=f"📁 {t('dlg_pick_groups_title')}", font=("Segoe UI", 12, "bold"), fg=C["text"], bg=bg,
-        ).pack(side=tk.LEFT)
-        tk.Button(
-            header, text=t("btn_new_group"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["green"], activebackground=MAC["dark_btn_hi"], activeforeground=C["green"], highlightthickness=1, highlightbackground=C["green"], highlightcolor=C["green"],
-            relief=tk.FLAT, padx=10, pady=3, cursor="hand2", command=self._create,
-        ).pack(side=tk.RIGHT, padx=(24, 0))
-        tk.Label(self, text=t("pick_groups_hint"), font=("Segoe UI", 8), fg=C["subtext"], bg=bg).pack(anchor="w", padx=16, pady=(0, 8))
-
-        # footer first (side=BOTTOM) so the buttons stay visible whatever the list height
-        self.footer = tk.Frame(self, bg=bg)
-        self.footer.pack(side=tk.BOTTOM, fill=tk.X, padx=16, pady=(10, 14))
-
-        self.pager = tk.Frame(self, bg=bg)
-        nav = dict(font=("Segoe UI", 9, "bold"), bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
-                   relief=tk.FLAT, padx=10, pady=1, cursor="hand2")
-        self.prev_btn = tk.Button(self.pager, text="◀", command=lambda: self._go(-1), **nav)
-        self.prev_btn.pack(side=tk.LEFT)
-        self.page_lbl = tk.Label(self.pager, text="", font=("Segoe UI", 9, "bold"), fg=C["text"], bg=bg)
-        self.page_lbl.pack(side=tk.LEFT, padx=10)
-        self.next_btn = tk.Button(self.pager, text="▶", command=lambda: self._go(1), **nav)
-        self.next_btn.pack(side=tk.LEFT)
-
-        # the rows scroll inside a canvas: the window never grows past the screen (10.11.2026)
-        box = tk.Frame(self, bg=bg)
-        box.pack(fill=tk.BOTH, expand=True, padx=(16, 4))
-        self._canvas = tk.Canvas(box, bg=bg, highlightthickness=0, bd=0)
-        self._sb = ttk.Scrollbar(box, orient="vertical", command=self._canvas.yview)
-        self._canvas.configure(yscrollcommand=self._sb.set)
-        self._canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.rows_frame = tk.Frame(self._canvas, bg=bg)
-        self._rows_win = self._canvas.create_window((0, 0), window=self.rows_frame, anchor="nw")
-        self.rows_frame.bind("<Configure>", lambda e: self._canvas.configure(scrollregion=self._canvas.bbox("all")))
-        self._canvas.bind("<Configure>", lambda e: self._canvas.itemconfigure(self._rows_win, width=e.width))
-        self.bind("<MouseWheel>", self._on_wheel)
-
-        self.open_btn = tk.Button(
-            self.footer, text=t("btn_open_group_tabs"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"], disabledforeground=C["muted"],
-            relief=tk.FLAT, padx=12, pady=3, cursor="hand2", command=self._confirm,
-        )
-        self.open_btn.pack(side=tk.RIGHT)
-        tk.Button(
-            self.footer, text=t("btn_cancel"), font=("Segoe UI", 9),
-            bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
-            relief=tk.FLAT, padx=12, pady=3, cursor="hand2", command=self.destroy,
-        ).pack(side=tk.RIGHT, padx=(0, 6))
-
-        self.bind("<Escape>", lambda e: self.destroy())
-        self.render()
-        _center_over(self, app)
-        self._regrab()
-
-    def _regrab(self):
-        try:
-            if self.winfo_exists():
-                self.grab_set()
-                self.focus_force()
-        except Exception:
-            pass
-
-    def render(self):
-        bg = C["bg"]
-        for w in self.rows_frame.winfo_children():
-            w.destroy()
-        groups = proxy_groups.load_groups()
-        open_tabs = set(proxy_groups.get_group_tabs())
-        counts = proxy_groups.member_counts(inst.cfg for inst in self.app.instances)
-
-        # System categories first, always there (even with no groups yet), set apart from
-        # the user's groups by a line and some space
-        tk.Label(
-            self.rows_frame, text=t("pick_system_categories").upper(), font=("Segoe UI", 7, "bold"),
-            fg=C["subtext"], bg=bg,
-        ).pack(anchor="w", pady=(0, 2))
-        for cat in proxy_groups.SYSTEM_CATEGORIES:
-            if cat is proxy_groups.TYPE_CATEGORIES[0]:
-                # the proxy types (08.11.2026): every proxy is in the category of its link type
-                tk.Label(
-                    self.rows_frame, text=t("pick_type_categories").upper(), font=("Segoe UI", 7, "bold"),
-                    fg=C["subtext"], bg=bg,
-                ).pack(anchor="w", pady=(8, 2))
-            if cat["id"] == proxy_groups.PROFILE_CATEGORY_ID:
-                count = self.app._mod_section_count(cat["id"])         # the mods' cards of that section
-            else:
-                count = sum(1 for inst in self.app.instances if proxy_groups.in_system_category(cat["id"], inst))
-            self._add_row(cat["id"], f"{cat['icon']} {cat['name']}", count, cat["id"] in open_tabs)
-        tk.Frame(self.rows_frame, bg=C["overlay"], height=1).pack(fill=tk.X, pady=(10, 8))
-        tk.Label(
-            self.rows_frame, text=t("pick_user_groups").upper(), font=("Segoe UI", 7, "bold"),
-            fg=C["subtext"], bg=bg,
-        ).pack(anchor="w", pady=(0, 2))
-
-        rows, self.page = proxy_groups.page_slice(groups, self.page)
-        if not groups:
-            tk.Label(
-                self.rows_frame, text=t("groups_empty"), font=("Segoe UI", 9, "italic"),
-                fg=C["muted"], bg=bg, pady=10,
-            ).pack(anchor="w")
-
-        for g in rows:
-            self._add_row(g["id"], f"📁 {g['name']}", counts.get(g["id"], 0), g["id"] in open_tabs)
-
-        pages = proxy_groups.page_count(len(groups))
-        if pages >= 2:
-            self.page_lbl.config(text=t("groups_page_info", page=self.page + 1, pages=pages))
-            self.prev_btn.config(state=tk.NORMAL if self.page > 0 else tk.DISABLED)
-            self.next_btn.config(state=tk.NORMAL if self.page < pages - 1 else tk.DISABLED)
-            if not self.pager.winfo_manager():
-                self.pager.pack(side=tk.BOTTOM, padx=16, pady=(8, 0), after=self.footer)
-        else:
-            self.pager.pack_forget()
-        self._sync_open_btn()
-        self._fit_list()
-
-    def _fit_list(self):
-        """Size the list to its rows, but no taller than the screen allows; the scrollbar shows only when needed."""
-        self.update_idletasks()
-        want_w = self.rows_frame.winfo_reqwidth()
-        want_h = self.rows_frame.winfo_reqheight()
-        chrome = self.winfo_reqheight() - self._canvas.winfo_reqheight()   # header + hint + pager + footer
-        max_h = max(160, int(self.winfo_screenheight() * 0.85) - chrome - 60)
-        h = min(want_h, max_h)
-        self._canvas.configure(width=want_w, height=h)
-        if want_h > h:
-            if not self._sb.winfo_manager():
-                self._sb.pack(side=tk.RIGHT, fill=tk.Y, before=self._canvas)
-        else:
-            self._sb.pack_forget()
-        self._canvas.yview_moveto(0)
-        self.geometry("")
-
-    def _on_wheel(self, event):
-        first, last = self._canvas.yview()
-        if first > 0.0 or last < 1.0:
-            self._canvas.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
-        return "break"
-
-    def _add_row(self, gid: str, title: str, count: int, is_open: bool):
-        """One checkbox row; a group (or category) that already has a tab is checked and disabled."""
-        var = self._vars.setdefault(gid, tk.BooleanVar(value=False))
-        if is_open:
-            var.set(True)
-        row = tk.Frame(self.rows_frame, bg=C["card"])
-        row.pack(fill=tk.X, pady=2)
-        label = title + (f"   {t('group_tab_already_open')}" if is_open else "")
-        tk.Checkbutton(
-            row, text=f" {label}", variable=var, font=("Segoe UI", 10, "bold"),
-            fg=C["muted"] if is_open else C["text"], bg=C["card"], selectcolor=C["surface"],
-            activebackground=C["card"], activeforeground=C["blue"], disabledforeground=C["muted"],
-            anchor="w", width=40, state=tk.DISABLED if is_open else tk.NORMAL,
-            command=lambda g=gid: self._toggle(g),
-        ).pack(side=tk.LEFT, padx=(8, 6), pady=2)
-        tk.Label(
-            row, text=t("group_proxy_count", count=count), font=("Segoe UI", 9),
-            fg=C["subtext"], bg=C["card"], width=11, anchor="w",
-        ).pack(side=tk.LEFT, padx=(0, 10))
-        if gid == proxy_groups.APPS_CATEGORY_ID:
-            # right click: the applications of the mod "Приложения" (the menu belongs to this dialog: its grab)
-            for w in (row, *row.winfo_children()):
-                w.bind("<Button-3>", lambda e: self.app._apps_open_category_menu(e.x_root, e.y_root, parent=self),
-                       add="+")
-
-    def _toggle(self, gid: str):
-        if self._vars[gid].get():
-            if gid not in self.chosen:
-                self.chosen.append(gid)
-        elif gid in self.chosen:
-            self.chosen.remove(gid)
-        self._sync_open_btn()
-
-    def _sync_open_btn(self):
-        self.open_btn.config(state=tk.NORMAL if self.chosen else tk.DISABLED)
-
-    def _go(self, delta: int):
-        self.page += delta
-        self.render()
-
-    def _create(self):
-        group = self.app.prompt_new_group(self, suggested=self.app.suggest_group_name())
-        if group is not None:
-            self.app.on_groups_changed()
-            self._vars[group["id"]] = tk.BooleanVar(value=True)
-            self.chosen.append(group["id"])
-            self.page = proxy_groups.page_count(len(proxy_groups.load_groups())) - 1
-            self.render()
-        self._regrab()
-
-    def _confirm(self):
-        chosen = list(self.chosen)
-        self.destroy()
-        self.app.open_group_tabs(chosen)
 
 
 # ── Add Subscription Wizard ───────────────────────────────────
-class SubscriptionDialog(tk.Toplevel):
-    """Modal wizard: subscription type → URL → target group → async import → summary."""
-
-    def __init__(self, app: "VlessApp"):
-        super().__init__(app)
-        self.app = app
-        bg = C["bg"]
-        self.title(t("dlg_sub_title"))
-        self.configure(bg=bg)
-        self.resizable(False, False)
-        self.transient(app)
-
-        self.type_var = tk.StringVar(value=subscriptions.TYPE_VLESS)
-        self.url_var = tk.StringVar()
-        self.group_mode_var = tk.StringVar()
-        self.new_group_var = tk.StringVar()
-        self.start_after_var = tk.BooleanVar(value=False)
-        self._busy = False
-
-        head = tk.Frame(self, bg=bg)
-        head.pack(fill=tk.X, padx=18, pady=(14, 4))
-        tk.Label(head, text=f"🔗 {t('dlg_sub_title')}", font=("Segoe UI", 12, "bold"), fg=C["text"], bg=bg).pack(side=tk.LEFT)
-        self.step_lbl = tk.Label(head, text="", font=("Segoe UI", 9), fg=C["subtext"], bg=bg)
-        self.step_lbl.pack(side=tk.RIGHT)
-
-        self.body = tk.Frame(self, bg=bg)
-        self.body.pack(fill=tk.BOTH, padx=18, pady=(4, 6))
-
-        self.status_lbl = tk.Label(self, text="", font=("Segoe UI", 9), fg=C["red"], bg=bg, wraplength=480, justify=tk.LEFT, anchor="w")
-        self.status_lbl.pack(fill=tk.X, padx=18)
-
-        footer = tk.Frame(self, bg=bg)
-        footer.pack(fill=tk.X, padx=18, pady=(8, 14))
-        btn = dict(font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=12, pady=3, cursor="hand2")
-        self.next_btn = tk.Button(footer, bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"], **btn)
-        self.next_btn.pack(side=tk.RIGHT)
-        self.back_btn = tk.Button(footer, text=t("btn_sub_back"), bg=C["overlay"], fg=C["text"], activebackground=C["hover"], **btn)
-        self.back_btn.pack(side=tk.RIGHT, padx=(0, 6))
-        self.cancel_btn = tk.Button(
-            footer, text=t("btn_cancel"), bg=C["overlay"], fg=C["text"], activebackground=C["hover"],
-            command=self._close, **btn,
-        )
-        self.cancel_btn.pack(side=tk.LEFT)
-
-        self.protocol("WM_DELETE_WINDOW", self._close)
-        self.bind("<Escape>", lambda e: self._close())
-        self.show_type_step()
-        _center_over(self, app)
-        self.grab_set()
-        self.focus_force()
-
-    # Steps
-    def _clear(self, step: int):
-        for w in self.body.winfo_children():
-            w.destroy()
-        self.status_lbl.config(text="", fg=C["red"])
-        self.step_lbl.config(text=t("sub_step", step=step, steps=3) if step else "")
-
-    def _fit(self):
-        self.geometry("")
-
-    def show_type_step(self):
-        self._clear(1)
-        bg = C["bg"]
-        tk.Label(self.body, text=t("lbl_sub_type"), font=("Segoe UI", 10, "bold"), fg=C["text"], bg=bg).pack(anchor="w", pady=(0, 6))
-        tk.Radiobutton(
-            self.body, text=f" {t('sub_type_vless')}", variable=self.type_var, value=subscriptions.TYPE_VLESS,
-            font=("Segoe UI", 10, "bold"), fg=C["text"], bg=bg, selectcolor=C["card"],
-            activebackground=bg, activeforeground=C["blue"],
-        ).pack(anchor="w")
-        tk.Label(
-            self.body, text=t("sub_type_vless_desc"), font=("Segoe UI", 8), fg=C["subtext"], bg=bg,
-            wraplength=460, justify=tk.LEFT,
-        ).pack(anchor="w", padx=(26, 0), pady=(0, 4))
-        self.back_btn.pack_forget()
-        self.next_btn.config(text=t("btn_sub_next"), command=self.show_url_step, state=tk.NORMAL)
-        self._fit()
-
-    def show_url_step(self):
-        self._clear(2)
-        bg = C["bg"]
-        tk.Label(self.body, text=t("lbl_sub_url"), font=("Segoe UI", 10, "bold"), fg=C["text"], bg=bg).pack(anchor="w", pady=(0, 6))
-        entry = tk.Entry(
-            self.body, textvariable=self.url_var, font=("Consolas", 10), width=56,
-            bg=C["card"], fg=C["text"], insertbackground=C["text"], relief=tk.FLAT,
-        )
-        entry.pack(fill=tk.X, ipady=4)
-        attach_clipboard_and_context_menu(entry)
-        entry.bind("<Return>", lambda e: self._url_next())
-        entry.focus_set()
-        tk.Label(self.body, text=t("sub_url_hint"), font=("Segoe UI", 8), fg=C["subtext"], bg=bg).pack(anchor="w", pady=(4, 0))
-        # side=RIGHT: packing after "Next" keeps "Back" to its left
-        self.back_btn.pack(side=tk.RIGHT, padx=(0, 6), after=self.next_btn)
-        self.back_btn.config(command=self.show_type_step)
-        self.next_btn.config(text=t("btn_sub_next"), command=self._url_next, state=tk.NORMAL)
-        self._fit()
-
-    def _url_next(self):
-        try:
-            self.url_var.set(subscriptions.validate_subscription_url(self.url_var.get()))
-        except subscriptions.SubscriptionError:
-            self.status_lbl.config(text=t("err_sub_bad_url"))
-            return
-        self.show_group_step()
-
-    def show_group_step(self):
-        self._clear(3)
-        bg = C["bg"]
-        groups = proxy_groups.load_groups()
-        self._groups = groups
-        if not self.group_mode_var.get():
-            self.group_mode_var.set("existing" if groups else "new")
-        if not groups and self.group_mode_var.get() == "existing":
-            self.group_mode_var.set("new")
-        if not self.new_group_var.get():
-            self.new_group_var.set(self.app.suggest_group_name())
-
-        tk.Label(self.body, text=t("lbl_sub_group"), font=("Segoe UI", 10, "bold"), fg=C["text"], bg=bg).pack(anchor="w", pady=(0, 6))
-        radio = dict(variable=self.group_mode_var, font=("Segoe UI", 9, "bold"), fg=C["text"], bg=bg,
-                     selectcolor=C["card"], activebackground=bg, activeforeground=C["blue"], command=self._sync_group_inputs)
-
-        row1 = tk.Frame(self.body, bg=bg)
-        row1.pack(fill=tk.X, pady=2)
-        tk.Radiobutton(row1, text=f" {t('sub_group_existing')}", value="existing",
-                       state=tk.NORMAL if groups else tk.DISABLED, **radio).pack(side=tk.LEFT)
-        self.group_combo = ttk.Combobox(row1, state="readonly", width=30, font=("Segoe UI", 9),
-                                        values=[g["name"] for g in groups])
-        if groups:
-            self.group_combo.current(0)
-        self.group_combo.pack(side=tk.RIGHT)
-
-        row2 = tk.Frame(self.body, bg=bg)
-        row2.pack(fill=tk.X, pady=2)
-        tk.Radiobutton(row2, text=f" {t('sub_group_new')}", value="new", **radio).pack(side=tk.LEFT)
-        self.new_group_entry = tk.Entry(
-            row2, textvariable=self.new_group_var, font=("Segoe UI", 9), width=32,
-            bg=C["card"], fg=C["text"], insertbackground=C["text"], relief=tk.FLAT,
-        )
-        self.new_group_entry.pack(side=tk.RIGHT, ipady=2)
-
-        tk.Checkbutton(
-            self.body, text=f" {t('sub_start_after')}", variable=self.start_after_var,
-            font=("Segoe UI", 9), fg=C["text"], bg=bg, selectcolor=C["card"],
-            activebackground=bg, activeforeground=C["blue"],
-        ).pack(anchor="w", pady=(10, 0))
-        tk.Label(
-            self.body, text=t("sub_ports_hint", port=subscriptions.get_start_port()),
-            font=("Segoe UI", 8), fg=C["subtext"], bg=bg,
-        ).pack(anchor="w", pady=(4, 0))
-
-        self._sync_group_inputs()
-        self.back_btn.config(command=self.show_url_step)
-        self.next_btn.config(text=t("btn_sub_add"), command=self.start_import, state=tk.NORMAL)
-        self._fit()
-
-    def _sync_group_inputs(self):
-        existing = self.group_mode_var.get() == "existing"
-        self.group_combo.config(state="readonly" if existing else tk.DISABLED)
-        self.new_group_entry.config(state=tk.DISABLED if existing else tk.NORMAL)
-
-    # Import
-    def _target_group(self) -> tuple[Optional[str], Optional[str]]:
-        """(existing group id, new group name); validates the new name up front."""
-        if self.group_mode_var.get() == "existing":
-            idx = self.group_combo.current()
-            if 0 <= idx < len(self._groups):
-                return self._groups[idx]["id"], None
-            raise proxy_groups.GroupNameError("empty")
-        name = self.new_group_var.get()
-        proxy_groups.validate_new_name(name)
-        return None, name
-
-    def start_import(self):
-        if self._busy:
-            return
-        try:
-            group_id, new_name = self._target_group()
-        except proxy_groups.GroupNameError as err:
-            key = "err_group_name_taken" if err.code == "taken" else "err_group_name_empty"
-            self.status_lbl.config(text=t(key, name=err.name), fg=C["red"])
-            return
-
-        self._busy = True
-        for b in (self.next_btn, self.back_btn):
-            b.config(state=tk.DISABLED)
-        self.status_lbl.config(text=f"⏳ {t('sub_loading')}", fg=C["yellow"])
-
-        url = self.url_var.get()
-        existing_urls = [str(inst.cfg.get("url", "")) for inst in self.app.instances]
-        fallback = self.app._subscription_fallback_proxies()
-        start_after = bool(self.start_after_var.get())
-
-        def worker():
-            try:
-                body, route = subscriptions.fetch_subscription(url, fallback, log=self.app._log)
-                parsed = subscriptions.extract_vless_links(subscriptions.decode_subscription(body), existing_urls)
-                outcome = ("ok", parsed, route)
-            except subscriptions.SubscriptionError as err:
-                outcome = ("error", err, None)
-            except Exception as err:  # never leave the dialog stuck in "loading"
-                outcome = ("error", subscriptions.SubscriptionError("network", str(err)), None)
-            self.app.after(0, lambda: self._finish_import(outcome, url, group_id, new_name, start_after))
-
-        threading.Thread(target=worker, daemon=True, name="subscription-import").start()
-
-    def _finish_import(self, outcome, url, group_id, new_name, start_after):
-        if not self.winfo_exists():
-            return
-        self._busy = False
-        kind, payload, route = outcome
-        if kind == "error":
-            self._show_error(payload)
-            return
-        parsed: subscriptions.ParsedSubscription = payload
-        if not parsed.links:
-            self._show_error(subscriptions.SubscriptionError("no_new_links"), parsed)
-            return
-        try:
-            result = self.app.add_subscription_proxies(url, parsed.links, group_id, new_name, start_after)
-        except subscriptions.SubscriptionError as err:
-            self._show_error(err)
-            return
-        except proxy_groups.GroupNameError as err:
-            self._show_error(subscriptions.SubscriptionError("group", t(
-                "err_group_name_taken" if err.code == "taken" else "err_group_name_empty", name=err.name)))
-            return
-        self.show_result(result, parsed, route)
-
-    def _show_error(self, err: "subscriptions.SubscriptionError", parsed=None):
-        messages = {
-            "bad_url": t("err_sub_bad_url"),
-            "network": t("err_sub_network"),
-            "http_status": t("err_sub_http", code=err.detail),
-            "bad_format": t("err_sub_format"),
-            "too_large": t("err_sub_format"),
-            "no_ports": t("err_sub_no_ports", count=err.detail),
-            "group": err.detail,
-        }
-        if err.code == "no_new_links" and parsed is not None:
-            text = t("err_sub_no_links", dup=parsed.duplicates, other=parsed.unsupported, bad=parsed.invalid)
-        else:
-            text = messages.get(err.code, str(err))
-        self.status_lbl.config(text=f"⚠️ {text}", fg=C["red"])
-        for b in (self.next_btn, self.back_btn):
-            b.config(state=tk.NORMAL)
-        self._fit()
-
-    def show_result(self, result: dict, parsed: "subscriptions.ParsedSubscription", route: str):
-        self._clear(0)
-        bg = C["bg"]
-        ports = result["ports"]
-        tk.Label(
-            self.body, text=f"✅ {t('sub_result_added', count=len(ports), first=ports[0], last=ports[-1], group=result['group_name'])}",
-            font=("Segoe UI", 10, "bold"), fg=C["green"], bg=bg, wraplength=480, justify=tk.LEFT,
-        ).pack(anchor="w", pady=(0, 6))
-        tk.Label(
-            self.body, text=t("sub_result_skipped", dup=parsed.duplicates, other=parsed.unsupported, bad=parsed.invalid),
-            font=("Segoe UI", 9), fg=C["subtext"], bg=bg, wraplength=480, justify=tk.LEFT,
-        ).pack(anchor="w")
-        tk.Label(
-            self.body, text=t("sub_result_route", route=t("sub_route_direct") if route == "direct" else route),
-            font=("Segoe UI", 8), fg=C["muted"], bg=bg,
-        ).pack(anchor="w", pady=(4, 0))
-        self.back_btn.pack_forget()
-        self.cancel_btn.pack_forget()
-        self.next_btn.config(text=t("btn_close_dialog"), command=self._close, state=tk.NORMAL)
-        self._fit()
-
-    def _close(self):
-        if self._busy:
-            return  # the import is still running; its result would have nowhere to go
-        self.destroy()
 
 
 # ── Custom Styled Orange Checkbox ──────────────────────────────
-class OrangeCheckbox(tk.Canvas):
-    """Custom high-contrast checkbox widget with a bright orange checkmark."""
-
-    def __init__(
-        self,
-        parent,
-        variable: tk.BooleanVar,
-        command=None,
-        bg: str = "#252538",
-        orange_color: str = "#ff7700",
-        size: int = 18,
-    ):
-        super().__init__(
-            parent,
-            width=size,
-            height=size,
-            bg=bg,
-            highlightthickness=0,
-            cursor="hand2",
-        )
-        self.variable = variable
-        self.command = command
-        self.orange_color = orange_color
-        self.bg_color = bg
-        self.size = size
-        self.bind("<Button-1>", self._toggle)
-        self.bind("<KeyPress-space>", self._toggle)
-        self.bind("<Return>", self._toggle)
-        self._trace_id = None
-        if hasattr(self.variable, "trace_add"):
-            try:
-                self._trace_id = self.variable.trace_add("write", lambda *_: self.redraw())
-            except Exception:
-                pass
-        self.redraw()
-
-    def _toggle(self, event=None):
-        try:
-            val = bool(self.variable.get())
-        except Exception:
-            val = False
-        self.variable.set(not val)
-        if self.command:
-            self.command()
-
-    def redraw(self):
-        if not self.winfo_exists():
-            return
-        self.delete("all")
-        try:
-            checked = bool(self.variable.get())
-        except Exception:
-            checked = False
-        s = self.size
-        # Outer box
-        box_outline = self.orange_color if checked else "#55556a"
-        inner_bg = "#181825"
-        self.create_rectangle(1, 1, s - 2, s - 2, outline=box_outline, fill=inner_bg, width=1.5)
-        if checked:
-            # Bright orange checkmark
-            self.create_line(
-                int(s * 0.22), int(s * 0.50),
-                int(s * 0.40), int(s * 0.72),
-                int(s * 0.74), int(s * 0.28),
-                fill=self.orange_color,
-                width=2.5,
-                capstyle=tk.ROUND,
-                joinstyle=tk.ROUND,
-            )
-
-    def destroy(self):
-        try:
-            if hasattr(self, "_trace_id") and self._trace_id and hasattr(self.variable, "trace_remove"):
-                self.variable.trace_remove("write", self._trace_id)
-        except Exception:
-            pass
-        super().destroy()
 
 
 # ── RestartServices Floating HUD / Log Window ─────────────────
-class RestartHUDWindow(tk.Toplevel):
-    """Semi-transparent floating log monitor for RestartServices in bottom-right corner.
-    Auto-closes after 20s unless pinned via the pin button (📌). Can also be closed by (✕).
-    """
-    AUTO_CLOSE_SEC: int = 20
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.app = parent
-        self.attributes("-topmost", True)
-        self.attributes("-alpha", 0.92)
-        self.overrideredirect(True)
-        self.configure(bg=C["border"])
-
-        self.is_pinned: bool = False
-        self.in_progress: bool = True
-        self.countdown_sec: int = self.AUTO_CLOSE_SEC
-        self._timer_id: Optional[str] = None
-        self._drag_start_x: int = 0
-        self._drag_start_y: int = 0
-
-        # Geometry & position in bottom-right corner of primary screen
-        target_w = 420
-        target_h = 220
-        try:
-            sw = self.winfo_screenwidth()
-            sh = self.winfo_screenheight()
-            x = max(10, sw - target_w - 20)
-            y = max(10, sh - target_h - 60)
-        except Exception:
-            x, y = 800, 500
-        self.geometry(f"{target_w}x{target_h}+{x}+{y}")
-
-        # Container with 1px accent border
-        border_frame = tk.Frame(self, bg=C["blue"], padx=1, pady=1)
-        border_frame.pack(fill=tk.BOTH, expand=True)
-
-        main_box = tk.Frame(border_frame, bg=C["card"])
-        main_box.pack(fill=tk.BOTH, expand=True)
-
-        # 1. Header (Draggable)
-        self.header = tk.Frame(main_box, bg=C["surface"], height=32, padx=8, pady=4)
-        self.header.pack(fill=tk.X)
-        self.header.bind("<Button-1>", self._start_drag)
-        self.header.bind("<B1-Motion>", self._do_drag)
-
-        # Title
-        self.title_lbl = tk.Label(
-            self.header,
-            text=f"🔄  {t('restart_hud_title')}",
-            font=("Segoe UI", 9, "bold"),
-            fg=C["text"],
-            bg=C["surface"],
-        )
-        self.title_lbl.pack(side=tk.LEFT)
-        self.title_lbl.bind("<Button-1>", self._start_drag)
-        self.title_lbl.bind("<B1-Motion>", self._do_drag)
-
-        # Right buttons: Close (✕), Pin (📌), Status Badge
-        self.close_btn = tk.Button(
-            self.header,
-            text="✕",
-            font=("Segoe UI", 9, "bold"),
-            fg=C["subtext"],
-            bg=C["surface"],
-            activeforeground=C["red"],
-            activebackground=C["overlay"],
-            relief=tk.FLAT,
-            bd=0,
-            padx=6,
-            cursor="hand2",
-            command=self.close,
-        )
-        self.close_btn.pack(side=tk.RIGHT, padx=(4, 0))
-
-        self.pin_btn = tk.Button(
-            self.header,
-            text="📌",
-            font=("Segoe UI", 9),
-            fg=C["subtext"],
-            bg=C["surface"],
-            activeforeground=C["orange"],
-            activebackground=C["overlay"],
-            relief=tk.FLAT,
-            bd=0,
-            padx=4,
-            cursor="hand2",
-            command=self.toggle_pin,
-        )
-        self.pin_btn.pack(side=tk.RIGHT, padx=(4, 0))
-
-        self.status_badge = tk.Label(
-            self.header,
-            text="🔄 ...",
-            font=("Segoe UI", 8),
-            fg=C["yellow"],
-            bg=C["surface"],
-        )
-        self.status_badge.pack(side=tk.RIGHT, padx=(0, 4))
-
-        # 2. Log Text Area
-        log_frame = tk.Frame(main_box, bg=C["log_bg"], padx=4, pady=4)
-        log_frame.pack(fill=tk.BOTH, expand=True)
-
-        self.log_text = tk.Text(
-            log_frame,
-            font=("Consolas", 8),
-            bg=C["log_bg"],
-            fg=C["log_fg"],
-            relief=tk.FLAT,
-            bd=0,
-            wrap=tk.WORD,
-            state=tk.DISABLED,
-        )
-        self.log_scrollbar = tk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=self.log_scrollbar.set)
-        self.log_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
-        self.log_text.tag_config("SUCCESS", foreground=C["green"])
-        self.log_text.tag_config("INFO", foreground=C["blue"])
-        self.log_text.tag_config("WARN", foreground=C["yellow"])
-        self.log_text.tag_config("ERROR", foreground=C["red"])
-        self.log_text.tag_config("TIME", foreground=C["muted"])
-
-        # Start countdown ticker
-        self._schedule_tick()
-
-    def _start_drag(self, event):
-        self._drag_start_x = event.x
-        self._drag_start_y = event.y
-
-    def _do_drag(self, event):
-        x = self.winfo_x() + (event.x - self._drag_start_x)
-        y = self.winfo_y() + (event.y - self._drag_start_y)
-        self.geometry(f"+{x}+{y}")
-
-    def toggle_pin(self):
-        self.is_pinned = not self.is_pinned
-        if self.is_pinned:
-            self.pin_btn.config(fg=C["orange"], bg=C["overlay"])
-            self.status_badge.config(text=f"📌 {t('restart_hud_pinned')}", fg=C["orange"])
-        else:
-            self.pin_btn.config(fg=C["subtext"], bg=C["surface"])
-            self.countdown_sec = self.AUTO_CLOSE_SEC
-            if not self.in_progress:
-                self.status_badge.config(text=f"⏱ {self.AUTO_CLOSE_SEC}s", fg=C["muted"])
-
-    def log(self, msg: str):
-        if not self.winfo_exists():
-            return
-        ts = time.strftime("%H:%M:%S")
-
-        tag = "INFO"
-        if "✅" in msg or "✓" in msg or "Finished" in msg or "successfully" in msg:
-            tag = "SUCCESS"
-        elif "⚠️" in msg or "Warn" in msg:
-            tag = "WARN"
-        elif "❌" in msg or "Error" in msg or "failed" in msg:
-            tag = "ERROR"
-
-        def _append():
-            try:
-                if not self.winfo_exists():
-                    return
-                self.log_text.config(state=tk.NORMAL)
-                self.log_text.insert(tk.END, f"[{ts}] ", "TIME")
-                self.log_text.insert(tk.END, f"{msg}\n", tag)
-                self.log_text.see(tk.END)
-                self.log_text.config(state=tk.DISABLED)
-            except Exception:
-                pass
-
-        if self.winfo_exists():
-            self.after(0, _append)
-
-    def set_finished(self, summary: str = ""):
-        self.in_progress = False
-        self.countdown_sec = self.AUTO_CLOSE_SEC
-        try:
-            if self.winfo_exists() and not self.is_pinned:
-                self.status_badge.config(text=f"⏱ {self.AUTO_CLOSE_SEC}s", fg=C["muted"])
-        except Exception:
-            pass
-
-    def _schedule_tick(self):
-        if not self.winfo_exists():
-            return
-        if not self.is_pinned and not self.in_progress:
-            self.countdown_sec -= 1
-            if self.countdown_sec <= 0:
-                self.close()
-                return
-            try:
-                self.status_badge.config(text=f"⏱ {self.countdown_sec}s", fg=C["muted"])
-            except Exception:
-                pass
-        self._timer_id = self.after(1000, self._schedule_tick)
-
-    def close(self):
-        if self._timer_id:
-            try:
-                self.after_cancel(self._timer_id)
-            except Exception:
-                pass
-            self._timer_id = None
-        if hasattr(self.app, "restart_hud_win") and self.app.restart_hud_win == self:
-            self.app.restart_hud_win = None
-        try:
-            if self.winfo_exists():
-                self.destroy()
-        except Exception:
-            pass
 
 
 #: url -> server_key / server_dest: NODE_LIST and the System TUN tick (every 4 s) asked them per node, and each parses
@@ -6939,11 +3846,18 @@ def _node_key_hash(url) -> str:
 
 
 # ── Main Application Window ───────────────────────────────────
-class VlessApp(tk.Tk):
+class VlessApp:
 
     def __init__(self):
-        super().__init__()
-        self.option_add("*Menu.selectColor", MENU_CHECK_COLOR)   # menus without their own selectcolor
+        # Pure-Python headless event loop (replaces tk.Tk)
+        self._loop_lock = threading.Lock()
+        self._loop_cond = threading.Condition(self._loop_lock)
+        self._loop_heap: list = []
+        self._loop_cancelled: set[str] = set()
+        self._loop_seq = itertools.count(1)
+        self._loop_running = False
+        self._loop_stopped = False
+        self._app_log_lock = threading.Lock()
 
         # Telegram port: the old default 1373 becomes 9910 (once; a custom port is kept)
         try:
@@ -6951,18 +3865,16 @@ class VlessApp(tk.Tk):
         except Exception:
             pass
 
-        # Worker threads never touch Tk directly: their after() calls land in this queue
-        self._ui_queue: queue.SimpleQueue = queue.SimpleQueue()
-        self._drain_ui_queue()
+        # Language preference
+        try:
+            load_language_preference()
+        except Exception:
+            pass
 
-        self.title(t("app_title"))
-        self._init_window_geometry()
-        self.configure(bg=C["bg"])
-
-        # State
+        # Core state
         self.instances: list[ProxyInstance] = []
         self.current_page: int = 0
-        self._tray_icon: Optional[pystray.Icon] = None
+        self._tray_icon: Optional["pystray.Icon"] = None
         self._tray_thread: Optional[threading.Thread] = None
         self._hidden = False
         self._tg_ops_lock = threading.Lock()
@@ -6970,22 +3882,24 @@ class VlessApp(tk.Tk):
         self._tg_sync_busy = False
         self._tg_chain_health_busy = False
 
-        # RestartServices State & Checkbox Preferences
-        self._restart_menu_open = False
-        self.restart_menu_win: Optional[tk.Toplevel] = None
-        self.restart_hud_win: Optional[RestartHUDWindow] = None
-        self.btn_restart_services: Optional[tk.Button] = None
-        self.btn_restart_arrow: Optional[tk.Button] = None
-        self.restart_wsl_var = tk.BooleanVar(value=bool(settings_manager.get_setting("restart_wsl", True)))
-        self.restart_work_proxy_var = tk.BooleanVar(value=bool(settings_manager.get_setting("restart_work_proxy", True)))
-        self.restart_system_proxy_var = tk.BooleanVar(value=bool(settings_manager.get_setting("restart_system_proxy", True)))
-        self.restart_telegram_proxy_var = tk.BooleanVar(value=bool(settings_manager.get_setting("restart_telegram_proxy", True)))
+        # Headless host_web & UI-model state
+        self._all_mods: Optional[list] = None
+        self._mods: list = []
+        self._mod_relay: Optional[dict] = None
+        self.overview_view_mode: str = proxy_groups.get_view_mode()
+        self._selection_mode: bool = False
+        self._selected: set = set()
+        self._selected_mod: dict = {}
+        self._restart_services_busy: bool = False
+        self._update_downloading: bool = False
+        self._latest_release = None
+        self._update_status: str = ""
 
-        # Protocols & Window State Handlers
-        self.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
-        self.bind("<Unmap>", self._on_main_unmap, add="+")
-        self.bind("<Map>", self._on_main_map, add="+")
-        self.bind("<Deactivate>", self._on_main_deactivate, add="+")
+        # Discover mods & hydrate stores
+        self._all_mods = list(self._installed_mods())
+        self._mods = [m for m in self._all_mods if mod_host.is_enabled(m)]
+        self._node_tags_store()
+        self._mod_cards_store()
 
         # Proxy configs live in instances/ now: move the ones left in the root by older versions
         try:
@@ -6999,14 +3913,11 @@ class VlessApp(tk.Tk):
         self.watcher_targets = proxy_watcher.get_targets([g["id"] for g in proxy_groups.load_groups()])
         self.watcher_reviver = proxy_watcher.Reviver()
         self._load_watcher_backoff()
-        self._watcher_menu_open = False
-        self.watcher_menu_win = None
-        self._build_main_ui()
+
         self._update_telegram_dispatcher_pool()
         self._setup_tray()
         self._poll_loop()
-        # Mods with an autostart setting open with the program (Пульт профилей: SPEC 20.5); "service" mods
-        # start in the background (--background, tray only); IPC answers before the mod asks for its data
+        # Mods with an autostart setting open their web window; "service" mods start in background (--background)
         self._start_mods()
 
         # Single-Instance IPC & Wake-from-sleep Auto-Recovery
@@ -7021,16 +3932,30 @@ class VlessApp(tk.Tk):
         )
         self._ipc_server.start()
 
-        # WSL watchdog: recovers a hung WSL, leaves a healthy or stopped one alone
+        # WSL watchdog: off by default; starts only when explicitly enabled in settings or tray
+        wsl_watchdog_enabled = bool(settings_manager.get_setting("wsl_watchdog_enabled", False))
         self.wsl_watchdog = WslWatchdog(
-            enabled=bool(settings_manager.get_setting("wsl_watchdog_enabled", True)),
+            enabled=wsl_watchdog_enabled,
             auto_recover=bool(settings_manager.get_setting("wsl_watchdog_auto_recover", True)),
             recover_gui=bool(settings_manager.get_setting("wsl_watchdog_recover_gui", False)),
             on_log=self._log,
             on_alert=self._tray_notify,
             on_change=self._tray_refresh_menu,
         )
-        self.wsl_watchdog.start()
+        if wsl_watchdog_enabled:
+            self.wsl_watchdog.start()
+
+        # Automatic IP verification + toast on launch of any proxied app ("apps")
+        self._app_ip_guard = None
+        try:
+            from vless2socks.app_ip_guard import AppLaunchIpGuard
+            self._app_ip_guard = AppLaunchIpGuard(
+                load_nodes=self._app_ip_guard_nodes,
+                on_log=self._log,
+            )
+            self._app_ip_guard.start()
+        except Exception:
+            self._app_ip_guard = None
 
         # Startup: the Watcher starts the proxies it watches (nothing when it is off)
         self.after(500, self.watcher_initial_start)
@@ -7044,14 +3969,10 @@ class VlessApp(tk.Tk):
         except Exception:
             pass
 
-        # Startup Options: Start minimized to tray. "webui_default" (SPEC main 15, 15.11.2026): the Tk window is not
-        # shown either - the web view opens instead, unless the start goes to the tray
+        # Headless startup: open WebView2 UI unless start_minimized_tray is enabled
         from host_web import launch as _web_launch
         start_tray = bool(settings_manager.get_setting("start_minimized_tray", True))
-        web_default = _web_launch.wants_web()
-        if HAS_TRAY and (start_tray or web_default):
-            self.after(100, self._hide_to_tray)
-        if web_default and not start_tray:
+        if not start_tray:
             self.after(self.WEBUI_START_MS, lambda: _web_launch.open_main_webui(self))
 
     def sort_instances(self):
@@ -7124,380 +4045,26 @@ class VlessApp(tk.Tk):
         self._refresh_views()
         self._log("⟳ [UI] refreshed")
 
-    def _build_main_ui(self):
-        # 1. Top Header Bar (active and visible across all pages)
-        self.top_bar = tk.Frame(self, bg=C["surface"], height=46)
-        self.top_bar.pack(fill=tk.X)
-
-        # WorkSpace shown (17): its name and ▾ where the app badge was; "+" next to it creates one
-        title_badge = MacButton(
-            self.top_bar, text=self._ws_badge_variants()[0], variant="primary",
-            font=ui_font(self, 9, True), padx=10, pady=4, command=self.open_workspace_menu,
-        )
-        title_badge.pack(side=tk.LEFT, padx=(10, 2), pady=8)
-        self.title_badge = title_badge
-        self.workspace_btn = title_badge
-        self.ws_add_btn = MacButton(self.top_bar, text="+", variant="ghost", font=ui_font(self, 10, True),
-                                    padx=6, pady=2, command=self.open_workspace_create_dialog)
-        self.ws_add_btn.pack(side=tk.LEFT, padx=(0, 8), pady=8)
-
-        self.count_label = tk.Label(
-            self.top_bar, text="", font=(ui_font(self).cget("family"), 9, "bold"), fg=C["text"], bg=C["surface"],
-        )
-        self.count_label.pack(side=tk.LEFT, padx=4)
-
-        # Quick Add Button in header (far right)
-        self.add_proxy_btn = MacButton(
-            self.top_bar, text=t("btn_new_tab"), variant="success", command=self.add_new_instance,
-        )
-        self.add_proxy_btn.pack(side=tk.RIGHT, padx=(4, 10), pady=8)
-
-        # Batch add of .conf: WireGuard, AirVPN, AmneziaWG (conf_batch_dialog.py)
-        self.add_conf_btn = MacButton(
-            self.top_bar, text=t("btn_conf_batch"), variant="success", command=self.open_conf_batch_dialog,
-        )
-        self.add_conf_btn.pack(side=tk.RIGHT, padx=(0, 2), pady=8)
-        Tooltip(self.add_conf_btn, lambda: t("cb_tip"))
-
-        # "🌐 Новый интерфейс": the main window web UI in its own process (host_web/launch.py)
-        from host_web import launch as _web_launch
-        self.webui_btn = MacButton(self.top_bar, text=_web_launch.text("btn"), variant="ghost",
-                                   command=lambda: _web_launch.open_main_webui(self))
-        self.webui_btn.pack(side=tk.RIGHT, padx=(0, 6), pady=8)
-        Tooltip(self.webui_btn, lambda: _web_launch.text("tip"))
-
-        # RestartServices split button (directly adjacent to Add Button)
-        self.restart_container = tk.Frame(self.top_bar, bg=C["surface"])
-        self.restart_container.pack(side=tk.RIGHT, padx=(0, 6), pady=8)
-
-        # its width covers every label it shows, so it never shifts its neighbours
-        self.btn_restart_services = MacButton(
-            self.restart_container, text=f"🔄 {t('btn_restart_services')}", variant="primary",
-            command=self.execute_restart_services,
-            width_labels=(f"⏳ {t('msg_restart_in_progress')}", f"✅ {t('btn_restart_services')}"),
-        )
-        self.btn_restart_services.pack(side=tk.LEFT)
-
-        self.btn_restart_arrow = MacButton(
-            self.restart_container, text="▼", variant="secondary", padx=8,
-            font=ui_font(self, 8, True), command=self.toggle_restart_services_menu,
-        )
-        self.btn_restart_arrow.pack(side=tk.LEFT, padx=(3, 0), fill=tk.Y)
-
-        # Manual UI refresh (03.11.2026): compact grey button left of RestartServices - redraws and asks the
-        # mods to re-read their data (pins made by an agent / the Пульт); restarts nothing
-        # a drawn Material "refresh" icon (a ⟳ glyph came from a fallback font and sat off-centre); square,
-        # as tall as the neighbouring buttons, the icon exactly in the middle
-        icon_px = max(14, int(int(ui_font(self).metrics("linespace")) * 0.95))
-        self._refresh_ui_icon = refresh_icon(self, icon_px, MAC["label"])
-        self.btn_refresh_ui = MacButton(
-            self.top_bar, text="", image=self._refresh_ui_icon, variant="secondary", padx=0,
-            command=self.manual_refresh_ui,
-        )
-        self.btn_refresh_ui.pack(side=tk.RIGHT, padx=(0, 6), pady=8)
-        Tooltip(self.btn_refresh_ui, lambda: t("refresh_ui_tip"))
-
-        # "Update version": left of RestartServices, shown only while a newer release is out
-        self.btn_update_version = MacButton(
-            self.top_bar, text=f"⬆ {t('btn_update_version')}", variant="violet",
-            command=self.start_update,
-        )
-
-        # 2. Main Navigation Notebook
-        style = ttk.Style()
-        style.theme_use("default")
-        style.configure("TNotebook", background=C["bg"], borderwidth=0)
-        family = ui_font(self).cget("family")
-        style.configure(
-            "TNotebook.Tab",
-            background=C["surface"], foreground=MAC["label_2"],
-            padding=[14, 7], font=(family, 9, "bold"), borderwidth=0, focuscolor=C["surface"],
-        )
-        style.map(
-            "TNotebook.Tab",
-            background=[("selected", C["bg"]), ("active", MAC["control"])],
-            foreground=[("selected", MAC["label"]), ("active", MAC["label"])],
-        )
-
-        self.nav_notebook = ttk.Notebook(self)
-        self.nav_notebook.pack(fill=tk.BOTH, expand=True)
-
-        # Tab 1: Overview
-        self.overview_frame = tk.Frame(self.nav_notebook, bg=C["bg"])
-        self.nav_notebook.add(self.overview_frame, text=t("nav_overview"))
-        self._build_overview_tab()
-
-        # Tab "Моды": its page is a second row of tabs that slides down when the tab is opened.
-        # One tab per installed and enabled mod (mods/<id>/manifest.json, MODS_CONTRACT.md); a click opens
-        # the mod's own window (a separate process). Mod "profiles" = the Пульт профилей (SPEC 20).
-        self.mods_frame = tk.Frame(self.nav_notebook, bg=C["bg"])
-        self.nav_notebook.add(self.mods_frame, text=t("nav_mods"))
-        self.mods_notebook = ttk.Notebook(self.mods_frame)
-        self.mods_notebook.place(x=0, y=0, relwidth=1, relheight=1)
-        self._create_mods_row()
-
-        # Tabs 2-6 get their (empty) pages right away so the tab strip is complete, but their
-        # contents are built one per event-loop turn after the window is already on screen.
-        # Tab 2: Proxies (Paginated)
-        self.proxies_frame = tk.Frame(self.nav_notebook, bg=C["bg"])
-        self.nav_notebook.add(self.proxies_frame, text=t("nav_proxies"))
-
-        # Tab 3: Options (NEW)
-        self.options_frame = tk.Frame(self.nav_notebook, bg=C["bg"])
-        self.nav_notebook.add(self.options_frame, text=t("nav_options"))
-
-        # Tab 4: Backup & Security
-        self.backup_frame = tk.Frame(self.nav_notebook, bg=C["bg"])
-        self.nav_notebook.add(self.backup_frame, text=t("nav_backup"))
-
-        # Tab 5: WSL Isolation Guard
-        self.wsl_iso_frame = tk.Frame(self.nav_notebook, bg=C["bg"])
-        self.nav_notebook.add(self.wsl_iso_frame, text=t("nav_wsl_isolation"))
-
-        # Tab 6: Localization
-        self.loc_frame = tk.Frame(self.nav_notebook, bg=C["bg"])
-        self.nav_notebook.add(self.loc_frame, text=t("nav_localization"))
-
-        # Tab 7: Updates
-        self.update_frame = tk.Frame(self.nav_notebook, bg=C["bg"])
-        self.nav_notebook.add(self.update_frame, text=t("nav_update"))
-
-        self._pending_tab_builders = [
-            self._build_proxies_tab,
-            self._build_options_tab,
-            self._build_backup_tab,
-            self._build_wsl_isolation_tab,
-            self._build_localization_tab,
-            self._build_update_tab,
-        ]
-        # Each tab is built the first time it is opened. Building them in the background
-        # right after launch landed in the middle of the proxies' start wave and froze the
-        # window for up to a second per tab.
-        self._tab_builder_for = {
-            str(self.proxies_frame): self._build_proxies_tab,
-            str(self.options_frame): self._build_options_tab,
-            str(self.backup_frame): self._build_backup_tab,
-            str(self.wsl_iso_frame): self._build_wsl_isolation_tab,
-            str(self.loc_frame): self._build_localization_tab,
-            str(self.update_frame): self._build_update_tab,
-        }
-        # Opening a tab that is not built yet builds everything that is still pending
-        self.nav_notebook.bind("<<NotebookTabChanged>>", self._on_nav_tab_changed, add="+")
-
-        # Every tab (both rows) can be dragged to another place; the order is kept in settings.json
-        self._nav_tab_keys = {
-            "overview": self.overview_frame, "mods": self.mods_frame, "proxies": self.proxies_frame,
-            "options": self.options_frame, "backup": self.backup_frame, "wsl": self.wsl_iso_frame,
-            "localization": self.loc_frame, "update": self.update_frame,
-        }
-        self._restore_tab_order(self.nav_notebook, self._nav_tab_keys, NAV_TAB_ORDER_KEY)
-        restore_keys = dict(self._mods_tab_keys)
-        if self.profiles_frame is not None:
-            restore_keys.setdefault("profile", self.profiles_frame)   # order saved before the mods (old key)
-        self._restore_tab_order(self.mods_notebook, restore_keys, MODS_TAB_ORDER_KEY)
-        self._nav_reorder = tab_drag.NotebookReorder(
-            self.nav_notebook,
-            on_reorder=lambda order: self._save_tab_order(order, self._nav_tab_keys, NAV_TAB_ORDER_KEY))
-        self._mods_reorder = tab_drag.NotebookReorder(
-            self.mods_notebook,
-            on_reorder=lambda order: self._save_tab_order(order, self._mods_tab_keys, MODS_TAB_ORDER_KEY),
-            on_click=self._on_mods_tab_click)
-
-        self._update_header_stats()
-
-    def _restore_tab_order(self, nb, keys: dict, setting: str) -> None:
-        """Put the tabs in the order saved in settings.json; tabs it does not name stay after them."""
-        saved = settings_manager.get_setting(setting) or []
-        if not isinstance(saved, list):
-            return
-        pos = 0
-        for key in saved:
-            frame = keys.get(key)
-            if frame is None:
-                continue
-            try:
-                nb.insert(pos, frame)
-                pos += 1
-            except tk.TclError:
-                pass
-
-    def _save_tab_order(self, order: list, keys: dict, setting: str) -> None:
-        by_path = {str(f): k for k, f in keys.items()}
-        names = [by_path[str(p)] for p in order if str(p) in by_path]
-        settings_manager.set_setting(setting, names)
-        self._log("🗂 [GUI] tab order: " + ", ".join(names))
-        self.after_idle(self._relayout)
-
-    def _on_mods_tab_click(self, tab_id) -> None:
-        """A click (not a drag) on a tab of the Моды row: open that mod."""
-        for mod_id, frame in getattr(self, "_mod_frames", {}).items():
-            if str(tab_id) == str(frame):
-                self.open_mod(mod_id)
-                return
-
-    def _create_mods_row(self) -> None:
-        """Find the mods and give every enabled one a tab in the Моды row (keys "mod:<id>" for the saved
-        order); no mods -> one placeholder page. ``self.profiles_frame`` = the tab of mod "profiles" or None."""
-        self._all_mods = list(mod_host.discover(log=self._log))      # enabled or not: caches, relays, backups
-        self._mods = [m for m in self._all_mods if mod_host.is_enabled(m)]
-        self._mod_relay = None
-        self._node_tags_store()                          # pinned nodes stay protected from the first draw
-        self._mod_cards_store()
-        self._mod_frames = {}
-        self._mods_tab_keys = {}
-        self._mods_placeholder = None
-        for m in self._mods:
-            frame = tk.Frame(self.mods_notebook, bg=C["bg"])
-            self.mods_notebook.add(frame, text=self._mod_tab_text(m))
-            self._mod_frames[m.id] = frame
-            self._mods_tab_keys[f"mod:{m.id}"] = frame
-        if not self._mods:
-            self._mods_placeholder = tk.Frame(self.mods_notebook, bg=C["bg"])
-            self.mods_notebook.add(self._mods_placeholder, text=t("mods_none_tab"))
-        self.profiles_frame = self._mod_frames.get("profiles")
-        if self._mods:
-            self._log("🎛 [Mods] " + ", ".join(f"{m.id} {m.version}" for m in self._mods))
-        self._build_profiles_tab()
-
-    @staticmethod
-    def _mod_tab_text(m) -> str:
-        return f"{m.icon} {m.title(get_current_language())}"
 
     def _mod(self, mod_id: str):
         """The manifest of an installed, enabled mod, or None."""
         return next((m for m in getattr(self, "_mods", None) or [] if m.id == mod_id), None)
 
-    def _slide_down_mods(self) -> None:
-        """Моды opened: its row of tabs slides down from under the main tab strip."""
-        job = getattr(self, "_mods_slide_job", None)
-        if job is not None:
-            try:
-                self.after_cancel(job)
-            except tk.TclError:
-                pass
-        height = max(24, int(36 * self._ui_scale()))
-        state = {"y": -height}
-
-        def step():
-            y = state["y"]
-            self.mods_notebook.place_configure(y=y)
-            if y >= 0:
-                self._mods_slide_job = None
-                return
-            state["y"] = min(0, y + max(2, int(-y * 0.35)))
-            self._mods_slide_job = self.after(15, step)
-
-        step()
-
-    def _build_next_deferred_tab(self):
-        """Build one pending tab, then yield to the event loop before the next one."""
-        pending = getattr(self, "_pending_tab_builders", None)
-        if not pending:
-            return
-        quiet_since = getattr(self, "_start_queue_idle_at", None)
-        if getattr(self, "_start_queue_busy", False) or (
-                quiet_since is not None and (time.monotonic() - quiet_since) * 1000 < TAB_BUILD_QUIET_MS):
-            # proxies are (still) starting: building tabs now only adds GUI-thread stalls
-            self.after(500, self._build_next_deferred_tab)
-            return
-        builder = pending.pop(0)
-        try:
-            self._run_tab_builder(builder)
-        except Exception as err:
-            self._log(f"⚠️ [GUI] Tab build failed ({builder.__name__}): {err}")
-        if pending:
-            self.after(15, self._build_next_deferred_tab)
-
-    def _on_nav_tab_changed(self, event=None):
-        # The event also fires for the initial Overview selection, which needs nothing extra
-        try:
-            selected = self.nav_notebook.select()
-        except Exception:
-            return
-        if selected == str(getattr(self, "mods_frame", "")):
-            self._slide_down_mods()                      # second row; "Профиль" in it opens the console
-            return
-        if selected != str(self.overview_frame):
-            self._ensure_tab_built(selected)
-
-    def _build_profiles_tab(self) -> None:
-        """(Re)build every page of the Моды row in the current language and retitle its tabs.
-        The name is kept from the time the row had only "Профиль" (_apply_language and tests call it)."""
-        lang = get_current_language()
-        for m in getattr(self, "_mods", None) or []:
-            frame = self._mod_frames.get(m.id)
-            if frame is None:
-                continue
-            for widget in frame.winfo_children():
-                widget.destroy()
-            self._build_mod_page(frame, m, lang)
-            try:
-                self.mods_notebook.tab(frame, text=self._mod_tab_text(m))
-            except tk.TclError:
-                pass
-        ph = getattr(self, "_mods_placeholder", None)
-        if ph is not None:
-            for widget in ph.winfo_children():
-                widget.destroy()
-            box = tk.Frame(ph, bg=C["bg"])
-            box.place(relx=0.5, rely=0.4, anchor="center")
-            tk.Label(box, text=f"🎛 {t('mods_none')}", bg=C["bg"], fg=C["text"],
-                     font=(self._font_family(), 14, "bold")).pack(pady=(0, 8))
-            tk.Label(box, text=t("mods_none_hint", folder=str(mod_host.mods_dirs()[0])), bg=C["bg"],
-                     fg=C["subtext"], justify="center", wraplength=520,
-                     font=(self._font_family(), 10)).pack()
-            try:
-                self.mods_notebook.tab(ph, text=t("mods_none_tab"))
-            except tk.TclError:
-                pass
-
-    def _build_mod_page(self, frame, m, lang: str) -> None:
-        """Generic page of a mod: icon, title, description, version, "Open"."""
-        box = tk.Frame(frame, bg=C["bg"])
-        box.place(relx=0.5, rely=0.4, anchor="center")
-        tk.Label(box, text=f"{m.icon} {m.title(lang)}", bg=C["bg"], fg=C["text"],
-                 font=(self._font_family(), 16, "bold")).pack(pady=(0, 8))
-        about = m.about(lang)
-        if about:
-            tk.Label(box, text=about, bg=C["bg"], fg=C["subtext"], justify="center",
-                     wraplength=520, font=(self._font_family(), 10)).pack(pady=(0, 6))
-        tk.Label(box, text=t("mod_version", version=m.version), bg=C["bg"], fg=C["subtext"],
-                 font=(self._font_family(), 9)).pack(pady=(0, 14))
-        MacButton(box, text=t("mod_open"), command=lambda mod_id=m.id: self.open_mod(mod_id),
-                  variant="secondary").pack()
-        if m.autostart_setting:
-            var = tk.BooleanVar(value=bool(settings_manager.get_setting(m.autostart_setting, True)))
-            self.__dict__.setdefault("_mod_autostart_vars", {})[m.id] = var
-            tk.Checkbutton(box, text=f"  {t('mod_autostart')}", variable=var, bg=C["bg"], fg=C["text"],
-                           selectcolor=C["surface"], activebackground=C["bg"], activeforeground=C["text"],
-                           font=(self._font_family(), 9),
-                           command=lambda key=m.autostart_setting, v=var: settings_manager.set_setting(
-                               key, bool(v.get()))).pack(pady=(12, 0))
-
-    def _font_family(self) -> str:
-        try:
-            return tkfont.nametofont("TkDefaultFont").actual("family")
-        except Exception:
-            return "Segoe UI"
 
     WEBUI_START_MS = 1000              # host start with "webui_default": the web view opens this long after the IPC
 
     def open_mod(self, mod_id: str) -> None:
-        """The user opens a mod (tab, "Открыть", tray, "▶ Запустить"): with "webui_default" (SPEC main 15) the web
-        view on "mods/<id>" and the mod started in the background when it is down; else its Tk window.
-        Mod "profiles" (15.11.2026, "меню профилей в отдельном окне"): its OWN web window (app_window --app profiles,
-        host_web/launch.window_app), not the main shell."""
+        """Open a mod's web view and ensure its background service is running."""
         m = self._mod(mod_id)
         if m is None:
             self._log(f"🎛 [Mods] {mod_id}: {t('mod_not_installed')}")
             return
         from host_web import launch as _web_launch
-        if _web_launch.open_mod_view(self, m.id, show_tk=lambda: self.show_mod_tk(m.id)) == "web":
-            self._start_service_mod(m)
+        _web_launch.open_mod_view(self, m.id)
+        self._start_service_mod(m)
 
     def open_mod_window(self, mod_id: str) -> bool:
-        """The mod's own web window (host_web/launch.window_app: "profiles") + the mod started in the background;
-        web "⚙ → Пульт профилей в отдельном окне" (POST /api/main/mods/profiles/window) and the autostart.
+        """Open the mod's own web window (host_web/launch.window_app: "profiles") + start service in background.
         False: not installed / no own window."""
         from host_web import launch as _web_launch
         m = self._mod(mod_id)
@@ -7508,50 +4075,48 @@ class VlessApp(tk.Tk):
         self._start_service_mod(m)
         return True
 
-    def show_mod_tk(self, mod_id: str, focus: str = "") -> bool:
-        """Always the mod's Tk window (web "Открыть окно мода (Tk)", the old view): mod_host.open_mod (+ FOCUS),
-        its process started when it is not running (off the Tk thread). False: the mod is not installed."""
-        if focus and mod_id == self.APPS_MOD_ID:
-            return self.open_apps_mod(focus, tk=True)
-        if focus and mod_id == self.CHAINS_MOD_ID:
-            return self.open_chains_mod(focus, tk=True)
-        m = self._mod(mod_id)
+    def start_mod_service(self, mod_id: str, focus: str = "") -> bool:
+        """Ensure the mod service is running in the background (--background) and optionally send FOCUS."""
+        m = self._installed_mod(mod_id)
         if m is None:
             self._log(f"🎛 [Mods] {mod_id}: {t('mod_not_installed')}")
             return False
-        show = "SHOW_TK"                     # SHOW of a mod = its default view (web); SHOW_TK = always its Tk window
+        if not focus:
+            self._start_service_mod(m)
+            return True
+        tries, pause = self.APPS_FOCUS_TRIES, self.APPS_FOCUS_PAUSE_S
 
         def work(say):
             try:
-                say(f"{m.icon} [{m.id}] {mod_host.open_mod(m, show=show)}")
-            except Exception as e:
-                say(f"{m.icon} [{m.id}] {e}")
-        self._run_bg(f"mod-{mod_id}", work)
+                if not mod_host.ensure_running(m):
+                    say(f"⚠️ [Mods] {m.id}: {t('mod_not_answering', name=m.title(get_current_language()))}")
+                    return
+                for _ in range(tries):
+                    if mod_host.send_control(m, f"FOCUS {focus}") is not None:
+                        break
+                    time.sleep(pause)
+            except Exception as err:
+                say(f"⚠️ [Mods] {m.id}: {err}")
+        self._run_bg(f"mod-{m.id}-focus", work)
         return True
 
+
     def _open_mod_web(self, m, focus: str = "") -> None:
-        """open_apps_mod / open_chains_mod with "webui_default": the web view on "mods/<id>/<focus>"; the mod
-        runs in the background (--background, no window) - started when it does not answer PING."""
+        """Open the web view on "mods/<id>/<focus>" and ensure the mod runs in background (--background)."""
         from host_web import launch as _web_launch
         _web_launch.open_main_webui(self, _web_launch.mod_route(m.id, focus))
         self._start_service_mod(m)
 
     def _start_mods(self) -> None:
-        """At program start, MOD_SERVICE_START_MS after the IPC server came up: enabled mods with their autostart
-        setting on open their window; other ``service`` mods start in the background (--background, tray only)
-        when not running. Disabled mods stay down; ensure_running blocks, so it never runs on the Tk thread.
-        "webui_default" (SPEC main 15): the autostart mods start in the background too - no Tk window; a mod with
-        its own web window (profiles, launch.window_app) opens that window as well (as its Tk console did)."""
+        """At program start: enabled mods with autostart open their web window (if any) and run in background;
+        other ``service`` mods start in the background (--background) when not running."""
         from host_web import launch as _web_launch
-        web_default = _web_launch.wants_web()
         for m in getattr(self, "_mods", None) or []:
-            if m.autostart_setting and settings_manager.get_setting(m.autostart_setting, True) and web_default:
+            if m.autostart_setting and settings_manager.get_setting(m.autostart_setting, True):
                 if _web_launch.window_app(m.id):
                     self.after(self.MOD_SERVICE_START_MS, lambda mod_id=m.id: self.open_mod_window(mod_id))
                 else:
                     self.after(self.MOD_SERVICE_START_MS, lambda mod=m: self._start_service_mod(mod))
-            elif m.autostart_setting and settings_manager.get_setting(m.autostart_setting, True):
-                self.after(self.MOD_SERVICE_START_MS, lambda mod_id=m.id: self.open_mod(mod_id))
             elif m.service:
                 self.after(self.MOD_SERVICE_START_MS, lambda mod=m: self._start_service_mod(mod))
         self._start_mod_watch()
@@ -7594,425 +4159,18 @@ class VlessApp(tk.Tk):
         """Tray / autostart: the Пульт профилей = mod "profiles" (nothing but a log line when not installed)."""
         self.open_mod("profiles")
 
-    def _ensure_tab_built(self, frame) -> None:
-        """Build one tab now if it has not been built yet (frame widget or its path)."""
-        builder = getattr(self, "_tab_builder_for", {}).get(str(frame))
-        pending = getattr(self, "_pending_tab_builders", None)
-        if builder is None or not pending or builder not in pending:
-            return
-        pending.remove(builder)
-        try:
-            self._run_tab_builder(builder)
-        except Exception as err:
-            self._log(f"⚠️ [GUI] Tab build failed ({builder.__name__}): {err}")
-
-    def _run_tab_builder(self, builder) -> None:
-        """Build a tab, then let its long descriptions wrap to the window width."""
-        builder()
-        for path, b in getattr(self, "_tab_builder_for", {}).items():
-            if b == builder:
-                try:
-                    responsive.autowrap(self.nametowidget(path))
-                except (KeyError, tk.TclError):
-                    pass
-
-    def _ensure_tabs_built(self):
-        """Synchronously build every tab that is still pending."""
-        while getattr(self, "_pending_tab_builders", None):
-            self._build_next_deferred_tab()
 
     # ── Overview Tab ──────────────────────────────────────────
-    def _build_overview_tab(self):
-        bg = C["bg"]
-        px = 12
-
-        # Header bar with Batch Actions
-        header = tk.Frame(self.overview_frame, bg=bg)
-        header.pack(fill=tk.X, padx=px, pady=(10, 6))
-
-        info_box = tk.Frame(header, bg=bg)
-        info_box.pack(side=tk.LEFT)
-
-        family = ui_font(self).cget("family")
-        self.overview_title_lbl = tk.Label(info_box, text=t("overview_title"), font=(family, 12, "bold"), fg=C["text"], bg=bg)
-        self.overview_title_lbl.pack(anchor="w")
-        self.overview_subtitle_lbl = tk.Label(info_box, text=t("overview_subtitle"), font=(family, 8), fg=C["subtext"], bg=bg)
-        self.overview_subtitle_lbl.pack(anchor="w")
-        self.overview_header, self.overview_info_box = header, info_box
-
-        btn_box = tk.Frame(header, bg=bg)
-        btn_box.pack(side=tk.RIGHT)
-        self.overview_btn_box = btn_box
-
-        self.start_all_btn = MacButton(btn_box, text=t("btn_start_all"), variant="start", command=self.start_all)
-        self.start_all_btn.pack(side=tk.LEFT, padx=3)
-        self.stop_all_btn = MacButton(btn_box, text=t("btn_stop_all"), variant="stop", command=self.stop_all)
-        self.stop_all_btn.pack(side=tk.LEFT, padx=3)
-        self.refresh_geo_btn = MacButton(btn_box, text=t("btn_refresh_all_geo"), variant="secondary",
-                                         command=self.refresh_all_geo)
-        self.refresh_geo_btn.pack(side=tk.LEFT, padx=3)
-
-        # Watcher bar: [Watcher][▾] | status pills
-        self._build_watcher_bar(self.overview_frame)
-        self.watcher_bar.pack(fill=tk.X, padx=px, pady=(0, 8))
-
-        # View switcher (list / by groups) and the groups manager button
-        view_bar = tk.Frame(self.overview_frame, bg=bg)
-        view_bar.pack(fill=tk.X, padx=px, pady=(0, 2))
-        self.view_bar = view_bar
-
-        def _on_view_bar_width(event, last=[0]):
-            # tabs placed before the window got its size (or after a resize) re-fit on
-            # width changes only: placing them may change the bar's height, not its width
-            if event.width != last[0]:
-                last[0] = event.width
-                self._place_group_tabs()
-
-        view_bar.bind("<Configure>", _on_view_bar_width, add="+")
-        # second line for the group tabs when they do not fit next to the view switch
-        self.view_line2 = tk.Frame(self.overview_frame, bg=bg)
-
-        # [ List | By groups ]  |  [Finland ×] [ALL ×]  [+ Group]
-        # The view switch is one segmented control; open group tabs live after a divider
-        # and look like tabs, not like a third view button.
-        self.overview_view_mode = proxy_groups.get_view_mode()
-        self.view_segmented = MacSegmented(
-            view_bar, [(proxy_groups.VIEW_LIST, t("view_list")), (proxy_groups.VIEW_GROUPS, t("view_groups"))],
-            value=self.overview_view_mode if self.overview_view_mode in (proxy_groups.VIEW_LIST, proxy_groups.VIEW_GROUPS) else "",
-            command=self.set_overview_view_mode,
-        )
-        self.view_segmented.pack(side=tk.LEFT)
-        # ⇅ sort by default: lit = by number (#, {L}); dark = the user's drag-and-drop order (SPEC 22)
-        self.sort_default_btn = tk.Label(view_bar, text="⇅", font=ui_font(self, 11, True), padx=8, pady=1,
-                                         cursor="hand2")
-        self.sort_default_btn.pack(side=tk.LEFT, padx=(6, 0))
-        self.sort_default_btn.bind("<Button-1>", lambda e: self.toggle_sort_default())
-        Tooltip(self.sort_default_btn, lambda: t("sort_default_on_tip") if self._sort_default()
-                else t("sort_default_off_tip"))
-        self._style_sort_default_btn()
-        # ⏷ filter / sort by type: a menu of types, groups and favorites sets (overview_filter.py)
-        self.overview_filter_btn = tk.Label(view_bar, text=t("ovf_btn_all"), font=ui_font(self, 9), padx=8,
-                                            pady=3, cursor="hand2")
-        self.overview_filter_btn.pack(side=tk.LEFT, padx=(6, 6))
-        self.overview_filter_btn.bind("<Button-1>", lambda e: self.open_overview_filter_menu())
-        Tooltip(self.overview_filter_btn, lambda: t("ovf_btn_tip"))
-        self._style_overview_filter_btn()
-        self.view_divider = MacDivider(view_bar, height=22)
-        self.view_divider.pack(side=tk.LEFT, fill=tk.Y)
-        # child of the Overview (not of view_bar) so it can be packed on either line
-        self._group_tabs_frame = tk.Frame(self.overview_frame, bg=bg)   # packed only while it has tabs
-        self.add_group_tab_btn = MacButton(
-            view_bar, text=t("btn_add_group_tab"), variant="tinted", command=self.open_group_tab_picker,
-        )
-        self.add_group_tab_btn.pack(side=tk.LEFT)
-        self._rebuild_group_tabs()
-
-        # Actions get their own row: open group tabs would push them off the view row
-        actions_bar = tk.Frame(self.overview_frame, bg=bg)
-        actions_bar.pack(fill=tk.X, padx=px, pady=(4, 2))
-        self.actions_bar = actions_bar
-
-        self.groups_btn = MacButton(actions_bar, text=t("btn_groups"), variant="secondary",
-                                    command=self.open_groups_manager)
-        self.groups_btn.pack(side=tk.RIGHT)
-
-        self._selection_mode = False
-        self._selected: set[ProxyInstance] = set()
-        self._selected_mod: dict = {}                # mod id -> checked card ids ("select") of its section
-        self.select_mode_btn = MacButton(actions_bar, text=t("btn_select_mode"), variant="violet",
-                                         command=self.toggle_selection_mode)
-        self.select_mode_btn.pack(side=tk.RIGHT, padx=(0, 6))
-        self._style_select_mode_button()
-
-        # One Telegram button: copies the link to the shared Telegram port (dispatcher)
-        size = max(16, int(round(18 * float(self.winfo_fpixels("1i")) / 96.0)))
-        self._tg_icon_main = telegram_photo(self, size)
-        self.tg_link_button = MacButton(
-            actions_bar, text="" if self._tg_icon_main else "✈", image=self._tg_icon_main,
-            variant="secondary", padx=8, command=self._copy_tg_proxy_link,
-        )
-        self.tg_link_button.pack(side=tk.RIGHT, padx=(0, 6))
-
-        self.add_subscription_btn = MacButton(actions_bar, text=t("btn_add_subscription"), variant="success",
-                                              command=self.open_subscription_dialog)
-        self.add_subscription_btn.pack(side=tk.RIGHT, padx=(0, 6))
-
-        # Bulk actions, shown only in selection mode
-        self.selection_bar = tk.Frame(self.overview_frame, bg=bg)
-        for label_key, command in (("btn_select_all", self.select_all_proxies), ("btn_clear_selection", self.clear_proxy_selection)):
-            MacButton(self.selection_bar, text=t(label_key), variant="secondary", command=command).pack(
-                side=tk.LEFT, padx=(0, 6))
-        # Filter (17): select the proxies whose IP was / was not confirmed today - the others are most
-        # likely dead, handy to take them out of a WorkSpace
-        self.select_filter_btn = MacButton(self.selection_bar, text=t("btn_select_filter"), variant="secondary",
-                                           command=lambda: self._open_select_filter_menu(self.select_filter_btn))
-        self.select_filter_btn.pack(side=tk.LEFT, padx=(0, 6))
-        self.selection_count_lbl = tk.Label(self.selection_bar, text="", font=(ui_font(self).cget("family"), 9, "bold"),
-                                            fg=C["subtext"], bg=bg)
-        self.selection_count_lbl.pack(side=tk.LEFT, padx=(8, 0))
-        self.bulk_group_btn = MacButton(self.selection_bar, text=t("btn_move_to_group"), variant="primary")
-        self.bulk_group_btn.config(command=lambda: self._open_bulk_group_menu(self.bulk_group_btn))
-        self.bulk_group_btn.pack(side=tk.RIGHT)
-        self.bulk_delete_btn = MacButton(self.selection_bar, text=t("btn_delete_selected"), variant="danger",
-                                         command=lambda: self.delete_proxies_flow(self.selected_proxies()))
-        self.bulk_delete_btn.pack(side=tk.RIGHT, padx=(0, 6))
-        # bulk actions of the mods' sections (MOD_CARDS bulk_actions), shown while their cards are checked
-        self.mod_bulk_frame = tk.Frame(self.selection_bar, bg=bg)
-        self.mod_bulk_frame.pack(side=tk.RIGHT, padx=(0, 6))
-        self.mod_bulk_btns = {}
-
-        # Scrollable container for proxy rows
-        canvas_frame = tk.Frame(self.overview_frame, bg=bg)
-        canvas_frame.pack(fill=tk.BOTH, expand=True, padx=px, pady=(4, 10))
-        self._overview_canvas_frame = canvas_frame
-
-        # The proxy list is drawn as canvas items (see overview_view.py): no widget per card
-        self.overview_canvas = tk.Canvas(canvas_frame, bg=bg, highlightthickness=0)
-        self.overview_scrollbar = ttk.Scrollbar(canvas_frame, orient="vertical", command=self.overview_canvas.yview)
-        self.overview_canvas.configure(yscrollcommand=self.overview_scrollbar.set)
-        self.overview_view = OverviewView(self.overview_canvas, C)
-        self.overview_canvas.is_scroll_host = True      # layout audit: content scrolls
-        self._rows_cache = None
-        self.after_idle(self._relayout)
-        self.overview_view.on_card_context = self._open_card_context_menu
-        self.overview_view.on_header_context = self._open_group_context_menu
-        self.overview_view.on_card_reorder = self.on_card_reorder
-
-        # Smooth mousewheel handling
-        def _on_overview_mousewheel(event):
-            try:
-                if self.overview_canvas.winfo_exists():
-                    self.overview_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-            except Exception:
-                pass
-
-        def _bind_overview_wheel(e):
-            self.overview_canvas.bind_all("<MouseWheel>", _on_overview_mousewheel)
-
-        def _unbind_overview_wheel(e):
-            self.overview_canvas.unbind_all("<MouseWheel>")
-
-        self.overview_canvas.bind("<Enter>", _bind_overview_wheel)
-        self.overview_canvas.bind("<Leave>", _unbind_overview_wheel)
-
-        self.overview_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.overview_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-
-        self.refresh_overview()
 
     def update_overview_card(self, inst: ProxyInstance):
-        """Mark one proxy's card(s) for a redraw. Requests are collected and applied together
-        on the next idle moment: a proxy going through 4-6 states while starting costs one
-        redraw, and a status-only change is just new colors (see OverviewView.update_card)."""
-        if threading.current_thread() is not threading.main_thread():
-            try:
-                self.after(0, lambda: self.update_overview_card(inst))
-            except Exception:
-                pass
-            return
-        view = getattr(self, "overview_view", None)
-        if view is None:
-            return
-        if inst not in view.card_slots:
-            if not any(k in view.card_slots for k in self._mod_card_keys_for(inst)):
-                return      # neither the proxy nor a mod card of it is on screen: nothing to draw
-        dirty = self.__dict__.setdefault("_dirty_cards", set())
-        dirty.add(inst)
-        if not getattr(self, "_card_flush_pending", False):
-            self._card_flush_pending = True
-            try:
-                self.after_idle(self._flush_card_updates)
-            except Exception:
-                self._card_flush_pending = False
+        """Headless no-op: WebUI fetches live overview state via host_web/overview.py."""
+        return None
 
-    def _flush_card_updates(self):
-        self._card_flush_pending = False
-        dirty = getattr(self, "_dirty_cards", set())
-        self._dirty_cards = set()
-        view = getattr(self, "overview_view", None)
-        if view is None or not dirty:
-            return
-        if not self._tk_shown():
-            self._overview_stale = True          # 19.11.2026 (CPU): one full redraw on <Map> instead
-            return
-        shown_run = getattr(self, "_overview_run_shown", None) or {}
-        if (any(i in shown_run and shown_run[i] != bool(getattr(i, "running", False)) for i in dirty)
-                and ordering.is_running_first(settings_manager.get_setting)):
-            # a proxy started / stopped: its place in the running-first order changed - one coalesced redraw
-            # (refresh_overview) re-sorts the list and draws the new state; a burst of starts costs one redraw
-            self.refresh_overview()
-            return
-        names = None
-        if self.overview_view_mode == proxy_groups.VIEW_LIST:
-            names = {g["id"]: g["name"] for g in proxy_groups.load_groups()}
-        index = {inst: i for i, inst in enumerate(self.instances)}
-        for inst in dirty:
-            if inst not in view.card_slots or inst not in index:
-                continue
-            badge = ", ".join(names[g] for g in inst.get_group_ids(set(names))) or None if names is not None else None
-            try:
-                view.update_card(self._card_model(inst, index[inst], badge))
-            except tk.TclError:
-                pass
-        # a node's state is also the dot / node line of the mod cards that draw it (node_port)
-        for inst in dirty:
-            for model in self._mod_card_models_for(inst):
-                if model.key in view.card_slots:
-                    try:
-                        view.update_card(model)
-                    except tk.TclError:
-                        pass
 
     def refresh_overview(self):
-        """Ask for a redraw of the Overview list. Calls are coalesced into one redraw on the
-        next idle moment, so a burst (dozens of proxies changing state) costs one redraw."""
-        if threading.current_thread() is not threading.main_thread():
-            try:
-                self.after(0, self.refresh_overview)
-            except Exception:
-                pass
-            return
-        if getattr(self, "_overview_refresh_pending", False):
-            return
-        self._overview_refresh_pending = True
-        try:
-            self.after_idle(self._render_overview)
-        except Exception:
-            self._overview_refresh_pending = False
+        """Headless no-op: WebUI fetches live overview state via host_web/overview.py."""
+        return None
 
-    def _render_overview(self, reset_scroll: bool = False):
-        """Rebuild the row models for the current view and draw them (tens of ms)."""
-        self._overview_refresh_pending = False
-        view = getattr(self, "overview_view", None)
-        if view is None:
-            return
-        try:
-            if not view.canvas.winfo_exists():
-                return
-        except Exception:
-            return
-        if not reset_scroll and not self._tk_shown():
-            self._overview_stale = True          # 19.11.2026 (CPU): drawn once the window is shown again
-            return
-
-        if not hasattr(self, "overview_view_mode"):
-            self.overview_view_mode = proxy_groups.get_view_mode()
-        if not hasattr(self, "_selected"):
-            self._selected = set()
-        self._selected &= set(self.instances)  # forget removed proxies
-        if not hasattr(self, "_selected_mod"):
-            self._selected_mod = {}
-        # filled by _mod_section_rows for the sections drawn now
-        self._mod_card_index, self._mod_visible_keys, self._mod_live_shown = {}, {}, {}
-
-        groups = proxy_groups.load_groups()
-        known = {g["id"] for g in groups}
-        names = {g["id"]: g["name"] for g in groups}
-        index = {inst: i for i, inst in enumerate(self.instances)}
-        member_ids = {inst: inst.get_group_ids(known) for inst in self.instances}
-
-        tab_gid = proxy_groups.group_id_of_view(self.overview_view_mode)
-        tab_group = next((g for g in groups if g["id"] == tab_gid), None)
-        system_tab = proxy_groups.system_category(tab_gid)
-        if tab_gid and tab_group is None and system_tab is None:
-            # The tab's group vanished between refreshes: show all groups instead
-            self.overview_view_mode = proxy_groups.VIEW_GROUPS
-
-        if workspaces.id_of_view(self.overview_view_mode):
-            # a WorkSpace used to be a view of its own: it is the display setting in the header now (17)
-            proxy_watcher.set_scope(workspaces.id_of_view(self.overview_view_mode))
-            self.overview_view_mode = proxy_groups.VIEW_GROUPS
-            proxy_groups.set_view_mode(self.overview_view_mode)
-        ws = proxy_watcher.scope_ws()
-        # the WorkSpace shown (header selector) narrows every view to its proxies
-        pool = workspaces.members(ws, self.instances) if ws is not None else self.instances
-        # card order (SPEC 22): drag positions or the default by #; self.instances keeps its own order (tab pages)
-        pool = self._overview_ordered(pool)
-        # header filter (type / group / favorites set) and sort by type, on top of the WorkSpace narrowing
-        pool = self._overview_filtered(pool, groups, member_ids)
-        sp_on_top = bool(settings_manager.get_setting(SP_PIN_TOP_KEY, True))
-
-        rows: list = []
-        if tab_gid == proxy_groups.PROFILE_CATEGORY_ID or not tab_gid:
-            # Main-Proxy-Bridge chain on the main Overview (and the SystemProfile tab), above the cards
-            rows.append(self._topology_row())
-        if tab_gid == proxy_groups.PROFILE_CATEGORY_ID:
-            rows.extend(self._mod_section_rows(first=True, standalone=True, key=tab_gid))
-        elif tab_gid == proxy_groups.APPS_CATEGORY_ID:
-            apps_rows = self._apps_section_rows(pool, index, first=True, standalone=True)
-            if not apps_rows:
-                rows.append(self._header_model(system_tab, [], first=True, system=True))
-                rows.append(HintModel(t("apps_empty_hint")))
-            rows.extend(apps_rows)
-        elif system_tab is not None:
-            members = [inst for inst in pool if proxy_groups.in_system_category(tab_gid, inst)]
-            rows.append(self._header_model(system_tab, members, first=True, system=True))
-            if not members:
-                rows.append(HintModel(t("system_category_empty_hint")))
-            rows.extend(self._card_model(inst, index[inst], None) for inst in members)
-        elif tab_group is not None:
-            members = [inst for inst in pool if tab_group["id"] in member_ids[inst]]
-            rows.append(self._header_model(tab_group, members, first=True))
-            if not members:
-                rows.append(HintModel(t("group_empty_hint")))
-            rows.extend(self._card_model(inst, index[inst], None) for inst in members)
-        elif self.overview_view_mode == proxy_groups.VIEW_GROUPS:
-            # SystemProfiles go above every proxy (SYSTEM_PROFILE_SPEC.md 8.1) unless unpinned (Options -> View)
-            if sp_on_top:
-                rows.extend(self._mod_section_rows(first=True, standalone=False))
-            if ws is not None:
-                rows.append(HintModel(t("ws_view_title", name=ws["name"], n=len(pool)), italic=False))
-                if not pool:
-                    rows.append(HintModel(t("ws_empty_hint")))
-            elif not self.instances and not groups:
-                rows.append(HintModel(t("empty_overview"), italic=False, big=True))
-            sections = proxy_groups.partition(pool, groups, lambda i: member_ids[i])
-            for group, members in sections:
-                if ws is not None and not members:
-                    continue                 # a WorkSpace shows only the groups it has proxies of
-                rows.append(self._header_model(group, members, first=False))
-                if group is not None and not members:
-                    rows.append(HintModel(t("group_empty_hint")))
-                rows.extend(self._card_model(inst, index[inst], None) for inst in members)
-            # the applications of the mod "Приложения" after the user's groups: their subgroups with proxies
-            rows.extend(self._apps_section_rows(pool, index, first=False, standalone=False))
-        else:
-            if sp_on_top:
-                rows.extend(self._mod_section_rows(first=True, standalone=False))
-            if ws is not None:
-                rows.append(HintModel(t("ws_view_title", name=ws["name"], n=len(pool)), italic=False))
-                if not pool:
-                    rows.append(HintModel(t("ws_empty_hint")))
-            elif not self.instances:
-                rows.append(HintModel(t("empty_overview"), italic=False, big=True))
-            for inst in pool:
-                badge = ", ".join(names[g] for g in member_ids[inst]) or None
-                rows.append(self._card_model(inst, index[inst], badge))
-
-        # checked mod cards no longer on screen are forgotten
-        self._selected_mod = {mid: keys & set(self._mod_visible_keys.get(mid, ()))
-                              for mid, keys in (self._selected_mod or {}).items()
-                              if keys & set(self._mod_visible_keys.get(mid, ()))}
-        view.render(rows, reset_scroll=reset_scroll)
-        self._sync_selection_bar()
-
-    def copy_proxy_ip(self, inst) -> str:
-        """Click on the IP of a card / the proxy tab: the shown IP (checked now or last confirmed) to the clipboard."""
-        ip = inst.ip_view()["ip"]
-        if not ip:
-            return ""
-        try:
-            self.clipboard_clear()
-            self.clipboard_append(ip)
-        except tk.TclError:
-            return ""
-        self._log(f"📋 IP {ip} ({inst.get_display_name()}) {t('copied_toast')}")
-        try:
-            if getattr(self, "status_bar", None):
-                self.status_bar.set_status(f"📋 {ip} - {t('copied_toast')}", temp_sec=4)
-        except Exception:
-            pass
-        return ip
 
     def _geo_text(self, inst: ProxyInstance) -> str:
         return geo_text_of(inst)
@@ -8098,18 +4256,11 @@ class VlessApp(tk.Tk):
             why = t("globe_check_fail") if inst.running else t("globe_check_stopped")
             self._log(f"🌐 [{t('globe_check_log')}] {inst.get_display_name()} :{port}: {why}")
         self.update_overview_card(inst)
-        try:
-            inst.refresh_ip_labels()
-        except Exception:
-            pass
 
     def _card_model(self, inst: ProxyInstance, idx: int, group_badge: Optional[str]) -> CardModel:
         """Everything one proxy card shows, as data."""
         h, port = inst.get_listen()
         http_port = inst.get_http_port()
-        flag = inst.geo_info.get("flag", "🌐")
-        country = inst.geo_info.get("country", "Unknown")
-        ip = inst.geo_info.get("ip", "")
 
         if inst.is_transitioning:
             dot = C["yellow"]
@@ -8141,8 +4292,6 @@ class VlessApp(tk.Tk):
         # Bridge (15): a bridge for others / On-Bridge (goes through one)
         badge_clicks = {}
         if inst.rides_chain() or inst.has_onbridge_chain():
-            # exit node of a chain: the chain is its bridge; the node's service chain (stage 2): its bridge now,
-            # a click opens the bridge setup
             badge_clicks[len(badges)] = lambda i=inst: i._open_my_chain()
             badges.append((inst.chain_bridge_badge(), C["blue"]))
         elif inst.is_bridge_node():
@@ -8156,13 +4305,11 @@ class VlessApp(tk.Tk):
             else:
                 badges.append((" ↪ On-Bridge ", C["blue"]))
         if inst.is_reserved():
-            # reserved exit of a chain: the node is kept stopped; a click opens the mod chains on that chain
             badge_clicks[len(badges)] = lambda i=inst: i._open_reserving_chain()
             badges.append((inst.reserve_badge(), C["peach"]))
         if group_badge:
             badges.append((f" 📁 {group_badge} ", C["blue"]))
 
-        # fixed width over all its labels: a status change then never moves other buttons
         widths = (t("btn_on"), t("btn_off"), "⏳ ...")
         shorts = ("▶", "⏹", "⏳")
         common = dict(bold=True, name="toggle", width_labels=widths, short_width_labels=shorts)
@@ -8174,12 +4321,8 @@ class VlessApp(tk.Tk):
             toggle = OverviewButton(t("btn_on"), inst.toggle_async, bg=MAC["control"], fg=MAC["start_fg"], short="▶", **common)
         buttons = [toggle]
         buttons += [
-            # no per-card geo button: geo is checked after every start; "Refresh all geo"
-            # above the list and the proxy tab's own button re-check on demand
-            OverviewButton("📁", lambda i=inst: self._open_group_menu(i, None), name="groups"),
-            # "...": the permanent service name Proxy-<n> and what is linked by it (SYSTEM_PROFILE_SPEC.md 21)
-            OverviewButton("…", lambda i=inst: self.show_service_names(i), name="sid"),
-            # Chrome of this proxy's port (chrome_launch.py, SYSTEM_PROFILE_SPEC.md 19): IP check + toast first
+            OverviewButton("📁", None, name="groups"),
+            OverviewButton("…", None, name="sid"),
             OverviewButton(t("btn_chrome"), lambda i=inst: self.open_chrome_for(i), name="chrome", short="◎"),
             OverviewButton(t("btn_view_tab"), lambda n=idx: self._jump_to_instance(n), name="view",
                            short=responsive.icon_of(t("btn_view_tab"))),
@@ -8190,7 +4333,6 @@ class VlessApp(tk.Tk):
             if b.fg == "#cdd6f4":
                 b.fg = MAC["label"]
 
-        # upstream type first: "SOCKS5:" / "HTTP:" are the local inbound of every proxy (AmneziaWG too)
         ports_text = overview_filter.ports_text(inst, h, port, sp_line or f"HTTP: {h}:{http_port}")
 
         selecting = getattr(self, "_selection_mode", False)
@@ -8205,17 +4347,17 @@ class VlessApp(tk.Tk):
             globe=self._globe_fg(inst),
             on_globe_click=self._globe_click_of(inst),
             globe_spin=self._globe_state(inst) == "checking",
-            on_geo_click=(lambda i=inst: self.copy_proxy_ip(i)) if inst.ip_view()["ip"] else None,
+            on_geo_click=None,
             bridge=bridge_color_of(inst) if shows_bridge(inst) else None,
             bridge_text=inst.bridge_summary() if shows_bridge(inst) else "",
             on_bridge_click=self._bridge_click_of(inst),
-            on_order=lambda i=inst: self.prompt_reorder_proxy(i),
-            on_rename=lambda i=inst: self.prompt_rename_proxy(i),
+            on_order=None,
+            on_rename=None,
             badges=badges,
             badge_clicks=badge_clicks,
             buttons=buttons,
             checked=(inst in self._selected) if selecting else None,
-            on_check=(lambda value, i=inst: self._on_card_selected(i, value)) if selecting else None,
+            on_check=None,
         )
 
     # ── node part of the mods' cards ─────────────
@@ -8277,7 +4419,7 @@ class VlessApp(tk.Tk):
             globe=self._globe_fg(node) if node is not None else None,
             on_globe_click=self._globe_click_of(node),
             globe_spin=node is not None and self._globe_state(node) == "checking",
-            on_geo_click=(lambda n=node: self.copy_proxy_ip(n)) if node is not None and node.ip_view()["ip"] else None,
+            on_geo_click=None,
             bridge=bridge_color_of(node) if shows_bridge(node) else None,
             bridge_text=node.bridge_summary() if shows_bridge(node) else "",
             on_bridge_click=self._bridge_click_of(node),
@@ -8290,7 +4432,7 @@ class VlessApp(tk.Tk):
             return None
         if inst.rides_chain() or inst.has_onbridge_chain():
             return lambda i=inst: i._open_my_chain()
-        return lambda i=inst: self.open_bridge_setup(i)
+        return None
 
     # ── Service names (service_names.py, SYSTEM_PROFILE_SPEC.md 21) ──
     def service_name_lines(self, inst) -> list:
@@ -8304,27 +4446,6 @@ class VlessApp(tk.Tk):
         lines.extend((label, value) for label, value in self._node_tags_for(inst)["links"])
         return lines
 
-    def show_service_names(self, inst) -> None:
-        """Menu at the pointer: service name (permanent), the user's name, links; a click copies the value."""
-        menu = tk.Menu(self, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
-                       activeforeground=C["text"])
-        for label, value in self.service_name_lines(inst):
-            menu.add_command(label=f"{label}: {value}", command=lambda v=value: self._copy_text(v))
-        menu.add_separator()
-        menu.add_command(label=t("sid_hint"), state=tk.DISABLED)
-        x, y = self.winfo_pointerxy()
-        try:
-            menu.tk_popup(x, y)
-        finally:
-            menu.grab_release()
-
-    def _copy_text(self, text: str) -> None:
-        try:
-            self.clipboard_clear()
-            self.clipboard_append(str(text).split(" (")[0])
-            self._log(f"📋 {text}")
-        except tk.TclError:
-            pass
 
     # ── Chrome in Windows (chrome_launch.py, SYSTEM_PROFILE_SPEC.md 19) ──
     def open_chrome_for(self, inst: "ProxyInstance") -> None:
@@ -8462,15 +4583,6 @@ class VlessApp(tk.Tk):
                 continue
         return None
 
-    def open_bridge_setup(self, inst: "ProxyInstance", show: bool = True) -> Optional["BridgeSetupDialog"]:
-        """Right click -> "Bridge setup" (proxy card, or a profile card whose pinned node is On-Bridge). A node with
-        its service chain (stage 2) gets the chain's bridge setup (onbridge_dialog.OnBridgeDialog); the classic
-        dialog is left for the nodes still On-Bridge the old way (not moved yet / rolled back)."""
-        if inst not in self.instances or not shows_bridge(inst):
-            return None
-        if inst.has_onbridge_chain():
-            return self._onbridge_open_dialog(inst, show=show)
-        return BridgeSetupDialog(self, inst, show=show)
 
     BRIDGE_UP_RETRY_MS = 5000
 
@@ -8558,21 +4670,12 @@ class VlessApp(tk.Tk):
         return found.cfg.get("sid", "") if found is not None else ""
 
     def _onbridge_saved(self, data: dict, what: str, removed: Iterable = ()) -> None:
-        """After an edit of the service chains: settings "chains" saved, caches dropped, the cards redrawn, REFRESH
+        """After an edit of the service chains: settings "chains" saved, caches dropped, REFRESH
         to the mod chains in the background. `removed`: (node, chain id) of chains switched off."""
         import chains_model
         chains_model.save(data)
         onbridge_reset_cache()
         self._log(f"⛓ [On-Bridge] {what}")
-        for inst in list(self.instances):
-            var = getattr(inst, "onbridge_chain_var", None)
-            if var is not None:
-                try:
-                    var.set(inst.has_onbridge_chain())
-                except tk.TclError:
-                    pass
-            if hasattr(inst, "refresh_chain_bridge_label"):
-                inst.refresh_chain_bridge_label()
         self._onbridge_refresh_mod(removed)
         self.refresh_overview()
 
@@ -8581,16 +4684,10 @@ class VlessApp(tk.Tk):
         return settings_manager.get_setting("sp_chain_geo_block", True) is not False
 
     def _on_chains_geo_block_toggled(self, ask=None) -> bool:
-        """The Options checkbox: switching ON saves at once; switching OFF only after the warning (Yes) - else the
-        box goes back on. The mod chains is told (REFRESH) so its Watcher applies the rule at once."""
-        var = getattr(self, "chains_geo_block_var", None)
-        want = bool(var.get()) if var is not None else not self._chains_geo_block_on()
-        if not want:
-            ask = ask or (lambda: messagebox.askyesno(t("sp_geo_block_warn_title"), t("sp_geo_block_warn"),
-                                                       icon="warning", default="no", parent=self))
+        """Toggle sp_chain_geo_block (RU/BY IP guard for SystemProfile chains) and notify mod chains."""
+        want = not self._chains_geo_block_on()
+        if not want and callable(ask):
             if not ask():
-                if var is not None:
-                    var.set(True)
                 return False
         settings_manager.set_setting("sp_chain_geo_block", bool(want))
         self._log(f"🛡 [Chains] {t('sp_geo_block_log_on' if want else 'sp_geo_block_log_off')}")
@@ -8638,11 +4735,8 @@ class VlessApp(tk.Tk):
         self._run_bg("onbridge-refresh", work)
 
     def _onbridge_set_many(self, instances: list, on: bool) -> dict:
-        """"⛓ On-Bridge через цепочку" (card menu, selection, proxy tab, SystemProfile card via NODE_SET_ON_BRIDGE):
-        on - the node's service chain is made (chains_model.make_onbridge_chain; the classic bridge choice becomes
-        its preferred bridge, the classic On-Bridge flag goes off - nothing is restarted here, the mod's Watcher
-        moves a running node), off - the chain is removed. Bridges are skipped. Returns {"changed": [insts],
-        "errors": [(inst, reason)]}."""
+        """"⛓ On-Bridge через цепочку": on - the node's service chain is made; off - removed.
+        Bridges are skipped. Returns {"changed": [insts], "errors": [(inst, reason)]}."""
         import chains_model
         data = chains_model.load()
         nodes = self._onbridge_nodes()
@@ -8668,10 +4762,8 @@ class VlessApp(tk.Tk):
                         errors.append((inst, str(err)))
                         continue
                     changed.append(inst)
-                if inst.cfg.get("on_bridge"):            # the classic route is replaced, its choice kept for a roll back
+                if inst.cfg.get("on_bridge"):
                     inst.cfg["on_bridge"] = False
-                    if inst.on_bridge_var is not None:
-                        inst.on_bridge_var.set(False)
                     classic_off = True
             else:
                 chain = chains_model.onbridge_chain(data, sid)
@@ -8682,23 +4774,10 @@ class VlessApp(tk.Tk):
             self.save_all()
         for inst, why in errors:
             self._log(f"⛓ [On-Bridge] {inst.get_display_name()}: {why}")
-        if errors and len(instances) == 1:
-            try:
-                if getattr(self, "status_bar", None):
-                    self.status_bar.set_status(f"⛓ {errors[0][0].get_display_name()}: {errors[0][1]}", temp_sec=8)
-            except Exception:
-                pass
         if changed:
             names = ", ".join(i.get_display_name() for i in changed[:5]) + (" …" if len(changed) > 5 else "")
             self._onbridge_saved(data, f"{'ON' if on else 'OFF'}: {names}", removed)
         else:
-            for inst in instances:                      # a refused tick goes back
-                var = getattr(inst, "onbridge_chain_var", None)
-                if var is not None:
-                    try:
-                        var.set(inst.has_onbridge_chain())
-                    except tk.TclError:
-                        pass
             self.refresh_overview()
         return {"changed": changed, "errors": errors}
 
@@ -8798,20 +4877,6 @@ class VlessApp(tk.Tk):
                         "ip": ip_history.last(port).get("last_ip", "") if port is not None else ""})
         return out
 
-    def _onbridge_open_dialog(self, inst, show: bool = True):
-        """"🌉 Настройка bridge…" of a node with its service chain: onbridge_dialog.OnBridgeDialog (modal)."""
-        chain = inst.onbridge_chain() if inst in self.instances else None
-        if chain is None:
-            return None
-        cid = chain.get("id", "")
-        return onbridge_dialog.OnBridgeDialog(
-            self, inst.get_display_name(), self._inst_port(inst) or "", chain, self._onbridge_bridges(inst),
-            on_save=lambda pref, exclude, i=inst: self._onbridge_set_pool(i, pref, exclude),
-            on_advanced=lambda: self.open_chains_mod(cid), colors=C, family=ui_font(self).cget("family"), show=show,
-            sets=self._onbridge_sets(inst),
-            on_source=lambda src, ids, i=inst: self._onbridge_source(i, src, ids),
-            on_reopen=lambda i=inst, s=show: self._onbridge_open_dialog(i, show=s),
-            on_drop=lambda i=inst: self._onbridge_drop_current(i))
 
     # ── moving the classic On-Bridge to the service chains (onbridge_migrate.py) ──
     def _onbridge_classic_count(self) -> int:
@@ -8824,16 +4889,6 @@ class VlessApp(tk.Tk):
         import onbridge_migrate
         return onbridge_migrate.plan([i.cfg for i in self.instances], chains_model.load(), self._onbridge_nodes())
 
-    def _onbridge_migrate_flow(self, show: bool = True):
-        """Menu "Перенести On-Bridge на цепочки…": the plan in a confirmation window, then _onbridge_migrate."""
-        try:
-            plan = self._onbridge_plan()
-        except Exception as err:
-            self._log(f"⚠️ [On-Bridge] plan: {err}")
-            return None
-        names = {i.cfg.get("sid", ""): i.get_display_name() for i in self.instances}
-        return onbridge_dialog.MigrateDialog(self, plan, on_confirm=lambda: self._onbridge_migrate(),
-                                             names=names, colors=C, family=ui_font(self).cget("family"), show=show)
 
     def _onbridge_migrate(self, dry_run: bool = False) -> dict:
         """onbridge_migrate.migrate with the LIVE cfgs of the nodes: backup of instances.json and settings.json first,
@@ -8864,9 +4919,6 @@ class VlessApp(tk.Tk):
         errors = [r for r in result if str(r.get("result", "")).startswith("error")]
         skip = len(result) - len(done) - len(errors)
         if done:
-            for inst in self.instances:
-                if inst.on_bridge_var is not None:
-                    inst.on_bridge_var.set(inst.is_on_bridge())
             self.save_all()
         text = t("onbridge_migrate_done", done=len(done), skip=skip, err=len(errors))
         for r in errors:
@@ -9148,27 +5200,6 @@ class VlessApp(tk.Tk):
         tags = self._node_tags_for(inst)
         return tags["label"], mod_cards.color(tags["label_color"], self._mod_palette())
 
-    def _add_node_tag_menu(self, menu: tk.Menu, inst, x_root: int, y_root: int) -> None:
-        """The mods' ``menu`` items of this node, after the flag checkbuttons of its card menu."""
-        items = self._node_tags_for(inst)["menu"]
-        if not items:
-            return
-        port = self._inst_port(inst)
-        menu.add_separator()
-        for mod_id, item in items:
-            menu.add_command(label=item["text"], command=lambda m=mod_id, a=item["action"]:
-                             self._node_tag_action(m, port, a, x_root, y_root))
-
-    def _node_tag_action(self, mod_id: str, port, action: dict, x_root: int, y_root: int) -> None:
-        """A node-menu item of a mod: kind "mod" gets [port, x_root, y_root] appended; kind "host" runs."""
-        try:
-            kind, name, args = mod_cards.check_action(action)
-            if kind == "mod":
-                self._mod_send_action(mod_id, None, name, args + [port, int(x_root), int(y_root)])
-            else:
-                self._mod_host_action(name, args)
-        except Exception as err:
-            self._log(f"⚠️ [Mods] {mod_id}: node menu action refused: {err}")
 
     def _ipc_mod_node_tags(self, args: list) -> str:
         """``MOD_NODE_TAGS <mod_id> <json>`` from the IPC thread: validated and stored here; a changed set
@@ -9193,11 +5224,6 @@ class VlessApp(tk.Tk):
 
     def _on_node_tags_changed(self) -> None:
         self.refresh_overview()
-        for inst in list(self.instances):
-            try:
-                inst.refresh_route_lock()
-            except Exception:
-                pass
 
     def _mod_push_refused(self, mod_id: str, what: str, err) -> None:
         """A refused push is logged once per distinct reason (a mod pushes every 15 s)."""
@@ -9393,9 +5419,7 @@ class VlessApp(tk.Tk):
         return [self._mod_card_model(index[k][0], index[k][1]) for k in self._mod_card_keys_for(inst)]
 
     def _mod_badge_edit(self, mod_id: str, card_key, edit: dict, text: str, from_blur: bool) -> bool:
-        """Inline edit of a mod badge: the host ends the edit (True) after the optional check; the result comes
-        with the mod's next push. ``validate: "ip"``: empty or an IP address - else on Enter an error and the
-        editor stays (False), on blur the edit is cancelled."""
+        """Inline edit of a mod badge: validates optional IP and forwards the edit action to the mod."""
         text = (text or "").strip()
         if text == (edit.get("value") or "").strip():
             return True
@@ -9403,10 +5427,7 @@ class VlessApp(tk.Tk):
             try:
                 ipaddress.ip_address(text)
             except ValueError:
-                if from_blur:
-                    return True
-                messagebox.showerror("vless2socks", t("sp_err_bad_ip"), parent=self)
-                return False
+                return bool(from_blur)
         self._mod_card_action(mod_id, card_key, edit["action"], extra_text=text)
         return True
 
@@ -9448,26 +5469,24 @@ class VlessApp(tk.Tk):
             if node is None:
                 raise ValueError(f"no node on port {args[0]}")
             if cmd == "node.copy_ip":
-                return self.copy_proxy_ip(node)
-            if cmd == "node.bridge_setup":
-                return self.open_bridge_setup(node)
+                return None
             return self._show_node(node)
         if cmd == "view.section":
             return self._show_section(str(args[0]))
         raise ValueError(f"unknown host command {cmd!r}")
 
     def _show_node(self, node) -> None:
-        """The node's tab in "Proxies" (main window raised by the caller when needed)."""
-        if node in self.instances:
-            self._jump_to_instance(self.instances.index(node))
+        """Bring up the web UI on the Proxies view for `node`."""
+        from host_web import launch as _web_launch
+        sid = str(getattr(node, "cfg", {}).get("sid") or "").strip()
+        route = f"proxies/{sid}" if sid else "proxies"
+        _web_launch.open_main_webui(self, route)
 
     def _show_section(self, key: str) -> None:
-        """The Overview with the tab of the system category / group ``key``."""
-        try:
-            self.nav_notebook.select(self.overview_frame)
-        except Exception:
-            pass
+        """Bring up the web UI on the Overview section."""
         self.set_overview_view_mode(proxy_groups.group_view_mode(key))
+        from host_web import launch as _web_launch
+        _web_launch.open_main_webui(self, "overview")
 
     @staticmethod
     def _allow_foreground() -> None:
@@ -9553,15 +5572,9 @@ class VlessApp(tk.Tk):
             self._mod_refresh_pending = False
 
     def _refresh_views(self) -> None:
-        """Redraw everything the mods' data shows (Overview, route locks) and ask the live mods to push."""
-        self._style_sort_default_btn()           # a mod may have switched ⇅ (shared setting, SPEC 22)
+        """Notify live mods to refresh and tick System TUN if running."""
         self.refresh_overview()
         self._mod_notify_refresh()
-        for inst in self.instances:
-            try:
-                inst.refresh_route_lock()
-            except Exception:
-                pass
         if getattr(self, "_system_tun_running", False):
             try:
                 self._system_tun_tick()
@@ -9569,16 +5582,12 @@ class VlessApp(tk.Tk):
                 pass
 
     # ── selection of mod cards (section bulk_actions) ──
-    def _on_mod_selected(self, mod_id: str, key: str, selected: bool) -> None:
-        sel = self.__dict__.setdefault("_selected_mod", {})
-        keys = sel.setdefault(mod_id, set())
-        if selected:
-            keys.add(key)
+    def _on_mod_selected(self, mod_id: str, key: str, value: bool) -> None:
+        bucket = self.__dict__.setdefault("_selected_mod", {}).setdefault(mod_id, set())
+        if value:
+            bucket.add(key)
         else:
-            keys.discard(key)
-        if not keys:
-            sel.pop(mod_id, None)
-        self._sync_selection_ui()
+            bucket.discard(key)
 
     def selected_mod_keys(self, mod_id: str) -> list:
         """Checked card ids ("select") of a mod in display order."""
@@ -9597,24 +5606,6 @@ class VlessApp(tk.Tk):
                 out.extend((m.id, b, n) for b in data["section"].get("bulk_actions") or [])
         return out
 
-    def _sync_mod_bulk_buttons(self) -> None:
-        frame = getattr(self, "mod_bulk_frame", None)
-        if frame is None or not frame.winfo_exists():
-            return
-        wanted = self._mod_bulk_buttons()
-        sig = [(mid, b["name"], b["text"], bool(b["enabled"] and n >= b["min_selected"])) for mid, b, n in wanted]
-        if sig == getattr(self, "_mod_bulk_sig", None):
-            return
-        self._mod_bulk_sig = sig
-        for w in frame.winfo_children():
-            w.destroy()
-        self.mod_bulk_btns = {}
-        for (mid, b, n), (_m, _n, _t, enabled) in zip(wanted, sig):
-            btn = MacButton(frame, text=b["text"], variant="violet" if b["style"] == "accent" else "secondary",
-                            command=lambda m=mid, a=b["action"]: self._mod_section_action(m, a, self.selected_mod_keys(m)))
-            btn.config(state=tk.NORMAL if enabled else tk.DISABLED)
-            btn.pack(side=tk.LEFT, padx=(0, 6))
-            self.mod_bulk_btns[(mid, b["name"] or b["text"])] = btn
 
     # ── host IPC: node API, relay, services (MODS_STAGE4_PLAN.md 5.0) ──
     def _ipc_on_gui(self, fn) -> str:
@@ -9722,12 +5713,10 @@ class VlessApp(tk.Tk):
                 self._check_ip_many([node], with_bridge=bridge)
                 return reply(True)
             if name == "NODE_SHOW":
-                self._do_show()
                 self._show_node(node)
                 return reply(True)
             if name == "NODE_BRIDGE_SETUP":
-                self._do_show()
-                self.open_bridge_setup(node)
+                self._show_node(node)
                 return reply(True)
             if name in ("NODE_START", "NODE_RESTART") and node.is_reserved():
                 return reply(False, error=node.reserve_reason(), port=port)
@@ -9785,35 +5774,11 @@ class VlessApp(tk.Tk):
         return mod_host.request_control(m, "IPC " + line, 30.0)
 
     # ── Proxy Groups ──────────────────────────────────────────
-    def _style_view_mode_buttons(self):
-        """Reflect the current view: the segmented control shows List / By groups, or
-        nothing when a group tab is the view; the active tab chip is highlighted."""
-        seg = getattr(self, "view_segmented", None)
-        if seg is not None:
-            try:
-                in_tab = proxy_groups.group_id_of_view(self.overview_view_mode) is not None
-                seg.set_value("" if in_tab else self.overview_view_mode)
-            except tk.TclError:
-                pass
-        for gid, chip in getattr(self, "_group_tab_widgets", {}).items():
-            try:
-                chip.set_active(self.overview_view_mode == proxy_groups.group_view_mode(gid))
-            except tk.TclError:
-                pass
 
     # ── Sort toggle (ordering.py, SYSTEM_PROFILE_SPEC.md 22) ──
     def _sort_default(self) -> bool:
         return ordering.is_default(settings_manager.get_setting)
 
-    def _style_sort_default_btn(self) -> None:
-        btn = getattr(self, "sort_default_btn", None)
-        if btn is None:
-            return
-        on = self._sort_default()
-        try:
-            btn.configure(bg=C["hover"] if on else MAC["control"], fg=C["blue"] if on else C["muted"])
-        except tk.TclError:
-            pass
 
     def _overview_ordered(self, insts) -> list:
         """Proxies in the order their cards are shown (SPEC 22): by #order when "sort by default" is on,
@@ -9830,38 +5795,30 @@ class VlessApp(tk.Tk):
         return sorted(insts, key=key)
 
     def on_card_reorder(self, keys: list) -> None:
-        """A card dropped in a new place of its section (overview_view drag and drop, SPEC 22).
-        keys: that section's card keys in the new order. A mod's section -> its ``reorder_action`` with the
-        card keys in the new order (the mod saves them; none: the drop is undone), proxies -> cfg "dnd_pos"
-        (instances.json) for every proxy so the whole view stays as shown.
-        A drop while "sort by default" is on turns it off: the order shown is the user's from now on."""
+        """Persist a new card order (dnd_pos or mod reorder_action)."""
         if not keys:
             return
         if self._sort_default():
             settings_manager.set_setting(ordering.SORT_DEFAULT_KEY, False)
-            self._style_sort_default_btn()
-        view = getattr(self, "overview_view", None)
-        shown = [r.key for r in (view.rows if view is not None else []) if isinstance(r, CardModel)]
         if isinstance(keys[0], tuple) and keys[0][:1] == ("mod",):
             mod_id = keys[0][1]
             found = next((d for m, d, _l, _a in self._mod_sections() if m.id == mod_id), None)
             action = found["section"].get("reorder_action") if found else None
             if action is None:
-                self.refresh_overview()                   # the mod does not take an order: back as it was
+                self.refresh_overview()
                 return
             card_keys = [k[2] for k in keys if isinstance(k, tuple) and k[:2] == ("mod", mod_id)]
             self._mod_section_action(mod_id, action, card_keys)
             self._log(f"🎛 [Mods] {mod_id}: " + t("dnd_saved_log"))
             return
-        proxies = [k for k in shown if not isinstance(k, tuple)]
         keys = list(keys)
         base = getattr(self, "_overview_base_order", None)
         if base is not None and ordering.is_running_first(settings_manager.get_setting):
-            # running-first view: save the drop in the user's order (running first is not stored in dnd_pos)
             run = getattr(self, "_overview_run_shown", None) or {}
             keys = ordering.drop_order(keys, base, lambda i: run.get(i, False))
             proxies = list(base)
-        # proxies of other WorkSpaces / views keep their order after the shown ones
+        else:
+            proxies = list(self._overview_ordered(self.instances))
         proxies += [i for i in self._overview_ordered(self.instances) if i not in proxies]
         for inst, pos in ordering.reorder(proxies, keys).items():
             inst.cfg["dnd_pos"] = pos
@@ -9871,96 +5828,36 @@ class VlessApp(tk.Tk):
 
     def toggle_sort_default(self) -> None:
         settings_manager.set_setting(ordering.SORT_DEFAULT_KEY, not self._sort_default())
-        self._style_sort_default_btn()
         self.refresh_overview()
 
     # ── Overview filter (overview_filter.py): one menu of types, groups and favorites sets ──
     def _overview_filtered(self, pool, groups, member_ids) -> list:
-        """The render pool narrowed by the header filter and ordered by type when asked; the favorites sets are
-        read once per render and only while a set is the filter."""
+        """The render pool narrowed by the header filter and ordered by type when asked."""
         ref, by_type = overview_filter.load()
         sets = overview_filter.load_sets() if ref.startswith(overview_filter.SET) else []
         out = overview_filter.apply(pool, ref, by_type, groups, sets, member_ids.get)
         self._overview_filter_shown = (overview_filter.resolve(ref, groups, sets), len(out), by_type)
-        self._style_overview_filter_btn()
-        # running proxies above the others (default on): the first key, the order above stays inside each part;
-        # the groups view keeps it inside every group (proxy_groups.partition keeps the pool order)
         self._overview_run_shown = {inst: bool(getattr(inst, "running", False)) for inst in out}
         self._overview_base_order = out
         if ordering.is_running_first(settings_manager.get_setting):
             out = ordering.running_first(out, self._overview_run_shown.get)
         return out
 
-    def _style_overview_filter_btn(self) -> None:
-        btn = getattr(self, "overview_filter_btn", None)
-        if btn is None:
-            return
-        shown = getattr(self, "_overview_filter_shown", None)
-        target, n, by_type = shown if shown else (None, 0, overview_filter.load()[1])
-        if target is None:
-            text = t("ovf_btn_all")
-        else:
-            name = target["name"] or t("ovf_other")
-            text = t("ovf_btn", icon=target["icon"], name=name, n=n)
-        on = target is not None or by_type
-        try:
-            btn.configure(text=text + (" ⇣" if by_type else ""), bg=C["hover"] if on else MAC["control"],
-                          fg=C["blue"] if on else C["muted"])
-        except tk.TclError:
-            pass
-
-    def open_overview_filter_menu(self) -> None:
-        """Popup under the filter button: All, types, groups, favorites sets (with counts) and "sort by type"."""
-        ref, by_type = overview_filter.load()
-        groups = proxy_groups.load_groups()
-        opts = overview_filter.options(self.instances, groups, overview_filter.load_sets())
-        menu = tk.Menu(self, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
-                       activeforeground=C["text"])
-        heads = {"type": "ovf_types", "group": "ovf_groups", "set": "ovf_sets"}
-        section = "all"
-        for o in opts:
-            if o["section"] != section:
-                section = o["section"]
-                menu.add_separator()
-                menu.add_command(label=t(heads[section]), state=tk.DISABLED)
-            label = t("ovf_all", n=o["count"]) if section == "all" else \
-                t("ovf_item", icon=o["icon"], name=o["name"] or t("ovf_other"), n=o["count"])
-            menu.add_command(label=("✓ " if o["ref"] == ref else "    ") + label,
-                             command=lambda r=o["ref"]: self.set_overview_filter(r))
-        for sec, empty in (("group", "ovf_none_groups"), ("set", "ovf_none_sets")):
-            if not any(o["section"] == sec for o in opts):
-                menu.add_separator()
-                menu.add_command(label=t(heads[sec]) + ": " + t(empty), state=tk.DISABLED)
-        menu.add_separator()
-        menu.add_command(label=("✓ " if by_type else "    ") + t("ovf_sort_type"),
-                         command=lambda: self.set_overview_filter(None, not by_type))
-        run_first = ordering.is_running_first(settings_manager.get_setting)
-        menu.add_command(label=("✓ " if run_first else "    ") + t("ovf_running_first"),
-                         command=lambda: (settings_manager.set_setting(ordering.RUNNING_FIRST_KEY, not run_first),
-                                          self._render_overview(reset_scroll=True)))
-        btn = getattr(self, "overview_filter_btn", None)
-        try:
-            x, y = (btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height()) if btn is not None \
-                else self.winfo_pointerxy()
-            menu.tk_popup(x, y)
-        finally:
-            menu.grab_release()
 
     def set_overview_filter(self, ref=None, by_type=None) -> None:
-        """Store the Overview filter (None keeps that part) and redraw; survives a restart (settings.json)."""
+        """Store the Overview filter (None keeps that part); survives a restart (settings.json)."""
         cur_ref, cur_by_type = overview_filter.load()
         overview_filter.save(cur_ref if ref is None else ref, cur_by_type if by_type is None else by_type)
-        self._render_overview(reset_scroll=True)
+        self.refresh_overview()
 
     def set_overview_view_mode(self, mode: str):
         if mode == getattr(self, "overview_view_mode", None):
             return
         self.overview_view_mode = mode
         proxy_groups.set_view_mode(mode)
-        self._style_view_mode_buttons()
-        self._render_overview(reset_scroll=True)
+        self.refresh_overview()
         if hasattr(self, "_update_header_stats"):
-            self._update_header_stats()          # "Tabs | Active" follow the open WorkSpace (17)
+            self._update_header_stats()
 
     # ── Watcher ───────────────────────────────────────────────
     def watcher_allows(self, inst) -> bool:
@@ -10101,42 +5998,22 @@ class VlessApp(tk.Tk):
         self.watcher_enabled = bool(enabled)
         proxy_watcher.set_enabled(self.watcher_enabled)
         self._log(f"👁 [Watcher] {'On' if enabled else 'Off'}.")
-        self._style_watcher_button()
         if enabled:
             self.after(0, self._watcher_tick)
 
     def toggle_watcher_target(self, key: str):
         known = [g["id"] for g in proxy_groups.load_groups()]
         if auto_rotation.is_enabled():
-            # Auto-Rotation and All / groups are exclusive: a (greyed) target row clicked while rotating switches
-            # the rotation off and brings the saved selection back with this row checked
             self.watcher_targets = proxy_watcher.set_targets(
                 proxy_watcher.pick_while_rotating(self.watcher_targets, key, known), known)
             self.toggle_auto_rotation(False)
         else:
             self.watcher_targets = proxy_watcher.set_targets(
                 proxy_watcher.toggle(self.watcher_targets, key, known), known)
-        self._sync_watcher_rows()
         self.watcher_refresh()
         if self.watcher_enabled:
             self.after(0, self._watcher_tick)
 
-    def _sync_watcher_rows(self):
-        """Check marks of the Watcher menu: Auto-Rotation on -> its row checked, All / groups unchecked and greyed
-        ("not active with Auto-Rotation"); off -> the saved selection (watcher_targets, kept meanwhile)."""
-        on = auto_rotation.is_enabled()
-        row = getattr(self, "_auto_rotation_row", None)
-        if row is not None:
-            try:
-                row.set_checked(on)
-            except tk.TclError:
-                pass
-        for k, row in getattr(self, "_watcher_rows", {}).items():
-            try:
-                row.set_checked(proxy_watcher.shown_checked(self.watcher_targets, k, on))
-                row.set_dimmed(on, t("watcher_rotation_inactive"))
-            except (tk.TclError, AttributeError):
-                pass
 
     # ── Auto-Rotation (auto_rotation.py): only N VLESS + M AmneziaWG of the WorkSpace are kept up ──
     def toggle_auto_rotation(self, enabled: Optional[bool] = None, confirm: bool = True):
@@ -10145,7 +6022,6 @@ class VlessApp(tk.Tk):
         auto_rotation.set_enabled(on)
         self._log(f"⟳ [Auto-Rotation] {'On' if on else 'Off'} ({auto_rotation.get_count('vless')} VLESS + "
                   f"{auto_rotation.get_count('awg')} AmneziaWG).")
-        self._sync_watcher_rows()
         self.watcher_refresh()
         if on and not was and self.watcher_enabled:
             self._auto_rotation_switched_on(confirm)
@@ -10154,9 +6030,7 @@ class VlessApp(tk.Tk):
         self._auto_rotation_cards()
 
     def _auto_rotation_switched_on(self, confirm: bool = True):
-        """Rotation just switched on: fill the set now (running healthy proxies adopted first), start the new
-        places, then offer to stop the running proxies outside the pool (never the always-watched ones). No ->
-        they keep running, the Watcher just no longer keeps them up."""
+        """Rotation just switched on: fill the set now (running healthy proxies adopted first) and start new places."""
         scope, scope_ws = proxy_watcher.get_scope(), proxy_watcher.scope_ws()
         try:
             plan = auto_rotation.prime(self.instances, scope, scope_ws,
@@ -10172,21 +6046,8 @@ class VlessApp(tk.Tk):
                 self.start_proxies_throttled(to_start)
         self._auto_rotation_cards()
         self.watcher_refresh()
-        outside = auto_rotation.outside_pool(self.instances, scope, scope_ws)
-        if outside and confirm:
-            self.close_watcher_menu()                    # the topmost menu would cover the question
-            pool = len(auto_rotation.state().active(scope))
-            if self._ask_stop_outside_pool(len(outside), pool):
-                self.stop_outside_pool(outside)
-            else:
-                self._log(f"⟳ [Auto-Rotation] {len(outside)} proxy(ies) outside the pool left running, not watched.")
         self.after(0, self._auto_rotation_tick)
 
-    def _ask_stop_outside_pool(self, n: int, pool: int) -> bool:
-        return bool(messagebox.askyesno(
-            t("ar_stop_outside_title"),
-            t("ar_stop_outside_confirm", n=n, pool=pool, vless=auto_rotation.get_count("vless"),
-              awg=auto_rotation.get_count("awg")), icon=messagebox.QUESTION, parent=self))
 
     AR_STOP_BATCH = 6          # proxies stopped at once when leaving the rotation pool
     AR_STOP_GAP_MS = 300
@@ -10295,35 +6156,6 @@ class VlessApp(tk.Tk):
             except Exception:
                 pass
 
-    def _build_watcher_bar(self, parent):
-        bg = C["bg"]
-        bar = tk.Frame(parent, bg=bg)
-        self.watcher_bar = bar
-        box = tk.Frame(bar, bg=bg)                       # [Watcher][▾] side by side, no gap
-        box.pack(side=tk.LEFT, anchor="n")
-        self.watcher_btn = MacButton(box, text=f"👁  {t('watcher_btn')}", command=self._on_watcher_button)
-        self.watcher_btn.pack(side=tk.LEFT)
-        self.watcher_arrow = MacButton(box, text="▾", padx=8, command=self.toggle_watcher_menu)
-        self.watcher_arrow.pack(side=tk.LEFT, padx=(1, 0), fill=tk.Y)
-        MacDivider(bar, height=24).pack(side=tk.LEFT, anchor="n", pady=(2, 0))
-        self.watcher_pills_frame = tk.Frame(bar, bg=bg)
-        self.watcher_pills_frame.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self._watcher_pills = {}
-        self._watcher_pills_flow = None
-        self._style_watcher_button()
-        self.watcher_refresh()
-
-    def _on_watcher_button(self):
-        self.set_watcher_enabled(not self.watcher_enabled)
-
-    def _style_watcher_button(self):
-        variant = "success" if self.watcher_enabled else "secondary"
-        for b in (getattr(self, "watcher_btn", None), getattr(self, "watcher_arrow", None)):
-            if b is not None:
-                try:
-                    b.config(variant=variant)
-                except tk.TclError:
-                    pass
 
     PILL_COLORS = {"ok": ("#20402b", "#a6e3a1"), "partial": ("#4a3520", "#fab387"),
                    "down": ("#4a262a", "#f38ba8"), "none": ("#2f2f38", "#9399b2")}
@@ -10333,580 +6165,33 @@ class VlessApp(tk.Tk):
                   auto_rotation.PILL_KEY: "⟳"}
 
     def watcher_refresh(self):
-        """Re-read the status pills: TelegramProxy, SystemProxy, then All or each selected group."""
-        frame = getattr(self, "watcher_pills_frame", None)
-        if frame is None:
-            return
-        try:
-            if not frame.winfo_exists():
-                return
-        except tk.TclError:
-            return
-        pills = proxy_watcher.pills(self.instances, self.watcher_targets, proxy_groups.load_groups())
-        ws_scope = proxy_watcher.scope_ws()
-        tg_pool = workspaces.members(ws_scope, self.instances) if ws_scope is not None else list(self.instances)
-        tg_nodes = [i for i in tg_pool if i.is_telegram_proxy() and proxy_watcher.has_url(i.cfg)]
-        tg_chains = self._telegram_chain_entries() if hasattr(self, "_telegram_chain_entries") else []
-        tg_up = sum(1 for i in tg_nodes if i.running) + sum(1 for c in tg_chains if c.get("running"))
-        tg_total = len(tg_nodes) + len(tg_chains)
-        pills = [
-            proxy_watcher.Pill(p.key, p.label, tg_up, tg_total) if p.key == proxy_watcher.FLAG_TELEGRAM else p
-            for p in pills
-        ]
-        keys = [p.key for p in pills]
-        if keys != list(self._watcher_pills):
-            for w in frame.winfo_children():       # old pills and the old Flow's line frames
-                w.destroy()
-            self._watcher_pills = {}
-            for p in pills:
-                self._watcher_pills[p.key] = MacButton(frame, text="", interactive=False,
-                                                       font=ui_font(self, 8, True), padx=9, pady=3)
-            self._watcher_pills_flow = responsive.Flow(frame, left=list(self._watcher_pills.values()),
-                                                       gap=int(6 * self._ui_scale()))
-        for p in pills:
-            icon = self.PILL_ICONS.get(p.key, "🗂" if p.key.startswith(proxy_watcher.WORKSPACE_PREFIX) else "📁")
-            fill, fg = self.PILL_COLORS[p.state]
-            text = f"{icon} {p.label}  {p.up}/{p.total}" if p.total else f"{icon} {p.label}  —"
-            pill = self._watcher_pills[p.key]
-            if pill.cget("text") != text:
-                pill.config(text=text, fill=fill, fg=fg)
-            else:
-                pill.config(fill=fill, fg=fg)
-        if self._watcher_pills_flow is not None:
-            self._watcher_pills_flow.reflow()
+        """Headless no-op: WebUI queries watcher pills dynamically."""
+        return None
 
     # watcher menu (slide-down, like RestartServices)
-    def toggle_watcher_menu(self):
-        if self._watcher_menu_open:
-            self.close_watcher_menu()
-        else:
-            self.open_watcher_menu()
 
-    def open_watcher_menu(self):
-        if self._watcher_menu_open:
-            return
-        self._watcher_menu_open = True
-        self.watcher_arrow.config(text="▴")
-        win = tk.Toplevel(self)
-        win.withdraw()          # hidden until placed (see open_restart_services_menu)
-        win.overrideredirect(True)
-        win.attributes("-topmost", True)
-        win.configure(bg=MAC["accent"])
-        self.watcher_menu_win = win
-        inner = tk.Frame(win, bg=MAC["control"], padx=int(6 * self._ui_scale()), pady=int(6 * self._ui_scale()))
-        inner.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
-        s = self._ui_scale()
-
-        def section(text):
-            tk.Label(inner, text=text.upper(), font=ui_font(self, 7, True), fg=MAC["label_3"],
-                     bg=MAC["control"]).pack(anchor="w", padx=int(8 * s), pady=(int(8 * s), int(2 * s)))
-
-        tk.Label(inner, text=t("watcher_menu_title"), font=ui_font(self, 9, True), fg=MAC["label"],
-                 bg=MAC["control"]).pack(anchor="w", padx=int(8 * s), pady=(int(2 * s), int(4 * s)))
-        tk.Frame(inner, bg=MAC["separator"], height=1).pack(fill=tk.X, pady=(0, int(4 * s)))
-        rows = {}
-
-        def add(key, text, hint=""):
-            row = MacCheckRow(inner, text=text, checked=key in self.watcher_targets, bg=MAC["control"],
-                              hint=hint, command=lambda k=key: self.toggle_watcher_target(k))
-            row.pack(fill=tk.X)
-            rows[key] = row
-
-        # Scope = the WorkSpace shown in the header (17): "All proxies" and every count below follow it
-        scope_ws = proxy_watcher.scope_ws()
-        pool = workspaces.members(scope_ws, self.instances) if scope_ws is not None else list(self.instances)
-        total = sum(1 for i in pool if proxy_watcher.has_url(i.cfg))
-        all_label = t("watcher_all") if scope_ws is None else t("watcher_all_ws", name=scope_ws["name"])
-        # Auto-Rotation (auto_rotation.py): a mode of its own, kept apart from the targets (rows above)
-        n_vless, n_awg = auto_rotation.get_count("vless"), auto_rotation.get_count("awg")
-        self._auto_rotation_row = MacCheckRow(inner, text=t("watcher_auto_rotation"),
-                                              checked=auto_rotation.is_enabled(), bg=MAC["control"],
-                                              hint=f"{n_vless} + {n_awg}", command=self.toggle_auto_rotation)
-        self._auto_rotation_row.pack(fill=tk.X)
-        tk.Label(inner, text=t("watcher_auto_rotation_desc", vless=n_vless, awg=n_awg), font=ui_font(self, 7, False),
-                 fg=MAC["label_2"], bg=MAC["control"], justify=tk.LEFT, wraplength=int(300 * s),
-                 ).pack(anchor="w", padx=int(32 * s), pady=(0, int(4 * s)))
-        add(proxy_watcher.ALL, f"◉  {all_label}", str(total))
-        section(t("watcher_flags"))
-        # TelegramProxy is always watched now (no row): it must not stay down after a narrow start
-        tk.Label(inner, text=t("watcher_always"), font=ui_font(self, 8, False), fg=MAC["label_2"],
-                 bg=MAC["control"], justify=tk.LEFT).pack(anchor="w", padx=int(32 * s), pady=(int(2 * s), int(2 * s)))
-        section(t("watcher_groups"))
-        groups = proxy_groups.load_groups()
-        counts = proxy_groups.member_counts(i.cfg for i in pool)
-        if not groups:
-            tk.Label(inner, text=t("watcher_no_groups"), font=ui_font(self, 8, False), fg=MAC["label_3"],
-                     bg=MAC["control"]).pack(anchor="w", padx=int(32 * s), pady=int(4 * s))
-        for g in groups:
-            if scope_ws is not None and not counts.get(g["id"], 0):
-                continue                          # a WorkSpace lists only the groups it has proxies of
-            add(proxy_watcher.group_key(g["id"]), f"📁  {g['name']}", str(counts.get(g["id"], 0)))
-        self._watcher_rows = rows
-        self._sync_watcher_rows()                 # Auto-Rotation on: All / groups unchecked and greyed
-        tk.Frame(inner, bg=MAC["separator"], height=1).pack(fill=tk.X, pady=(int(6 * s), int(4 * s)))
-        self._watcher_menu_hint = tk.Label(inner, text=t("watcher_menu_hint"), font=ui_font(self, 7, False),
-                                           fg=MAC["label_2"], bg=MAC["control"], justify=tk.LEFT)
-        self._watcher_menu_hint.pack(anchor="w", padx=int(8 * s), pady=(0, int(2 * s)))
-
-        # size from the content, the hint wraps to the rows' width
-        self._watcher_menu_hint.config(wraplength=1)
-        win.update_idletasks()
-        width = max(int(260 * s), win.winfo_reqwidth())
-        self._watcher_menu_hint.config(wraplength=width - int(32 * s))
-        win.update_idletasks()
-        height = win.winfo_reqheight()
-        x = self.watcher_btn.winfo_rootx()
-        y = self.watcher_btn.winfo_rooty() + self.watcher_btn.winfo_height() + int(3 * s)
-
-        def slide(step=1, steps=7):
-            if not self._watcher_menu_open or not win.winfo_exists():
-                return
-            win.geometry(f"{width}x{max(1, int(height * step / steps))}+{x}+{y}")
-            if step == 1:
-                win.deiconify()  # first shown already in place, as a thin strip
-            if step < steps:
-                self.after(12, lambda: slide(step + 1, steps))
-
-        slide()
-        if not getattr(self, "_watcher_click_bound", False):
-            self.bind_all("<Button-1>", self._watcher_global_click, add="+")
-            self.bind_all("<Escape>", lambda e: self.close_watcher_menu(), add="+")
-            self._watcher_click_bound = True
-
-    def _watcher_global_click(self, event):
-        win = self.watcher_menu_win
-        if not self._watcher_menu_open or win is None:
-            return
-        try:
-            if not win.winfo_exists():
-                return
-            for w in (win, self.watcher_arrow):
-                x, y = w.winfo_rootx(), w.winfo_rooty()
-                if x <= event.x_root <= x + w.winfo_width() and y <= event.y_root <= y + w.winfo_height():
-                    return
-        except tk.TclError:
-            pass
-        self.close_watcher_menu()
-
-    def close_watcher_menu(self):
-        self._watcher_menu_open = False
-        self._watcher_rows = {}
-        self._auto_rotation_row = None
-        arrow = getattr(self, "watcher_arrow", None)
-        if arrow is not None:
-            try:
-                arrow.config(text="▾")
-            except tk.TclError:
-                pass
-        win = getattr(self, "watcher_menu_win", None)
-        if win is not None:
-            try:
-                win.destroy()
-            except tk.TclError:
-                pass
-        self.watcher_menu_win = None
 
     # ── Responsive layout ─────────────────────────────────────
-    def _ui_scale(self) -> float:
-        try:
-            return max(1.0, float(self.winfo_fpixels("1i")) / 96.0)
-        except Exception:
-            return 1.0
 
-    def _init_window_geometry(self):
-        """Start size in logical pixels (the old "820x620" meant physical pixels: a tiny
-        window at 200% scaling), the remembered size if any, a minimum and sane proportions."""
-        s = self._ui_scale()
-        sw, sh = self.winfo_screenwidth() / s, self.winfo_screenheight() / s
-        saved = settings_manager.get_setting("window_size_dip", None)
-        if isinstance(saved, (list, tuple)) and len(saved) == 2:
-            w, h = int(saved[0]), int(saved[1])
-        else:
-            w, h = responsive.fit_preset(responsive.COMPACT, int(sw), int(sh))
-        w = max(responsive.MIN_SIZE[0], min(w, int(sw)))
-        h = max(responsive.MIN_SIZE[1], min(h, int(sh) - 40))
-        self.geometry(f"{int(w * s)}x{int(h * s)}")
-        self.minsize(int(responsive.MIN_SIZE[0] * s), int(responsive.MIN_SIZE[1] * s))
-        self._apply_aspect_lock(settings_manager.get_setting("window_aspect_lock", True))
-        self._layout_key = None
-        self._relayout_job = None
-        self._size_save_job = None
-        self.bind("<Configure>", self._on_root_configure, add="+")
-        for n, lay in enumerate(responsive.LAYOUTS, start=1):
-            self.bind_all(f"<Control-Key-{n}>", lambda e, k=lay.key: self.apply_layout_preset(k))
-
-    def _apply_aspect_lock(self, enabled: bool):
-        """Soft proportion range while resizing (not a fixed ratio: Snap halves and
-        maximizing on any common screen still work)."""
-        try:
-            if enabled:
-                lo, hi = responsive.ASPECT_RANGE
-                self.wm_aspect(int(lo * 100), 100, int(hi * 100), 100)
-            else:
-                self.wm_aspect("", "", "", "")
-        except tk.TclError:
-            pass
-
-    def apply_layout_preset(self, key: str):
-        """Resize the window to one of the five classic proportions."""
-        s = self._ui_scale()
-        sw, sh = int(self.winfo_screenwidth() / s), int(self.winfo_screenheight() / s)
-        w, h = responsive.fit_preset(key, sw, sh)
-        try:
-            if self.state() in ("zoomed", "iconic", "withdrawn"):
-                self.state("normal")      # a maximized / minimized window ignores the new size
-        except tk.TclError:
-            pass
-        self.geometry(f"{int(w * s)}x{int(h * s)}")
-
-    def current_layout(self) -> tuple[str, int, int]:
-        s = self._ui_scale()
-        w, h = self.winfo_width() / s, self.winfo_height() / s
-        return responsive.classify(round(w), round(h)), round(w), round(h)
-
-    def _on_root_configure(self, event):
-        if event.widget is not self:
-            return
-        if getattr(self, "_relayout_job", None):
-            try:
-                self.after_cancel(self._relayout_job)
-            except Exception:
-                pass
-        self._relayout_job = self.after(60, self._relayout)
-        if getattr(self, "_size_save_job", None):
-            try:
-                self.after_cancel(self._size_save_job)
-            except Exception:
-                pass
-        self._size_save_job = self.after(1500, self._save_window_size)
-
-    def _save_window_size(self):
-        self._size_save_job = None
-        try:
-            if self.state() != "normal":
-                return
-        except tk.TclError:
-            return
-        _key, w, h = self.current_layout()
-        if [w, h] != settings_manager.get_setting("window_size_dip", None):
-            settings_manager.set_setting("window_size_dip", [w, h])
-
-    def _adaptive_rows(self) -> dict:
-        """Built once per UI build: which controls shorten together, and their variants."""
-        rows = getattr(self, "_rows_cache", None)
-        if rows is not None and all(
-                getattr(item.widget, "winfo_exists", lambda: 0)() for row in rows.values() for item in row.items):
-            return rows
-        rows = {}
-        s = self._ui_scale()
-        if hasattr(self, "btn_restart_services"):
-            from host_web import launch as _web_launch
-            rows["top"] = AdaptiveRow(
-                items=[
-                    Adaptive(self.title_badge, self._ws_badge_variants()),
-                    Adaptive(self.count_label, self._count_variants()),
-                    Adaptive(self.btn_restart_services, variants(f"🔄 {t('btn_restart_services')}", t("short_restart"))),
-                    Adaptive(self.add_proxy_btn, variants(t("btn_new_tab"), t("short_new_tab"), "＋")),
-                    # the last level: only when nothing else helps (narrowest window with the update button out)
-                    Adaptive(self.add_conf_btn, variants(t("btn_conf_batch"), t("short_conf_batch")), hide_at=3),
-                    # "🌐 Новый интерфейс": only the globe (tooltip) once the header gets tight - it never hides
-                    Adaptive(self.webui_btn, variants(_web_launch.text("btn"), "🌐", "🌐")),
-                ],
-                fixed=[self.ws_add_btn, self.btn_restart_arrow, self.btn_update_version, self.btn_refresh_ui],
-                gap=int(68 * s), levels=4)      # +6: the padding of "🌐 Новый интерфейс"
-        if hasattr(self, "start_all_btn"):
-            rows["header"] = AdaptiveRow(
-                items=[
-                    Adaptive(self.start_all_btn, variants(t("btn_start_all"), t("short_start_all"))),
-                    Adaptive(self.stop_all_btn, variants(t("btn_stop_all"), t("short_stop_all"))),
-                    Adaptive(self.refresh_geo_btn, variants(t("btn_refresh_all_geo"), t("short_refresh_geo"))),
-                ], gap=int(24 * s))
-            rows["title"] = AdaptiveRow(
-                items=[Adaptive(self.overview_title_lbl, [t("overview_title"), t("short_overview_title")])], levels=2)
-            rows["view"] = AdaptiveRow(
-                items=[
-                    Adaptive(self.view_segmented, [[t("view_list"), t("view_groups")],
-                                                   [t("view_list"), t("view_groups")],
-                                                   [responsive.icon_of(t("view_list")), responsive.icon_of(t("view_groups"))]]),
-                    Adaptive(self.add_group_tab_btn, variants(t("btn_add_group_tab"), t("btn_add_group_tab"), "+")),
-                ], fixed=[self.view_divider], gap=int(8 * s))
-            rows["actions"] = AdaptiveRow(
-                items=[
-                    Adaptive(self.add_subscription_btn, variants(t("btn_add_subscription"), t("short_add_subscription"))),
-                    Adaptive(self.select_mode_btn, variants(t("btn_select_mode"), t("btn_select_mode"))),
-                    Adaptive(self.groups_btn, variants(t("btn_groups"), t("btn_groups"))),
-                ], fixed=[self.tg_link_button], gap=int(30 * s))
-            bulk_labels = variants(t("btn_move_to_group"), t("short_move_to_group"), "📁 ▾")
-            sel_items = [Adaptive(w, v) for w, v in zip(
-                [c for c in self.selection_bar.winfo_children()
-                 if isinstance(c, MacButton) and c not in (self.bulk_group_btn, self.bulk_delete_btn)],
-                [variants(t("btn_select_all"), t("short_select_all"), "☑"),
-                 variants(t("btn_clear_selection"), t("short_clear_selection"), "☐")])]
-            sel_items = [a for a in sel_items if a.widget is not self.select_filter_btn]
-            sel_items.append(Adaptive(self.select_filter_btn, variants(t("btn_select_filter"), "🔎 ▾", "🔎")))
-            rows["selection"] = AdaptiveRow(
-                items=sel_items + [Adaptive(self.selection_count_lbl, self._selected_variants()),
-                                   Adaptive(self.bulk_delete_btn, variants(t("btn_delete_selected"),
-                                                                           t("short_delete_selected"), "🗑")),
-                                   Adaptive(self.bulk_group_btn, bulk_labels)],
-                fixed=[self.mod_bulk_frame], gap=int(40 * s))
-        self._rows_cache = rows
-        return rows
 
     def _scope_instances(self) -> list:
         """The proxies the header counts and "Refresh all geo" work on: the open WorkSpace's (17), else all."""
         ws = proxy_watcher.scope_ws()
         return workspaces.members(ws, self.instances) if ws is not None else list(self.instances)
 
-    def _count_variants(self):
-        scope = self._scope_instances()
-        running = sum(1 for inst in scope if inst.running)
-        total = len(scope)
-        full = t("count_summary", total=total, running=running)
-        short = t("short_count_summary", total=total, running=running)
-        return [full, short, short]
-
-    def _selected_variants(self):
-        count = len(getattr(self, "_selected", ())) + sum(
-            len(keys) for keys in (getattr(self, "_selected_mod", None) or {}).values())
-        return [t("lbl_selected", count=count), t("lbl_selected", count=count), t("short_selected", count=count)]
-
-    def _fit_notebook_tabs(self):
-        """Navigation tab labels: full, short, icons - whichever fits the window width."""
-        nb = getattr(self, "nav_notebook", None)
-        if nb is None:
-            return
-        frames = [(self.overview_frame, "nav_overview", None), (self.proxies_frame, "nav_proxies", None),
-                  (self.options_frame, "nav_options", None), (self.backup_frame, "nav_backup", "nav_backup_short"),
-                  (self.wsl_iso_frame, "nav_wsl_isolation", "nav_wsl_short"),
-                  (self.loc_frame, "nav_localization", "nav_localization_short")]
-        levels = [[t(k) for _f, k, _s in frames],
-                  [t(sk) if sk else t(k) for _f, k, sk in frames],
-                  [responsive.icon_of(t(k)) for _f, k, _s in frames]]
-        family = ui_font(self).cget("family")
-        font = tkfont.Font(root=self, family=family, size=9, weight="bold")
-        pad = 2 * 14 + 6          # ttk tab padding [14, 7] and borders, pixels
-        width = nb.winfo_width() or self.winfo_width()
-        chosen = levels[-1]
-        for labels in levels:
-            if sum(font.measure(label) + pad for label in labels) <= width - 4:
-                chosen = labels
-                break
-        for (frame, _k, _s), label in zip(frames, chosen):
-            try:
-                if nb.tab(frame, "text") != label:
-                    nb.tab(frame, text=label)
-            except tk.TclError:
-                pass
-
-    def _place_group_tabs(self):
-        """Group tab chips: after the view switch when they fit, otherwise on their own
-        line, wrapping into rows. An empty strip is not shown at all."""
-        frame = getattr(self, "_group_tabs_frame", None)
-        if frame is None or not frame.winfo_exists():
-            return
-        # tab order (not stacking order: chips are raised above their line frames)
-        chips = [c for c in getattr(self, "_group_tab_widgets", {}).values() if c.winfo_exists()]
-        line2 = getattr(self, "view_line2", None)
-        bar = getattr(self, "view_bar", None)
-        if not chips:
-            frame.pack_forget()
-            if line2 is not None:
-                line2.pack_forget()
-            return
-        s = self._ui_scale()
-        gap = int(6 * s)
-        if bar is None:          # no view bar built (tests with a bare root)
-            for c in chips:
-                c.pack(side=tk.LEFT, padx=(0, gap))
-            if not frame.winfo_manager():
-                frame.pack(side=tk.LEFT)
-            return
-        chips_w = sum(c.req_size()[0] for c in chips) + gap * len(chips)
-        bar_w = bar.winfo_width() if bar is not None else 0
-        used = sum((w.req_size()[0] if hasattr(w, "req_size") else w.winfo_reqwidth())
-                   for w in (self.view_segmented, self.view_divider, self.add_group_tab_btn,
-                             getattr(self, "sort_default_btn", None), getattr(self, "overview_filter_btn", None))
-                   if w is not None) + int(12 * s)
-        inline = bar_w > 1 and used + chips_w <= bar_w
-        # rows of chips within the available width
-        avail = (bar_w - used) if inline else (bar_w if bar_w > 1 else self.winfo_width())
-        # one frame per line: a grid would align columns across lines and push chips out
-        lines, x = [[]], 0
-        for c in chips:
-            cw = c.req_size()[0] + gap
-            if x and x + cw > avail:
-                lines.append([])
-                x = 0
-            lines[-1].append(c)
-            x += cw
-        rows = getattr(self, "_group_tab_rows", [])
-        rows = [r for r in rows if r.winfo_exists()]
-        while len(rows) < len(lines):
-            rows.append(tk.Frame(frame, bg=C["bg"]))
-        self._group_tab_rows = rows
-        for c in chips:
-            c.pack_forget()
-        for n, r in enumerate(rows):
-            if n < len(lines):
-                r.pack(side=tk.TOP, anchor="w", pady=(0, gap if (not inline and n < len(lines) - 1) else 0))
-                for c in lines[n]:
-                    c.pack(in_=r, side=tk.LEFT, padx=(0, gap))
-                    c.tk.call("raise", c._w, r._w)   # created before the line frame: keep it on top (Canvas.lift raises items)
-            else:
-                r.pack_forget()
-        if inline:
-            if line2 is not None and line2.winfo_manager():
-                line2.pack_forget()
-            frame.pack(in_=bar, side=tk.LEFT, before=self.add_group_tab_btn)
-        else:
-            if line2 is not None and not line2.winfo_manager():
-                line2.pack(fill=tk.X, padx=12, pady=(4, 0), after=bar)
-            frame.pack(in_=line2, side=tk.LEFT, anchor="w")
-
-    def _relayout(self):
-        """Fit every row to the current window; called (debounced) on resize."""
-        self._relayout_job = None
-        if not hasattr(self, "nav_notebook"):
-            return
-        try:
-            self.update_idletasks()
-        except tk.TclError:
-            return
-        key, _w, _h = self.current_layout()
-        s = self._ui_scale()
-        self._layout_key = key
-        rows = self._adaptive_rows()
-        self._fit_notebook_tabs()
-
-        top = rows.get("top")
-        if top is not None:
-            top.items[1].variants = self._count_variants()
-            top.fit(self.top_bar.winfo_width())
-
-        if "header" in rows:
-            header_w = self.overview_header.winfo_width()
-            gap = int(16 * s)
-            title, sub = self.overview_title_lbl, self.overview_subtitle_lbl
-            info, btns = self.overview_info_box, self.overview_btn_box
-            # 1) title: full unless it does not fit even alone; subtitle only if it fits whole
-            rows["title"].fit(header_w)
-            show_sub = key != responsive.MINI and sub.winfo_reqwidth() <= header_w
-            if show_sub and not sub.winfo_manager():
-                sub.pack(anchor="w")
-            elif not show_sub and sub.winfo_manager():
-                sub.pack_forget()
-            block_w = max(title.winfo_reqwidth(), sub.winfo_reqwidth() if show_sub else 0)
-            # 2) buttons beside the title (shortening them first), else under it
-            fits_beside = rows["header"].fit(header_w - block_w - gap)
-            stacked = btns.winfo_manager() and btns.pack_info().get("side") == "top"
-            if fits_beside == bool(stacked):
-                info.pack_forget()
-                btns.pack_forget()
-                if fits_beside:
-                    info.pack(side=tk.LEFT)
-                    btns.pack(side=tk.RIGHT)
-                else:
-                    # both blocks top-down, else the buttons only get the space right of the title
-                    info.pack(side=tk.TOP, anchor="w")
-                    btns.pack(side=tk.TOP, anchor="w", pady=(6, 0))
-            if not fits_beside:
-                rows["header"].fit(header_w)
-
-            rows["view"].fit(self.view_bar.winfo_width())
-            self._place_group_tabs()
-            rows["actions"].fit(self.actions_bar.winfo_width())
-            if self.selection_bar.winfo_manager():
-                rows["selection"].items[2].variants = self._selected_variants()
-                rows["selection"].fit(self.selection_bar.winfo_width())
-
-        view = getattr(self, "overview_view", None)
-        if view is not None:
-            view.layout_key = key
-        status = getattr(self, "layout_status_lbl", None)
-        if status is not None:
-            try:
-                lay, w, h = self.current_layout()
-                status.config(text=t("lbl_layout_current", name=t(responsive.BY_KEY[lay].title_key), w=w, h=h))
-            except tk.TclError:
-                pass
 
     # ── Overview Group Tabs ───────────────────────────────────
-    def _rebuild_group_tabs(self):
-        """Recreate the single-group tabs from settings; drop the view of a vanished tab."""
-        frame = getattr(self, "_group_tabs_frame", None)
-        if frame is None:
-            return
-        for w in frame.winfo_children():
-            w.destroy()
-        self._group_tab_widgets: dict[str, MacTabChip] = {}
-        names = {g["id"]: f"📁 {g['name']}" for g in proxy_groups.load_groups()}
-        names.update({c["id"]: f"{c['icon']} {c['name']}" for c in proxy_groups.SYSTEM_CATEGORIES})
-        tabs = proxy_groups.get_group_tabs()
-        for gid in tabs:
-            chip = MacTabChip(
-                frame, text=names[gid],
-                command=lambda g=gid: self.set_overview_view_mode(proxy_groups.group_view_mode(g)),
-                on_close=lambda g=gid: self.close_group_tab(g),
-            )
-            chip.bind("<Button-3>", lambda e, g=gid: self._open_group_context_menu(g, e.x_root, e.y_root), add="+")
-            self._group_tab_widgets[gid] = chip
-        # drag and drop with animation to put the tabs in any order (saved in settings.json)
-        self._tab_reorder = tab_drag.ChipReorder(frame, self._on_group_tabs_reordered, gap=int(6 * self._ui_scale()))
-        self._tab_reorder.set_items(list(self._group_tab_widgets.items()))
-        self._place_group_tabs()
 
-        current_gid = proxy_groups.group_id_of_view(getattr(self, "overview_view_mode", None))
-        if current_gid and current_gid not in tabs:
-            self.overview_view_mode = proxy_groups.VIEW_GROUPS
-            proxy_groups.set_view_mode(self.overview_view_mode)
-            self._style_view_mode_buttons()
-
-    def _on_group_tabs_reordered(self, order: list) -> None:
-        """A tab was dropped (tab_drag.py): save the new order and lay the strip out again."""
-        if order != proxy_groups.get_group_tabs():
-            proxy_groups.set_group_tabs(order)
-            self._log("📁 [Groups] tab order: " + ", ".join(
-                (proxy_groups.get_group(g) or proxy_groups.system_category(g) or {"name": g})["name"] for g in order))
-        self._rebuild_group_tabs()
-        self._style_view_mode_buttons()
-
-    def open_group_tabs(self, group_ids: list[str]):
-        """Open tabs for the given groups and switch to the last one."""
-        if not group_ids:
-            return
-        proxy_groups.open_group_tabs(group_ids)
-        self._rebuild_group_tabs()
-        self.set_overview_view_mode(proxy_groups.group_view_mode(group_ids[-1]))
-
-    def close_group_tab(self, group_id: str):
-        """✕ on a tab: close it; if it was the shown view, fall back to "By groups"."""
-        was_active = self.overview_view_mode == proxy_groups.group_view_mode(group_id)
-        proxy_groups.close_group_tab(group_id)
-        if was_active:
-            self.overview_view_mode = proxy_groups.VIEW_GROUPS
-            proxy_groups.set_view_mode(self.overview_view_mode)
-        self._rebuild_group_tabs()
-        self.refresh_overview()
-
-    def open_group_tab_picker(self):
-        dlg = getattr(self, "_group_tab_picker", None)
-        if dlg is not None and dlg.winfo_exists():
-            dlg.lift()
-            dlg.focus_force()
-            return
-        self._group_tab_picker = GroupTabPickerDialog(self)
 
     def _header_model(self, group: Optional[dict], members: list, first: bool,
                       system: bool = False, note: str = "", fixed_order: bool = False) -> HeaderModel:
-        """Section header: a real group gets inline rename (a system category does not);
-        in selection mode a non-empty section gets a select/unselect button."""
+        """Section header data model."""
         select_button = None
         if getattr(self, "_selection_mode", False) and members:
             all_in = all(inst in self._selected for inst in members)
             select_button = OverviewButton(
                 t("btn_unselect_group") if all_in else t("btn_select_group"),
-                lambda m=list(members): self.toggle_group_selection(m),
+                None,
                 bg=MAC["control"], fg="#64a8ff", bold=True, name="select_group",
             )
         on_rename = None
@@ -10918,11 +6203,8 @@ class VlessApp(tk.Tk):
                     return True
                 try:
                     proxy_groups.rename_group(gid, text)
-                except proxy_groups.GroupNameError as err:
-                    if from_blur:
-                        return True          # clicking away with an invalid name just cancels
-                    self._show_group_name_error(err, self)
-                    return False             # keep editing after an explicit Enter
+                except proxy_groups.GroupNameError:
+                    return bool(from_blur)
                 except KeyError:
                     return True
                 self.after_idle(self.on_groups_changed)
@@ -10964,17 +6246,9 @@ class VlessApp(tk.Tk):
         return queued
 
     def stop_group(self, members: list, confirm: bool = True) -> int:
-        """■ on a group header: stop its running proxies. Running SystemProxy nodes carry Claude sessions
-        (this one too) - ask first."""
+        """Stop running proxies in `members` (confirmation is handled by WebUI before calling)."""
         running = [i for i in members if i in self.instances and (i.running or i.process) and not i.is_transitioning]
         if not running:
-            return 0
-        system = [i for i in running if i.is_system_proxy()]
-        if confirm and system and not messagebox.askyesno(
-                t("group_stop_title"),
-                t("group_stop_system_confirm", n=len(running), sys_n=len(system),
-                  names=", ".join(i.get_display_name() for i in system[:5])),
-                icon=messagebox.WARNING, parent=self):
             return 0
         for inst in running:
             inst.stop_async()
@@ -10985,33 +6259,7 @@ class VlessApp(tk.Tk):
         return len(running)
 
     # ── Overview Selection Mode ───────────────────────────────
-    def _style_select_mode_button(self):
-        btn = getattr(self, "select_mode_btn", None)
-        if btn is None:
-            return
-        btn.config(selected=bool(getattr(self, "_selection_mode", False)))
 
-    def toggle_selection_mode(self):
-        """Show/hide checkboxes on proxy cards together with the bulk actions bar."""
-        self._selection_mode = not getattr(self, "_selection_mode", False)
-        self._selected = set()
-        self._selected_mod = {}
-        self._style_select_mode_button()
-        bar = getattr(self, "selection_bar", None)
-        if bar is not None:
-            if self._selection_mode:
-                bar.pack(fill=tk.X, padx=12, pady=(4, 0), before=self._overview_canvas_frame)
-            else:
-                bar.pack_forget()
-        self._render_overview()
-        self._relayout()
-
-    def _on_card_selected(self, inst: ProxyInstance, selected: bool):
-        if selected:
-            self._selected.add(inst)
-        else:
-            self._selected.discard(inst)
-        self._sync_selection_ui()
 
     def _visible_instances(self) -> list:
         """Proxies of the open view: a WorkSpace, a group or system category tab, else all."""
@@ -11024,11 +6272,6 @@ class VlessApp(tk.Tk):
             return [i for i in pool if gid in i.get_group_ids({gid})]
         return pool
 
-    def select_all_proxies(self):
-        self._selected = set(self._visible_instances())
-        self._selected_mod = {mid: set(keys) for mid, keys in (getattr(self, "_mod_visible_keys", None) or {}).items()
-                              if keys}
-        self._sync_selection_ui()
 
     def _ip_updated_today(self, inst) -> bool:
         """The proxy's IP was confirmed today (local date) - IP history (16)."""
@@ -11039,200 +6282,6 @@ class VlessApp(tk.Tk):
             return False
         return bool(at) and time.strftime("%Y-%m-%d", time.localtime(at)) == time.strftime("%Y-%m-%d")
 
-    def select_by_updated_today(self, updated: bool = True) -> int:
-        """Filter "Updated today": select the proxies of the open view whose IP was (or was not) confirmed today."""
-        self._selected = {i for i in self._visible_instances() if self._ip_updated_today(i) == updated}
-        self._sync_selection_ui()
-        return len(self._selected)
-
-    def _open_select_filter_menu(self, anchor) -> None:
-        menu = self._ws_menu(self)
-        menu.add_command(label=t("filter_updated_today"), command=lambda: self.select_by_updated_today(True))
-        menu.add_command(label=t("filter_not_updated_today"), command=lambda: self.select_by_updated_today(False))
-        self._select_filter_menu = menu
-        try:
-            menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
-        finally:
-            menu.grab_release()
-
-    def clear_proxy_selection(self):
-        self._selected = set()
-        self._selected_mod = {}
-        self._sync_selection_ui()
-
-    def toggle_group_selection(self, members: list):
-        """Select every proxy of a section, or unselect them when all are already selected."""
-        alive = [inst for inst in members if inst in self.instances]
-        if alive and all(inst in self._selected for inst in alive):
-            self._selected.difference_update(alive)
-        else:
-            self._selected.update(alive)
-        self._sync_selection_ui()
-
-    def _sync_selection_ui(self):
-        """Selection changed: redraw the list (checkboxes, group buttons) and the bar."""
-        if not getattr(self, "_selection_mode", False):
-            return
-        if self._sync_selection_in_place():
-            self._sync_selection_bar()
-            return
-        self._render_overview()
-
-    def _sync_selection_in_place(self) -> bool:
-        """Selection changed: tick / untick the drawn checkboxes and relabel the sections' select buttons in place.
-        A full redraw of a long list costs ~0.5 s per click; this costs a few canvas items.
-        False: the list has to be redrawn instead (a redraw is pending, an edit or a drag is on, an unknown card)."""
-        import dataclasses
-        view = getattr(self, "overview_view", None)
-        if (view is None or not view.rows or getattr(self, "_overview_refresh_pending", False)
-                or view.editor is not None or view.dragging()):
-            return False
-        selected = getattr(self, "_selected", set())
-        chosen_mod = getattr(self, "_selected_mod", None) or {}
-        mod_index = getattr(self, "_mod_card_index", None) or {}
-        changes, headers = {}, []
-        for row in view.rows:
-            if isinstance(row, CardModel):
-                if row.checked is None:
-                    continue
-                key = row.key
-                if isinstance(key, ProxyInstance):
-                    want = key in selected
-                elif isinstance(key, tuple) and len(key) == 3 and key[0] == "mod" and key in mod_index:
-                    want = mod_index[key][1]["select"] in chosen_mod.get(key[1], ())
-                else:
-                    return False
-                if want != row.checked:
-                    changes[key] = want
-            elif isinstance(row, HeaderModel):
-                btn = row.select_button
-                if btn is None or btn.name != "select_group" or not row.select_keys:
-                    continue
-                label = (t("btn_unselect_group") if all(i in selected for i in row.select_keys)
-                         else t("btn_select_group"))
-                if label != btn.label:
-                    headers.append(dataclasses.replace(row, select_button=dataclasses.replace(btn, label=label)))
-        if not view.set_checked(changes):
-            return False
-        for model in headers:
-            view.update_header(model)
-        return True
-
-    def _sync_selection_bar(self):
-        if not getattr(self, "_selection_mode", False):
-            return
-        selected = getattr(self, "_selected", set())
-        try:
-            if hasattr(self, "selection_count_lbl") and self.selection_count_lbl.winfo_exists():
-                if not getattr(self, "_flash_active", False):
-                    row = (getattr(self, "_rows_cache", None) or {}).get("selection")
-                    level = row.level if row is not None else 0
-                    self.selection_count_lbl.config(text=self._selected_variants()[min(level, 2)])
-            for btn in (getattr(self, "bulk_group_btn", None), getattr(self, "bulk_delete_btn", None)):
-                if btn is not None and btn.winfo_exists():
-                    btn.config(state=tk.NORMAL if selected else tk.DISABLED)
-            self._sync_mod_bulk_buttons()
-        except Exception:
-            pass
-
-    def selected_proxies(self) -> list[ProxyInstance]:
-        """Selected proxies in display order."""
-        return [inst for inst in self.instances if inst in getattr(self, "_selected", set())]
-
-    def add_selected_to_group(self, group_id: str) -> tuple[int, int]:
-        """“Add to group”: the selected proxies also join `group_id`, keeping their other groups.
-
-        Only references are added: no proxy is created and no port is taken.
-        Returns (added, already there); saves once.
-        """
-        chosen = self.selected_proxies()
-        added = sum(1 for inst in chosen if proxy_groups.add_group_ref(inst.cfg, group_id))
-        if added:
-            self.save_all()
-            self.on_groups_changed()
-        group = proxy_groups.get_group(group_id)
-        if group is not None and chosen:
-            self._flash_selection_info(t("added_to_group_info", name=group["name"], added=added, already=len(chosen) - added))
-        return added, len(chosen) - added
-
-    def _flash_selection_info(self, text: str, ms: int = 3000):
-        """Show a result in the selection bar for a moment, then the usual counter again."""
-        lbl = getattr(self, "selection_count_lbl", None)
-        if lbl is None:
-            return
-        try:
-            lbl.config(text=text, fg=C["green"])
-        except Exception:
-            return
-        self._flash_active = True
-
-        def restore():
-            self._flash_active = False
-            try:
-                if lbl.winfo_exists():
-                    lbl.config(fg=C["subtext"])
-            except Exception:
-                return
-            self._sync_selection_bar()
-
-        self.after(ms, restore)
-
-    def _open_bulk_group_menu(self, anchor: tk.Widget):
-        """“Add to group” for the selection: an existing group or a new one the app proposes."""
-        chosen = self.selected_proxies()
-        if not chosen:
-            return
-        menu = tk.Menu(
-            self, tearoff=0, bg=C["surface"], fg=C["text"],
-            activebackground=C["hover"], activeforeground=C["blue"], font=("Segoe UI", 9),
-        )
-        known = {g["id"] for g in proxy_groups.load_groups()}
-        for g in proxy_groups.load_groups():
-            all_in = all(g["id"] in inst.get_group_ids(known) for inst in chosen)
-            menu.add_command(
-                label=f"📁 {g['name']}" + (f"   {t('group_all_already_in')}" if all_in else ""),
-                state=tk.DISABLED if all_in else tk.NORMAL,
-                command=lambda gid=g["id"]: self.add_selected_to_group(gid),
-            )
-        menu.add_separator()
-        menu.add_command(label=t("group_menu_new"), command=self.add_selected_to_new_group)
-        # Bridge / On-Bridge for the whole selection (SYSTEM_PROFILE_SPEC.md 15)
-        menu.add_separator()
-        menu.add_command(label=f"🌉 {t('ctx_bridge_on_many', n=len(chosen))}",
-                         command=lambda c=list(chosen): self._set_bridge_many(c, True))
-        menu.add_command(label=f"🌉 {t('ctx_bridge_off_many', n=len(chosen))}",
-                         command=lambda c=list(chosen): self._set_bridge_many(c, False))
-        menu.add_command(label=f"⛓ {t('ctx_onbridge_chain_on_many', n=len(chosen))}",
-                         command=lambda c=list(chosen): self._onbridge_set_many(c, True))
-        menu.add_command(label=f"⛓ {t('ctx_onbridge_chain_off_many', n=len(chosen))}",
-                         command=lambda c=list(chosen): self._onbridge_set_many(c, False))
-        classic = self._onbridge_classic_count()
-        if classic:
-            menu.add_command(label=f"⛓ {t('onbridge_migrate_btn', n=classic)}", command=self._onbridge_migrate_flow)
-        menu.add_separator()
-        menu.add_command(label=f"🌐 {t('ctx_check_ip_many', n=len(chosen))}",
-                         command=lambda c=list(chosen): self._check_ip_many(c))
-        if any(shows_bridge(i) for i in chosen):
-            menu.add_command(label=f"🌐🌉 {t('ctx_check_ip_bridge_many', n=len(chosen))}",
-                             command=lambda c=list(chosen): self._check_ip_many(c, with_bridge=True))
-        menu.add_cascade(label=t("ctx_workspace_many", n=len(chosen)),
-                         menu=self._ws_submenu_for_proxies(menu, list(chosen)))
-        try:
-            menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
-        finally:
-            menu.grab_release()
-
-    def add_selected_to_new_group(self) -> Optional[dict]:
-        chosen = self.selected_proxies()
-        if not chosen:
-            return None
-        group = self.prompt_new_group(
-            self, suggested=self.suggest_group_name(),
-            prompt=t("new_group_for_selected_prompt", count=len(chosen)),
-        )
-        if group is not None:
-            self.add_selected_to_group(group["id"])
-        return group
 
     # ── mod "Приложения" (apps_model.py): Overview category, card menu, opening the mod ──
     APPS_MOD_ID = "apps"
@@ -11267,236 +6316,29 @@ class VlessApp(tk.Tk):
             rows.extend(self._card_model(inst, index[inst], None) for inst in members)
         return rows
 
-    def _apps_menu(self, parent: tk.Misc) -> tk.Menu:
-        return tk.Menu(parent, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
-                       activeforeground=C["blue"], font=("Segoe UI", 9))
 
-    def _apps_submenu_for_proxy(self, parent: tk.Menu, inst: ProxyInstance) -> tk.Menu:
-        """Proxy card menu -> "📦 Приложения ›": where the proxy is (one line per subgroup, its place in the
-        fallback order) - a click opens the mod on that application; then "Открыть «Приложения»"."""
-        sub = self._apps_menu(parent)
-        sid = str(inst.cfg.get("sid") or "")
-        found = apps_model.memberships(self._apps_data()).get(sid, []) if sid else []
-        if not found:
-            sub.add_command(label=t("ctx_apps_not_member"), state=tk.DISABLED)
-        for m in found:
-            sub.add_command(label=t("ctx_apps_item", title=m.title, position=m.position),
-                            command=lambda a=m.app_sys: self.open_apps_mod(a))
-        if found:
-            sub.add_separator()
-        sub.add_command(label=t("ctx_apps_open_mod"), command=lambda: self.open_apps_mod())
-        return sub
-
-    def _apps_category_menu(self, parent: tk.Misc) -> tk.Menu:
-        """The category "📦 Приложения" (tab chip, picker row, section headers): every application
-        ("instance › application (proxies)") with its subgroups below it; a click opens the mod on it."""
-        menu = self._apps_menu(parent)
-        data = self._apps_data()
-        cat = proxy_groups.system_category(proxy_groups.APPS_CATEGORY_ID)
-        menu.add_command(label=f"{cat['icon']} {t('ctx_apps')}", state=tk.DISABLED)
-        menu.add_separator()
-        apps = [(inst, app) for inst in data["instances"] for app in inst["apps"]]
-        if not apps:
-            menu.add_command(label=t("ctx_apps_none"), state=tk.DISABLED)
-        for inst, app in apps:
-            n = sum(len(s["proxies"]) for s in app["subs"])
-            menu.add_command(label=t("ctx_apps_app_line", instance=inst["name"], app=app["name"], n=n),
-                             command=lambda a=app["sys"]: self.open_apps_mod(a))
-            for s in app["subs"]:
-                menu.add_command(label="      " + t("ctx_apps_sub_line", proto=apps_model.proto_title(s["proto"]),
-                                                    n=len(s["proxies"])),
-                                 command=lambda a=app["sys"]: self.open_apps_mod(a))
-        menu.add_separator()
-        menu.add_command(label=t("ctx_apps_open_mod"), command=lambda: self.open_apps_mod())
-        return menu
-
-    def _apps_open_category_menu(self, x_root: int, y_root: int, parent: Optional[tk.Misc] = None) -> None:
-        menu = self._apps_category_menu(parent or self)
-        self._apps_context_menu = menu
-        try:
-            menu.tk_popup(x_root, y_root)
-        finally:
-            menu.grab_release()
-
-    def open_apps_mod(self, app_sys: str = "", tk: bool = False) -> bool:
-        """Open the mod "Приложения" (mod_host.open_mod), then FOCUS on the application `app_sys`.
-        All in a background thread: the Tk thread never waits for a mod. False: the mod is not installed."""
+    def open_apps_mod(self, app_sys: str = "") -> bool:
+        """Open the mod "Приложения" in the web UI on "mods/apps/<sys>" and ensure its background service runs."""
         m = self._installed_mod(self.APPS_MOD_ID)
         if m is None:
-            msg = f"📦 [Apps] {t('apps_mod_missing')}"
-            self._log(msg)
-            try:
-                if getattr(self, "status_bar", None):
-                    self.status_bar.set_status(msg, temp_sec=5)
-            except Exception:
-                pass
+            self._log(f"📦 [Apps] {t('apps_mod_missing')}")
             return False
-        from host_web import launch as _web_launch
-        if not tk and _web_launch.wants_web():             # SPEC main 15: the web view on "mods/apps/<sys>"
-            self._open_mod_web(m, app_sys)
-            return True
-        tries, pause = self.APPS_FOCUS_TRIES, self.APPS_FOCUS_PAUSE_S
-
-        def work(say):
-            try:
-                say(f"{m.icon} [{m.id}] {mod_host.open_mod(m, show='SHOW_TK')}")
-                if app_sys:
-                    for _ in range(tries):
-                        if mod_host.send_control(m, f"FOCUS {app_sys}") is not None:
-                            break
-                        time.sleep(pause)
-                    else:
-                        say(f"{m.icon} [{m.id}] FOCUS {app_sys}: no answer")
-            except Exception as e:
-                say(f"{m.icon} [{m.id}] {e}")
-        self._run_bg(f"mod-{m.id}-focus", work)
+        self._open_mod_web(m, app_sys)
         return True
 
     CHAINS_MOD_ID = "chains"
 
-    def open_chains_mod(self, chain_id: str = "", tk: bool = False) -> bool:
-        """Open the mod "Цепочки" (mod_host.open_mod), then FOCUS on the chain `chain_id` (the On-Bridge badge
-        of a node that rides a chain). In a background thread. False: the mod is not installed."""
+    def open_chains_mod(self, chain_id: str = "") -> bool:
+        """Open the mod "Цепочки" in the web UI on "mods/chains/<cid>" and ensure its background service runs."""
         m = self._installed_mod(self.CHAINS_MOD_ID)
         if m is None:
-            msg = f"⛓ [Chains] {t('chains_mod_missing')}"
-            self._log(msg)
-            try:
-                if getattr(self, "status_bar", None):
-                    self.status_bar.set_status(msg, temp_sec=5)
-            except Exception:
-                pass
+            self._log(f"⛓ [Chains] {t('chains_mod_missing')}")
             return False
-        from host_web import launch as _web_launch
-        if not tk and _web_launch.wants_web():             # SPEC main 15: the web view on "mods/chains/<cid>"
-            self._open_mod_web(m, chain_id)
-            return True
-        tries, pause = self.APPS_FOCUS_TRIES, self.APPS_FOCUS_PAUSE_S
-        show = "SHOW_TK" if tk else "SHOW"                 # explicit Tk: chains' SHOW opens its own web window
-
-        def work(say):
-            try:
-                say(f"{m.icon} [{m.id}] {mod_host.open_mod(m, show=show)}")
-                if chain_id:
-                    for _ in range(tries):
-                        if mod_host.send_control(m, f"FOCUS {chain_id}") is not None:
-                            break
-                        time.sleep(pause)
-                    else:
-                        say(f"{m.icon} [{m.id}] FOCUS {chain_id}: no answer")
-            except Exception as e:
-                say(f"{m.icon} [{m.id}] {e}")
-        self._run_bg(f"mod-{m.id}-focus", work)
+        self._open_mod_web(m, chain_id)
         return True
 
-    def _open_card_context_menu(self, inst: ProxyInstance, x_root: int, y_root: int):
-        """Right click on a proxy card: Killswitch, the system categories (the proxy's flags),
-        then — below a line — the user's groups, like the "+ Group" picker."""
-        if isinstance(inst, tuple) and inst[:1] == ("mod",):
-            found = (getattr(self, "_mod_card_index", None) or {}).get(inst)
-            if found is not None:                   # a mod's card: its own context action (none: no menu)
-                mod_id, card = found
-                if card["context_action"]:
-                    self._mod_card_action(mod_id, card["key"], card["context_action"], pointer=(x_root, y_root))
-            return
-        if inst not in self.instances:
-            return
-        menu = tk.Menu(
-            self, tearoff=0, bg=C["surface"], fg=C["text"],
-            activebackground=C["hover"], activeforeground=C["blue"], font=("Segoe UI", 9),
-            selectcolor=MENU_CHECK_COLOR,
-        )
-        ks_var = tk.BooleanVar(value=bool(inst.cfg.get("killswitch", False)))
-        menu._vars = [ks_var]  # keep them alive while the menu is open
-        menu.add_command(label=inst.get_display_name(), state=tk.DISABLED)
-        menu.add_separator()
-        menu.add_checkbutton(label=f"🛡️ {t('ctx_killswitch')}", variable=ks_var,
-                             command=lambda: inst.set_killswitch(bool(ks_var.get())))
-        # System TUN addendum 16.11.2026: the node goes out directly (bin/xray-direct.exe + the physical IP)
-        bp_var = tk.BooleanVar(value=inst.cfg.get("tun_bypass") is True)
-        menu._vars.append(bp_var)
-        bp_label = "↗ Напрямую, мимо TUN"
-        if not settings_manager.system_tun_enabled():
-            bp_label += " (действует при включённом главном узле TUN)"
-        menu.add_checkbutton(label=bp_label, variable=bp_var,
-                             command=lambda: inst.set_tun_bypass(bool(bp_var.get())))
-        # On-Bridge via the node's own service chain (stage 2, SYSTEM_PROFILE_SPEC.md 15): ticked = the chain
-        # exists; being a bridge is the 🌉 Bridge flag among the system categories below. The classic
-        # "↪ On-Bridge" (_set_on_bridge_many) stays in the code for a roll back, not in the menu.
-        on_bridge_var = tk.BooleanVar(value=inst.has_onbridge_chain())
-        menu._vars.append(on_bridge_var)
-        ob_why = inst.onbridge_refusal() if not inst.has_onbridge_chain() else ""
-        menu.add_checkbutton(label=f"⛓ {t('ctx_onbridge_unavailable', why=ob_why)}" if ob_why
-                             else f"⛓ {t('ctx_onbridge_chain')}", variable=on_bridge_var,
-                             state=tk.DISABLED if inst.is_bridge_node() or ob_why else tk.NORMAL,
-                             command=lambda: self._onbridge_set_many([inst], bool(on_bridge_var.get())))
-        menu.add_command(label=f"🌐 {t('ctx_check_ip')}", command=lambda: self._check_ip_many([inst]))
-        menu.add_cascade(label=f"📦 {t('ctx_apps')}", menu=self._apps_submenu_for_proxy(menu, inst))
-        if shows_bridge(inst):
-            menu.add_command(label=f"🌐🌉 {t('ctx_check_ip_bridge')}",
-                             command=lambda: self._check_ip_many([inst], with_bridge=True))
-            menu.add_command(label=f"🌉 {t('ctx_bridge_setup')}", command=lambda: self.open_bridge_setup(inst))
-        if inst.is_on_bridge() and not inst.is_bridge_node() and not inst.has_onbridge_chain():
-            # still On-Bridge the classic way: the move of all such proxies to their service chains (stage 2)
-            menu.add_command(label=f"⛓ {t('onbridge_migrate_btn', n=self._onbridge_classic_count())}",
-                             command=self._onbridge_migrate_flow)
-        menu.add_cascade(label=t("ctx_workspace"), menu=self._ws_submenu_for_proxies(menu, [inst]))
-
-        def after_flag_change():
-            # members of the system tabs, the Watcher pills and what it keeps up changed
-            if hasattr(self, "watcher_refresh"):
-                self.watcher_refresh()
-            self.refresh_overview()
-            if getattr(self, "watcher_enabled", False) and hasattr(self, "_watcher_tick"):
-                self.after(0, self._watcher_tick)
-
-        setters = {"sys:system": inst.set_system_proxy, "sys:telegram": inst.set_telegram_proxy,
-                   "sys:work": inst.set_work_proxy, "sys:bridge": inst.set_bridge_node}
-        menu.add_separator()
-        menu.add_command(label=t("pick_system_categories"), state=tk.DISABLED)
-        for cat in proxy_groups.FLAG_CATEGORIES:
-            var = tk.BooleanVar(value=proxy_groups.in_system_category(cat["id"], inst))
-            menu._vars.append(var)
-            menu.add_checkbutton(
-                label=f"{cat['icon']} {cat['name']}", variable=var,
-                command=lambda s=setters[cat["id"]], v=var: (s(bool(v.get())), after_flag_change()),
-            )
-
-        # the mods' node menu items (e.g. "Open profile", "Attach to a profile…")
-        self._add_node_tag_menu(menu, inst, x_root, y_root)
-
-        groups = proxy_groups.load_groups()
-        member_of = set(inst.get_group_ids({g["id"] for g in groups}))
-        menu.add_separator()
-        menu.add_command(label=t("pick_user_groups"), state=tk.DISABLED)
-        for g in groups:
-            var = tk.BooleanVar(value=g["id"] in member_of)
-            menu._vars.append(var)
-            menu.add_checkbutton(
-                label=f"📁 {g['name']}", variable=var,
-                command=lambda gid=g["id"], v=var: inst.set_group_membership(gid, bool(v.get())),
-            )
-
-        def create_and_add():
-            group = self.prompt_new_group(self, suggested=self.suggest_group_name())
-            if group is not None:
-                self.on_groups_changed()
-                inst.set_group_membership(group["id"], True)
-
-        menu.add_command(label=t("group_menu_new"), command=create_and_add)
-        menu.add_separator()
-        menu.add_command(label=t("ctx_delete_proxy"), foreground=C["red"], activeforeground=C["red"],
-                         command=lambda: self.delete_proxies_flow([inst]))
-        self._card_context_menu = menu
-        try:
-            menu.tk_popup(x_root, y_root)
-        finally:
-            menu.grab_release()
 
     # ── WorkSpace (workspaces.py, SYSTEM_PROFILE_SPEC.md 17) ──
-    def _ws_menu(self, parent: tk.Menu) -> tk.Menu:
-        return tk.Menu(parent, tearoff=0, bg=C["surface"], fg=C["text"], activebackground=C["hover"],
-                       activeforeground=C["blue"], font=("Segoe UI", 9), selectcolor=MENU_CHECK_COLOR)
 
     def _ws_changed(self) -> None:
         self.save_all()
@@ -11531,49 +6373,14 @@ class VlessApp(tk.Tk):
         self._ws_changed()
         return ws
 
-    def _ws_submenu_for_proxies(self, parent: tk.Menu, instances: list) -> tk.Menu:
-        """"🗂 WorkSpace ▸" of a proxy card / selection: tick the WorkSpaces these proxies are sent to."""
-        sub = self._ws_menu(parent)
-        sub._vars = []
-        for ws in workspaces.load():
-            var = tk.BooleanVar(value=all(workspaces.contains(ws, i.cfg) for i in instances))
-            sub._vars.append(var)
-            sub.add_checkbutton(label=f"🗂 {ws['name']}", variable=var,
-                                command=lambda w=ws["id"], v=var: self._ws_set_proxies(instances, w, bool(v.get())))
-        if workspaces.load():
-            sub.add_separator()
-        sub.add_command(label=t("ws_new_and_add"),
-                        command=lambda: self._ws_new(lambda ws: [workspaces.set_proxy(i.cfg, ws["id"], True) for i in instances]))
-        return sub
-
-    def _ws_submenu_for_group(self, parent: tk.Menu, group_id: str) -> tk.Menu:
-        sub = self._ws_menu(parent)
-        sub._vars = []
-        for ws in workspaces.load():
-            var = tk.BooleanVar(value=group_id in ws["groups"])
-            sub._vars.append(var)
-            sub.add_checkbutton(label=f"🗂 {ws['name']}", variable=var,
-                                command=lambda w=ws["id"], v=var: self._ws_set_group(group_id, w, bool(v.get())))
-        if workspaces.load():
-            sub.add_separator()
-        sub.add_command(label=t("ws_new_and_add"),
-                        command=lambda: self._ws_new(lambda ws: workspaces.set_group(ws["id"], group_id, True)))
-        return sub
-
-    def _ws_badge_variants(self) -> list:
-        """Header selector text (17): the WorkSpace shown, or "All proxies"; narrower variants for a small window."""
-        ws = proxy_watcher.scope_ws()
-        name = ws["name"] if ws is not None else t("ws_all_proxies")
-        return [f"🗂 {name} ▾", f"🗂 {name} ▾", "🗂 ▾"]
 
     def set_current_workspace(self, ws_id: str) -> None:
-        """Header selector: show (and let the Watcher keep up) only this WorkSpace; "" = all proxies."""
+        """Select active WorkSpace scope ("" = all proxies) and wake Watcher if enabled."""
         ws_id = proxy_watcher.set_scope(ws_id)
         ws = workspaces.get(ws_id) if ws_id else None
         self._log(f"🗂 [WorkSpace] shown: {ws['name'] if ws else 'all proxies'}")
-        self._sync_workspace_badge()
         self._selected = set()
-        self._render_overview(reset_scroll=True)
+        self.refresh_overview()
         if hasattr(self, "_update_header_stats"):
             self._update_header_stats()
         if hasattr(self, "watcher_refresh"):
@@ -11581,224 +6388,6 @@ class VlessApp(tk.Tk):
         if getattr(self, "watcher_enabled", False) and hasattr(self, "_watcher_tick"):
             self.after(0, self._watcher_tick)
 
-    def _sync_workspace_badge(self) -> None:
-        btn = getattr(self, "title_badge", None)
-        variants_now = self._ws_badge_variants()
-        row = (getattr(self, "_rows_cache", None) or {}).get("top")
-        try:
-            if row is not None:
-                row.items[0].variants = variants_now
-                btn.config(text=row.items[0].variant(row.level))
-            elif btn is not None:
-                btn.config(text=variants_now[0])
-        except (tk.TclError, AttributeError, IndexError):
-            pass
-
-    def open_workspace_menu(self) -> None:
-        """Header "🗂 <WorkSpace> ▾": which WorkSpace is shown (All proxies or one); rename / delete it; new one."""
-        btn = getattr(self, "title_badge", None)
-        menu = self._ws_menu(self)
-        cur = proxy_watcher.get_scope()
-        self._ws_view_var = tk.StringVar(value=cur)
-        menu.add_radiobutton(label=f"{t('ws_all_proxies')}   ({len(self.instances)})", variable=self._ws_view_var,
-                             value="", command=lambda: self.set_current_workspace(""))
-        for ws in workspaces.load():
-            n = len(workspaces.members(ws, self.instances))
-            menu.add_radiobutton(label=f"🗂 {ws['name']}   ({n})", variable=self._ws_view_var, value=ws["id"],
-                                 command=lambda w=ws["id"]: self.set_current_workspace(w))
-        menu.add_separator()
-        menu.add_command(label=t("ws_create"), command=self.open_workspace_create_dialog)
-        if cur:
-            menu.add_command(label=t("ws_rename"), command=lambda: self._ws_rename(cur))
-            menu.add_command(label=t("ws_delete"), foreground=C["red"], activeforeground=C["red"],
-                             command=lambda: self._ws_delete(cur))
-        self._workspace_menu = menu
-        try:
-            if btn is not None:
-                menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
-        finally:
-            menu.grab_release()
-
-    def open_workspace_create_dialog(self, show: bool = True) -> "WorkspaceCreateDialog":
-        """"+" next to the header selector: name, source ("Display": all proxies or a WorkSpace), then pick
-        groups and proxies with mass selection."""
-        return WorkspaceCreateDialog(self, show=show)
-
-    def _ws_remove_flow(self, ws: dict, members: list, parent: Optional[tk.Misc] = None) -> bool:
-        """Delete in a WorkSpace view: take the proxies out of this WorkSpace only; they stay in the app."""
-        names = "\n".join(f"• {inst.get_display_name()} (:{inst.get_listen()[1]})" for inst in members[:15])
-        if len(members) > 15:
-            names += f"\n… +{len(members) - 15}"
-        choice = self._ask_ws_remove(parent or self, t("ws_title"),
-                                     t("ws_remove_confirm", name=ws["name"], count=len(members), names=names))
-        if choice == "delete":                            # "Удалить полностью": erased from the app (11.11.2026)
-            return self._delete_everywhere(members, parent or self, confirm=False)
-        if choice != "ws":
-            return False
-        changed = sum(1 for inst in members if workspaces.remove_proxy(ws, inst.cfg))
-        self._selected = getattr(self, "_selected", set()) - set(members)
-        self._log(f"🗂 [WorkSpace] {ws['name']}: -{changed} proxies (the proxies stay in the app)")
-        self._ws_changed()
-        if hasattr(self, "_update_header_stats"):
-            self._update_header_stats()
-        return True
-
-    def _ws_rename(self, ws_id: str) -> None:
-        ws = workspaces.get(ws_id)
-        if ws is None:
-            return
-        res = simpledialog.askstring(t("ws_title"), t("ws_rename_prompt", name=ws["name"]),
-                                     initialvalue=ws["name"], parent=self)
-        if res is not None:
-            workspaces.rename(ws_id, res)
-            self._sync_workspace_badge()
-            self._ws_changed()
-
-    def _ws_delete(self, ws_id: str, confirm: bool = True) -> bool:
-        """Delete a WorkSpace: its groups and proxies stay as they are, only the selection goes."""
-        ws = workspaces.get(ws_id)
-        if ws is None:
-            return False
-        if confirm and not messagebox.askyesno(t("ws_title"), t("ws_delete_confirm", name=ws["name"]), parent=self):
-            return False
-        workspaces.delete(ws_id)
-        for inst in self.instances:
-            workspaces.set_proxy(inst.cfg, ws_id, False)
-            workspaces.forget(inst.cfg, ws_id)            # its exclusions too
-        key = proxy_watcher.workspace_key(ws_id)
-        if key in getattr(self, "watcher_targets", []):
-            self.watcher_targets = proxy_watcher.set_targets([k for k in self.watcher_targets if k != key])
-        if proxy_watcher.get_scope() in ("", ws_id):
-            self.set_current_workspace("")           # it was shown: back to all proxies
-        self._log(f"🗂 [WorkSpace] deleted {ws['name']}")
-        self._ws_changed()
-        return True
-
-    def _open_group_context_menu(self, group_id, x_root: int, y_root: int):
-        """Right click on a section header or a group tab: rename / delete a user group
-        (system categories and Unsorted have no menu; "📦 Приложения" and its subgroups: the applications)."""
-        if group_id == proxy_groups.APPS_CATEGORY_ID or (isinstance(group_id, str) and group_id.startswith("apps:")):
-            self._apps_open_category_menu(x_root, y_root)
-            return
-        group = proxy_groups.get_group(group_id)
-        if group is None:
-            return
-        menu = tk.Menu(
-            self, tearoff=0, bg=C["surface"], fg=C["text"],
-            activebackground=C["hover"], activeforeground=C["blue"], font=("Segoe UI", 9),
-        )
-        menu.add_command(label=f"📁 {group['name']}", state=tk.DISABLED)
-        menu.add_separator()
-
-        def rename():
-            if self.prompt_rename_group(group, self):
-                self.on_groups_changed()
-
-        menu.add_command(label=t("ctx_rename_group"), command=rename)
-        menu.add_command(label=t("ctx_delete_group"), foreground=C["red"], activeforeground=C["red"],
-                         command=lambda: self.delete_group_flow(group, self))
-        menu.add_separator()
-        menu.add_cascade(label=t("ctx_workspace"), menu=self._ws_submenu_for_group(menu, group["id"]))
-        self._group_context_menu = menu
-        try:
-            menu.tk_popup(x_root, y_root)
-        finally:
-            menu.grab_release()
-
-    def delete_proxies_flow(self, members: list, parent: Optional[tk.Misc] = None) -> bool:
-        """Confirm and delete proxies (card menu, selection bar); at least one proxy stays. In a WorkSpace view
-        "delete" only takes them out of the WorkSpace (17): a proxy is erased only from the general list."""
-        parent = parent or self
-        members = [inst for inst in members if inst in self.instances]
-        if not members:
-            return False
-        ws = proxy_watcher.scope_ws()                     # a WorkSpace is shown: delete = take out of it
-        if ws is not None:
-            return self._ws_remove_flow(ws, members, parent)
-        return self._delete_everywhere(members, parent)
-
-    def _ask_ws_remove(self, parent, title: str, text: str) -> str:
-        """The WorkSpace delete question with three answers: "ws" (take out of the WorkSpace), "delete" (erase from
-        the app), "" (cancel / closed)."""
-        result = {"v": ""}
-        win = tk.Toplevel(parent)
-        win.withdraw()
-        win.title(title)
-        win.configure(bg=C["bg"])
-        win.resizable(False, False)
-        try:
-            win.transient(parent.winfo_toplevel())
-        except tk.TclError:
-            pass
-        tk.Label(win, text=text, bg=C["bg"], fg=C["text"], font=("Segoe UI", 10), justify=tk.LEFT, anchor="w",
-                 wraplength=520).pack(fill=tk.X, padx=20, pady=(18, 14))
-        bar = tk.Frame(win, bg=C["surface"])
-        bar.pack(fill=tk.X)
-
-        def done(value: str) -> None:
-            result["v"] = value
-            win.destroy()
-
-        def button(label: str, fg: str, value: str) -> tk.Label:
-            b = tk.Label(bar, text=label, bg=C["card"], fg=fg, cursor="hand2", font=("Segoe UI", 9, "bold"),
-                         padx=12, pady=5)
-            b.bind("<Button-1>", lambda e: done(value))
-            b.bind("<Enter>", lambda e: b.configure(bg=C["hover"]))
-            b.bind("<Leave>", lambda e: b.configure(bg=C["card"]))
-            return b
-
-        win.v2s_buttons = {}                              # value -> button (tests); win.v2s_done(value) answers
-        win.v2s_done = done
-        for label, fg, value, padx in ((t("btn_cancel"), C["subtext"], "", (4, 12)),
-                                       (t("ws_remove_btn_delete"), C["red"], "delete", 4),
-                                       (t("ws_remove_btn_ws"), C["blue"], "ws", 4)):
-            b = button(label, fg, value)
-            b.pack(side=tk.RIGHT, padx=padx, pady=10)
-            win.v2s_buttons[value] = b
-        win.protocol("WM_DELETE_WINDOW", lambda: done(""))
-        win.bind("<Escape>", lambda e: done(""))
-        win.bind("<Return>", lambda e: done("ws"))
-        win.update_idletasks()
-        try:
-            top = parent.winfo_toplevel()
-            x = top.winfo_rootx() + max(0, (top.winfo_width() - win.winfo_reqwidth()) // 2)
-            y = top.winfo_rooty() + max(0, (top.winfo_height() - win.winfo_reqheight()) // 3)
-            win.geometry(f"+{x}+{y}")
-        except tk.TclError:
-            pass
-        win.deiconify()
-        try:
-            win.grab_set()
-            win.focus_set()
-        except tk.TclError:
-            pass
-        win.wait_window()
-        return result["v"]
-
-    def _delete_everywhere(self, members: list, parent, confirm: bool = True) -> bool:
-        """Erase proxies from the app (the general list's delete; "Удалить полностью" of a WorkSpace without the
-        second question): protected nodes are refused, at least one proxy stays."""
-        members = [inst for inst in members if inst in self.instances]
-        if not members:
-            return False
-        locked = [f"• {inst.get_display_name()} (:{inst.get_listen()[1]}) - {self._node_lock_reason(inst)}"
-                  for inst in members if self._node_lock_reason(inst)]
-        if locked:                         # a protected (pinned) node is never deleted (SYSTEM_PROFILE_SPEC.md I4)
-            messagebox.showerror(t("del_proxies_title"), "\n".join(locked[:15]), parent=parent)
-            return False
-        if len(members) >= len(self.instances):
-            messagebox.showinfo(t("del_proxies_title"), t("msg_cannot_close_last"), parent=parent)
-            return False
-        names = "\n".join(f"• {inst.get_display_name()} (:{inst.get_listen()[1]})" for inst in members[:15])
-        if len(members) > 15:
-            names += f"\n… +{len(members) - 15}"
-        if confirm and not messagebox.askyesno(t("del_proxies_title"),
-                                               t("del_proxies_confirm", count=len(members), names=names),
-                                               icon=messagebox.WARNING, parent=parent):
-            return False
-        self._selected = getattr(self, "_selected", set()) - set(members)
-        self._remove_instances(members)
-        return True
 
     def apply_telegram_port(self, raw) -> bool:
         """Validate and apply the Telegram port right away: save it and move the running
@@ -12057,45 +6646,6 @@ class VlessApp(tk.Tk):
                 self._tg_chain_health_busy = False
             return None
 
-    def _open_group_menu(self, inst: ProxyInstance, anchor: tk.Widget):
-        """Popup on a card's 📁 button: tick the groups this proxy belongs to (several allowed)."""
-        groups = proxy_groups.load_groups()
-        member_of = set(inst.get_group_ids({g["id"] for g in groups}))
-        menu = tk.Menu(
-            self, tearoff=0, bg=C["surface"], fg=C["text"],
-            activebackground=C["hover"], activeforeground=C["blue"], font=("Segoe UI", 9),
-            selectcolor=MENU_CHECK_COLOR,
-        )
-        menu._vars = []  # keep the BooleanVars alive while the menu is shown
-        for g in groups:
-            var = tk.BooleanVar(value=g["id"] in member_of)
-            menu._vars.append(var)
-            menu.add_checkbutton(
-                label=f"📁 {g['name']}", variable=var,
-                command=lambda gid=g["id"], v=var: inst.set_group_membership(gid, bool(v.get())),
-            )
-        if groups:
-            menu.add_separator()
-        menu.add_command(label=f"📂 {t('group_menu_clear')}", command=inst.clear_groups)
-
-        def create_and_add():
-            group = self.prompt_new_group(self, suggested=self.suggest_group_name())
-            if group is not None:
-                self.on_groups_changed()
-                inst.set_group_membership(group["id"], True)
-
-        menu.add_command(label=t("group_menu_new"), command=create_and_add)
-        try:
-            if anchor is not None:
-                menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
-            else:
-                menu.tk_popup(self.winfo_pointerx(), self.winfo_pointery())
-        finally:
-            menu.grab_release()
-
-    def _show_group_name_error(self, err: "proxy_groups.GroupNameError", parent: tk.Misc):
-        key = "err_group_name_taken" if err.code == "taken" else "err_group_name_empty"
-        messagebox.showerror(t("app_title"), t(key, name=err.name), parent=parent)
 
     def suggest_group_name(self) -> str:
         """First free "Group N" name, offered when the app proposes a new group."""
@@ -12105,150 +6655,17 @@ class VlessApp(tk.Tk):
             n += 1
         return t("group_suggest_name", n=n)
 
-    def prompt_new_group(self, parent: tk.Misc, suggested: str = "", prompt: str = "") -> Optional[dict]:
-        """Ask for a name (pre-filled with `suggested`) and create the group; None if cancelled."""
-        initial = suggested
-        while True:
-            res = simpledialog.askstring(
-                t("new_group_title"), prompt or t("new_group_prompt"), initialvalue=initial, parent=parent,
-            )
-            if res is None:
-                return None
-            try:
-                return proxy_groups.create_group(res)
-            except proxy_groups.GroupNameError as err:
-                self._show_group_name_error(err, parent)
-                initial = res
-
-    def prompt_rename_group(self, group: dict, parent: tk.Misc) -> bool:
-        initial = group["name"]
-        while True:
-            res = simpledialog.askstring(
-                t("rename_group_title"), t("rename_group_prompt", name=group["name"]),
-                initialvalue=initial, parent=parent,
-            )
-            if res is None:
-                return False
-            try:
-                proxy_groups.rename_group(group["id"], res)
-                return True
-            except proxy_groups.GroupNameError as err:
-                self._show_group_name_error(err, parent)
-                initial = res
-            except KeyError:
-                return False
 
     def on_groups_changed(self):
-        """Groups were created, renamed or deleted: refresh everything that shows them."""
-        self._rebuild_group_tabs()  # renamed tab titles, tabs of deleted groups
+        """Groups were created, renamed or deleted: keep Watcher targets in sync."""
         known = [g["id"] for g in proxy_groups.load_groups()]
         if hasattr(self, "watcher_targets"):
             fixed = proxy_watcher.normalize(self.watcher_targets, known)
-            if fixed != self.watcher_targets:           # a watched group was deleted
+            if fixed != self.watcher_targets:
                 self.watcher_targets = proxy_watcher.set_targets(fixed, known)
-            self.close_watcher_menu()
             self.watcher_refresh()
         self.refresh_overview()
-        for inst in self.instances:
-            inst._sync_group_selector()
 
-    def open_groups_manager(self):
-        dlg = getattr(self, "_groups_dialog", None)
-        if dlg is not None and dlg.winfo_exists():
-            dlg.lift()
-            dlg.focus_force()
-            return
-        self._groups_dialog = GroupsManagerDialog(self)
-
-    def _ask_choice(self, parent: tk.Misc, title: str, message: str, options: list[tuple[str, str, str]]) -> Optional[str]:
-        """Modal dialog with one button per option (key, label, color key); None if closed."""
-        result: dict[str, Optional[str]] = {"key": None}
-        win = tk.Toplevel(parent)
-        win.title(title)
-        win.configure(bg=C["bg"])
-        win.resizable(False, False)
-        win.transient(parent)
-
-        tk.Label(
-            win, text=message, font=("Segoe UI", 10), fg=C["text"], bg=C["bg"],
-            wraplength=420, justify=tk.LEFT, anchor="w",
-        ).pack(fill=tk.X, padx=18, pady=(16, 12))
-
-        for key, label, color in options:
-            def choose(k=key):
-                result["key"] = k
-                win.destroy()
-            tk.Button(
-                win, text=label, font=("Segoe UI", 9, "bold"),
-                bg=MAC["dark_btn"] if color != "overlay" else C["overlay"],
-                fg=C[color] if color != "overlay" else C["text"],
-                activebackground=C["hover"], activeforeground=C[color] if color != "overlay" else C["text"],
-                highlightthickness=1 if color != "overlay" else 0,
-                highlightbackground=C[color], highlightcolor=C[color],
-                relief=tk.FLAT, padx=12, pady=5, cursor="hand2",
-                anchor="w", command=choose,
-            ).pack(fill=tk.X, padx=18, pady=3)
-        tk.Frame(win, bg=C["bg"], height=12).pack()
-
-        win.bind("<Escape>", lambda e: win.destroy())
-        _center_over(win, parent)
-        win.grab_set()
-        win.focus_force()
-        parent.wait_window(win)
-        return result["key"]
-
-    def delete_group_flow(self, group: dict, parent: tk.Misc) -> bool:
-        """Confirm and delete a group, either alone (proxies → Unsorted) or with its proxies."""
-        if not messagebox.askyesno(t("del_group_title"), t("del_group_confirm", name=group["name"]), parent=parent):
-            return False
-
-        known = {g["id"] for g in proxy_groups.load_groups()}
-        members = [inst for inst in self.instances if group["id"] in inst.get_group_ids(known)]
-        # Proxies are shared by reference: one that is also in another group is not deleted
-        # with this group, it only leaves it
-        exclusive = [inst for inst in members if inst.get_group_ids(known) == [group["id"]]]
-        shared = [inst for inst in members if inst not in exclusive]
-        if not members:
-            # nothing to choose for an empty group: the confirmation above is enough
-            proxy_groups.delete_group(group["id"])
-            workspaces.drop_group(group["id"])
-            self.on_groups_changed()
-            return True
-        choice = self._ask_choice(
-            parent, t("del_group_title"), t("del_group_choice", name=group["name"], count=len(members)),
-            [
-                ("with_proxies", t("btn_del_group_with_proxies"), "red"),
-                ("only_group", t("btn_del_group_only"), "blue"),
-                ("cancel", t("btn_cancel"), "overlay"),
-            ],
-        )
-        if choice == "only_group":
-            for inst in members:
-                proxy_groups.remove_group_ref(inst.cfg, group["id"])
-            proxy_groups.delete_group(group["id"])
-            workspaces.drop_group(group["id"])
-            self.save_all()
-            self.on_groups_changed()
-            return True
-
-        if choice == "with_proxies":
-            if exclusive:
-                names = "\n".join(f"• {inst.get_display_name()} (:{inst.get_listen()[1]})" for inst in exclusive[:15])
-                if len(exclusive) > 15:
-                    names += f"\n… +{len(exclusive) - 15}"
-                text = t("del_group_proxies_confirm", count=len(exclusive), names=names)
-                if shared:
-                    text += "\n\n" + t("del_group_shared_kept", count=len(shared))
-                if not messagebox.askyesno(t("del_group_title"), text, icon=messagebox.WARNING, parent=parent):
-                    return False
-            for inst in shared:
-                proxy_groups.remove_group_ref(inst.cfg, group["id"])
-            proxy_groups.delete_group(group["id"])
-            workspaces.drop_group(group["id"])
-            self._remove_instances(exclusive)  # saves, also the trimmed memberships of shared proxies
-            self.on_groups_changed()
-            return True
-        return False
 
     def _remove_instances(self, members: list[ProxyInstance]):
         """Remove proxies from the app now; their processes are stopped in the background."""
@@ -12273,31 +6690,10 @@ class VlessApp(tk.Tk):
         threading.Thread(target=stop_all_removed, daemon=True, name="remove-group-proxies").start()
 
     def _jump_to_instance(self, global_idx: int):
-        target_page = global_idx // PAGE_SIZE
-        target_tab_idx = global_idx % PAGE_SIZE
-        self.current_page = target_page
-        self.nav_notebook.select(self.proxies_frame)
-        self._ensure_tab_built(self.proxies_frame)
-        self.refresh_current_page_tabs()
-        if target_tab_idx < len(self.sub_notebook.tabs()):
-            self.sub_notebook.select(target_tab_idx)
+        if 0 <= global_idx < len(self.instances):
+            self.current_page = global_idx // PAGE_SIZE
+            self._show_node(self.instances[global_idx])
 
-    def _copy_tg_proxy_link(self, inst=None):
-        from vless2socks import telegram_proxy
-        url = telegram_proxy.build_tg_socks_url()
-        try:
-            self.clipboard_clear()
-            self.clipboard_append(url)
-            self.update()
-        except Exception:
-            pass
-        msg = t("msg_tg_link_copied", url=url)
-        try:
-            if hasattr(self, "status_bar") and self.status_bar:
-                self.status_bar.set_status(f"📋 {url}", temp_sec=5)
-            messagebox.showinfo("Telegram Proxy", msg, parent=self)
-        except Exception:
-            pass
 
     def _schedule_telegram_self_check(self, force: bool = False):
         """Submit `_telegram_self_check` to `_TELEGRAM_POOL` unless one is already in flight
@@ -12578,39 +6974,6 @@ class VlessApp(tk.Tk):
             disp.start()
         return active
 
-    def _restart_menu_size(self) -> tuple:
-        """Menu size from its content (the old fixed 265x212 was physical pixels: at 200%
-        scaling half of the rows did not fit), never narrower than that design width."""
-        win = self.restart_menu_win
-        s = max(1.0, float(self.winfo_fpixels("1i")) / 96.0)
-        hint = getattr(self, "_restart_menu_hint", None)
-        if hint is not None and hint.winfo_exists():
-            hint.config(wraplength=1)            # measure the rows without the hint
-            win.update_idletasks()
-            rows_w = max(int(238 * s), win.winfo_reqwidth() - int(26 * s))
-            hint.config(wraplength=rows_w)
-        win.update_idletasks()
-        return max(int(265 * s), win.winfo_reqwidth()), win.winfo_reqheight()
-
-    def _refresh_restart_menu_telegram(self):
-        """Keep the TelegramProxy row of the open RestartServices menu current."""
-        lbl = getattr(self, "_restart_menu_tg_label", None)
-        if not self._restart_menu_open or lbl is None:
-            return
-        try:
-            if not lbl.winfo_exists():
-                return
-            text = self._telegram_menu_label()
-            if lbl.cget("text") != text:
-                lbl.config(text=text)
-                win = self.restart_menu_win
-                w, h = self._restart_menu_size()
-                if w > win.winfo_width() or h != win.winfo_height():
-                    right = win.winfo_rootx() + win.winfo_width()
-                    win.geometry(f"{w}x{h}+{max(self.winfo_rootx(), right - w)}+{win.winfo_rooty()}")
-        except tk.TclError:
-            return
-        self.after(RESTART_MENU_TG_REFRESH_MS, self._refresh_restart_menu_telegram)
 
     def get_telegram_proxies(self) -> list:
         """Return list of active ProxyInstance configurations flagged as TelegramProxy."""
@@ -12677,1253 +7040,38 @@ class VlessApp(tk.Tk):
         return all_ok
 
 
-    def prompt_rename_proxy(self, inst: ProxyInstance):
-        old_name = inst.get_display_name()
-        _, port = inst.get_listen()
-        res = simpledialog.askstring(
-            t("rename_proxy_title"),
-            t("rename_proxy_prompt", port=port),
-            initialvalue=old_name,
-            parent=self,
-        )
-        if res is not None:
-            inst.set_name(res.strip())
-
-    def _set_badge_label(self, inst: ProxyInstance, key: str, text: str, default: str) -> bool:
-        """Inline badge rename on an overview card; an empty or default text restores the default label."""
-        text = text.strip()
-        if text == default:
-            text = ""
-        if text == str(inst.cfg.get(key, "")).strip():
-            return True
-        if text:
-            inst.cfg[key] = text
-        else:
-            inst.cfg.pop(key, None)
-        self.save_all()
-        self.update_overview_card(inst)
-        inst.refresh_route_lock()               # the tab's label line (mods' node tags) follows
-        return True
-
-    def prompt_reorder_proxy(self, inst: ProxyInstance):
-        old_order = format_order(inst.get_order())
-        res = simpledialog.askstring(
-            t("reorder_proxy_title"),
-            t("reorder_proxy_prompt", name=inst.get_display_name()),
-            initialvalue=old_order,
-            parent=self,
-        )
-        if res is not None:
-            res_clean = res.strip().replace(",", ".")
-            try:
-                val = float(res_clean)
-                if val < 0:
-                    messagebox.showerror(t("app_title"), t("err_negative_order"), parent=self)
-                    return
-                inst.set_order(val)
-            except ValueError:
-                messagebox.showerror(t("app_title"), t("err_invalid_number"), parent=self)
-
-    def _on_pin_top_toggled(self) -> None:
-        """Options -> View: SystemProfiles above the list / groups / WorkSpace views, or only in their own group."""
-        on = bool(self.sp_pin_top_var.get())
-        settings_manager.set_setting(SP_PIN_TOP_KEY, on)
-        self._log(f"🖼 [View] SystemProfile pinned on top: {'on' if on else 'off'}")
+    def _on_pin_top_toggled(self, on: Optional[bool] = None) -> None:
+        """Toggle or set SystemProfile pin-on-top overview preference."""
+        val = (not bool(settings_manager.get_setting(SP_PIN_TOP_KEY, True))) if on is None else bool(on)
+        settings_manager.set_setting(SP_PIN_TOP_KEY, val)
+        self._log(f"🖼 [View] SystemProfile pinned on top: {'on' if val else 'off'}")
         self.refresh_overview()
 
-    def _save_start_port(self) -> bool:
-        """Options: persist the first port new proxies may take (part of settings.json, so of backups)."""
-        try:
-            port = subscriptions.parse_start_port(self.start_port_var.get())
-        except ValueError:
-            self.start_port_status.config(
-                text=t("err_start_port", min=subscriptions.MIN_START_PORT, max=subscriptions.MAX_START_PORT), fg=C["red"],
-            )
-            return False
-        subscriptions.set_start_port(port)
-        self.start_port_var.set(str(port))
-        self.start_port_status.config(text=t("start_port_saved", port=port), fg=C["green"])
-        return True
-
-    def _on_options_auto_reconnect_toggled(self):
-        val = bool(self.auto_reconnect_var.get()) if hasattr(self, "auto_reconnect_var") else bool(settings_manager.get_setting("auto_reconnect", True))
-        settings_manager.set_setting("auto_reconnect", val)
-        settings_manager.set_setting("force_restart", val)
-        if hasattr(self, "force_restart_var"):
-            try:
-                self.force_restart_var.set(val)
-            except Exception:
-                pass
-        if not val:
-            for inst in self.instances:
-                inst._cancel_reconnect()
-        self.save_all()
-
-    def _on_force_restart_toggled(self):
-        self._on_options_auto_reconnect_toggled()
 
     # ── Proxies Tab & Pagination ──────────────────────────────
-    def _build_proxies_tab(self):
-        bg = C["bg"]
-        px = 10
 
-        # Pagination Bar
-        self.pagination_bar = tk.Frame(self.proxies_frame, bg=C["surface"], height=38)
-        self.pagination_bar.pack(fill=tk.X)
-
-        self.prev_page_btn = tk.Button(
-            self.pagination_bar, text=t("pagination_prev"), font=("Segoe UI", 9, "bold"),
-            bg=C["overlay"], fg=C["text"], activebackground=C["hover"], relief=tk.FLAT,
-            padx=10, pady=2, command=self._prev_page,
-        )
-        self.prev_page_btn.pack(side=tk.LEFT, padx=(10, 6), pady=6)
-
-        self.page_info_label = tk.Label(
-            self.pagination_bar, text="", font=("Segoe UI", 9, "bold"), fg=C["text"], bg=C["surface"],
-        )
-        self.page_info_label.pack(side=tk.LEFT, padx=8)
-
-        self.next_page_btn = tk.Button(
-            self.pagination_bar, text=t("pagination_next"), font=("Segoe UI", 9, "bold"),
-            bg=C["overlay"], fg=C["text"], activebackground=C["hover"], relief=tk.FLAT,
-            padx=10, pady=2, command=self._next_page,
-        )
-        self.next_page_btn.pack(side=tk.LEFT, padx=6, pady=6)
-
-        # Sub-notebook for the 10 instances of the current page
-        self.sub_notebook = ttk.Notebook(self.proxies_frame)
-        self.sub_notebook.pack(fill=tk.BOTH, expand=True, padx=px, pady=(6, 10))
-
-        self.refresh_current_page_tabs()
-
-    def _prev_page(self):
-        if self.current_page > 0:
-            self.current_page -= 1
-            self.refresh_current_page_tabs()
-
-    def _next_page(self):
-        total_pages = max(1, (len(self.instances) + PAGE_SIZE - 1) // PAGE_SIZE)
-        if self.current_page < total_pages - 1:
-            self.current_page += 1
-            self.refresh_current_page_tabs()
-
-    def _open_tab_instance(self) -> Optional["ProxyInstance"]:
-        """The proxy whose tab is open on the Proxies page now (None: no tab / not built)."""
-        shown = getattr(self, "_page_tab_instances", None) or []
-        try:
-            idx = self.sub_notebook.index("current")
-        except (AttributeError, tk.TclError):
-            return None
-        return shown[idx] if 0 <= idx < len(shown) else None
 
     def refresh_current_page_tabs(self, follow: Optional["ProxyInstance"] = None):
-        """Render the 10 instance tabs for the current page.
-
-        The tabs are rebuilt (forget + add), after which ttk.Notebook would select the first one: every save of a
-        proxy's settings threw the user back to tab 1 (04.11.2026). The open proxy stays open: `follow` (or the
-        proxy open before the rebuild, when it is still on this page) is selected again. `follow` also brings
-        its page up - a proxy whose order # moved it to another page is followed there."""
-        if not hasattr(self, "sub_notebook"):
-            # Not built yet: it renders its tabs itself when first opened
-            return
-        keep = follow or self._open_tab_instance()
+        """Headless no-op (keeps pagination index valid when called by host_web/proxies)."""
         if follow is not None and follow in self.instances:
             self.current_page = self.instances.index(follow) // PAGE_SIZE
-        for tab_id in self.sub_notebook.tabs():
-            self.sub_notebook.forget(tab_id)
-
-        total_inst = len(self.instances)
-        total_pages = max(1, (total_inst + PAGE_SIZE - 1) // PAGE_SIZE)
-        if self.current_page >= total_pages:
-            self.current_page = total_pages - 1
-
-        start_idx = self.current_page * PAGE_SIZE
-        end_idx = min(start_idx + PAGE_SIZE, total_inst)
-        self._page_tab_instances = list(self.instances[start_idx:end_idx])
-
-        self.page_info_label.config(
-            text=t("pagination_info", page=self.current_page + 1, pages=total_pages, start=start_idx + 1 if total_inst else 0, end=end_idx, total=total_inst)
-        )
-        self.prev_page_btn.config(state=tk.NORMAL if self.current_page > 0 else tk.DISABLED)
-        self.next_page_btn.config(state=tk.NORMAL if self.current_page < total_pages - 1 else tk.DISABLED)
-
-        for i in range(start_idx, end_idx):
-            inst = self.instances[i]
-            frame = inst.build_tab_ui(self.sub_notebook)
-            _, port = inst.get_listen()
-            name = inst.get_display_name()
-            order_str = format_order(inst.get_order())
-            flag = inst.geo_info.get("flag", "🌐")
-            tab_label = f" {flag} #{order_str} {name[:12]}:{port} "
-            self.sub_notebook.add(frame, text=tab_label)
-        if keep in self._page_tab_instances:
-            self.sub_notebook.select(self._page_tab_instances.index(keep))
 
     # ── Options Tab (NEW) ─────────────────────────────────────
-    def _build_options_tab(self):
-        bg = C["bg"]
-        px = 16
-
-        opt_canvas = tk.Canvas(self.options_frame, bg=bg, highlightthickness=0)
-        opt_canvas.is_scroll_host = True      # content scrolls vertically (layout audit)
-        opt_scrollbar = ttk.Scrollbar(self.options_frame, orient="vertical", command=opt_canvas.yview)
-        opt_content = tk.Frame(opt_canvas, bg=bg)
-
-        opt_content.bind("<Configure>", lambda e: opt_canvas.configure(scrollregion=opt_canvas.bbox("all")))
-        self.opt_canvas_window = opt_canvas.create_window((0, 0), window=opt_content, anchor="nw")
-        def _on_opt_canvas_configure(e):
-            opt_canvas.itemconfig(self.opt_canvas_window, width=e.width)
-        opt_canvas.bind("<Configure>", _on_opt_canvas_configure)
-        opt_canvas.configure(yscrollcommand=opt_scrollbar.set)
-
-        def _on_opt_mousewheel(event):
-            try:
-                delta = int(-1 * (event.delta / 120)) if event.delta else 0
-                if delta != 0:
-                    opt_canvas.yview_scroll(delta, "units")
-            except Exception:
-                pass
-
-        def _bind_opt_wheel(e):
-            opt_canvas.bind_all("<MouseWheel>", _on_opt_mousewheel)
-
-        def _unbind_opt_wheel(e):
-            opt_canvas.unbind_all("<MouseWheel>")
-
-        opt_canvas.bind("<Enter>", _bind_opt_wheel)
-        opt_canvas.bind("<Leave>", _unbind_opt_wheel)
-        opt_content.bind("<Enter>", _bind_opt_wheel)
-        opt_content.bind("<Leave>", _unbind_opt_wheel)
-
-        opt_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=px, pady=10)
-        opt_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-
-        tk.Label(opt_content, text=t("options_title"), font=("Segoe UI", 12, "bold"), fg=C["text"], bg=bg).pack(anchor="w", pady=(0, 2))
-        tk.Label(opt_content, text=t("options_subtitle"), font=("Segoe UI", 9), fg=C["subtext"], bg=bg).pack(anchor="w", pady=(0, 14))
-
-        # 0.3. Window layout: five classic proportions, current layout, proportion range
-        card_layout = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        card_layout.pack(fill=tk.X, pady=6, padx=2)
-        family = ui_font(self).cget("family")
-        tk.Label(card_layout, text=f"  {t('opt_layout_title')}", font=(family, 10, "bold"),
-                 fg=C["text"], bg=C["card"]).pack(anchor="w", padx=12, pady=(10, 2))
-        self.layout_desc_lbl = tk.Label(card_layout, text=t("opt_layout_desc"), font=(family, 8), fg=C["subtext"],
-                                        bg=C["card"], wraplength=700, justify=tk.LEFT)
-        self.layout_desc_lbl.pack(anchor="w", padx=36, pady=(0, 6))
-        self.layout_presets_frame = tk.Frame(card_layout, bg=C["card"])
-        self.layout_presets_frame.pack(fill=tk.X, padx=36, pady=(2, 4))
-        self.layout_preset_buttons = []
-        for n, lay in enumerate(responsive.LAYOUTS, start=1):
-            b = MacButton(self.layout_presets_frame, text=f"{t(lay.title_key)}  ·  {lay.preset[0]}×{lay.preset[1]}",
-                          variant="secondary", command=lambda k=lay.key: self.apply_layout_preset(k),
-                          font=ui_font(self, 9, False))
-            self.layout_preset_buttons.append(b)
-        self.layout_status_lbl = tk.Label(card_layout, text="", font=(family, 9, "bold"), fg=C["blue"], bg=C["card"])
-        self.layout_status_lbl.pack(anchor="w", padx=36, pady=(2, 2))
-        self.aspect_lock_var = tk.BooleanVar(value=bool(settings_manager.get_setting("window_aspect_lock", True)))
-
-        def _on_aspect_toggle():
-            settings_manager.set_setting("window_aspect_lock", bool(self.aspect_lock_var.get()))
-            self._apply_aspect_lock(bool(self.aspect_lock_var.get()))
-
-        tk.Checkbutton(card_layout, text=f"  {t('opt_layout_aspect')}", variable=self.aspect_lock_var,
-                       font=(family, 9), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
-                       activebackground=C["card"], activeforeground=C["blue"], command=_on_aspect_toggle,
-                       wraplength=640, justify=tk.LEFT).pack(anchor="w", padx=32, pady=(0, 10))
-
-        responsive.Flow(self.layout_presets_frame, left=self.layout_preset_buttons,
-                        gap=int(6 * self._ui_scale()))
-
-        # 0.4. View: GUI profiles (SystemProfile) pinned above the list / groups / WorkSpace views (17)
-        card_view = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        card_view.pack(fill=tk.X, pady=6, padx=2)
-        tk.Label(card_view, text=f"  🖼 {t('opt_view_title')}", font=(family, 10, "bold"),
-                 fg=C["text"], bg=C["card"]).pack(anchor="w", padx=12, pady=(10, 2))
-        self.sp_pin_top_var = tk.BooleanVar(value=bool(settings_manager.get_setting(SP_PIN_TOP_KEY, True)))
-        tk.Checkbutton(card_view, text=f"  {t('opt_sp_pin_top')}", variable=self.sp_pin_top_var,
-                       font=(family, 9), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
-                       activebackground=C["card"], activeforeground=C["blue"],
-                       command=self._on_pin_top_toggled, wraplength=640, justify=tk.LEFT,
-                       ).pack(anchor="w", padx=32, pady=(0, 2))
-        tk.Label(card_view, text=t("opt_sp_pin_top_desc"), font=(family, 8), fg=C["subtext"], bg=C["card"],
-                 wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 10))
-
-        # 0.45. On-Bridge via chains (stage 2): move the classic On-Bridge proxies to their service chains
-        card_onbridge = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        card_onbridge.pack(fill=tk.X, pady=6, padx=2)
-        tk.Label(card_onbridge, text=f"  ⛓ {t('opt_onbridge_title')}", font=(family, 10, "bold"),
-                 fg=C["text"], bg=C["card"]).pack(anchor="w", padx=12, pady=(10, 2))
-        tk.Label(card_onbridge, text=t("opt_onbridge_desc"), font=(family, 8), fg=C["subtext"], bg=C["card"],
-                 wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 6))
-        self.onbridge_migrate_btn = MacButton(card_onbridge, text=f"⛓ {t('onbridge_migrate_menu')}",
-                                              variant="secondary", command=self._onbridge_migrate_flow,
-                                              font=ui_font(self, 9, False))
-        self.onbridge_migrate_btn.pack(anchor="w", padx=36, pady=(0, 6))
-        # SystemProfile chains never through Russian / Belarusian IPs (on by default; off only after a warning)
-        self.chains_geo_block_var = tk.BooleanVar(value=VlessApp._chains_geo_block_on(self))
-        tk.Checkbutton(card_onbridge, text=t("opt_sp_geo_block"), variable=self.chains_geo_block_var,
-                       font=(family, 9, "bold"), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
-                       activebackground=C["card"], activeforeground=C["blue"], wraplength=640, justify=tk.LEFT,
-                       command=lambda: VlessApp._on_chains_geo_block_toggled(self)).pack(anchor="w", padx=32, pady=(0, 2))
-        tk.Label(card_onbridge, text=t("opt_sp_geo_block_desc"), font=(family, 8), fg=C["subtext"], bg=C["card"],
-                 wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 10))
-
-        # 0.5. Start port for new proxies (manual "Add" and subscriptions)
-        card_port = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        card_port.pack(fill=tk.X, pady=6, padx=2)
-
-        port_row = tk.Frame(card_port, bg=C["card"])
-        port_row.pack(fill=tk.X, padx=12, pady=(10, 2))
-        tk.Label(
-            port_row, text=f"  {t('opt_start_port_title')}", font=("Segoe UI", 10, "bold"), fg=C["text"], bg=C["card"],
-        ).pack(side=tk.LEFT)
-        self.start_port_var = tk.StringVar(value=str(subscriptions.get_start_port()))
-        start_port_entry = tk.Entry(
-            port_row, textvariable=self.start_port_var, font=("Consolas", 10), width=7, justify=tk.CENTER,
-            bg=C["overlay"], fg=C["text"], insertbackground=C["text"], relief=tk.FLAT,
-        )
-        start_port_entry.pack(side=tk.LEFT, padx=(8, 6), ipady=2)
-        start_port_entry.bind("<Return>", lambda e: self._save_start_port())
-        tk.Button(
-            port_row, text=t("btn_save_start_port"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
-            relief=tk.FLAT, padx=10, pady=2, cursor="hand2", command=self._save_start_port,
-        ).pack(side=tk.LEFT)
-        self.start_port_status = tk.Label(port_row, text="", font=("Segoe UI", 8, "bold"), fg=C["green"], bg=C["card"])
-        self.start_port_status.pack(side=tk.LEFT, padx=(8, 0))
-        tk.Label(
-            card_port, text=t("opt_start_port_desc", min=subscriptions.MIN_START_PORT, max=subscriptions.MAX_START_PORT),
-            font=("Segoe UI", 8), fg=C["subtext"], bg=C["card"], wraplength=700, justify=tk.LEFT,
-        ).pack(anchor="w", padx=36, pady=(0, 10))
-
-        # 1. Force Port Takeover
-        card1 = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        card1.pack(fill=tk.X, pady=6, padx=2)
-
-        self.force_port_var = tk.BooleanVar(value=settings_manager.get_setting("force_port_takeover", True))
-        cb1 = tk.Checkbutton(
-            card1, text=f"  {t('opt_force_port_takeover_title')}", variable=self.force_port_var,
-            font=("Segoe UI", 10, "bold"), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
-            activebackground=C["card"], activeforeground=C["blue"],
-            command=lambda: settings_manager.set_setting("force_port_takeover", self.force_port_var.get()),
-        )
-        cb1.pack(anchor="w", padx=12, pady=(10, 2))
-        tk.Label(
-            card1, text=t("opt_force_port_takeover_desc"), font=("Segoe UI", 8),
-            fg=C["subtext"], bg=C["card"], wraplength=700, justify=tk.LEFT,
-        ).pack(anchor="w", padx=36, pady=(0, 10))
-
-        # 2. Launch with Windows
-        card2 = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        card2.pack(fill=tk.X, pady=6, padx=2)
-
-        self.launch_at_startup_var = tk.BooleanVar(value=settings_manager.get_setting("launch_at_startup", False))
-        cb2 = tk.Checkbutton(
-            card2, text=f"  {t('opt_launch_at_startup_title')}", variable=self.launch_at_startup_var,
-            font=("Segoe UI", 10, "bold"), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
-            activebackground=C["card"], activeforeground=C["blue"],
-            command=lambda: self._set_launch_at_startup(self.launch_at_startup_var.get()),
-        )
-        cb2.pack(anchor="w", padx=12, pady=(10, 2))
-        if not autostart.is_supported():
-            cb2.config(state=tk.DISABLED)
-        tk.Label(
-            card2, text=t("opt_launch_at_startup_desc"), font=("Segoe UI", 8),
-            fg=C["subtext"], bg=C["card"], wraplength=700, justify=tk.LEFT,
-        ).pack(anchor="w", padx=36, pady=(0, 10))
-
-        # 3. Start in Tray
-        card3 = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        card3.pack(fill=tk.X, pady=6, padx=2)
-
-        self.start_tray_var = tk.BooleanVar(value=settings_manager.get_setting("start_minimized_tray", True))
-        cb3 = tk.Checkbutton(
-            card3, text=f"  {t('opt_start_minimized_tray_title')}", variable=self.start_tray_var,
-            font=("Segoe UI", 10, "bold"), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
-            activebackground=C["card"], activeforeground=C["blue"],
-            command=lambda: self._set_start_minimized_tray(self.start_tray_var.get()),
-        )
-        cb3.pack(anchor="w", padx=12, pady=(10, 2))
-        tk.Label(
-            card3, text=t("opt_start_minimized_tray_desc"), font=("Segoe UI", 8),
-            fg=C["subtext"], bg=C["card"], wraplength=700, justify=tk.LEFT,
-        ).pack(anchor="w", padx=36, pady=(0, 10))
-
-        # 3a. Open the new interface (web view) by default (SPEC main 15, host_web/launch.py)
-        from host_web import launch as _web_launch
-        card3a = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        card3a.pack(fill=tk.X, pady=6, padx=2)
-        self.webui_default_var = tk.BooleanVar(value=_web_launch.wants_web())
-        tk.Checkbutton(
-            card3a, text=f"  {_web_launch.text('opt_title')}", variable=self.webui_default_var,
-            font=("Segoe UI", 10, "bold"), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
-            activebackground=C["card"], activeforeground=C["blue"],
-            command=lambda: self._set_webui_default(self.webui_default_var.get()),
-        ).pack(anchor="w", padx=12, pady=(10, 2))
-        tk.Label(
-            card3a, text=_web_launch.text("opt_desc"), font=("Segoe UI", 8),
-            fg=C["subtext"], bg=C["card"], wraplength=700, justify=tk.LEFT,
-        ).pack(anchor="w", padx=36, pady=(0, 10))
-
-        # 4. Auto-Reconnect on Failure (Watchdog)
-        card4 = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        card4.pack(fill=tk.X, pady=6, padx=2)
-
-        tk.Label(
-            card4, text=f"  {t('opt_watcher_intervals_title')}", font=("Segoe UI", 10, "bold"),
-            fg=C["text"], bg=C["card"],
-        ).pack(anchor="w", padx=12, pady=(10, 2))
-        tk.Label(
-            card4, text=t("opt_watcher_intervals_desc"), font=("Segoe UI", 8),
-            fg=C["subtext"], bg=C["card"], wraplength=700, justify=tk.LEFT,
-        ).pack(anchor="w", padx=36, pady=(0, 6))
-
-        # Reconnect intervals row
-        int_row = tk.Frame(card4, bg=C["card"])
-        int_row.pack(fill=tk.X, padx=36, pady=(2, 4))
-
-        tk.Label(
-            int_row, text=t("opt_reconnect_intervals_lbl"), font=("Segoe UI", 9, "bold"),
-            fg=C["text"], bg=C["card"]
-        ).pack(side=tk.LEFT, padx=(0, 8))
-
-        curr_intervals = settings_manager.get_setting("reconnect_intervals", settings_manager.DEFAULT_RECONNECT_INTERVALS)
-        self.intervals_entry = tk.Entry(
-            int_row, font=("Consolas", 10), width=32,
-            bg=C["overlay"], fg=C["text"], insertbackground=C["text"],
-            relief=tk.FLAT, borderwidth=4,
-        )
-        self.intervals_entry.pack(side=tk.LEFT, padx=(0, 8))
-        self.intervals_entry.insert(0, str(curr_intervals))
-        attach_clipboard_and_context_menu(self.intervals_entry)
-
-        def _on_intervals_change(event=None):
-            val = self.intervals_entry.get().strip()
-            settings_manager.set_setting("reconnect_intervals", val)
-
-        self.intervals_entry.bind("<KeyRelease>", _on_intervals_change)
-
-        def _reset_intervals():
-            self.intervals_entry.delete(0, tk.END)
-            self.intervals_entry.insert(0, settings_manager.DEFAULT_RECONNECT_INTERVALS)
-            settings_manager.set_setting("reconnect_intervals", settings_manager.DEFAULT_RECONNECT_INTERVALS)
-
-        reset_btn = tk.Button(
-            int_row, text=t("btn_reset_intervals"), font=("Segoe UI", 8, "bold"),
-            bg=C["overlay"], fg=C["yellow"], activebackground=C["hover"], relief=tk.FLAT,
-            padx=8, pady=2, command=_reset_intervals,
-        )
-        reset_btn.pack(side=tk.LEFT)
-
-        tk.Label(
-            card4, text=t("opt_reconnect_intervals_desc"), font=("Segoe UI", 8),
-            fg=C["muted"], bg=C["card"], wraplength=700, justify=tk.LEFT,
-        ).pack(anchor="w", padx=36, pady=(0, 10))
-
-        # 4.5. Watcher Auto-Rotation: size of the rotation set (auto_rotation.py)
-        card_ar = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        card_ar.pack(fill=tk.X, pady=6, padx=2)
-        tk.Label(card_ar, text=f"  ⟳ {t('opt_auto_rotation_title')}", font=("Segoe UI", 10, "bold"),
-                 fg=C["text"], bg=C["card"]).pack(anchor="w", padx=12, pady=(10, 2))
-        tk.Label(card_ar, text=t("opt_auto_rotation_desc"), font=("Segoe UI", 8), fg=C["subtext"], bg=C["card"],
-                 wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=36, pady=(0, 6))
-        ar_row = tk.Frame(card_ar, bg=C["card"])
-        ar_row.pack(fill=tk.X, padx=36, pady=(2, 10))
-        self.auto_rotation_spins = {}
-        for kind, label in (("vless", "opt_auto_rotation_vless"), ("awg", "opt_auto_rotation_awg")):
-            tk.Label(ar_row, text=t(label), font=("Segoe UI", 9, "bold"), fg=C["text"], bg=C["card"]
-                     ).pack(side=tk.LEFT, padx=(0, 6))
-            var = tk.StringVar(value=str(auto_rotation.get_count(kind)))
-
-            def _save_count(*_a, k=kind, v=var):
-                if v.get().strip().isdigit():
-                    auto_rotation.set_count(k, v.get())
-
-            var.trace_add("write", _save_count)
-            spin = tk.Spinbox(ar_row, from_=0, to=auto_rotation.MAX_COUNT, textvariable=var, width=5,
-                              font=("Consolas", 10), justify=tk.CENTER, bg=C["overlay"], fg=C["text"],
-                              buttonbackground=C["overlay"], insertbackground=C["text"], relief=tk.FLAT)
-            spin.pack(side=tk.LEFT, padx=(0, 18), ipady=2)
-            self.auto_rotation_spins[kind] = spin
-
-        # 5. TelegramProxy Virtual Socket Port
-        card5 = tk.Frame(opt_content, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        card5.pack(fill=tk.X, pady=6, padx=2)
-
-        tk.Label(
-            card5, text=f"✈️  {t('opt_tg_proxy_port_title')}",
-            font=("Segoe UI", 10, "bold"), fg=C["text"], bg=C["card"],
-        ).pack(anchor="w", padx=12, pady=(10, 2))
-
-        tk.Label(
-            card5, text=t("opt_tg_proxy_port_desc"), font=("Segoe UI", 8),
-            fg=C["subtext"], bg=C["card"], wraplength=700, justify=tk.LEFT,
-        ).pack(anchor="w", padx=36, pady=(0, 6))
-
-        tg_port_row = tk.Frame(card5, bg=C["card"])
-        tg_port_row.pack(fill=tk.X, padx=36, pady=(2, 10))
-
-        tk.Label(
-            tg_port_row, text=t("opt_tg_proxy_port_lbl"), font=("Segoe UI", 9, "bold"),
-            fg=C["text"], bg=C["card"],
-        ).pack(side=tk.LEFT, padx=(0, 8))
-
-        curr_tg_port = settings_manager.get_telegram_proxy_port()
-        self.tg_port_entry = tk.Entry(
-            tg_port_row, font=("Consolas", 10), width=12,
-            bg=C["overlay"], fg=C["text"], insertbackground=C["text"],
-            relief=tk.FLAT, borderwidth=4,
-        )
-        self.tg_port_entry.pack(side=tk.LEFT, padx=(0, 8))
-        self.tg_port_entry.insert(0, str(curr_tg_port))
-        attach_clipboard_and_context_menu(self.tg_port_entry)
-
-        def _apply_typed_port(event=None):
-            self._tg_port_job = None
-            self.apply_telegram_port(self.tg_port_entry.get())
-
-        def _on_tg_port_typing(event=None):
-            # applied when typing pauses, not on every key: "9910" must not go through 9, 99, 991
-            if event is not None and event.keysym in ("Return", "KP_Enter", "Tab"):
-                return
-            job = getattr(self, "_tg_port_job", None)
-            if job:
-                try:
-                    self.after_cancel(job)
-                except Exception:
-                    pass
-            self._tg_port_job = self.after(TG_PORT_APPLY_DELAY_MS, _apply_typed_port)
-
-        self.tg_port_entry.bind("<KeyRelease>", _on_tg_port_typing)
-        self.tg_port_entry.bind("<Return>", _apply_typed_port)
-        self.tg_port_entry.bind("<KP_Enter>", _apply_typed_port)
-        self.tg_port_entry.bind("<FocusOut>", _apply_typed_port)
-
-        def _reset_tg_port():
-            self.tg_port_entry.delete(0, tk.END)
-            self.tg_port_entry.insert(0, str(settings_manager.DEFAULT_TELEGRAM_PROXY_PORT))
-            self.apply_telegram_port(settings_manager.DEFAULT_TELEGRAM_PROXY_PORT)
-
-        reset_tg_btn = tk.Button(
-            tg_port_row, text=t("btn_reset_tg_port"), font=("Segoe UI", 8, "bold"),
-            bg=C["overlay"], fg=C["peach"], activebackground=C["hover"], relief=tk.FLAT,
-            padx=8, pady=2, command=_reset_tg_port,
-        )
-        reset_tg_btn.pack(side=tk.LEFT)
-
-        self.tg_port_status = tk.Label(tg_port_row, text="", font=("Segoe UI", 8, "bold"), fg=C["green"], bg=C["card"])
-        self.tg_port_status.pack(side=tk.LEFT, padx=(10, 0))
-
-        tg_link_row = tk.Frame(card5, bg=C["card"])
-        tg_link_row.pack(fill=tk.X, padx=36, pady=(0, 10))
-        size = max(16, int(round(16 * float(self.winfo_fpixels("1i")) / 96.0)))
-        self._tg_icon_options = telegram_photo(self, size)
-        self.tg_link_options_button = tk.Button(
-            tg_link_row, image=self._tg_icon_options, compound=tk.LEFT,
-            text=f"  {t('btn_copy_tg_link_options')}" if self._tg_icon_options else f"✈  {t('btn_copy_tg_link_options')}",
-            font=("Segoe UI", 9, "bold"), bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
-            relief=tk.FLAT, padx=10, pady=3, cursor="hand2", command=self._copy_tg_proxy_link,
-        )
-        self.tg_link_options_button.pack(side=tk.LEFT)
-
-        # Footer note
-        tk.Label(
-            opt_content, text=t("opt_saved_hint"), font=("Segoe UI", 9, "bold"),
-            fg=C["green"], bg=bg,
-        ).pack(anchor="w", pady=(14, 4), padx=4)
 
     # ── Backup & Security Tab ─────────────────────────────────
-    def _build_backup_tab(self):
-        bg = C["bg"]
-        px = 16
 
-        b_canvas = tk.Canvas(self.backup_frame, bg=bg, highlightthickness=0)
-        b_scrollbar = ttk.Scrollbar(self.backup_frame, orient="vertical", command=b_canvas.yview)
-        b_content = tk.Frame(b_canvas, bg=bg)
-
-        b_content.bind("<Configure>", lambda e: b_canvas.configure(scrollregion=b_canvas.bbox("all")))
-        _b_canvas_win = b_canvas.create_window((0, 0), window=b_content, anchor="nw")
-        # content follows the window width (a fixed 760 px was a 380 px column at 200% scaling)
-        b_canvas.bind("<Configure>", lambda e, c=b_canvas, w=_b_canvas_win: c.itemconfig(w, width=e.width), add="+")
-        b_canvas.is_scroll_host = True
-        b_canvas.configure(yscrollcommand=b_scrollbar.set)
-
-        b_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=px, pady=10)
-        b_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-
-        tk.Label(b_content, text=t("backup_title"), font=("Segoe UI", 12, "bold"), fg=C["text"], bg=bg).pack(anchor="w", pady=(0, 2))
-        tk.Label(b_content, text=t("backup_subtitle"), font=("Segoe UI", 9), fg=C["subtext"], bg=bg).pack(anchor="w", pady=(0, 10))
-
-        # 1. Master Password Section
-        sec1 = tk.LabelFrame(b_content, text=f"  {t('master_pwd_title')}  ", font=("Segoe UI", 9, "bold"), fg=C["blue"], bg=C["card"], relief=tk.GROOVE)
-        sec1.pack(fill=tk.X, pady=6, padx=2)
-
-        tk.Label(sec1, text=t("master_pwd_desc"), font=("Segoe UI", 8), fg=C["subtext"], bg=C["card"], wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=10, pady=4)
-
-        pwd_row = tk.Frame(sec1, bg=C["card"])
-        pwd_row.pack(fill=tk.X, padx=10, pady=6)
-
-        tk.Label(pwd_row, text=t("lbl_master_pwd"), font=("Segoe UI", 9), fg=C["text"], bg=C["card"]).pack(side=tk.LEFT, padx=(0, 6))
-
-        self.backup_pwd_entry = tk.Entry(
-            pwd_row, font=("Consolas", 10), width=28, bg=C["overlay"], fg=C["text"],
-            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4, show="•"
-        )
-        self.backup_pwd_entry.pack(side=tk.LEFT, padx=(0, 6))
-        saved_pwd = backup_manager.load_backup_password()
-        if saved_pwd:
-            self.backup_pwd_entry.insert(0, saved_pwd)
-
-        self._backup_pwd_visible = False
-        self.eye_pwd_btn = tk.Button(
-            pwd_row, text="👁️", font=("Segoe UI", 9), bg=C["overlay"], fg=C["text"],
-            relief=tk.FLAT, padx=6, pady=2, command=self._toggle_backup_pwd_visibility,
-        )
-        self.eye_pwd_btn.pack(side=tk.LEFT, padx=(0, 8))
-
-        save_pwd_btn = tk.Button(
-            pwd_row, text=t("btn_save_pwd"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"], relief=tk.FLAT, padx=10, pady=2,
-            command=self._save_master_pwd,
-        )
-        save_pwd_btn.pack(side=tk.LEFT)
-
-        fp_row = tk.Frame(sec1, bg=C["card"])
-        fp_row.pack(fill=tk.X, padx=10, pady=(0, 8))
-
-        tk.Label(fp_row, text=t("lbl_pwd_fingerprint"), font=("Segoe UI", 8), fg=C["muted"], bg=C["card"]).pack(side=tk.LEFT, padx=(0, 6))
-        self.fp_label = tk.Label(
-            fp_row, text=backup_manager.compute_password_fingerprint(saved_pwd) or "—",
-            font=("Consolas", 9, "bold"), fg=C["green"] if saved_pwd else C["muted"], bg=C["card"]
-        )
-        self.fp_label.pack(side=tk.LEFT)
-
-        self.backup_pwd_entry.bind("<KeyRelease>", lambda e: self._on_pwd_key())
-
-        # 2. Backup Folder & Auto-Backup Settings
-        sec2 = tk.LabelFrame(b_content, text=f"  {t('lbl_backup_folder')} & {t('lbl_auto_backup')}  ", font=("Segoe UI", 9, "bold"), fg=C["blue"], bg=C["card"], relief=tk.GROOVE)
-        sec2.pack(fill=tk.X, pady=6, padx=2)
-
-        # Directory selection row
-        dir_row = tk.Frame(sec2, bg=C["card"])
-        dir_row.pack(fill=tk.X, padx=10, pady=(8, 4))
-
-        tk.Label(dir_row, text=t("lbl_backup_folder"), font=("Segoe UI", 9, "bold"), fg=C["text"], bg=C["card"]).pack(side=tk.LEFT, padx=(0, 6))
-
-        curr_b_dir = str(backup_manager.get_backup_dir())
-        self.backup_dir_entry = tk.Entry(
-            dir_row, font=("Consolas", 9), bg=C["overlay"], fg=C["text"],
-            insertbackground=C["text"], relief=tk.FLAT, borderwidth=4,
-        )
-        self.backup_dir_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
-        self.backup_dir_entry.insert(0, curr_b_dir)
-        attach_clipboard_and_context_menu(self.backup_dir_entry)
-
-        browse_btn = tk.Button(
-            dir_row, text=t("btn_browse_folder"), font=("Segoe UI", 8, "bold"),
-            bg=C["overlay"], fg=C["text"], activebackground=C["hover"], relief=tk.FLAT, padx=10, pady=2,
-            command=self._choose_backup_dir,
-        )
-        browse_btn.pack(side=tk.RIGHT)
-
-        # Auto-backup toggle & interval
-        auto_b_row = tk.Frame(sec2, bg=C["card"])
-        auto_b_row.pack(fill=tk.X, padx=10, pady=(4, 2))
-
-        self.auto_backup_var = tk.BooleanVar(value=settings_manager.get_setting("auto_backup_enabled", False))
-        cb_ab = tk.Checkbutton(
-            auto_b_row, text=f"  {t('lbl_auto_backup')}", variable=self.auto_backup_var,
-            font=("Segoe UI", 9, "bold"), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
-            activebackground=C["card"], activeforeground=C["blue"],
-            command=lambda: settings_manager.set_setting("auto_backup_enabled", self.auto_backup_var.get()),
-        )
-        cb_ab.pack(side=tk.LEFT)
-
-        # Hours interval input
-        int_frame = tk.Frame(auto_b_row, bg=C["card"])
-        int_frame.pack(side=tk.LEFT, padx=(16, 0))
-
-        tk.Label(int_frame, text=t("lbl_backup_interval"), font=("Segoe UI", 8, "bold"), fg=C["subtext"], bg=C["card"]).pack(side=tk.LEFT, padx=(0, 4))
-        self.backup_interval_entry = tk.Entry(
-            int_frame, font=("Consolas", 9), width=5, bg=C["overlay"], fg=C["text"],
-            insertbackground=C["text"], relief=tk.FLAT, borderwidth=3,
-        )
-        self.backup_interval_entry.pack(side=tk.LEFT, padx=(0, 10))
-        self.backup_interval_entry.insert(0, str(settings_manager.get_setting("backup_interval_hours", 24)))
-        self.backup_interval_entry.bind(
-            "<KeyRelease>",
-            lambda e: settings_manager.set_setting("backup_interval_hours", self.backup_interval_entry.get().strip() or "24")
-        )
-
-        last_b_time = settings_manager.get_setting("last_backup_time", "-")
-        self.last_backup_time_lbl = tk.Label(
-            auto_b_row, text=t("lbl_last_backup_time", time=last_b_time),
-            font=("Segoe UI", 8), fg=C["green"] if last_b_time != "-" else C["muted"], bg=C["card"]
-        )
-        self.last_backup_time_lbl.pack(side=tk.LEFT, padx=6)
-
-        tk.Label(
-            sec2, text=t("lbl_auto_backup_desc"), font=("Segoe UI", 8),
-            fg=C["subtext"], bg=C["card"], wraplength=700, justify=tk.LEFT,
-        ).pack(anchor="w", padx=32, pady=(0, 6))
-
-        # Action buttons row
-        btn_action_row = tk.Frame(sec2, bg=C["card"])
-        btn_action_row.pack(anchor="w", padx=10, pady=(4, 10))
-
-        tk.Button(
-            btn_action_row, text=t("btn_export_hbak"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["green"], activebackground=MAC["dark_btn_hi"], activeforeground=C["green"], highlightthickness=1, highlightbackground=C["green"], highlightcolor=C["green"], relief=tk.FLAT, padx=14, pady=4,
-            command=self._export_backup,
-        ).pack(side=tk.LEFT, padx=(0, 8))
-
-        tk.Button(
-            btn_action_row, text=t("btn_restore_hbak"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["yellow"], activebackground=MAC["dark_btn_hi"], activeforeground=C["yellow"], highlightthickness=1, highlightbackground=C["yellow"], highlightcolor=C["yellow"], relief=tk.FLAT, padx=14, pady=4,
-            command=self._restore_backup,
-        ).pack(side=tk.LEFT)
-
-        # 3. Available Snapshots in Folder Section
-        sec3 = tk.LabelFrame(b_content, text=f"  {t('lbl_available_backups')}  ", font=("Segoe UI", 9, "bold"), fg=C["green"], bg=C["card"], relief=tk.GROOVE)
-        sec3.pack(fill=tk.X, pady=6, padx=2)
-
-        sec3_top = tk.Frame(sec3, bg=C["card"])
-        sec3_top.pack(fill=tk.X, padx=10, pady=(6, 4))
-
-        tk.Label(sec3_top, text=t("lbl_available_backups"), font=("Segoe UI", 9, "bold"), fg=C["text"], bg=C["card"]).pack(side=tk.LEFT)
-        tk.Button(
-            sec3_top, text=t("btn_refresh_backups"), font=("Segoe UI", 8),
-            bg=C["overlay"], fg=C["text"], activebackground=C["hover"], relief=tk.FLAT, padx=8, pady=2,
-            command=self._render_available_backups,
-        ).pack(side=tk.RIGHT)
-
-        self.backup_list_container = tk.Frame(sec3, bg=C["card"])
-        self.backup_list_container.pack(fill=tk.X, padx=10, pady=(2, 8))
-
-        # 4. Danger Zone Section
-        sec4 = tk.LabelFrame(b_content, text=f"  {t('danger_title')}  ", font=("Segoe UI", 9, "bold"), fg=C["red"], bg=C["card"], relief=tk.GROOVE)
-        sec4.pack(fill=tk.X, pady=8, padx=2)
-
-        tk.Label(sec4, text=t("danger_desc"), font=("Segoe UI", 8), fg=C["red"], bg=C["card"], wraplength=700, justify=tk.LEFT).pack(anchor="w", padx=10, pady=4)
-
-        tk.Button(
-            sec4, text=t("btn_wipe_all"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["red"], activebackground=MAC["dark_btn_hi"], activeforeground=C["red"], highlightthickness=1, highlightbackground=C["red"], highlightcolor=C["red"], relief=tk.FLAT, padx=14, pady=4,
-            command=self._danger_wipe_all,
-        ).pack(anchor="w", padx=10, pady=(4, 10))
-
-        # Initial render of available backups
-        self._render_available_backups()
-
-    def _choose_backup_dir(self):
-        curr = self.backup_dir_entry.get().strip() or str(backup_manager.DEFAULT_BACKUP_DIR)
-        d = filedialog.askdirectory(initialdir=curr, title=t("lbl_backup_folder"))
-        if d:
-            backup_manager.set_backup_dir(d)
-            self.backup_dir_entry.delete(0, tk.END)
-            self.backup_dir_entry.insert(0, d)
-            self._render_available_backups()
 
     def _render_available_backups(self):
-        for w in self.backup_list_container.winfo_children():
-            w.destroy()
+        """Headless no-op: WebUI fetches backups via host_web/backup.py."""
+        return None
 
-        b_dir = self.backup_dir_entry.get().strip() if hasattr(self, "backup_dir_entry") else str(backup_manager.get_backup_dir())
-        backups = backup_manager.list_backups_in_dir(b_dir)
-
-        if not backups:
-            e_row = tk.Frame(self.backup_list_container, bg=C["card"])
-            e_row.pack(fill=tk.X, pady=12)
-            tk.Label(
-                e_row, text=t("empty_backups_list"),
-                font=("Segoe UI", 9), fg=C["subtext"], bg=C["card"]
-            ).pack()
-            return
-
-        for idx, b in enumerate(backups[:12]):
-            row_bg = C["card"] if idx % 2 == 0 else C["overlay"]
-            row = tk.Frame(self.backup_list_container, bg=row_bg, height=32)
-            row.pack(fill=tk.X, pady=1)
-
-            tk.Label(
-                row, text=f"📦 {b['filename']}", font=("Consolas", 9, "bold"),
-                fg=C["text"], bg=row_bg, anchor="w"
-            ).pack(side=tk.LEFT, padx=8)
-
-            tk.Label(
-                row, text=f"{b['size_kb']} KB", font=("Segoe UI", 8),
-                fg=C["subtext"], bg=row_bg, width=10, anchor="center"
-            ).pack(side=tk.LEFT, padx=4)
-
-            tk.Label(
-                row, text=b["modified"], font=("Segoe UI", 8),
-                fg=C["subtext"], bg=row_bg, width=18, anchor="w"
-            ).pack(side=tk.LEFT, padx=4)
-
-            btn_rest = tk.Button(
-                row, text=t("btn_restore_this"), font=("Segoe UI", 8, "bold"),
-                bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"],
-                relief=tk.FLAT, padx=8, pady=1,
-                command=lambda fp=b["filepath"]: self._restore_specific_backup(fp),
-            )
-            btn_rest.pack(side=tk.RIGHT, padx=8)
-
-    def _restore_specific_backup(self, filepath: str):
-        pwd = self.backup_pwd_entry.get().strip()
-        if not pwd:
-            pwd = simpledialog.askstring("vless2socks", t("lbl_master_pwd"), show="•")
-            if not pwd:
-                return
-
-        try:
-            count = backup_manager.restore_encrypted_backup(filepath, pwd)
-            self.stop_all()
-            self._load_saved_data()
-            self.current_page = 0
-            if hasattr(self, "force_restart_var"):
-                self.force_restart_var.set(settings_manager.get_setting("force_restart", True))
-            if hasattr(self, "auto_reconnect_var"):
-                self.auto_reconnect_var.set(settings_manager.get_setting("auto_reconnect", True))
-            if hasattr(self, "start_port_var"):
-                self.start_port_var.set(str(subscriptions.get_start_port()))
-            # Startup flags: checkboxes, tray menu and the Windows Run entry follow the backup
-            if hasattr(self, "start_tray_var"):
-                self.start_tray_var.set(bool(settings_manager.get_setting("start_minimized_tray", False)))
-            if hasattr(self, "webui_default_var"):
-                from host_web import launch as _web_launch
-                self.webui_default_var.set(_web_launch.wants_web())
-            if hasattr(self, "launch_at_startup_var"):
-                self.launch_at_startup_var.set(bool(settings_manager.get_setting("launch_at_startup", False)))
-            try:
-                autostart.sync_from_settings()
-            except Exception:
-                pass
-            self._tray_refresh_menu()
-            # The restored Telegram port is what the user had: never "migrate" it later,
-            # and move the running dispatcher to it now
-            settings_manager.set_setting("telegram_proxy_port_migrated", True)
-            restored_tg_port = settings_manager.get_telegram_proxy_port()
-            if hasattr(self, "tg_port_entry"):
-                try:
-                    self.tg_port_entry.delete(0, tk.END)
-                    self.tg_port_entry.insert(0, str(restored_tg_port))
-                except Exception:
-                    pass
-            self.apply_telegram_port(restored_tg_port)
-            # ...and its language
-            restored_lang = settings_manager.get_setting("language", get_current_language())
-            if restored_lang != get_current_language():
-                self.after_idle(lambda lang=restored_lang: self._apply_language(lang))
-            self.refresh_current_page_tabs()
-            self.on_groups_changed()  # restored settings.json brings its own groups
-            self._update_header_stats()
-            self._mod_event("backup_restored", {})    # the mods' files came back too: they re-read them
-            messagebox.showinfo("vless2socks", t("restore_success", count=count))
-        except Exception as e:
-            messagebox.showerror("vless2socks", f"{t('restore_bad_pwd')}\n({e})")
-
-    def _toggle_backup_pwd_visibility(self):
-        self._backup_pwd_visible = not self._backup_pwd_visible
-        if self._backup_pwd_visible:
-            self.backup_pwd_entry.config(show="")
-            self.eye_pwd_btn.config(text="🙈")
-        else:
-            self.backup_pwd_entry.config(show="•")
-            self.eye_pwd_btn.config(text="👁️")
-
-    def _on_pwd_key(self):
-        pwd = self.backup_pwd_entry.get().strip()
-        fp = backup_manager.compute_password_fingerprint(pwd)
-        self.fp_label.config(text=fp or "—", fg=C["green"] if fp else C["muted"])
-
-    def _save_master_pwd(self):
-        pwd = self.backup_pwd_entry.get().strip()
-        if not pwd:
-            messagebox.showwarning("vless2socks", t("pwd_empty_warning"))
-            return
-        backup_manager.save_backup_password(pwd)
-        self._on_pwd_key()
-        messagebox.showinfo("vless2socks", t("pwd_saved_msg"))
-
-    def _export_backup(self):
-        pwd = self.backup_pwd_entry.get().strip()
-        if not pwd:
-            pwd = simpledialog.askstring("vless2socks", t("lbl_master_pwd"), show="•")
-            if not pwd:
-                return
-
-        self.save_all()
-        target_dir = Path(self.backup_dir_entry.get().strip()) if hasattr(self, "backup_dir_entry") else backup_manager.get_backup_dir()
-        try:
-            out_file = backup_manager.export_encrypted_backup(pwd, dest_dir=target_dir)
-            self._render_available_backups()
-            if hasattr(self, "last_backup_time_lbl"):
-                now_str = time.strftime("%Y-%m-%d %H:%M:%S")
-                self.last_backup_time_lbl.config(text=t("lbl_last_backup_time", time=now_str), fg=C["green"])
-            messagebox.showinfo("vless2socks", t("export_success", path=str(out_file)))
-        except Exception as e:
-            messagebox.showerror("vless2socks", f"Export failed: {e}")
-
-    def _restore_backup(self):
-        curr_dir = self.backup_dir_entry.get().strip() if hasattr(self, "backup_dir_entry") else str(backup_manager.get_backup_dir())
-        path = filedialog.askopenfilename(
-            initialdir=curr_dir,
-            title=t("btn_restore_hbak"),
-            filetypes=[("Herdr / Vless Backup", "*.hbak"), ("All Files", "*.*")],
-        )
-        if not path:
-            return
-
-        self._restore_specific_backup(path)
-
-    def _danger_wipe_all(self):
-        if not messagebox.askyesno(t("danger_title"), t("danger_confirm_1")):
-            return
-
-        backup_manager.wipe_all_sensitive_data(stop_all_callback=self.stop_all)
-        self._load_saved_data()
-        self.current_page = 0
-        self.refresh_current_page_tabs()
-        self.refresh_overview()
-        self._update_header_stats()
-        self.backup_pwd_entry.delete(0, tk.END)
-        self.fp_label.config(text="—", fg=C["muted"])
-        self._render_available_backups()
-        messagebox.showinfo("vless2socks", t("danger_wiped_msg"))
 
     # ── WSL Isolation Guard Tab ──────────────────────────────
-    def _build_wsl_isolation_tab(self):
-        bg = C["bg"]
-        px = 16
 
-        w_canvas = tk.Canvas(self.wsl_iso_frame, bg=bg, highlightthickness=0)
-        w_scrollbar = ttk.Scrollbar(self.wsl_iso_frame, orient="vertical", command=w_canvas.yview)
-        w_content = tk.Frame(w_canvas, bg=bg)
-
-        w_content.bind("<Configure>", lambda e: w_canvas.configure(scrollregion=w_canvas.bbox("all")))
-        _w_canvas_win = w_canvas.create_window((0, 0), window=w_content, anchor="nw")
-        # content follows the window width (a fixed 760 px was a 380 px column at 200% scaling)
-        w_canvas.bind("<Configure>", lambda e, c=w_canvas, w=_w_canvas_win: c.itemconfig(w, width=e.width), add="+")
-        w_canvas.is_scroll_host = True
-        w_canvas.configure(yscrollcommand=w_scrollbar.set)
-
-        w_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=px, pady=10)
-        w_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-
-        tk.Label(w_content, text=t("wsl_title"), font=("Segoe UI", 12, "bold"), fg=C["text"], bg=bg).pack(anchor="w", pady=(0, 2))
-        tk.Label(w_content, text=t("wsl_subtitle"), font=("Segoe UI", 9), fg=C["subtext"], bg=bg, wraplength=740, justify=tk.LEFT).pack(anchor="w", pady=(0, 10))
-
-        # Status and Controls Card
-        card = tk.LabelFrame(w_content, text="  Состояние и параметры сетевого контура  ", font=("Segoe UI", 9, "bold"), fg=C["blue"], bg=C["card"], relief=tk.GROOVE)
-        card.pack(fill=tk.X, pady=6, padx=2)
-
-        # Row 1: WSL status & Kernel status
-        r1 = tk.Frame(card, bg=C["card"])
-        r1.pack(fill=tk.X, padx=12, pady=6)
-
-        tk.Label(r1, text=t("wsl_lbl_status"), font=("Segoe UI", 9, "bold"), fg=C["subtext"], bg=C["card"]).pack(side=tk.LEFT)
-        self.wsl_status_lbl = tk.Label(r1, text="Проверка...", font=("Segoe UI", 9), fg=C["yellow"], bg=C["card"])
-        self.wsl_status_lbl.pack(side=tk.LEFT, padx=(6, 24))
-
-        tk.Label(r1, text=t("wsl_lbl_kernel"), font=("Segoe UI", 9, "bold"), fg=C["subtext"], bg=C["card"]).pack(side=tk.LEFT)
-        self.wsl_kernel_lbl = tk.Label(r1, text="Проверка...", font=("Segoe UI", 9), fg=C["yellow"], bg=C["card"])
-        self.wsl_kernel_lbl.pack(side=tk.LEFT, padx=(6, 0))
-
-        # Row 2: Port selector & reachability
-        r2 = tk.Frame(card, bg=C["card"])
-        r2.pack(fill=tk.X, padx=12, pady=6)
-
-        tk.Label(r2, text=t("wsl_lbl_port"), font=("Segoe UI", 9, "bold"), fg=C["subtext"], bg=C["card"]).pack(side=tk.LEFT)
-        self.wsl_port_var = tk.StringVar(value="1015")
-        self.wsl_port_ent = tk.Entry(r2, textvariable=self.wsl_port_var, font=("Consolas", 10), width=8, bg=C["overlay"], fg=C["text"], insertbackground=C["text"], relief=tk.FLAT)
-        self.wsl_port_ent.pack(side=tk.LEFT, padx=(6, 12))
-
-        tk.Label(r2, text=t("wsl_lbl_port_status"), font=("Segoe UI", 9, "bold"), fg=C["subtext"], bg=C["card"]).pack(side=tk.LEFT)
-        self.wsl_port_status_lbl = tk.Label(r2, text="—", font=("Segoe UI", 9), fg=C["muted"], bg=C["card"])
-        self.wsl_port_status_lbl.pack(side=tk.LEFT, padx=(6, 20))
-
-        tk.Button(
-            r2, text="Взять активный порт прокси", font=("Segoe UI", 8),
-            bg=C["overlay"], fg=C["text"], activebackground=C["hover"], relief=tk.FLAT, padx=6, pady=1,
-            command=self._wsl_pick_active_port,
-        ).pack(side=tk.LEFT)
-        responsive.Flow(r2, left=r2.pack_slaves(), gap=int(8 * self._ui_scale()))
-
-        # Row 3: DNS delegation & IP leak status
-        r3 = tk.Frame(card, bg=C["card"])
-        r3.pack(fill=tk.X, padx=12, pady=6)
-
-        tk.Label(r3, text=t("wsl_lbl_dns"), font=("Segoe UI", 9, "bold"), fg=C["subtext"], bg=C["card"]).pack(side=tk.LEFT)
-        self.wsl_dns_lbl = tk.Label(r3, text="—", font=("Segoe UI", 9), fg=C["muted"], bg=C["card"])
-        self.wsl_dns_lbl.pack(side=tk.LEFT, padx=(6, 24))
-
-        tk.Label(r3, text=t("wsl_lbl_leak"), font=("Segoe UI", 9, "bold"), fg=C["subtext"], bg=C["card"]).pack(side=tk.LEFT)
-        self.wsl_leak_lbl = tk.Label(r3, text="—", font=("Segoe UI", 9), fg=C["muted"], bg=C["card"])
-        self.wsl_leak_lbl.pack(side=tk.LEFT, padx=(6, 0))
-
-        # Action Buttons Bar
-        btn_bar = tk.Frame(w_content, bg=bg)
-        btn_bar.pack(fill=tk.X, pady=(10, 8))
-
-        self.wsl_btn_apply = tk.Button(
-            btn_bar, text=t("btn_wsl_apply"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["green"], activebackground=MAC["dark_btn_hi"], activeforeground=C["green"], highlightthickness=1, highlightbackground=C["green"], highlightcolor=C["green"], relief=tk.FLAT, padx=12, pady=5,
-            command=self._wsl_apply_isolation,
-        )
-        self.wsl_btn_apply.pack(side=tk.LEFT, padx=(0, 6))
-
-        self.wsl_btn_test = tk.Button(
-            btn_bar, text=t("btn_wsl_test"), font=("Segoe UI", 9, "bold"),
-            bg=MAC["dark_btn"], fg=C["blue"], activebackground=MAC["dark_btn_hi"], activeforeground=C["blue"], highlightthickness=1, highlightbackground=C["blue"], highlightcolor=C["blue"], relief=tk.FLAT, padx=12, pady=5,
-            command=self._wsl_run_diagnostic,
-        )
-        self.wsl_btn_test.pack(side=tk.LEFT, padx=6)
-
-        self.wsl_btn_remove = tk.Button(
-            btn_bar, text=t("btn_wsl_remove"), font=("Segoe UI", 9),
-            bg=MAC["dark_btn"], fg=C["red"], activebackground=MAC["dark_btn_hi"], activeforeground=C["red"], highlightthickness=1, highlightbackground=C["red"], highlightcolor=C["red"], relief=tk.FLAT, padx=12, pady=5,
-            command=self._wsl_remove_isolation,
-        )
-        self.wsl_btn_remove.pack(side=tk.LEFT, padx=6)
-
-        self.wsl_btn_refresh = tk.Button(
-            btn_bar, text=t("btn_wsl_refresh"), font=("Segoe UI", 9),
-            bg=C["overlay"], fg=C["text"], activebackground=C["hover"], relief=tk.FLAT, padx=10, pady=5,
-            command=self._wsl_refresh_status,
-        )
-        self.wsl_btn_refresh.pack(side=tk.LEFT, padx=6)
-        responsive.Flow(btn_bar, left=btn_bar.pack_slaves(), gap=int(6 * self._ui_scale()))
-
-        # Audit Log Box
-        log_hdr = tk.Frame(w_content, bg=bg)
-        log_hdr.pack(fill=tk.X, pady=(8, 2))
-        log_title = tk.Label(log_hdr, text="Журнал аудита изоляции и сетевых проверок:", font=("Segoe UI", 9, "bold"), fg=C["text"], bg=bg)
-        log_clear = tk.Button(
-            log_hdr, text=t("btn_wsl_clear_log"), font=("Segoe UI", 8),
-            bg=C["overlay"], fg=C["subtext"], activebackground=C["hover"], relief=tk.FLAT, padx=6, pady=1,
-            command=self._wsl_clear_log,
-        )
-        responsive.Flow(log_hdr, left=[log_title], right=[log_clear])
-
-        self.wsl_log_text = scrolledtext.ScrolledText(
-            w_content, height=13, font=("Consolas", 9),
-            bg="#11111b", fg=C["text"], insertbackground=C["text"],
-            relief=tk.FLAT, borderwidth=1,
-        )
-        self.wsl_log_text.pack(fill=tk.BOTH, expand=True, pady=(2, 10))
-
-        self.wsl_log_text.tag_config("SUCCESS", foreground=C["green"])
-        self.wsl_log_text.tag_config("ERROR", foreground=C["red"])
-        self.wsl_log_text.tag_config("WARN", foreground=C["yellow"])
-        self.wsl_log_text.tag_config("STEP", foreground=C["blue"])
-        self.wsl_log_text.tag_config("INFO", foreground=C["text"])
-        self.wsl_log_text.tag_config("TIMESTAMP", foreground=C["muted"])
-
-        # Initial refresh
-        self._wsl_refresh_status()
-
-    def _wsl_log(self, level: str, msg: str):
-        if not hasattr(self, "wsl_log_text") or not self.wsl_log_text:
-            return
-        def _append():
-            try:
-                self.wsl_log_text.insert(tk.END, f"[{level:<7}] {msg}\n", level)
-                self.wsl_log_text.see(tk.END)
-            except Exception:
-                pass
-        self.after(0, _append)
-
-    def _wsl_clear_log(self):
-        if hasattr(self, "wsl_log_text") and self.wsl_log_text:
-            self.wsl_log_text.delete("1.0", tk.END)
-
-    def _wsl_pick_active_port(self):
-        running_ports = []
-        for inst in getattr(self, "instances", []):
-            if inst.process and inst.process.poll() is None:
-                running_ports.append(inst.port)
-        if running_ports:
-            chosen = running_ports[0]
-            self.wsl_port_var.set(str(chosen))
-            self._wsl_log("INFO", f"Выбран активный порт SOCKS5 {chosen} из работающего профиля.")
-            self._wsl_refresh_status()
-        else:
-            messagebox.showinfo("vless2socks", "Нет активных запущенных прокси. Используется порт по умолчанию: 1015.")
-
-    def _wsl_refresh_status(self):
-        def _worker():
-            try:
-                if not HAS_WSL_ISO:
-                    self.after(0, lambda: self.wsl_status_lbl.config(text="Модуль не найден", fg=C["red"]))
-                    return
-
-                installed = wsl_detector.is_wsl_installed()
-                if not installed:
-                    self.after(0, lambda: self.wsl_status_lbl.config(text="Не установлен", fg=C["red"]))
-                    self.after(0, lambda: self.wsl_kernel_lbl.config(text="Н/Д", fg=C["muted"]))
-                    return
-
-                active_distro = wsl_detector.get_active_distro()
-                self.after(0, lambda: self.wsl_status_lbl.config(text=f"OK ({active_distro})", fg=C["green"]))
-
-                kernel_iso = firewall_isolate.check_wsl_isolation_active(distro=active_distro)
-                if kernel_iso:
-                    self.after(0, lambda: self.wsl_kernel_lbl.config(text="🟢 Активна (nftables)", fg=C["green"]))
-                else:
-                    self.after(0, lambda: self.wsl_kernel_lbl.config(text="⚪ Отключена (Direct IP)", fg=C["subtext"]))
-
-                try:
-                    port = int(self.wsl_port_var.get().strip())
-                except Exception:
-                    port = 1015
-
-                p_ok, lat = isolation_tester.check_port_accessible("127.0.0.1", port, timeout=0.3)
-                if not self.winfo_exists():
-                    return
-                if p_ok:
-                    self.after(0, lambda: self.wsl_port_status_lbl.config(text=f"🟢 Доступен ({lat} ms)", fg=C["green"]))
-                else:
-                    self.after(0, lambda: self.wsl_port_status_lbl.config(text="🔴 Закрыт (Offline)", fg=C["red"]))
-            except (RuntimeError, tk.TclError):
-                pass
-            except Exception as e:
-                self._wsl_log("ERROR", f"Ошибка проверки статуса: {e}")
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _wsl_apply_isolation(self):
-        try:
-            port = int(self.wsl_port_var.get().strip())
-        except ValueError:
-            messagebox.showerror("vless2socks", "Некорректный номер порта.")
-            return
-
-        def _worker():
-            self._wsl_log("STEP", f"=== Применение изоляции WSL2 на порт {port} ===")
-            if not HAS_WSL_ISO:
-                self._wsl_log("ERROR", "Модуль wsl-proxy-isolation недоступен.")
-                return
-            ok = firewall_isolate.apply_wsl_isolation(port=port)
-            if ok:
-                self._wsl_log("SUCCESS", f"✓ Сетевая тюрьма успешно активирована на порт {port}!")
-                self._wsl_log("SUCCESS", f"✓ Переменные окружения socks5h://127.0.0.1:{port} настроены.")
-                self.after(0, lambda: messagebox.showinfo("vless2socks", t("wsl_msg_applied")))
-            else:
-                self._wsl_log("ERROR", "✕ Ошибка применения правил изоляции ядра Linux.")
-                self.after(0, lambda: messagebox.showerror("vless2socks", "Ошибка применения правил изоляции."))
-            self._wsl_refresh_status()
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _wsl_run_diagnostic(self):
-        try:
-            port = int(self.wsl_port_var.get().strip())
-        except ValueError:
-            port = 1015
-
-        def _worker():
-            if not HAS_WSL_ISO:
-                self._wsl_log("ERROR", "Модуль wsl-proxy-isolation недоступен.")
-                return
-            self._wsl_log("TIMESTAMP", f"--- Запуск комплексного аудита изоляции (порт {port}) ---")
-            res = isolation_tester.run_isolation_audit(
-                host="127.0.0.1",
-                port=port,
-                log_callback=self._wsl_log,
-            )
-
-            def _update_ui():
-                if res["dns_leak_protected"]:
-                    self.wsl_dns_lbl.config(text="🟢 Защищен (socks5h)", fg=C["green"])
-                else:
-                    self.wsl_dns_lbl.config(text="⚠ Не защищен", fg=C["yellow"])
-
-                if res["direct_leak_detected"]:
-                    self.wsl_leak_lbl.config(text="✕ ОБНАРУЖЕНА УТЕЧКА!", fg=C["red"])
-                else:
-                    self.wsl_leak_lbl.config(text="🛡️ Заблокировано (Zero Leaks)", fg=C["green"])
-
-            self.after(0, _update_ui)
-            self._wsl_refresh_status()
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _wsl_remove_isolation(self):
-        if not messagebox.askyesno("vless2socks", t("wsl_msg_confirm_remove")):
-            return
-
-        def _worker():
-            self._wsl_log("STEP", "=== Снятие изоляции WSL2 (восстановление прямого доступа) ===")
-            if not HAS_WSL_ISO:
-                return
-            ok = firewall_isolate.remove_wsl_isolation()
-            if ok:
-                self._wsl_log("SUCCESS", "✓ Сетевая изоляция снята. Прямой доступ к интернету в WSL2 восстановлен.")
-                self.after(0, lambda: messagebox.showinfo("vless2socks", t("wsl_msg_removed")))
-            else:
-                self._wsl_log("ERROR", "✕ Ошибка при удалении правил.")
-            self._wsl_refresh_status()
-
-        threading.Thread(target=_worker, daemon=True).start()
 
     # ── Localization Tab ──────────────────────────────────────
-    def _build_localization_tab(self):
-        bg = C["bg"]
-        px = 16
-
-        tk.Label(self.loc_frame, text=t("loc_title"), font=("Segoe UI", 12, "bold"), fg=C["text"], bg=bg).pack(anchor="w", padx=px, pady=(12, 2))
-        tk.Label(self.loc_frame, text=t("loc_desc"), font=("Segoe UI", 9), fg=C["subtext"], bg=bg).pack(anchor="w", padx=px, pady=(0, 14))
-
-        opt_frame = tk.Frame(self.loc_frame, bg=C["card"], relief=tk.FLAT, borderwidth=1)
-        opt_frame.pack(fill=tk.X, padx=px, pady=6)
-
-        self.lang_var = tk.StringVar(value=get_current_language())
-
-        # Picking a language applies it at once (after this click is handled: the
-        # rebuild replaces these very radio buttons)
-        on_pick = lambda: self.after_idle(self._apply_language)
-        r_en = tk.Radiobutton(
-            opt_frame, text=t("lang_en"), variable=self.lang_var, value="en",
-            font=("Segoe UI", 10, "bold"), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
-            activebackground=C["card"], activeforeground=C["blue"], padx=14, pady=10,
-            command=on_pick,
-        )
-        r_en.pack(anchor="w")
-
-        r_ru = tk.Radiobutton(
-            opt_frame, text=t("lang_ru"), variable=self.lang_var, value="ru",
-            font=("Segoe UI", 10, "bold"), fg=C["text"], bg=C["card"], selectcolor=C["overlay"],
-            activebackground=C["card"], activeforeground=C["blue"], padx=14, pady=10,
-            command=on_pick,
-        )
-        r_ru.pack(anchor="w")
 
     # ── Updates (GitHub Releases) ─────────────────────────────
-    def _build_update_tab(self):
-        bg = C["bg"]
-        px = 16
-        frame = self.update_frame
-        tk.Label(frame, text=t("upd_title"), font=("Segoe UI", 12, "bold"), fg=C["text"], bg=bg).pack(
-            anchor="w", padx=px, pady=(12, 2))
-        tk.Label(frame, text=t("upd_desc"), font=("Segoe UI", 9), fg=C["subtext"], bg=bg, justify=tk.LEFT).pack(
-            anchor="w", padx=px, pady=(0, 14))
-
-        card = tk.Frame(frame, bg=C["card"])
-        card.pack(fill=tk.X, padx=px, pady=6)
-        info = tk.Frame(card, bg=C["card"])
-        info.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=14, pady=12)
-        self.upd_current_lbl = tk.Label(info, text="", font=("Segoe UI", 10, "bold"), fg=C["text"], bg=C["card"])
-        self.upd_current_lbl.pack(anchor="w")
-        self.upd_latest_lbl = tk.Label(info, text="", font=("Segoe UI", 10), fg=C["text"], bg=C["card"])
-        self.upd_latest_lbl.pack(anchor="w", pady=(4, 0))
-        self.upd_status_lbl = tk.Label(info, text="", font=("Segoe UI", 9), fg=C["subtext"], bg=C["card"],
-                                       justify=tk.LEFT, wraplength=620)
-        self.upd_status_lbl.pack(anchor="w", pady=(6, 0))
-
-        self.upd_tab_btn = MacButton(card, text=t("btn_check_updates"), variant="secondary",
-                                     command=self.check_updates_now)
-        self.upd_tab_btn.pack(side=tk.RIGHT, padx=14, pady=12)
-        self._refresh_update_ui()
 
     def _update_check_tick(self):
         """Periodic check (every UPDATE_CHECK_INTERVAL_MS)."""
@@ -13965,53 +7113,16 @@ class VlessApp(tk.Tk):
         return res.latest if res is not None and res.available and not res.error else None
 
     def _refresh_update_ui(self):
-        """Header button only while an update is out; the tab button grey "Check" or violet
-        "Update version"; the tab's labels."""
-        latest = self.update_available()
-        busy = getattr(self, "_update_downloading", False)
-        hdr = getattr(self, "btn_update_version", None)
-        if hdr is not None and hdr.winfo_exists():
-            if latest is not None:
-                hdr.config(text=f"⬆ {t('btn_update_version')} {latest.version}",
-                           state=tk.DISABLED if busy else tk.NORMAL)
-                if not hdr.winfo_manager():
-                    hdr.pack(side=tk.RIGHT, padx=(0, 6), pady=8, after=self.restart_container)
-                    self.after_idle(self._relayout)      # the header row lost room
-            elif hdr.winfo_manager():
-                hdr.pack_forget()
-                self.after_idle(self._relayout)
-        btn = getattr(self, "upd_tab_btn", None)
-        if btn is not None and btn.winfo_exists():
-            if latest is not None:
-                btn.config(text=f"⬆ {t('btn_update_version')}", variant="violet", command=self.start_update,
-                           state=tk.DISABLED if busy else tk.NORMAL)
-            else:
-                btn.config(text=t("btn_check_updates"), variant="secondary", command=self.check_updates_now,
-                           state=tk.DISABLED if getattr(self, "_update_checking", False) else tk.NORMAL)
-        res = getattr(self, "_update_result", None)
-        for name, text in (
-            ("upd_current_lbl", t("upd_current", version=updater.current_version())),
-            ("upd_latest_lbl", t("upd_latest", version=(res.latest.version if res and res.latest else "—"),
-                                 when=(time.strftime("%H:%M", time.localtime(res.checked_at)) if res else "—"))),
-            ("upd_status_lbl", getattr(self, "_update_status", t("upd_not_checked"))),
-        ):
-            lbl = getattr(self, name, None)
-            if lbl is not None and lbl.winfo_exists():
-                lbl.config(text=text)
+        """Headless no-op: WebUI reads update state via host_web/update.py."""
+        return None
 
     def start_update(self):
-        """"Update version": confirm, download the .exe, swap it in and restart."""
-        import os
+        """"Update version": download the .exe, swap it in and restart (frozen builds only)."""
         latest = self.update_available()
         if latest is None or getattr(self, "_update_downloading", False):
             return
         if not FROZEN:
-            # running from the source tree: there is no .exe to replace
-            if messagebox.askyesno(t("app_title"), t("upd_source_tree", version=latest.version, url=latest.page_url)):
-                import webbrowser
-                webbrowser.open(latest.page_url)
-            return
-        if not messagebox.askyesno(t("app_title"), t("upd_confirm", version=latest.version)):
+            self._log(f"⬆ [Update] source tree: latest is {latest.version} ({latest.page_url})")
             return
         self._update_downloading = True
         self._update_status = t("upd_downloading", pct=0)
@@ -14036,8 +7147,6 @@ class VlessApp(tk.Tk):
                 return
             self.after(0, self._on_update_ready)
 
-        # its own thread: a slow download must not hold a slot of the shared background
-        # pool (geo lookups, killswitch checks)
         threading.Thread(target=work, name="update-download", daemon=True).start()
 
     def _set_update_status(self, text: str):
@@ -14048,7 +7157,6 @@ class VlessApp(tk.Tk):
         self._update_downloading = False
         self._set_update_status(t("upd_failed", err=err))
         self._log(f"⚠️ [Update] {err}")
-        messagebox.showerror(t("app_title"), t("upd_failed", err=err))
 
     def _on_update_ready(self):
         self._set_update_status(t("upd_restarting"))
@@ -14056,39 +7164,11 @@ class VlessApp(tk.Tk):
         self.after(300, self._exit)
 
     def _apply_language(self, lang: Optional[str] = None):
-        """Switch the interface language now. Tabs that were opened are rebuilt in the new
-        language; tabs never opened stay unbuilt and come up in it when first opened."""
-        selected = lang or (self.lang_var.get() if hasattr(self, "lang_var") else get_current_language())
+        """Switch the interface language and refresh the tray menu/icon."""
+        selected = lang or get_current_language()
         if selected == get_current_language():
             return
         save_language_preference(selected)
-
-        self.title(t("app_title"))
-        frames = [
-            ("nav_overview", self.overview_frame, self._build_overview_tab),
-            ("nav_mods", self.mods_frame, None),
-            ("nav_proxies", self.proxies_frame, self._build_proxies_tab),
-            ("nav_options", self.options_frame, self._build_options_tab),
-            ("nav_backup", self.backup_frame, self._build_backup_tab),
-            ("nav_wsl_isolation", self.wsl_iso_frame, self._build_wsl_isolation_tab),
-            ("nav_localization", self.loc_frame, self._build_localization_tab),
-            ("nav_update", self.update_frame, self._build_update_tab),
-        ]
-        pending = getattr(self, "_pending_tab_builders", [])
-        for key, frame, builder in frames:
-            self.nav_notebook.tab(frame, text=t(key))
-            if builder is None or builder in pending:
-                continue                      # not built yet: it will be, in the new language
-            for widget in frame.winfo_children():
-                widget.destroy()
-            self._run_tab_builder(builder)
-        self._build_profiles_tab()           # the Моды row: tab titles and pages of the mods
-
-        self._update_header_stats()
-        if hasattr(self, "btn_restart_services") and self.btn_restart_services and self.btn_restart_services.winfo_exists():
-            self.btn_restart_services.config(text=f"🔄 {t('btn_restart_services')}")
-        self._rows_cache = None          # labels changed language: rebuild the variants
-        self.after_idle(self._relayout)
         if HAS_TRAY and hasattr(self, "_tray_icon") and self._tray_icon:
             self._tray_icon.menu = self._build_tray_menu()
         self.update_tray_icon()
@@ -14159,25 +7239,9 @@ class VlessApp(tk.Tk):
         self.refresh_current_page_tabs()
         self.refresh_overview()
         self._update_header_stats()
-
-        tab_idx_on_page = (len(self.instances) - 1) % PAGE_SIZE
-        self.nav_notebook.select(self.proxies_frame)
-        self._ensure_tab_built(self.proxies_frame)
-        self.refresh_current_page_tabs()
-        if tab_idx_on_page < len(self.sub_notebook.tabs()):
-            self.sub_notebook.select(tab_idx_on_page)
+        return new_inst
 
     # ── Batch add of .conf (conf_batch_dialog.py) ─────────────
-    def open_conf_batch_dialog(self):
-        """One window per application: a second call raises it."""
-        dlg = getattr(self, "_conf_batch_dialog", None)
-        if dlg is not None and dlg.alive():
-            dlg.raise_window()
-            return dlg
-        from conf_batch_dialog import ConfBatchDialog
-        self._conf_batch_dialog = ConfBatchDialog(self, self.add_conf_batch, existing=self._conf_batch_existing,
-                                                  colors=C, scale=self._ui_scale())
-        return self._conf_batch_dialog
 
     def _conf_batch_existing(self) -> list[tuple[str, str]]:
         return [(inst.get_display_name(), str(inst.cfg.get("url", ""))) for inst in self.instances]
@@ -14230,13 +7294,6 @@ class VlessApp(tk.Tk):
         return created
 
     # ── Subscriptions ─────────────────────────────────────────
-    def open_subscription_dialog(self):
-        dlg = getattr(self, "_subscription_dialog", None)
-        if dlg is not None and dlg.winfo_exists():
-            dlg.lift()
-            dlg.focus_force()
-            return
-        self._subscription_dialog = SubscriptionDialog(self)
 
     def _subscription_fallback_proxies(self) -> list[str]:
         """HTTP inbounds of running proxies (System Proxy first): routes to fetch a
@@ -14431,251 +7488,28 @@ class VlessApp(tk.Tk):
         save_instances(data)
 
     def _update_header_stats(self):
-        """Refresh the "Accounts | Active" counter once per burst of state changes."""
-        if threading.current_thread() is not threading.main_thread():
-            try:
-                self.after(0, self._update_header_stats)
-            except Exception:
-                pass
-            return
-        if getattr(self, "_header_stats_pending", False):
-            return
-        self._header_stats_pending = True
-        try:
-            self.after_idle(self._update_header_stats_now)
-        except Exception:
-            self._update_header_stats_now()
+        """Headless no-op: WebUI reads counts dynamically via host_web/app.py."""
+        return None
 
-    def _update_header_stats_now(self):
-        self._header_stats_pending = False
-        if not self._tk_shown():
-            self._header_stats_stale = True      # 19.11.2026 (CPU): counted on <Map>
-            return
-        row = getattr(self, "_rows_cache", {}).get("top") if getattr(self, "_rows_cache", None) else None
-        if row is not None:
-            try:
-                row.items[1].variants = self._count_variants()
-                self.count_label.config(text=row.items[1].variant(row.level))
-                return
-            except tk.TclError:
-                pass
-        scope = self._scope_instances()
-        running = sum(1 for inst in scope if inst.running)
-        total = len(scope)
-        try:
-            if hasattr(self, "count_label") and self.count_label and self.count_label.winfo_exists():
-                self.count_label.config(text=t("count_summary", total=total, running=running))
-        except Exception:
-            pass
 
     # ── RestartServices Feature & Dropdown Menu ───────────────
-    def toggle_restart_services_menu(self):
-        """Toggle slide-down context menu with RestartServices settings."""
-        if self._restart_menu_open:
-            self.close_restart_services_menu()
-        else:
-            self.open_restart_services_menu()
 
-    def open_restart_services_menu(self):
-        """Open sleek slide-down dropdown menu containing checkboxes for RestartServices."""
-        if self._restart_menu_open:
-            return
 
-        if self.restart_menu_win and self.restart_menu_win.winfo_exists():
-            try:
-                self.restart_menu_win.destroy()
-            except Exception:
-                pass
-
-        self._restart_menu_open = True
-        if hasattr(self, "btn_restart_arrow") and self.btn_restart_arrow and self.btn_restart_arrow.winfo_exists():
-            self.btn_restart_arrow.config(text="▲")
-
-        # Create borderless toplevel popup
-        self.restart_menu_win = tk.Toplevel(self)
-        # hidden until it is placed: measuring the content (update_idletasks) used to draw
-        # the whole menu for a moment at the window manager's default spot, top-left
-        self.restart_menu_win.withdraw()
-        self.restart_menu_win.overrideredirect(True)
-        self.restart_menu_win.attributes("-topmost", True)
-        self.restart_menu_win.configure(bg=C["border"])
-
-        # Border frame (accent outline)
-        border_frame = tk.Frame(self.restart_menu_win, bg=C["blue"], padx=1, pady=1)
-        border_frame.pack(fill=tk.BOTH, expand=True)
-
-        inner = tk.Frame(border_frame, bg=C["card"], padx=12, pady=10)
-        inner.pack(fill=tk.BOTH, expand=True)
-
-        # 1. Title / Header
-        header = tk.Frame(inner, bg=C["card"])
-        header.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(
-            header, text=f"⚙️  {t('restart_menu_title')}",
-            font=("Segoe UI", 9, "bold"), fg=C["text"], bg=C["card"]
-        ).pack(side=tk.LEFT)
-
-        # Separator line
-        sep = tk.Frame(inner, bg=C["overlay"], height=1)
-        sep.pack(fill=tk.X, pady=(0, 8))
-
-        # Checkboxes: WSL, WorkProxy, SystemProxy, TelegramProxy
-        chk_opts = [
-            (f"🐧  {t('lbl_restart_wsl')}", self.restart_wsl_var, C["yellow"], "wsl"),
-            (f"💼  {t('lbl_restart_work_proxy')}", self.restart_work_proxy_var, C["teal"], "work"),
-            (f"⚙️  {t('lbl_restart_system_proxy')}", self.restart_system_proxy_var, C["blue"], "system"),
-            (self._telegram_menu_label(), self.restart_telegram_proxy_var, C["peach"], "telegram"),
-        ]
-
-        def _restart_single(service):
-            self.close_restart_services_menu()
-            self.restart_single_service(service)
-
-        for label_text, var, accent_color, service in chk_opts:
-            row = tk.Frame(inner, bg=C["card"], cursor="hand2")
-            row.pack(fill=tk.X, pady=3)
-
-            lbl = tk.Label(
-                row, text=label_text, font=("Segoe UI", 9, "bold"),
-                fg=accent_color, bg=C["card"], cursor="hand2",
-            )
-            lbl.pack(side=tk.LEFT)
-            if service == "telegram":
-                self._restart_menu_tg_label = lbl      # kept current while the menu is open
-
-            # Link-like hover: underline + red while the pointer is over the label
-            lbl.bind("<Enter>", lambda e, l=lbl: l.config(font=("Segoe UI", 9, "bold underline"), fg=C["red"]))
-            lbl.bind("<Leave>", lambda e, l=lbl, c=accent_color: l.config(font=("Segoe UI", 9, "bold"), fg=c))
-
-            cb = OrangeCheckbox(
-                row, variable=var,
-                bg=C["card"],
-                orange_color=C["orange"],
-                size=18,
-                command=self._on_restart_flags_changed,
-            )
-            cb.pack(side=tk.RIGHT)
-
-            # Clicking the label restarts only this service; the checkbox (and empty row area) toggles the flag
-            lbl.bind("<Button-1>", lambda e, s=service: _restart_single(s))
-            row.bind("<Button-1>", lambda e, c=cb: c._toggle())
-
-        # Footer Hint (wraps to the rows' width, set below once they are measured)
-        hint_lbl = tk.Label(
-            inner, text=t("restart_menu_hint"),
-            font=("Segoe UI", 7), fg=C["subtext"], bg=C["card"],
-            justify=tk.LEFT,
-        )
-        hint_lbl.pack(anchor="w", pady=(8, 0))
-        self._restart_menu_hint = hint_lbl
-
-        # Geometry & Coordinates positioning
-        self.update_idletasks()
-        try:
-            arrow_rx = self.btn_restart_arrow.winfo_rootx()
-            arrow_rw = self.btn_restart_arrow.winfo_width()
-            main_ry = self.btn_restart_services.winfo_rooty()
-            main_h = self.btn_restart_services.winfo_height()
-
-            target_w, target_h = self._restart_menu_size()
-            popup_x = max(self.winfo_rootx(), (arrow_rx + arrow_rw) - target_w)
-            popup_y = main_ry + main_h + 3
-        except Exception:
-            popup_x = self.winfo_rootx() + 300
-            popup_y = self.winfo_rooty() + 50
-            target_w, target_h = self._restart_menu_size()
-        self.after(RESTART_MENU_TG_REFRESH_MS, self._refresh_restart_menu_telegram)
-
-        # Smooth slide-down unfolding animation
-        self.restart_menu_win.geometry(f"{target_w}x4+{popup_x}+{popup_y}")
-        self.restart_menu_win.deiconify()
-
-        def _slide_step(step=1, total_steps=7):
-            if not self._restart_menu_open or not self.restart_menu_win or not self.restart_menu_win.winfo_exists():
-                return
-            h = int(target_h * (step / total_steps))
-            self.restart_menu_win.geometry(f"{target_w}x{h}+{popup_x}+{popup_y}")
-            if step < total_steps:
-                self.after(12, lambda: _slide_step(step + 1, total_steps))
-
-        _slide_step()
-
-        # Auto-dismiss watcher if parent window state is not normal (e.g. iconic / minimized / hidden)
-        def _check_parent_state():
-            if not getattr(self, "_restart_menu_open", False):
-                return
-            if not self.restart_menu_win or not self.restart_menu_win.winfo_exists():
-                return
-            try:
-                if self.state() != "normal":
-                    self.close_restart_services_menu()
-                    return
-            except Exception:
-                self.close_restart_services_menu()
-                return
-            self.after(150, _check_parent_state)
-
-        _check_parent_state()
-
-        # Dismiss when clicked outside
-        def _on_global_click(event):
-            if not self._restart_menu_open or not self.restart_menu_win or not self.restart_menu_win.winfo_exists():
-                return
-            try:
-                wx, wy = event.x_root, event.y_root
-                px, py = self.restart_menu_win.winfo_rootx(), self.restart_menu_win.winfo_rooty()
-                pw, ph = self.restart_menu_win.winfo_width(), self.restart_menu_win.winfo_height()
-                ax, ay = self.btn_restart_arrow.winfo_rootx(), self.btn_restart_arrow.winfo_rooty()
-                aw, ah = self.btn_restart_arrow.winfo_width(), self.btn_restart_arrow.winfo_height()
-
-                if (px <= wx <= px + pw and py <= wy <= py + ph) or (ax <= wx <= ax + aw and ay <= wy <= ay + ah):
-                    return
-                self.close_restart_services_menu()
-            except Exception:
-                self.close_restart_services_menu()
-
-        self.bind_all("<Button-1>", _on_global_click, add="+")
-
-    def close_restart_services_menu(self):
-        """Close slide-down context menu."""
-        self._restart_menu_tg_label = None
-        self._restart_menu_open = False
-        if hasattr(self, "btn_restart_arrow") and self.btn_restart_arrow and self.btn_restart_arrow.winfo_exists():
-            try:
-                self.btn_restart_arrow.config(text="▼")
-            except Exception:
-                pass
-        if hasattr(self, "restart_menu_win") and self.restart_menu_win:
-            try:
-                if self.restart_menu_win.winfo_exists():
-                    self.restart_menu_win.destroy()
-            except Exception:
-                pass
-        self.restart_menu_win = None
-
-    def _on_main_unmap(self, event=None):
-        """Dismiss dropdown context menu if main window is unmapped / minimized."""
-        if event is None or event.widget == self:
-            if getattr(self, "_restart_menu_open", False):
-                self.close_restart_services_menu()
-
-    def _on_main_deactivate(self, event=None):
-        """Dismiss dropdown context menu if application loses focus to another window."""
-        if getattr(self, "_restart_menu_open", False):
-            self.close_restart_services_menu()
-
-    def _on_restart_flags_changed(self):
-        """Persist checkbox choices when modified by user."""
-        wsl = bool(self.restart_wsl_var.get())
-        work = bool(self.restart_work_proxy_var.get())
-        sys_p = bool(self.restart_system_proxy_var.get())
-        tg_p = bool(self.restart_telegram_proxy_var.get())
-        settings_manager.set_restart_services_flags(wsl, work, sys_p, tg_p)
+    def _on_restart_flags_changed(self, wsl: Optional[bool] = None, work: Optional[bool] = None,
+                                  sys_p: Optional[bool] = None, tg_p: Optional[bool] = None):
+        """Persist RestartServices choices."""
+        cur = settings_manager.get_restart_services_flags()
+        w_wsl = cur["wsl"] if wsl is None else bool(wsl)
+        w = cur["work_proxy"] if work is None else bool(work)
+        s = cur["system_proxy"] if sys_p is None else bool(sys_p)
+        tg = cur["telegram_proxy"] if tg_p is None else bool(tg_p)
+        settings_manager.set_restart_services_flags(w_wsl, w, s, tg)
+        self._tray_refresh_menu()
 
     def execute_restart_services(self, only: Optional[str] = None):
-        """Restart all services whose checkboxes are currently checked (WSL, WorkProxy, SystemProxy, TelegramProxy).
+        """Restart selected services (WSL, WorkProxy, SystemProxy, TelegramProxy).
 
-        With ``only`` ("wsl" / "work" / "system" / "telegram") restart just that service, ignoring the checkboxes.
+        With ``only`` ("wsl" / "work" / "system" / "telegram") restart just that service, ignoring saved flags.
         """
         if only:
             wsl = only == "wsl"
@@ -14683,37 +7517,16 @@ class VlessApp(tk.Tk):
             sys_p = only == "system"
             tg_p = only == "telegram"
         else:
-            wsl = bool(self.restart_wsl_var.get())
-            work = bool(self.restart_work_proxy_var.get())
-            sys_p = bool(self.restart_system_proxy_var.get())
-            tg_p = bool(self.restart_telegram_proxy_var.get())
+            flags = settings_manager.get_restart_services_flags()
+            wsl = bool(flags.get("wsl", False))
+            work = bool(flags.get("work_proxy", True))
+            sys_p = bool(flags.get("system_proxy", True))
+            tg_p = bool(flags.get("telegram_proxy", True))
 
         if not (wsl or work or sys_p or tg_p):
-            messagebox.showinfo(
-                "RestartServices",
-                t("msg_restart_no_selection"),
-                parent=self,
-            )
+            self._log(f"ℹ️ [RestartServices] {t('msg_restart_no_selection')}")
             return
 
-        # Open / bring up the transparent HUD monitor in bottom-right corner
-        def _ensure_hud():
-            if not getattr(self, "restart_hud_win", None) or not self.restart_hud_win.winfo_exists():
-                self.restart_hud_win = RestartHUDWindow(self)
-            else:
-                try:
-                    self.restart_hud_win.deiconify()
-                    self.restart_hud_win.lift()
-                    self.restart_hud_win.in_progress = True
-                    self.restart_hud_win.countdown_sec = RestartHUDWindow.AUTO_CLOSE_SEC
-                    self.restart_hud_win.status_badge.config(text="🔄 ...", fg=C["yellow"])
-                except Exception:
-                    pass
-
-        self.after(0, _ensure_hud)
-
-        # Everything that reads widget state happens here, on the GUI thread; the worker only waits and logs.
-        # Collect every proxy instance to restart (an instance with several flags is restarted once).
         groups = []
         if work:
             groups.append(("WorkProxy", lambda i: i.is_work_proxy()))
@@ -14741,21 +7554,12 @@ class VlessApp(tk.Tk):
             except Exception as err:
                 self._log(f"⚠️ [RestartServices] TelegramProxy pool update warning: {err}")
 
-        def _finish_hud(text):
-            try:
-                if getattr(self, "restart_hud_win", None) and self.restart_hud_win.winfo_exists():
-                    self.restart_hud_win.set_finished(text)
-            except Exception:
-                pass
-
-        self._set_restart_button_busy(True)
         self._restart_services_busy = True               # SERVICES_RESTART of a mod is refused meanwhile
         which = [name for name, on in (("wsl", wsl), ("work", work), ("system", sys_p), ("telegram", tg_p)) if on]
 
         def _worker():
             restarted_items = []
             try:
-                # 1. Kick all proxy restarts at once: each instance stops/starts in its own worker thread
                 all_done = threading.Event()
                 remaining = [len(targets)]
                 done_lock = threading.Lock()
@@ -14784,7 +7588,6 @@ class VlessApp(tk.Tk):
                 else:
                     all_done.set()
 
-                # 2. WSL restarts in this thread while the proxies restart in theirs
                 if wsl:
                     self._log("🔄 [RestartServices] Restarting WSL...")
                     ok, msg = restart_wsl()
@@ -14802,8 +7605,6 @@ class VlessApp(tk.Tk):
                         restarted_items.append(f"{group_name} ({cnt})")
                         self._log(f"✅ [RestartServices] Restarted {cnt} {group_name} instance(s).")
 
-                # 3. TelegramProxy dispatcher: pool after the restarts (ports / flags may have
-                # changed), port from the settings; the upstream changes only if it is dead
                 if tg_p:
                     cnt = counts.get("TelegramProxy", 0)
                     try:
@@ -14819,128 +7620,121 @@ class VlessApp(tk.Tk):
                 self.after(500, self._update_header_stats)
                 summary_str = ", ".join(restarted_items) if restarted_items else "Done"
                 self._log(f"🎉 [RestartServices] Finished restarting: {summary_str}.")
-                self.after(0, lambda: self._set_restart_button_success(summary_str))
-                self.after(0, lambda: _finish_hud(summary_str))
                 self.after(0, lambda: self._mod_event("services_restarted", {"which": which}))
             except Exception as e:
                 self._log(f"❌ [RestartServices] Error: {e}")
-                self.after(0, lambda: self._set_restart_button_busy(False))
-                self.after(0, lambda: _finish_hud("Error"))
             finally:
                 self._restart_services_busy = False
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def after(self, ms, func=None, *args):
-        """Thread-safe ``after``: calls made from worker threads are queued and scheduled by the GUI thread."""
-        if func is not None and threading.current_thread() is not threading.main_thread():
-            pending = getattr(self, "_ui_queue", None)
-            if pending is not None:
-                pending.put((ms, func, args))
-                return None
-        return super().after(ms, func, *args)
+    # ── Pure-Python Headless Event Loop ──────────────────────
+    def _ensure_loop_state(self):
+        if "_loop_cond" not in self.__dict__:
+            self._loop_lock = threading.Lock()
+            self._loop_cond = threading.Condition(self._loop_lock)
+            self._loop_heap = []
+            self._loop_cancelled = set()
+            self._loop_seq = itertools.count(1)
+            self._loop_running = False
+            self._loop_stopped = False
 
-    def _drain_ui_queue(self):
-        """GUI-thread pump for callbacks queued by worker threads through ``after``. 19.11.2026 (CPU): adaptive -
-        20 ms right after work came, then the gap doubles up to UI_QUEUE_IDLE_MS while the queue stays empty."""
-        got = False
+    def after(self, ms, func=None, *args):
+        """Thread-safe timer scheduling."""
+        delay_s = max(0.0, float(ms) / 1000.0)
+        if func is None:
+            time.sleep(delay_s)
+            return None
+        self._ensure_loop_state()
+        due = time.monotonic() + delay_s
+        with self._loop_cond:
+            seq = next(self._loop_seq)
+            tid = f"after#{seq}"
+            heapq.heappush(self._loop_heap, (due, seq, tid, func, args))
+            self._loop_cond.notify()
+        return tid
+
+    def after_idle(self, func, *args):
+        """Schedule `func(*args)` on the next iteration of the event loop."""
+        return self.after(0, func, *args)
+
+    def after_cancel(self, timer_id):
+        """Cancel a previously scheduled timer by id."""
+        if not timer_id:
+            return
+        self._ensure_loop_state()
+        with self._loop_cond:
+            self._loop_cancelled.add(str(timer_id))
+
+    def quit(self):
+        """Signal the headless event loop to stop."""
+        self._ensure_loop_state()
+        with self._loop_cond:
+            self._loop_stopped = True
+            self._loop_cond.notify_all()
+
+    def destroy(self):
+        """Stop the headless event loop and discard pending timers."""
+        self.quit()
+        with self._loop_cond:
+            self._loop_heap.clear()
+            self._loop_cancelled.clear()
+
+    def mainloop(self):
+        """Run the pure-Python headless event loop until quit()/destroy()."""
+        self._ensure_loop_state()
+        self._loop_running = True
         try:
             while True:
-                ms, func, args = self._ui_queue.get_nowait()
-                got = True
+                with self._loop_cond:
+                    while self._loop_heap and self._loop_heap[0][2] in self._loop_cancelled:
+                        _, _, cid, _, _ = heapq.heappop(self._loop_heap)
+                        self._loop_cancelled.discard(cid)
+                    if self._loop_stopped:
+                        break
+                    if not self._loop_heap:
+                        self._loop_cond.wait(timeout=0.5)
+                        continue
+                    wait_s = self._loop_heap[0][0] - time.monotonic()
+                    if wait_s > 0:
+                        self._loop_cond.wait(timeout=min(wait_s, 0.5))
+                        continue
+                    _, _, tid, func, args = heapq.heappop(self._loop_heap)
+                    if tid in self._loop_cancelled:
+                        self._loop_cancelled.discard(tid)
+                        continue
                 try:
-                    super().after(ms, func, *args)
+                    func(*args)
                 except Exception:
-                    pass
-        except queue.Empty:
-            pass
-        except Exception:
-            pass
+                    traceback.print_exc()
+        except KeyboardInterrupt:
+            self.quit()
         finally:
-            gap = UI_QUEUE_POLL_MS if got else min(UI_QUEUE_IDLE_MS, getattr(self, "_ui_queue_gap", UI_QUEUE_POLL_MS) * 2)
-            self._ui_queue_gap = gap
-            super().after(gap, self._drain_ui_queue)
+            self._loop_running = False
 
-    def _tk_shown(self) -> bool:
-        """19.11.2026 (CPU): is the Tk main window on screen? Hidden to tray / minimized / never shown (the web view
-        is the main window) - redraws are skipped and done once on <Map> (_on_main_map)."""
-        if getattr(self, "_hidden", False):
-            return False
-        try:
-            return self.state() not in ("withdrawn", "iconic")
-        except Exception:
-            return True
-
-    def _on_main_map(self, event=None):
-        """The Tk window came back on screen: draw what was skipped while it was hidden."""
-        if event is not None and event.widget is not self:
-            return
-        if getattr(self, "_overview_stale", False):
-            self._overview_stale = False
-            self.refresh_overview()
-        if getattr(self, "_header_stats_stale", False):
-            self._header_stats_stale = False
-            self._update_header_stats()
 
     def _log(self, msg: str):
-        """Application-level logger for background service operations."""
-        if threading.current_thread() is not threading.main_thread():
-            # The HUD and the WSL log are widgets: hand the line over to the GUI thread
-            try:
-                self.after(0, self._log, msg)
-            except Exception:
-                pass
-            return
+        """Thread-safe application-level logger."""
         ts = time.strftime("%H:%M:%S")
         line = f"[{ts}] {msg}"
-        try:
-            print(line, flush=True)
-        except UnicodeEncodeError:
-            # a cp1251 console (started from a .bat) cannot print emoji: never let a log line
-            # break the caller
-            enc = getattr(sys.stdout, "encoding", None) or "ascii"
-            print(line.encode(enc, "replace").decode(enc, "replace"), flush=True)
-        except Exception:
-            pass
-        try:
-            if hasattr(self, "_wsl_log"):
-                self._wsl_log("INFO", msg)
-        except Exception:
-            pass
-        try:
-            if getattr(self, "restart_hud_win", None) and self.restart_hud_win.winfo_exists():
-                self.restart_hud_win.log(msg)
-        except Exception:
-            pass
+        lock = self.__dict__.get("_app_log_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_app_log_lock", threading.Lock())
+        with lock:
+            try:
+                print(line, flush=True)
+            except UnicodeEncodeError:
+                enc = getattr(sys.stdout, "encoding", None) or "ascii"
+                print(line.encode(enc, "replace").decode(enc, "replace"), flush=True)
+            except Exception:
+                pass
 
-    def _set_restart_button_busy(self, busy: bool):
-        """Update button state during background restart operations."""
-        if not hasattr(self, "btn_restart_services") or not self.btn_restart_services or not self.btn_restart_services.winfo_exists():
-            return
-        if busy:
-            self.btn_restart_services.config(
-                text=f"⏳ {t('msg_restart_in_progress')}", state=tk.DISABLED, variant="secondary",
-            )
-        else:
-            self.btn_restart_services.config(
-                text=f"🔄 {t('btn_restart_services')}", state=tk.NORMAL, variant="primary",
-            )
-
-    def _set_restart_button_success(self, text: str):
-        """Briefly show success badge on button before reverting to normal."""
-        if not hasattr(self, "btn_restart_services") or not self.btn_restart_services or not self.btn_restart_services.winfo_exists():
-            return
-        self.btn_restart_services.config(text=f"✅ {text}", state=tk.NORMAL, variant="success")
-        self.after(2500, lambda: self._set_restart_button_busy(False))
 
     # ── System Tray ───────────────────────────────────────────
     def _build_tray_menu(self):
-        """Build tray context menu with RestartServices and its settings submenu."""
-        from host_web import launch as _web_launch       # "🌐 Новый интерфейс" (main window web UI)
+        """Build tray context menu with RestartServices, WSL Watchdog and its settings submenu."""
         return pystray.Menu(
             pystray.MenuItem(t("tray_show"), self._show_from_tray, default=True),
-            pystray.MenuItem(_web_launch.text("btn"), lambda: self.after(0, lambda: _web_launch.open_main_webui(self))),
-            pystray.MenuItem(_web_launch.text("old_view"), self._show_tk_from_tray),
             pystray.MenuItem(f"🎛 {t('tray_mods')}", pystray.Menu(*self._tray_mod_items()),
                              visible=lambda _: bool(getattr(self, "_mods", None))),
             pystray.Menu.SEPARATOR,
@@ -14961,7 +7755,7 @@ class VlessApp(tk.Tk):
             pystray.MenuItem(
                 lambda _: f"🐧 {t('lbl_wsl_watchdog')}: {self._wsl_watchdog_status_text()}",
                 self._tray_toggle_wsl_watchdog,
-                checked=lambda _: bool(settings_manager.get_setting("wsl_watchdog_enabled", True)),
+                checked=lambda _: bool(settings_manager.get_setting("wsl_watchdog_enabled", False)),
             ),
             pystray.MenuItem(
                 f"⚙️ {t('restart_menu_title')}",
@@ -14969,7 +7763,7 @@ class VlessApp(tk.Tk):
                     pystray.MenuItem(
                         f"🐧 {t('lbl_restart_wsl')}",
                         self._tray_toggle_wsl,
-                        checked=lambda _: bool(settings_manager.get_setting("restart_wsl", True)),
+                        checked=lambda _: bool(settings_manager.get_setting("restart_wsl", False)),
                     ),
                     pystray.MenuItem(
                         f"💼 {t('lbl_restart_work_proxy')}",
@@ -15016,30 +7810,16 @@ class VlessApp(tk.Tk):
         self.after(0, lambda: self.restart_single_service("telegram"))
 
     def _set_launch_at_startup(self, enabled: bool):
-        """Persist "Launch with Windows" and mirror it to the Run entry; keep checkbox and tray in sync."""
+        """Persist "Launch with Windows" and mirror it to the Run entry; keep tray in sync."""
         ok = autostart.set_enabled(bool(enabled))
-        var = getattr(self, "launch_at_startup_var", None)
-        if var is not None:
-            var.set(bool(enabled))
         if not ok and autostart.is_supported():
             self._log(f"⚠️ {t('opt_launch_at_startup_failed')}")
         self._tray_refresh_menu()
 
-    def _set_webui_default(self, enabled: bool):
-        """Settings "Открывать новый интерфейс по умолчанию" (settings.json "webui_default", SPEC main 15)."""
-        from host_web import launch as _web_launch
-        settings_manager.set_setting(_web_launch.SETTING, bool(enabled))
-        var = getattr(self, "webui_default_var", None)
-        if var is not None and bool(var.get()) != bool(enabled):
-            var.set(bool(enabled))
-        self._log(f"🌐 [GUI] {_web_launch.SETTING} = {bool(enabled)}")
 
     def _set_start_minimized_tray(self, enabled: bool):
-        """Persist "Start in tray"; keep checkbox and tray in sync."""
+        """Persist "Start in tray"; keep tray in sync."""
         settings_manager.set_setting("start_minimized_tray", bool(enabled))
-        var = getattr(self, "start_tray_var", None)
-        if var is not None:
-            var.set(bool(enabled))
         self._tray_refresh_menu()
 
     def _tray_toggle_launch_at_startup(self, icon=None, item=None):
@@ -15052,21 +7832,17 @@ class VlessApp(tk.Tk):
 
     def _tray_toggle_telegram_proxy(self, icon=None, item=None):
         cur = bool(settings_manager.get_setting("restart_telegram_proxy", True))
-        new_val = not cur
-        settings_manager.set_setting("restart_telegram_proxy", new_val)
-        self.restart_telegram_proxy_var.set(new_val)
-        if self._tray_icon:
-            self._tray_icon.update_menu()
+        settings_manager.set_setting("restart_telegram_proxy", not cur)
+        self._tray_refresh_menu()
 
     def restart_single_service(self, service: str):
-        """Restart one RestartServices entry ("wsl" / "work" / "system" / "telegram") regardless of the checkboxes."""
-        # A restart is already running (main button is disabled while busy)
-        if self.btn_restart_services and str(self.btn_restart_services["state"]) == tk.DISABLED:
+        """Restart one RestartServices entry ("wsl" / "work" / "system" / "telegram") regardless of saved flags."""
+        if getattr(self, "_restart_services_busy", False):
             return
         self.execute_restart_services(only=service)
 
     def _tray_toggle_wsl_watchdog(self, icon=None, item=None):
-        new_val = not bool(settings_manager.get_setting("wsl_watchdog_enabled", True))
+        new_val = not bool(settings_manager.get_setting("wsl_watchdog_enabled", False))
         settings_manager.set_setting("wsl_watchdog_enabled", new_val)
         self.wsl_watchdog.set_enabled(new_val)
         if self._tray_icon:
@@ -15098,36 +7874,57 @@ class VlessApp(tk.Tk):
         return run
 
     def _tray_notify(self, message: str):
-        """Balloon from the tray icon; safe from any thread, silent when there is no tray."""
+        """Glass floating toast (falling back to tray balloon); safe from any thread, silent when there is no tray."""
         try:
-            if self._tray_icon:
-                self._tray_icon.notify(message[:250], "vless2socks")
+            if not self._tray_icon:
+                return
+            text = str(message or "").strip()
+            if not text:
+                return
+            low = text.lower()
+            if any(k in low for k in ("ошибк", "error", "fail", "утечк", "недоступ", "упал", "авар")):
+                status = "error"
+            elif any(k in low for k in ("⚠", "отключ", "не отвеча", "предупреж", "выключ", "warn")):
+                status = "warning"
+            elif any(k in low for k in ("✅", "восстанов", "готов", "успеш", "ok")):
+                status = "success"
+            else:
+                status = "info"
+            clean = text.lstrip("⚠️✅🛡🔔ℹ️ ").strip()
+            parts = [p.strip() for p in clean.splitlines() if p.strip()]
+            main_text = parts[0][:90] if parts else clean[:90]
+            sub_text = (" · ".join(parts[1:]))[:120] if len(parts) > 1 else ""
+            try:
+                from vless2socks import toast_ui
+                if toast_ui.spawn_toast(
+                    status=status,
+                    app_label="Уведомление",
+                    main_text=main_text,
+                    sub_text=sub_text,
+                    badge_text="vless2socks",
+                    position="bottom-right",
+                ):
+                    return
+            except Exception:
+                pass
+            self._tray_icon.notify(message[:250], "vless2socks")
         except Exception:
             pass
 
     def _tray_toggle_wsl(self, icon=None, item=None):
-        cur = bool(settings_manager.get_setting("restart_wsl", True))
-        new_val = not cur
-        settings_manager.set_setting("restart_wsl", new_val)
-        self.restart_wsl_var.set(new_val)
-        if self._tray_icon:
-            self._tray_icon.update_menu()
+        cur = bool(settings_manager.get_setting("restart_wsl", False))
+        settings_manager.set_setting("restart_wsl", not cur)
+        self._tray_refresh_menu()
 
     def _tray_toggle_work_proxy(self, icon=None, item=None):
         cur = bool(settings_manager.get_setting("restart_work_proxy", True))
-        new_val = not cur
-        settings_manager.set_setting("restart_work_proxy", new_val)
-        self.restart_work_proxy_var.set(new_val)
-        if self._tray_icon:
-            self._tray_icon.update_menu()
+        settings_manager.set_setting("restart_work_proxy", not cur)
+        self._tray_refresh_menu()
 
     def _tray_toggle_system_proxy(self, icon=None, item=None):
         cur = bool(settings_manager.get_setting("restart_system_proxy", True))
-        new_val = not cur
-        settings_manager.set_setting("restart_system_proxy", new_val)
-        self.restart_system_proxy_var.set(new_val)
-        if self._tray_icon:
-            self._tray_icon.update_menu()
+        settings_manager.set_setting("restart_system_proxy", not cur)
+        self._tray_refresh_menu()
 
     def update_tray_icon(self):
         if threading.current_thread() is not threading.main_thread():
@@ -15155,13 +7952,6 @@ class VlessApp(tk.Tk):
             self._tray_icon.title = title
         self._update_header_stats()
 
-    def _hide_to_tray(self):
-        self.close_restart_services_menu()
-        if HAS_TRAY and self._tray_icon:
-            self.withdraw()
-            self._hidden = True
-        else:
-            self._exit()
 
     def _ipc_on_show(self):
         try:
@@ -15348,44 +8138,15 @@ class VlessApp(tk.Tk):
         self.after(600, self.update_tray_icon)
 
     def _show_from_tray(self, icon=None, item=None):
-        """Tray "Показать окно" / double click: the web view with "webui_default" (SPEC main 15), else Tk."""
+        """Tray "Показать окно" / double click: open WebView2 main UI."""
         self.after(0, self._show_main_view)
 
-    def _show_tk_from_tray(self, icon=None, item=None):
-        """Tray "Старый вид (Tk)": always the Tk window."""
-        self.after(0, self._do_show)
 
     def _show_main_view(self, route: Optional[str] = None) -> str:
-        """The user wants the main window (tray, IPC SHOW = a second start): web or Tk by "webui_default".
-        _do_show stays the Tk window always (web "Старый вид" = app.show, NODE_SHOW)."""
+        """Open the main WebView2 UI window (tray click, IPC SHOW = second start)."""
         from host_web import launch as _web_launch
-        return _web_launch.open_view(self, route, show_tk=self._do_show)
+        return _web_launch.open_view(self, route)
 
-    def _do_show(self):
-        try:
-            self.deiconify()
-        except Exception:
-            pass
-        self._hidden = False
-
-        if sys.platform == "win32":
-            try:
-                import ctypes
-                hwnd = self.winfo_id()
-                parent_hwnd = ctypes.windll.user32.GetAncestor(hwnd, 2)  # GA_ROOT
-                target_hwnd = parent_hwnd if parent_hwnd else hwnd
-                ctypes.windll.user32.ShowWindow(target_hwnd, 9)  # SW_RESTORE
-                ctypes.windll.user32.SetForegroundWindow(target_hwnd)
-            except Exception:
-                pass
-
-        try:
-            self.lift()
-            self.attributes("-topmost", True)
-            self.attributes("-topmost", False)
-            self.focus_force()
-        except Exception:
-            pass
 
     def _exit_from_tray(self, icon=None, item=None):
         self.after(0, self._exit)
@@ -15411,20 +8172,15 @@ class VlessApp(tk.Tk):
                 self.wsl_watchdog.stop()
             except Exception:
                 pass
-        if getattr(self, "restart_hud_win", None):
+        if getattr(self, "_app_ip_guard", None):
             try:
-                self.restart_hud_win.close()
+                self._app_ip_guard.stop()
             except Exception:
                 pass
         mods_quit = self._stop_mod_services()       # the service mods go down with vless2socks (16.11.2026)
         self.save_all()
         try:                                   # the System TUN goes down with vless2socks (never left behind)
             self._system_tun_stop()
-        except Exception:
-            pass
-        # Out of sight at once: the proxies go down in the background, all together
-        try:
-            self.withdraw()
         except Exception:
             pass
         shutdown = self.shutdown_all_proxies()
@@ -15676,6 +8432,35 @@ class VlessApp(tk.Tk):
             return system_tun
         except Exception:
             return None
+
+    def _app_ip_guard_nodes(self) -> list:
+        """Snapshot of proxy nodes with IP/country metadata for AppLaunchIpGuard (thread-safe read)."""
+        out = []
+        for inst in list(self.instances):
+            sid = str(inst.cfg.get("sid") or "")
+            if not sid:
+                continue
+            try:
+                port = int(inst.get_listen()[1])
+            except (TypeError, ValueError):
+                port = 0
+            geo = getattr(inst, "geo_info", None) or {}
+            row = {
+                "sid": sid,
+                "name": inst.get_display_name(),
+                "port": port,
+                "running": bool(inst.running),
+                "url": str(inst.cfg.get("url") or ""),
+                "expected_ip": str(inst.cfg.get("expected_ip") or ""),
+                "ip": str(geo.get("ip") or ""),
+                "country": str(geo.get("country") or ""),
+            }
+            try:
+                row.update(self._ipc_ip_fields(inst))
+            except Exception:
+                pass
+            out.append(row)
+        return out
 
     def _system_tun_nodes(self) -> list:
         """NODE_LIST-like rows of the proxies for chains_model (sid, proto, port, running, server_key)."""
@@ -17395,11 +10180,7 @@ class VlessApp(tk.Tk):
                 self._update_header_stats()
 
     def _on_auto_backup_done(self):
-        if hasattr(self, "backup_list_container"):
-            self._render_available_backups()
-            if hasattr(self, "last_backup_time_lbl"):
-                now_str = settings_manager.get_setting("last_backup_time", "-")
-                self.last_backup_time_lbl.config(text=t("lbl_last_backup_time", time=now_str), fg=C["green"])
+        self._log("💾 [Backup] Auto-backup completed.")
 
 
 #: На случай, если шаблона не оказалось и в сборке.
@@ -17444,48 +10225,30 @@ def _bootstrap_files() -> None:
 
 
 def _fatal(details: str) -> None:
-    """Показать ошибку запуска окном: в сборке без консоли её иначе не видно."""
+    """Показать ошибку запуска: stderr + нативный Win32 MessageBoxW."""
     print(details, file=sys.stderr)
-    try:
-        root = tk.Tk()
-        root.withdraw()
-        messagebox.showerror("vless2socks — ошибка запуска", details)
-        root.destroy()
-    except Exception:
-        pass
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, str(details), "vless2socks — ошибка запуска", 0x10)
+        except Exception:
+            pass
 
 
 def _show_already_running_notice(duration_ms: int = 1200) -> None:
-    """Отображает окно уведомления о том, что программа уже запущена, на duration_ms миллисекунд и закрывается."""
+    """Отображает нативное уведомление о том, что программа уже запущена."""
     try:
-        root = tk.Tk()
-        root.title("vless2socks")
-        root.overrideredirect(True)
-        root.attributes("-topmost", True)
-        root.configure(bg="#1e1e2e")
-
-        frame = tk.Frame(root, bg="#1e1e2e", highlightbackground="#89b4fa", highlightthickness=2, padx=24, pady=16)
-        frame.pack(fill="both", expand=True)
-
-        tk.Label(
-            frame,
-            text="⚠️  " + t("already_running"),
-            font=("Segoe UI", 11, "bold"),
-            fg="#cdd6f4",
-            bg="#1e1e2e"
-        ).pack()
-
-        root.update_idletasks()
-        w = root.winfo_reqwidth()
-        h = root.winfo_reqheight()
-        sw = root.winfo_screenwidth()
-        sh = root.winfo_screenheight()
-        x = (sw - w) // 2
-        y = (sh - h) // 2
-        root.geometry(f"{w}x{h}+{x}+{y}")
-
-        root.after(duration_ms, root.destroy)
-        root.mainloop()
+        from vless2socks import toast_ui
+        toast_ui._enable_dpi_awareness()
+        toast_ui.show_toast(
+            status="info",
+            app_label="vless2socks",
+            main_text=t("already_running"),
+            sub_text="Окно перенесено на передний план",
+            badge_text="vless2socks",
+            duration_ms=max(1400, int(duration_ms)),
+            position="center",
+        )
     except Exception:
         pass
 

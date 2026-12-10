@@ -25,7 +25,6 @@ import workspaces
 from host_web import WebError
 from host_web import overview as hov
 from tests.test_host_web_overview import _App
-from tests.test_proxy_groups import _release_tk
 
 VLESS = "vless://00000000-0000-0000-0000-000000000000@192.0.2.1:443?security=reality#Demo"
 SOCKS_PW = "socks5://demo:TopSecretPw77@192.0.2.9:1080#S"
@@ -35,9 +34,6 @@ class HostWebOverview2Test(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="v2s_hweb_ov2_"))
         self.patches = [mock.patch.object(settings_manager, "SETTINGS_FILE", self.tmp / "settings.json"),
-                        mock.patch.object(gui.messagebox, "showerror"),
-                        mock.patch.object(gui.messagebox, "showinfo"),
-                        mock.patch.object(gui.messagebox, "askyesno", return_value=False),
                         mock.patch.object(host_web, "_loaded", True)]
         for p in self.patches:
             p.start()
@@ -51,7 +47,6 @@ class HostWebOverview2Test(unittest.TestCase):
             self.app.destroy()
         except Exception:
             pass
-        _release_tk(self)
         for p in reversed(self.patches):
             p.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)

@@ -66,7 +66,6 @@ export const scoped = (c: Pick<Chain, "id" | "unit">, index = 0) => (c.unit && i
 const rq = (n: ReserveSlot) => (n === 1 ? "" : `?n=${n}`);
 export const api = {
   showMain: () => request<{ ok: boolean }>("POST", "/api/main"),
-  showTk: () => request<{ ok: boolean }>("POST", "/api/mod/show_tk"),
   popoutChains: () => request<{ ok: boolean }>("POST", "/api/window/chains"),
   createChain: (name?: string, hops?: HopRef[]) => request<Chain>("POST", "/api/chains", { name, hops }),
   deleteChain: (cid: string) => request("DELETE", ch(cid)),

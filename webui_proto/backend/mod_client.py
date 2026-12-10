@@ -104,10 +104,6 @@ class ModClient:
     def show(self) -> bool:
         return self.request("SHOW", timeout=1.0) == "OK"
 
-    def show_tk(self) -> bool:
-        """SHOW_TK: the old (Tk) view of the tab (SHOW opens this web window when it is the default)."""
-        return self.request("SHOW_TK", timeout=1.0) == "OK"
-
     def start(self, cid: str) -> str:
         """"" - ok, else the error text (ERR ...)."""
         return _ok_or_err(self.request(f"START {cid}"))

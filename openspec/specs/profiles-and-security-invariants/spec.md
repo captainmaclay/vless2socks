@@ -38,6 +38,12 @@
 - **Автономность без `APP_DIR/new_claude/`:** шаблоны промптов (`mods/profiles/prompts/*.md`), скрипт проверки IP перед запуском (`mods/profiles/verify_and_notify.py`, использующий IPC `NODE_LIST` в приоритете над `instances.json`) и встроенные фолбэки сканера хвостов (`profile_tails.py`: ярлыки, Credential Manager, `sources.json`, дистрибутив/пользователь WSL, `BACKUP_ROOT` от `backup_manager.DEFAULT_BACKUP_DIR`) подхватываются автоматически при отсутствии `APP_DIR/new_claude/`.
 - **Политика Zero-Export:** мод `mods/profiles/` никогда не запрашивает `NODE_CONF` и не читает сырые VLESS/AWG URL, ключи или UUID — вся работа с узлами идёт по метаданным `NODE_LIST` (`sid`, `port`, `name`, `ip`, `country`, `server_key`, `on_bridge`).
 
+### 1.5. `herdr` Session Lifecycle & Host No-Auto-Reboot Policy (10.12.2026)
+- **Сессия `v2s-agy`:** Windows CLI профилей (`agy` и `{L}_CLI` через `agy_herdr.py` / `claude_herdr.py`) работают в панелях отдельного detached-сервера `herdr --session v2s-agy server`, поэтому закрытие или краш окна Windows Terminal не убивает запущенные сессии агентов (`herdr-server` остаётся жив, в логе лишь `client disconnected`).
+- **Защита от тихой перезагрузки Windows Update:** процессы внутри `herdr` не переживают перезагрузку ОС, а активные часы Windows Update ограничены максимумом 18 ч (`09:00–03:00` оставляло открытым окно `03:00–09:00`). Чтобы Windows Update не перезагружал хост без подтверждения и не сбрасывал живые сессии (`reason=host shutdown` в `%APPDATA%\herdr\sessions\v2s-agy\herdr-server.log`), на хосте Windows Enterprise фиксируется политика в реестре (`gpupdate /target:computer /force`):
+  - `HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU`: `NoAutoRebootWithLoggedOnUsers = 1`, `NoAutoUpdate = 0`, `AUOptions = 3` (фоновое скачивание, ручная установка/перезагрузка), `AUPowerManagement = 0`;
+  - `HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings`: `RestartNotificationsAllowed2 = 1`.
+
 ---
 
 ## Requirements
@@ -79,3 +85,13 @@
 - **GIVEN** `vless2socks` запущен на IPC `10199` с модом `profiles` на контрольном порту `10198`, а тот же каталог `mods/profiles/` скопирован в `vless2socksLite` (IPC `10299`, без каталога `new_claude/`)
 - **WHEN** `vless2socksLite` запускает мод `profiles`
 - **THEN** мод занимает контрольный порт `10298`, использует `AppUserModelID = "vless2socksLite.ProfilesConsole"` и заголовок `"Пульт профилей - vless2socksLite"`, подключается строго к IPC `10299`, а диалоги промптов (`repin`, `install`, `delete`, `tails`), проверка IP (`verify_and_notify.py`) и сканер хвостов (`profile_tails.py`) работают через встроенные фолбэки `mods/profiles/` без `FileNotFoundError` и `ModuleNotFoundError`
+
+---
+
+### Requirement: Host Protection Against Unattended Windows Update Reboots for Live `herdr` Sessions
+Рабочая станция с активной сессией `herdr` (`v2s-agy`) SHALL быть настроена политикой Windows Update без автоматической установки и перезагрузки при залогиненном пользователе (`NoAutoRebootWithLoggedOnUsers = 1`, `AUOptions = 3`, `AUPowerManagement = 0`, `RestartNotificationsAllowed2 = 1`), чтобы обновления ОС/драйверов не завершали сервер `herdr` (`reason=host shutdown`) вне активных часов.
+
+#### Scenario: Выход обновлений драйверов или прошивок вне активных часов при открытых сессиях `herdr`
+- **GIVEN** в сессии `herdr` `v2s-agy` работают процессы `agy` / `claude`, а локальное время выходит за пределы 18-часового окна `ActiveHours`
+- **WHEN** Windows Update обнаруживает и скачивает обновления ОС, драйверов или прошивок
+- **THEN** система не запускает автоматическую установку и не инициирует тихую перезагрузку хоста, а ограничивается уведомлением пользователя, сохраняя процессы внутри `herdr` запущенными

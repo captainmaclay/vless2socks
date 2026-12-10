@@ -23,6 +23,14 @@ from main_ui.ctx import HostError
 KEY = "mod_profiles"
 REORDERABLE = ("wslcli", "cli", "gui")
 KINDS = ("cli", "gui", "wslcli", "chrome", "agy")
+ENV_COMPONENTS = ("claude_win", "claude_gui_wsl", "claude_cli_wsl", "agy", "chrome")
+ENV_LABELS = {
+    "claude_win": "Claude-Win",
+    "claude_gui_wsl": "Claude-Gui-wsl",
+    "claude_cli_wsl": "Claude-Cli-wsl",
+    "agy": "agy",
+    "chrome": "Chrome",
+}
 PLACEHOLDER = "<<ВЫБЕРИТЕ SystemProxy кнопкой \"Выбрать прокси\">>"
 TAILS_LOG = r"C:\vless2socks\logs\profile_tails.log"
 
@@ -373,6 +381,61 @@ def call(root: dict, op: str, args: dict) -> dict:   # noqa: C901 - one table of
                                             "закреплённым узлом (на порт этого узла)."),
                 "warning": (f"Это окно ничего не меняет. Оба промпта запускайте в Claude Code ДРУГОГО профиля (не "
                             f"Profile-{p['id']}): агент покажет план и спросит вас перед любым изменением.")}
+    if op == "install_prompt":
+        p = _get(st, args.get("id"))
+        raw_c = args.get("components")
+        if not isinstance(raw_c, (list, tuple)) or not raw_c:
+            raise HostError("Выберите хотя бы один компонент для установки.", "bad_args")
+        norm = [str(x).strip().lower() for x in raw_c if str(x).strip()]
+        bad = [x for x in norm if x not in ENV_LABELS]
+        if bad:
+            raise HostError(f"Некорректные компоненты: {', '.join(bad)}", "bad_args")
+        selected = [c for c in ENV_COMPONENTS if c in norm]
+        if not selected:
+            raise HostError("Выберите хотя бы один компонент для установки.", "bad_args")
+        cur = _current(p, _by_port(nodes, p.get("pinned_port")))
+        target = ""
+        target_port = None
+        if args.get("port") not in (None, ""):
+            n = _by_port(nodes, args["port"])
+            if n is None:
+                raise HostError(f"нет узла на порту :{args['port']}", "not_found")
+            target = _target(n)
+            target_port = int(n["port"])
+        now = str(args.get("now") or "14.11.2026 12:00")
+        labels = [ENV_LABELS[c] for c in selected]
+        pinned = p.get("pinned_port") is not None
+        eff_port = p.get("pinned_port") if pinned else target_port
+        port_s = str(eff_port) if eff_port is not None else "<PORT>"
+        proxy_line = (
+            f"Закреплённый SystemProxy: {cur}" if pinned
+            else f"Новый SystemProxy: {target or PLACEHOLDER}"
+        )
+        steps = "\n".join(f"- {ENV_LABELS[c]} (порт {port_s})" for c in selected)
+        prompt = (
+            f"Песочница: промпт установки окружения ({', '.join(labels)}) ({now})\n\n"
+            f"Профиль: {_sid(p)} {{{p['logical']}}} \"{p.get('name') or _sid(p)}\"\n"
+            f"{proxy_line}\n\n"
+            f"Выбранные компоненты:\n{steps}\n\n"
+            f"Агент: проверь узел, покажи план и жди \"да\" перед любым изменением.\n"
+        )
+        return {
+            "title": f"Установка окружения - {_title(p)}",
+            "now": now,
+            "current": cur or "не закреплён",
+            "email": p.get("email_manual") or p.get("email") or "Не авторизован",
+            "manual_ip": p.get("manual_ip") or "IP не задан",
+            "pinned": pinned,
+            "port": eff_port,
+            "target": target,
+            "components": selected,
+            "labels": labels,
+            "ready": pinned or bool(target),
+            "placeholder": PLACEHOLDER,
+            "prompt": prompt,
+            "warning": (f"Это окно ничего не меняет. Промпт запускайте в Claude Code ДРУГОГО профиля "
+                        f"(не Profile-{p['id']}): агент покажет план и спросит вас перед любым изменением."),
+        }
     if op == "delete_prompt":
         ids = _ids(args)
         if not ids:

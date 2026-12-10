@@ -10,8 +10,8 @@ One line in, one JSON line out: {"ok": true, ...} | {"ok": false, "error": "..."
     WEB {"op": "traffic", "args": {"sys": s}} -> {title, ports, tcp, udp, other, recent, text}
     WEB {"op": "update"}                      -> {started: bool|null}  ("Обновить сейчас": the mod restarts itself)
 
-attach(console, log) hooks console.status once (the web sees the status lines too). Tk work goes through console._ui;
-nothing here waits for the Tk thread except "update" (posted, not awaited).
+attach(console) hooks console.status once (the web sees the status lines too). Daemon work goes through console._ui;
+nothing here blocks the control thread.
 """
 
 from __future__ import annotations

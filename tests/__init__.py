@@ -54,36 +54,6 @@ def _one_dpi_mode() -> None:
 
 
 _one_dpi_mode()
-
-
-def _private_clipboard() -> None:
-    """The clipboard of a test run lives in memory: the real one is the user's, and a test that copies something would
-    silently replace what the user has copied. Tests that need more mock these methods on top of this."""
-    import tkinter as tk
-    memory = {"text": ""}
-    selection_get = tk.Misc.selection_get
-
-    def read():
-        if not memory["text"]:
-            raise tk.TclError('CLIPBOARD selection doesn\'t exist or form "STRING" not defined')
-        return memory["text"]
-
-    def clear(self, **kw):
-        memory["text"] = ""
-
-    def append(self, string, **kw):
-        memory["text"] += str(string)
-
-    def get_selection(self, **kw):
-        return read() if kw.get("selection") == "CLIPBOARD" else selection_get(self, **kw)
-
-    tk.Misc.clipboard_clear = clear
-    tk.Misc.clipboard_append = append
-    tk.Misc.clipboard_get = lambda self, **kw: read()
-    tk.Misc.selection_get = get_selection
-
-
-_private_clipboard()
 _WRITE_EVENTS = {"os.remove", "os.rename", "os.replace", "os.rmdir", "shutil.rmtree", "os.truncate",
                  "shutil.copyfile", "shutil.move"}
 
@@ -155,13 +125,10 @@ def _isolate_data_files() -> None:
         settings_manager.DEFAULT_SETTINGS["backup_dir"] = str(tmp / "backups")
     except Exception:
         pass
-    try:                                  # SPEC main 15: settings "webui_default" (real default True) opens the web
-        from host_web import launch as _web_launch      # view; GUI tests keep the Tk paths - a test of the web branch
-        _web_launch._real_wants_web = _web_launch.wants_web     # patches launch.wants_web, its own test uses
-        _web_launch.wants_web = (lambda get=None:                # _real_wants_web. And no test ever starts a real
-                                 False if get is None else _web_launch._real_wants_web(get))   # web window:
+    try:
+        from host_web import launch as _web_launch
         _web_launch.POPEN = lambda *a, **kw: None
-        _web_launch.SIGNAL = lambda name: False          # ... and never quits one (gui._exit -> quit_webui)
+        _web_launch.SIGNAL = lambda name: False
     except Exception:
         pass
     import backup_manager

@@ -1,20 +1,16 @@
-"""Start the main window web UI ("🌐 Новый интерфейс") from the Tk host: a SEPARATE process, never waited on.
+"""Start the main window web UI from the headless host: a SEPARATE process, never waited on.
 
 frozen - ``<exe> --webui main``; dev - ``<pythonw of webui_proto/.venv or .venv> webui_proto/backend/app_window.py
 --app main --mode live``. app_window is single-instance per app (a second start shows the open window).
-``--route <r>`` (15.11.2026, SPEC решение 15): the section to show ("overview", "mods/profiles", "mods/apps/<sys>",
-"mods/chains/<cid>"); an open window gets it (SSE navigate) and the second process exits.
-gui.py calls ``open_main_webui(app[, route])`` and ``wants_web()`` (settings.json "webui_default", no key = True:
-the web view is the default everywhere - tray "Показать окно", IPC SHOW, second start, mods); everything else here.
-``open_profiles_webui(app)`` (15.11.2026, "меню профилей в отдельном окне"): the Пульт профилей (mod "profiles") as
-its OWN compact window - ``app_window --app profiles`` (frozen ``<exe> --webui profiles``), not the main shell.
+``--route <r>``: the section to show ("overview", "mods/profiles", "mods/apps/<sys>", "mods/chains/<cid>");
+an open window gets it (SSE navigate) and the second process exits.
+``open_profiles_webui(app)``: the Пульт профилей (mod "profiles") as its OWN compact window -
+``app_window --app profiles`` (frozen ``<exe> --webui profiles``), not the main shell.
 ``window_app(mod_id)``: the mods that have such a window (WINDOW_APPS).
-``open_chains_webui(app)`` (16.11.2026, "поп-аут в отдельном окне цепочек"): the Цепочки view alone in its own
-window - ``app_window --app chains`` (frozen ``<exe> --webui chains``); the ⧉ button of #/mods/chains calls it via
-POST /api/window/chains. Single instance: an open (or hidden-to-tray) chains window is brought up, not doubled.
-``quit_webui()`` (16.11.2026, "крестик сворачивает в трей"): the X of a web window only hides it, so the host's
-"Выход" (gui._exit) sets the named event "Local\\vless2socks-webui-<app>-quit" of every web window (main, profiles,
-chains) - each window process really exits (app_window._tray_events; the same names: app_window.event_name).
+``open_chains_webui(app)``: the Цепочки view alone in its own window - ``app_window --app chains``
+(frozen ``<exe> --webui chains``); the ⧉ button of #/mods/chains calls it via POST /api/window/chains.
+``quit_webui()``: the host's "Выход" (gui._exit) sets the named event "Local\\vless2socks-webui-<app>-quit"
+of every web window (main, profiles, chains) so each window process exits cleanly.
 """
 
 from __future__ import annotations
@@ -28,23 +24,14 @@ from urllib.parse import quote
 ROOT = Path(__file__).resolve().parent.parent
 
 TEXTS = {
-    "ru": {"btn": "🌐 Новый интерфейс", "tip": "Открыть веб-вид основного окна (отдельное окно)",
-           "started": "Новый интерфейс открывается…", "no_dist": "Нет сборки веб-интерфейса: {path}",
-           "no_python": "Нет Python для веб-интерфейса: {path}", "failed": "Не удалось открыть новый интерфейс: {err}",
-           "old_view": "🖥 Старый вид (Tk)",
-           "opt_title": "Открывать новый интерфейс по умолчанию",
-           "opt_desc": "Трей \"Показать окно\", повторный запуск и моды открывают веб-вид основного окна; "
-                       "старый вид - пункт трея \"Старый вид (Tk)\" или кнопка \"Старый вид\" в вебе."},
-    "en": {"btn": "🌐 New interface", "tip": "Open the web view of the main window (separate window)",
-           "started": "Opening the new interface…", "no_dist": "Web UI build is missing: {path}",
-           "no_python": "No Python for the web UI: {path}", "failed": "Could not open the new interface: {err}",
-           "old_view": "🖥 Old view (Tk)",
-           "opt_title": "Open the new interface by default",
-           "opt_desc": "Tray \"Show Window\", a second start and the mods open the web view of the main window; "
-                       "the old view - tray item \"Old view (Tk)\" or the \"Old view\" button in the web UI."},
+    "ru": {"btn": "🌐 Открыть окно", "tip": "Открыть веб-интерфейс основного окна",
+           "started": "Интерфейс открывается…", "no_dist": "Нет сборки веб-интерфейса: {path}",
+           "no_python": "Нет Python для веб-интерфейса: {path}", "failed": "Не удалось открыть интерфейс: {err}"},
+    "en": {"btn": "🌐 Open window", "tip": "Open the web UI of the main window",
+           "started": "Opening the interface…", "no_dist": "Web UI build is missing: {path}",
+           "no_python": "No Python for the web UI: {path}", "failed": "Could not open the interface: {err}"},
 }
 
-SETTING = "webui_default"            # settings.json: True (default, no key = True) - the web view opens by default
 ROUTE_MAX = 300
 APPS = ("main", "profiles", "chains")   # app_window --app <x> this module starts (main.py WEBUI_TABS has them too)
 WINDOW_APPS = {"profiles": "profiles"}   # mod id -> the app_window app of its own web window
@@ -55,15 +42,8 @@ SIGNAL = None                        # tests/__init__.py: a recorder - a test ru
 
 
 def wants_web(get=None) -> bool:
-    """settings.json "webui_default" (no key / unreadable = True): the user paths open the web view, not Tk."""
-    try:
-        if get is None:
-            import settings_manager
-            get = settings_manager.get_setting
-        val = get(SETTING)                              # settings_manager: no key -> DEFAULT_SETTINGS (True)
-    except Exception:                                   # noqa: BLE001
-        return True
-    return True if val is None else bool(val)
+    """Web UI is the only interface (Tk UI removed)."""
+    return True
 
 
 def clean_route(route) -> Optional[str]:
@@ -175,31 +155,21 @@ def open_chains_webui(app=None, popen=None, frozen: Optional[bool] = None, root:
 
 
 def open_mod_view(app=None, mod_id: str = "", show_tk=None, get=None, opener=None) -> str:
-    """gui.open_mod: a mod with its own web window (window_app) opens it when wants_web(), else ``show_tk()``;
-    any other mod - open_view on "mods/<id>" (the main shell). "web" | "tk"."""
+    """Open the mod's web view: its own web window (window_app) or "mods/<id>" in the main shell. Always "web"."""
     win = window_app(mod_id)
     if win is None:
-        return open_view(app, mod_route(mod_id), show_tk=show_tk, get=get, opener=opener)
-    if wants_web(get):
-        if opener is not None:
-            opener(app)
-        else:
-            open_main_webui(app, None, window=win)
-        return "web"
-    if show_tk is not None:
-        show_tk()
-    return "tk"
+        return open_view(app, mod_route(mod_id), opener=opener)
+    if opener is not None:
+        opener(app)
+    else:
+        open_main_webui(app, None, window=win)
+    return "web"
 
 
 def open_view(app=None, route: Optional[str] = None, show_tk=None, get=None, opener=None) -> str:
-    """A user path of gui.py (tray "Показать окно", IPC SHOW / second start, open_mod...): the web view on
-    ``route`` when wants_web(), else ``show_tk()`` - the old behaviour. "web" | "tk"."""
-    if wants_web(get):
-        (opener or open_main_webui)(app, route)
-        return "web"
-    if show_tk is not None:
-        show_tk()
-    return "tk"
+    """Open the web UI window on ``route`` (tray "Показать окно", IPC SHOW / second start, open_mod). Always "web"."""
+    (opener or open_main_webui)(app, route)
+    return "web"
 
 
 def quit_event_name(app: str) -> str:

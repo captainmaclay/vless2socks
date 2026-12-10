@@ -265,102 +265,51 @@ def get_pinned_expected_ip(port: int) -> str:
     return ""
 
 
-def show_mac_toast(success: bool, app_label: str, detected_ip: str, expected_ip: str, country: str = ""):
-    """Renders a sleek macOS-style dark floating notification toast in the bottom-right corner."""
-    import tkinter as tk
-    root = tk.Tk()
-    root.overrideredirect(True)
-    root.attributes("-topmost", True)
-    root.attributes("-alpha", 0.0)
-
-    bg_color = "#1e1e24"
-    border_color = "#3a3a46"
-    text_primary = "#f5f5f7"
-    tag_bg = "#2a2a35"
-    tag_fg = "#0a84ff"
-    accent_green = "#30d158"
-    accent_red = "#ff453a"
-
-    sw = root.winfo_screenwidth()
-    sh = root.winfo_screenheight()
-    w = 370
-    h = 115
-    margin_x = 24
-    margin_y = 65
-    x = sw - w - margin_x
-    y = sh - h - margin_y
-    root.geometry(f"{w}x{h}+{x}+{y}")
-
-    outer = tk.Frame(root, bg=border_color, padx=1, pady=1)
-    outer.pack(fill=tk.BOTH, expand=True)
-
-    inner = tk.Frame(outer, bg=bg_color, padx=14, pady=12)
-    inner.pack(fill=tk.BOTH, expand=True)
-
-    top_row = tk.Frame(inner, bg=bg_color)
-    top_row.pack(fill=tk.X)
-
-    badge = tk.Label(top_row, text=f"GUI {HOST_NAME}", font=("Segoe UI Variable Text", 8, "bold"),
-                     bg=tag_bg, fg=tag_fg, padx=7, pady=2)
-    badge.pack(side=tk.LEFT)
-
-    title_lbl = tk.Label(top_row, text=app_label, font=("Segoe UI Variable Text", 9, "bold"),
-                         bg=bg_color, fg=text_primary, padx=8)
-    title_lbl.pack(side=tk.LEFT)
-
-    mid_row = tk.Frame(inner, bg=bg_color, pady=6)
-    mid_row.pack(fill=tk.X)
-
-    status_char = "✓" if success else "✕"
-    status_color = accent_green if success else accent_red
-
-    icon_lbl = tk.Label(mid_row, text=status_char, font=("Segoe UI Variable Text", 15, "bold"),
-                        bg=bg_color, fg=status_color)
-    icon_lbl.pack(side=tk.LEFT, padx=(0, 10))
-
+def _format_toast_texts(success: bool, detected_ip: str, expected_ip: str, country: str = "") -> tuple:
     if success:
         loc_str = f" ({country})" if country else ""
-        main_text = f"IP: {detected_ip}{loc_str}"
-        sub_text = f"IP совпадает с {HOST_NAME} · Запуск разрешен"
-        sub_color = "#30d158"
-    else:
-        ip_display = detected_ip if detected_ip else "Недоступен"
-        main_text = f"Ошибка IP: {ip_display}"
-        sub_text = f"Ожидался: {expected_ip} · Запуск заблокирован!"
-        sub_color = "#ff453a"
+        return f"IP: {detected_ip}{loc_str}", f"IP совпадает с {HOST_NAME} · Запуск разрешен"
+    ip_display = detected_ip if detected_ip else "Недоступен"
+    return f"Ошибка IP: {ip_display}", f"Ожидался: {expected_ip} · Запуск заблокирован!"
 
-    msg_lbl = tk.Label(mid_row, text=main_text, font=("Segoe UI Variable Text", 10, "bold"),
-                       bg=bg_color, fg=text_primary, anchor="w")
-    msg_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-    bot_lbl = tk.Label(inner, text=sub_text, font=("Segoe UI Variable Text", 8),
-                       bg=bg_color, fg=sub_color, anchor="w")
-    bot_lbl.pack(fill=tk.X)
-
-    def fade_in(alpha=0.0):
-        if alpha < 0.96:
-            alpha += 0.12
-            root.attributes("-alpha", min(0.96, alpha))
-            root.after(15, fade_in, alpha)
-        else:
-            root.attributes("-alpha", 0.96)
-            duration_ms = 4000 if success else 5000
-            root.after(duration_ms, fade_out, 0.96)
-
-    def fade_out(alpha):
-        if alpha > 0.05:
-            alpha -= 0.08
-            root.attributes("-alpha", max(0.0, alpha))
-            root.after(20, fade_out, alpha)
-        else:
-            root.destroy()
-
-    root.after(10, fade_in)
-    root.mainloop()
+def show_mac_toast(success: bool, app_label: str, detected_ip: str, expected_ip: str, country: str = ""):
+    """Renders a HiDPI glass floating notification toast in the bottom-right corner."""
+    main_text, sub_text = _format_toast_texts(success, detected_ip, expected_ip, country)
+    try:
+        from vless2socks import toast_ui
+        toast_ui._enable_dpi_awareness()
+        toast_ui.show_toast(
+            status="success" if success else "error",
+            app_label=str(app_label or ""),
+            main_text=main_text,
+            sub_text=sub_text,
+            badge_text=f"GUI {HOST_NAME}",
+            duration_ms=4200 if success else 5200,
+            position="bottom-right",
+        )
+    except Exception:
+        pass
 
 
 def spawn_detached_toast(success: bool, app_label: str, detected_ip: str, expected_ip: str, country: str = ""):
-    """Launches the Mac UI toast in an independent detached pythonw process without blocking the caller."""
+    """Launches the HiDPI glass toast in an independent detached pythonw process without blocking the caller."""
+    main_text, sub_text = _format_toast_texts(success, detected_ip, expected_ip, country)
+    try:
+        from vless2socks import toast_ui
+        if toast_ui.spawn_toast(
+            status="success" if success else "error",
+            app_label=str(app_label or ""),
+            main_text=main_text,
+            sub_text=sub_text,
+            badge_text=f"GUI {HOST_NAME}",
+            duration_ms=4200 if success else 5200,
+            position="bottom-right",
+        ):
+            return
+    except Exception:
+        pass
+
     py_dir = os.path.dirname(sys.executable)
     pythonw = os.path.join(py_dir, "pythonw.exe")
     if not os.path.exists(pythonw):
@@ -378,7 +327,7 @@ def spawn_detached_toast(success: bool, app_label: str, detected_ip: str, expect
         "--country", str(country or ""),
     ]
 
-    DETACHED_FLAGS = 0x00000008 | 0x00000200
+    DETACHED_FLAGS = 0x08000000 | 0x00000008 | 0x00000200
     try:
         subprocess.Popen(cmd, creationflags=DETACHED_FLAGS, close_fds=True)
     except Exception:

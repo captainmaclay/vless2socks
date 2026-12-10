@@ -25,7 +25,7 @@ import proxy_groups
 import proxy_watcher
 import settings_manager
 from host_web import overview as hov
-from tests.test_proxy_groups import _GroupsTestApp, _release_tk
+from tests.gui_base import _HeadlessTestApp
 from vless2socks import telegram_proxy
 
 
@@ -294,14 +294,12 @@ class GuiTelegramChainsTest(unittest.TestCase):
             sock.close()
 
 
-class _OverviewApp(_GroupsTestApp):
+class _OverviewApp(_HeadlessTestApp):
     def __init__(self):
         super().__init__()
         self.watcher_targets = [proxy_watcher.ALL]
         self.watcher_enabled = False
         self.watcher_reviver = proxy_watcher.Reviver()
-        self._watcher_menu_open = False
-        self._watcher_pills = {}
 
 
 class HostWebOverviewTelegramChainsTest(unittest.TestCase):
@@ -312,9 +310,6 @@ class HostWebOverviewTelegramChainsTest(unittest.TestCase):
         self.patches = [
             mock.patch.object(settings_manager, "SETTINGS_FILE", self.settings_file),
             mock.patch.object(chains_model, "state_path", return_value=self.state_file),
-            mock.patch.object(gui.messagebox, "showerror"),
-            mock.patch.object(gui.messagebox, "showinfo"),
-            mock.patch.object(gui.messagebox, "askyesno", return_value=False),
             mock.patch.object(host_web, "_loaded", True),
         ]
         for p in self.patches:
@@ -331,7 +326,6 @@ class HostWebOverviewTelegramChainsTest(unittest.TestCase):
             self.app.destroy()
         except Exception:
             pass
-        _release_tk(self)
         chains_model._LOAD_CACHE.update(ver=None, data=None)
         for p in reversed(self.patches):
             p.stop()

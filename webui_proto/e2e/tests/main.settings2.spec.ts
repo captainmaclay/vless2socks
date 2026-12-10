@@ -77,10 +77,9 @@ test("header: a WorkSpace / flags change made elsewhere (Tk / API) reaches an op
   }, { timeout: 8_000 }).toBe("unchecked");
 });
 
-test("settings: Tk window / Вид / port takeover switches - PATCH one key, applied badge, kept after reload", async ({ page }) => {
+test("settings: Вид / port takeover switches - PATCH one key, applied badge, kept after reload", async ({ page }) => {
   await openSettings(page);
   const cases = [
-    { id: "opt-aspect-lock", key: "window_aspect_lock", applied: "host" },
     { id: "opt-sp-pin-top", key: "sp_pin_top", applied: "host" },
     { id: "opt-force-port", key: "force_port_takeover", applied: "now" },
   ];
@@ -118,31 +117,32 @@ test("RestartServices flags: header switch -> tray panel + options; tray panel s
   await page.getByTestId("hdr-restart-menu").click();
   await expect(page.getByTestId("rs-flag-telegram")).toHaveAttribute("data-state", "unchecked", { timeout: 8_000 });
   await page.keyboard.press("Escape");
-  expect((await api(page, "/app/services/flags")).flags).toEqual({ wsl: true, work: false, system: true, telegram: false });
+  expect((await api(page, "/app/services/flags")).flags).toEqual({ wsl: false, work: false, system: true, telegram: false });
   // the general restart takes only the checked ones
   const req = page.waitForRequest((r) => r.url().endsWith("/api/main/app/services/restart"));
   await page.getByTestId("hdr-restart").click();
   expect((await req).postDataJSON()).toEqual({});
-  await expect(page.getByText("RestartServices: wsl, system")).toBeVisible();
-  // the WSL watchdog switch of the tray panel
+  await expect(page.getByText("RestartServices: system")).toBeVisible();
+  // the WSL watchdog switch of the tray panel (off by default)
+  await expect(page.getByTestId("tray-item-wsl_watchdog")).toHaveAttribute("data-checked", "false");
+  await page.getByTestId("tray-switch-wsl_watchdog").click();
   await expect(page.getByTestId("tray-item-wsl_watchdog")).toHaveAttribute("data-checked", "true");
+  expect((await api(page, "/app/state")).watchdog).toMatchObject({ enabled: true, text: "ok" });
+  expect((await api(page, "/options")).values.wsl_watchdog_enabled).toBe(true);
   await page.getByTestId("tray-switch-wsl_watchdog").click();
   await expect(page.getByTestId("tray-item-wsl_watchdog")).toHaveAttribute("data-checked", "false");
   expect((await api(page, "/app/state")).watchdog).toMatchObject({ enabled: false, text: "off" });
   expect((await api(page, "/options")).values.wsl_watchdog_enabled).toBe(false);
 });
 
-test("header: ⟳ refreshes (toast, host log line), «Старый вид» shows the Tk window (hidden -> false)", async ({ page }) => {
+test("header: ⟳ refreshes (toast, host log line), no old Tk view button", async ({ page }) => {
   await openSettings(page);
-  expect((await api(page, "/app/state")).hidden).toBe(true);
   const r = page.waitForRequest((q) => q.url().endsWith("/api/main/app/refresh") && q.method() === "POST");
   await page.getByTestId("hdr-refresh").click();
   await r;
   await expect(page.getByText("Интерфейс обновлён")).toBeVisible();
   await expect.poll(async () => ((await api(page, "/app/log")).lines as { text: string }[]).some((l) => l.text.includes("[UI] refreshed"))).toBe(true);
-  await page.getByTestId("hdr-oldview").click();
-  await expect(page.getByText("Окно Tk (старый вид) показано")).toBeVisible();
-  expect((await api(page, "/app/state")).hidden).toBe(false);
+  await expect(page.getByTestId("hdr-oldview")).toHaveCount(0);
 });
 
 test("log panel: history is not «new»; lines while closed -> unseen badge; open clears it; clear -> empty; close / Escape", async ({ page }) => {
@@ -153,7 +153,7 @@ test("log panel: history is not «new»; lines while closed -> unseen badge; ope
   await page.waitForTimeout(1500);                                 // history loaded, the log poller took its look
   await expect(page.getByTestId("hdr-log-unseen")).toHaveCount(0);
   await page.request.post("/api/main/app/refresh");
-  await page.request.post("/api/main/app/show");
+  await page.request.post("/api/main/tray/action", { data: { id: "show" } });
   await expect(page.getByTestId("hdr-log-unseen")).toHaveText(/^[1-9]\d*$/, { timeout: 8_000 });
   await btn.click();
   await expect(panel).toHaveAttribute("data-open", "true");
@@ -175,22 +175,17 @@ test("log panel: history is not «new»; lines while closed -> unseen badge; ope
   await expect(panel).not.toHaveAttribute("data-open", "true");
 });
 
-test("header tray menu: «Показать окно», the «Моды» items (enabled mods in order), exit asks (No sends nothing)", async ({ page }) => {
+test("header tray menu: the «Моды» items (enabled mods in order), no Tk show item, exit asks (No sends nothing)", async ({ page }) => {
   await openSettings(page);
   await openTray(page);
   const menu = page.getByTestId("hdr-tray-menu");
   const modIds = await menu.locator('[data-testid^="trm-mod:"]').evaluateAll((els) => els.map((e) => e.getAttribute("data-testid")));
   expect(modIds).toEqual(["trm-mod:chains", "trm-mod:apps", "trm-mod:profiles"]);
+  await expect(page.getByTestId("trm-show")).toHaveCount(0);
   const act = page.waitForRequest((r) => r.url().endsWith("/api/main/tray/action"));
   await page.getByTestId("trm-mod:profiles").click();
   expect((await act).postDataJSON()).toEqual({ id: "mod:profiles" });
   await expect(page.getByText("Мод profiles открыт")).toBeVisible();
-  await openTray(page);
-  await page.getByTestId("trm-show").click();
-  await expect(page.getByText("Окно Tk (старый вид) показано", { exact: true })).toBeVisible();
-  await openTray(page);
-  await expect(page.getByTestId("trm-show")).toHaveText("🪟 Старый вид (Tk): показать окно");
-  await page.keyboard.press("Escape");
   let posted = 0;
   page.on("request", (r) => { if (r.url().endsWith("/api/main/tray/action") || r.url().endsWith("/api/main/app/exit")) posted++; });
   await openTray(page);

@@ -258,12 +258,6 @@ function OptionsBody({ o }: { o: Options }) {
 
   return (
     <div className="flex flex-col gap-3">
-      <Card title="🖥 Окно Tk (старый вид)" when={when("window_aspect_lock")}
-        desc="Раскладки окна (пресеты, Ctrl+1…5) относятся к окну Tk; веб-вид подстраивается под размер сам.">
-        <Toggle id="opt-aspect-lock" title="Удерживать разумные пропорции окна при растягивании (без узких полосок)"
-          checked={v.window_aspect_lock} onChange={(x) => set({ window_aspect_lock: x })} />
-      </Card>
-
       <Card title="🖼 Вид">
         <Toggle id="opt-sp-pin-top" title="SystemProfile - закрепить сверху" when={when("sp_pin_top")}
           desc={'Включено: профили (SystemProfile) показываются над прокси в видах "Списком", "По группам" и WorkSpace. Выключено: только во вкладке своей группы "Профили (SystemProfile)".'}
@@ -357,12 +351,6 @@ function OptionsBody({ o }: { o: Options }) {
           <Toggle id="opt-start-tray" title="Запускать в Трее" when={when("start_minimized_tray")}
             desc="Запускать программу сразу свёрнутой в системный трей без открытия главного окна."
             checked={v.start_minimized_tray} onChange={(x) => set({ start_minimized_tray: x })} />
-          <Toggle id="opt-webui-default" title="Открывать новый интерфейс по умолчанию" when={when("webui_default")}
-            desc={v.webui_default === undefined
-              ? "Недоступно: запущенный vless2socks не знает этот ключ - нужен перезапуск vless2socks."
-              : "Вкл - основное окно и окна модов (Профиль, Приложения, Цепочки) открываются в новом веб-виде. Выкл - окна открываются в старом виде (Tk). Старый вид всегда можно открыть кнопкой «Старый вид» в шапке."}
-            disabled={v.webui_default === undefined} checked={v.webui_default ?? true}
-            onChange={(x) => set({ webui_default: x })} />
         </div>
       </Card>
 

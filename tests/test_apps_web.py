@@ -170,14 +170,66 @@ class NetWaitTest(unittest.TestCase):
     def setUp(self):
         import json as _json
         import apps_watcher
-        from tests.test_apps_mod import Clock, FakeHost, FakeTun, NODES, demo_data
+        from vless2socks import app_tun
+
+        class _Clock:
+            def __init__(self):
+                self.now = 1000.0
+
+            def __call__(self):
+                return self.now
+
+        class _FakeTun:
+            def __init__(self):
+                self.state = "stopped"
+                self.starts = []
+                self.stops = 0
+                self.fail = None
+
+            def status(self):
+                return SimpleNamespace(state=self.state, msg="")
+
+            def start(self, rules):
+                if self.fail:
+                    raise app_tun.AppTunError(self.fail)
+                self.starts.append(rules)
+                self.state = "starting"
+
+            def wait_started(self, timeout=30.0):
+                self.state = "running"
+                return SimpleNamespace(state=self.state, msg="")
+
+            def stop(self, wait=8.0):
+                self.stops += 1
+                self.state = "stopped"
+
+        class _FakeHost:
+            def __init__(self, nodes):
+                self.nodes = nodes
+
+            def node_list(self):
+                return [dict(n) for n in self.nodes]
+
+            def node_start(self, port):
+                return {"ok": True, "running": True}
+
+        nodes = [
+            {"sid": "Proxy-1", "port": 1309, "name": "Finland", "proto": "vless",
+             "running": True, "transitioning": False},
+        ]
+        data = apps_model.empty()
+        data["watcher"] = True
+        inst = apps_model.add_instance(data)
+        app = apps_model.add_app(data, inst["id"], "Discord.exe", "Discord")
+        apps_model.set_proxies(app, "vless", ["Proxy-1"])
+
         self.apps_watcher = apps_watcher
-        self.data = demo_data()
-        self.tun = FakeTun()
-        self.clock = Clock()
+        self.data = apps_model.normalize(data)
+        self.tun = _FakeTun()
+        self.clock = _Clock()
         self.up = False
-        self.w = apps_watcher.Watcher(self.tun, FakeHost(NODES), load=lambda: _json.loads(_json.dumps(self.data)),
-                                      clock=self.clock, spawn=lambda fn: fn())
+        self.w = apps_watcher.Watcher(self.tun, _FakeHost(nodes), load=lambda: _json.loads(_json.dumps(self.data)),
+                                      clock=self.clock, spawn=lambda fn: fn(), system_tun=lambda: None)
         self.w.net_up = lambda: self.up
 
     def test_net_error_is_recognised(self):
@@ -250,34 +302,49 @@ class AppsConsoleBootTest(unittest.TestCase):
         from unittest import mock
         import apps_console
 
-        fake_root = mock.MagicMock()
-        fake_root.winfo_fpixels.return_value = 96.0
-        fake_tk = SimpleNamespace(Tk=mock.MagicMock(return_value=fake_root), TclError=Exception)
-
-        def _fake_build_chrome(self):
-            self.body = mock.MagicMock()
-
-        with mock.patch.dict(sys.modules, {"tkinter": fake_tk}), \
+        with mock.patch.dict(sys.modules, {"tkinter": None}), \
                 mock.patch.object(apps_console.apps_model, "load", return_value=apps_model.empty()), \
                 mock.patch.object(apps_console.AppsConsole, "_load_chains", return_value={"version": 1, "chains": []}), \
                 mock.patch.object(apps_console.AppsConsole, "_start_server"), \
-                mock.patch.object(apps_console, "_set_app_id"), \
-                mock.patch.object(apps_console, "_set_dpi_aware"), \
-                mock.patch.object(apps_console, "icon_path", return_value=None), \
-                mock.patch.object(apps_console.AppsConsole, "_saved_geometry", return_value="640x480+10+10"), \
-                mock.patch.object(apps_console.AppsConsole, "_build_chrome", _fake_build_chrome), \
-                mock.patch.object(apps_console.app_list_page, "PageHost", return_value=mock.MagicMock()), \
-                mock.patch.object(apps_console.mod_update, "UpdateNotice", return_value=mock.MagicMock()), \
-                mock.patch.object(apps_console.AppsConsole, "_start_tray"), \
-                mock.patch.object(apps_console.AppsConsole, "_start_workers"), \
-                mock.patch.object(apps_console.AppsConsole, "_take_jobs"), \
-                mock.patch.object(apps_console.AppsConsole, "render"), \
-                mock.patch.object(apps_console.AppsConsole, "update_header"):
+                mock.patch.object(apps_console.AppsConsole, "_start_workers"):
             console = apps_console.AppsConsole(background=True, host=mock.MagicMock(), watcher=FakeWatcher())
 
         self.assertTrue(console.background)
-        self.assertFalse(console._tk_shown)
-        fake_root.withdraw.assert_called_once()
+        self.assertFalse(console._quitting)
+        self.assertFalse(console._looked_at())
+        self.assertEqual(console.control_reply("PING"), "OK")
+        self.assertEqual(console.control_reply("VERSION"), apps_console.CODE_STAMP)
+
+    def test_apps_console_show_focus_and_quit_headless(self):
+        from unittest import mock
+        import apps_console
+        from host_web import launch as web_launch
+
+        with mock.patch.object(apps_console.apps_model, "load", return_value=apps_model.empty()), \
+                mock.patch.object(apps_console.AppsConsole, "_load_chains", return_value={"version": 1, "chains": []}), \
+                mock.patch.object(apps_console.AppsConsole, "_start_server"), \
+                mock.patch.object(apps_console.AppsConsole, "_start_workers"):
+            console = apps_console.AppsConsole(background=True, host=mock.MagicMock(), watcher=FakeWatcher())
+            console._bg = lambda fn, name="": fn()
+
+        with mock.patch.object(web_launch, "open_main_webui", return_value=(True, "ok")) as open_web:
+            self.assertEqual(console.control_reply("SHOW"), "OK")
+            self.assertEqual(console.control_reply("SHOW_TK"), "OK")
+            self.assertEqual(console.control_reply("FOCUS app1"), "OK")
+            console.run_jobs()
+
+        self.assertEqual(
+            [c.args for c in open_web.call_args_list],
+            [(None, "mods/apps"), (None, "mods/apps"), (None, "mods/apps/app1")],
+        )
+
+        console.watcher.stop = mock.MagicMock()
+        self.assertEqual(console.control_reply("QUIT"), "OK")
+        self.assertTrue(console._quitting)
+        self.assertEqual(console.control_reply("PING"), "QUITTING")
+        console.run_jobs()
+        console.watcher.stop.assert_called_once()
+        self.assertTrue(console._stop_event.is_set())
 
 
 class SystemTunDelegationTest(unittest.TestCase):

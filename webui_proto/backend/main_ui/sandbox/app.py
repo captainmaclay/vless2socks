@@ -17,10 +17,10 @@ WORKSPACES = [{"id": "ws1", "name": "Работа", "groups": ["g1"]}, {"id": "w
 
 def seed() -> dict:
     s = {"seq": 0, "log": [], "hidden": True, "exited": False, "busy_until": 0.0, "busy_which": [],
-         "flags": {"wsl": True, "work": True, "system": True, "telegram": True},
+         "flags": {"wsl": False, "work": True, "system": True, "telegram": True},
          "workspace": "", "workspaces": [dict(w, groups=list(w["groups"])) for w in WORKSPACES],
          "update": {"available": True, "version": "9.9.9", "downloading": False},
-         "watchdog": {"enabled": True, "status": "ok", "recovering": False},
+         "watchdog": {"enabled": False, "status": "ok", "recovering": False},
          "lang": "ru", "tray": True}
     for text in ("▶️ [Start] vless2socks (sandbox)", "🌐 [Proxy-1] NL Amsterdam VLESS: connected 203.0.113.11",
                  "🌐 [Proxy-2] DE Frankfurt VLESS: connected 203.0.113.12", "🧭 [Watcher] 3 proxies watched"):
@@ -136,21 +136,6 @@ def app_state(state, args):
 def app_refresh(state, args):
     _add(state["app"], "⟳ [UI] refreshed")
     return {}
-
-
-@sb_op("app.show")
-def app_show(state, args):
-    state["app"]["hidden"] = False
-    _add(state["app"], "🪟 [Web] Tk window shown (sandbox: no window)")
-    return {"hidden": False}
-
-
-@sb_op("app.hide")
-def app_hide(state, args):
-    if not state["app"]["tray"]:
-        raise HostError("нет значка в трее - окно нельзя скрыть (закрытие завершит приложение)", "no_tray")
-    state["app"]["hidden"] = True
-    return {"hidden": True}
 
 
 @sb_op("app.exit")

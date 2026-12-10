@@ -83,6 +83,16 @@ REPIN_TEMPLATE_CUT = "---8<---"
 INSTALL_GUIDE = APP_DIR / "new_claude" / "howToCreate.md"
 INSTALL_TEMPLATE = _asset(APP_DIR / "new_claude" / "prompts" / "system_profile_install_prompt.md",
                           MOD_DIR / "prompts" / "system_profile_install_prompt.md")
+ENV_INSTALL_TEMPLATE = _asset(APP_DIR / "new_claude" / "prompts" / "system_profile_env_install_prompt.md",
+                              MOD_DIR / "prompts" / "system_profile_env_install_prompt.md")
+ENV_COMPONENTS: tuple[str, ...] = ("claude_win", "claude_gui_wsl", "claude_cli_wsl", "agy", "chrome")
+ENV_COMPONENT_LABELS: dict[str, str] = {
+    "claude_win": "Claude-Win",
+    "claude_gui_wsl": "Claude-Gui-wsl",
+    "claude_cli_wsl": "Claude-Cli-wsl",
+    "agy": "agy",
+    "chrome": "Chrome",
+}
 TARGET_PLACEHOLDER = "<<ВЫБЕРИТЕ SystemProxy кнопкой \"Выбрать прокси\">>"
 
 
@@ -675,6 +685,212 @@ def render_install_prompt(values: dict[str, str], template: Optional[str] = None
     """The "install the set" prompt: INSTALL_TEMPLATE rendered like the repin one."""
     if template is None:
         template = INSTALL_TEMPLATE.read_text(encoding="utf-8")
+    return render_repin_prompt(values, template)
+
+
+def normalize_env_components(components: Iterable[str]) -> list[str]:
+    """Validate and order selected environment components; empty or unknown raises SystemProfileError."""
+    raw = [str(c).strip().lower() for c in components if str(c).strip()]
+    unknown = [c for c in raw if c not in ENV_COMPONENT_LABELS]
+    if unknown:
+        raise SystemProfileError("bad_components", ", ".join(unknown))
+    selected = [c for c in ENV_COMPONENTS if c in raw]
+    if not selected:
+        raise SystemProfileError("bad_components", "выберите хотя бы один компонент")
+    return selected
+
+
+def env_install_values(
+    p: dict[str, Any],
+    current_node: str,
+    components: Iterable[str],
+    *,
+    target: str = "",
+    target_port: Optional[int] = None,
+    now: Optional[str] = None,
+    host_name: str = "vless2socks",
+) -> dict[str, str]:
+    """Placeholder values for the custom environment builder prompt (Claude-Win, Claude-Gui-wsl,
+    Claude-Cli-wsl, agy, Chrome). Works for both pinned and unpinned profiles."""
+    selected = normalize_env_components(components)
+    sel_set = set(selected)
+    pid = int(p["id"])
+    logical = int(p["logical"])
+    pinned_port = p.get("pinned_port")
+    eff_port = pinned_port if pinned_port is not None else target_port
+    port_str = str(eff_port) if eff_port is not None else "<PORT>"
+    v = repin_values(p, current_node, target=target, now=now)
+
+    cli, gui = installed(p)
+    wslcli = installed_wslcli(p)
+    agy_on = agy_enabled(p)
+    chrome_ok = pinned_port is not None
+    marks = (
+        ("Claude-Win", cli),
+        ("Claude-Gui-wsl", gui),
+        ("Claude-Cli-wsl", wslcli),
+        ("agy", agy_on),
+        ("Chrome", chrome_ok),
+    )
+
+    labels = [ENV_COMPONENT_LABELS[c] for c in selected]
+    components_list = ", ".join(labels)
+
+    if pinned_port is not None:
+        proxy_block = (
+            f"Закреплённый SystemProxy: {v['CUR_NODE']}. "
+            f"Все выбранные компоненты ходят в сеть только через порт {port_str}."
+        )
+    elif target.strip():
+        proxy_block = (
+            f"Текущий SystemProxy: не закреплён.\n"
+            f"Новый SystemProxy для закрепления: {target.strip()}.\n"
+            f"Сначала закрепи этот узел за профилем, затем устанавливай выбранные компоненты строго через порт {port_str}."
+        )
+    else:
+        proxy_block = (
+            f"Текущий SystemProxy: не закреплён.\n"
+            f"Новый SystemProxy: {TARGET_PLACEHOLDER}\n"
+            f"Сначала выбери и закрепи SystemProxy за профилем, затем устанавливай выбранные компоненты строго через порт его узла."
+        )
+
+    has_claude_set = bool(sel_set & {"claude_win", "claude_gui_wsl", "claude_cli_wsl"})
+    spec_sections = ["3", "5"]
+    if has_claude_set:
+        spec_sections.append("7.2")
+    if pinned_port is None:
+        spec_sections.extend(["7.3", "15.6"])
+    spec_sections.append("14")
+    if has_claude_set:
+        spec_sections.append("18")
+    if "agy" in sel_set:
+        spec_sections.append("18.3")
+    if "chrome" in sel_set:
+        spec_sections.append("19")
+    spec_sec_text = ", ".join(spec_sections)
+    if has_claude_set:
+        specs_block = (
+            f"Работай строго по {INSTALL_GUIDE} (разделы 5-7) и {APP_DIR}\\SYSTEM_PROFILE_SPEC.md "
+            f"(разделы {spec_sec_text}) - прочитай их. Ничего не делай \"по смыслу\" сверх спек."
+        )
+    else:
+        specs_block = (
+            f"Работай строго по {APP_DIR}\\SYSTEM_PROFILE_SPEC.md "
+            f"(разделы {spec_sec_text}) - прочитай их. Ничего не делай \"по смыслу\" сверх спеки."
+        )
+
+    paths_lines: list[str] = []
+    if "claude_win" in sel_set:
+        paths_lines.append(
+            f"- Claude-Win: профиль {v['WIN_PROFILE']}, рабочая папка {cli_workdir(pid)}, "
+            f"ярлык {shortcut_name('cli', logical)}"
+        )
+    if sel_set & {"claude_gui_wsl", "claude_cli_wsl"}:
+        wsl_sc = []
+        if "claude_gui_wsl" in sel_set:
+            wsl_sc.append(shortcut_name("gui", logical))
+        if "claude_cli_wsl" in sel_set:
+            wsl_sc.append(shortcut_name("wslcli", logical))
+        paths_lines.append(
+            f"- WSL ({' / '.join(ENV_COMPONENT_LABELS[c] for c in ('claude_gui_wsl', 'claude_cli_wsl') if c in sel_set)}): "
+            f"домашний каталог {v['WSL_HOME']}, Chrome-профиль WSL {v['CHROME_PROFILE']}, ярлыки {', '.join(wsl_sc)}"
+        )
+    if "agy" in sel_set:
+        paths_lines.append(
+            f"- agy (Antigravity CLI): каталог {agy_home(pid)}, рабочая папка {agy_workdir(pid)}, "
+            f"бинарник %LOCALAPPDATA%\\agy\\bin\\agy.exe"
+        )
+    if "chrome" in sel_set:
+        paths_lines.append(
+            f"- Chrome (Windows): профиль %LOCALAPPDATA%\\Google\\Chrome\\Proxy{port_str}, "
+            f"батник Chrome_Socket_{port_str}.bat, ярлык Chrome Socket {port_str}.lnk"
+        )
+
+    if pinned_port is not None:
+        proxy_check_step = (
+            f"Узел определяй по служебному названию Proxy-n (`pinned_sid`), не по имени. Перед установкой проверь: "
+            f"узел запущен, на порту {port_str} именно он, имеет флаг System_Proxy, выходной IP через порт не пустой "
+            f"и отличается от прямого (замер по разделу 14). Иначе остановись и сообщи."
+        )
+    else:
+        proxy_check_step = (
+            f"Узел определяй по служебному названию Proxy-n (`sid` в instances.json), не по имени. "
+            f"Проверь, что выбранный SystemProxy имеет флаг System_Proxy, запущен, не закреплён ни за каким SystemProfile "
+            f"(при необходимости включи On-Bridge через цепочку `NODE_SET_ON_BRIDGE <Proxy-n> 1`), выходной IP через порт "
+            f"{port_str} не пустой и отличается от прямого; затем закрепи его за Profile-{pid} (`SP_PIN`). Иначе остановись и сообщи."
+        )
+
+    new_claude_dir = APP_DIR / "new_claude"
+    step_items: list[str] = []
+    if "claude_win" in sel_set:
+        step_items.append(
+            f"   - Claude-Win: установи мастером `python \"{new_claude_dir}\\add_vendor_c_cli_instance.py\" --profile {pid}` "
+            f"(уже установленный компонент не переставляй)."
+        )
+    if "claude_gui_wsl" in sel_set:
+        step_items.append(
+            f"   - Claude-Gui-wsl: установи мастером `python \"{new_claude_dir}\\add_vendor_c_gui_instance.py\" --profile {pid}` "
+            f"(уже установленный компонент не переставляй)."
+        )
+    if "claude_cli_wsl" in sel_set:
+        step_items.append(
+            f"   - Claude-Cli-wsl: установи мастером `python \"{new_claude_dir}\\add_vendor_c_wslcli_instance.py\" --profile {pid}` "
+            f"(уже установленный компонент не переставляй)."
+        )
+    if "agy" in sel_set:
+        step_items.append(
+            f"   - agy: проверь `%LOCALAPPDATA%\\agy\\bin\\agy.exe` (при отсутствии установи официальным установщиком "
+            f"`https://antigravity.google/cli/install.ps1` через порт {port_str}), включи флаг `\"agy\": true` у Profile-{pid} "
+            f"(`system_profiles.set_agy` / кнопка на карточке) и проверь готовность каталогов `{agy_home(pid)}` и `{agy_workdir(pid)}` "
+            f"(запуск строго через `mods\\profiles\\agy_launch.py --profile {pid}`)."
+        )
+    if "chrome" in sel_set:
+        step_items.append(
+            f"   - Chrome: создай/проверь изолированный экземпляр Windows Chrome для порта {port_str} командой "
+            f"`python \"{APP_DIR}\\chrome_launch.py\" --ensure {port_str}` (не перезаписывает существующие файлы; "
+            f"трафик и DNS строго через `socks5://127.0.0.1:{port_str}`, WebRTC только через прокси)."
+        )
+    install_header = "Установи ТОЛЬКО выбранные компоненты (невыбранные не трогай):"
+    if has_claude_set:
+        step_items.append(
+            f"   - До и после установки набора Claude выполни `python \"{new_claude_dir}\\leak_check.py\" --baseline` и повторный замер."
+        )
+    install_steps = install_header + "\n" + "\n".join(step_items)
+
+    left_for_user: list[str] = []
+    if "claude_win" in sel_set:
+        left_for_user.append("вход `/login` в Claude-Win")
+    if "claude_gui_wsl" in sel_set:
+        left_for_user.append("вход Google в Claude-Gui-wsl")
+    if "claude_cli_wsl" in sel_set:
+        left_for_user.append("вход `/login` в Claude-Cli-wsl")
+    if "agy" in sel_set:
+        left_for_user.append("первый вход в agy по ссылке через ◎ Chrome этого профиля")
+    if "chrome" in sel_set:
+        left_for_user.append("проверка/вход в окне ◎ Chrome профиля")
+    report_step = (
+        f"В конце дай отчёт: что установлено (пути и ярлыки), выходной IP каждого установленного компонента "
+        f"через порт {port_str}, актуальные бейджи/кнопки карточки профиля, что осталось мне ({', '.join(left_for_user)})."
+    )
+
+    v.update({
+        "HOST_NAME": host_name or "vless2socks",
+        "COMPONENTS_LIST": components_list,
+        "PROXY_BLOCK": proxy_block,
+        "SPECS_BLOCK": specs_block,
+        "INSTALLED": ", ".join(f"{n} {'✓' if ok else '-'}" for n, ok in marks),
+        "PATHS_BLOCK": "\n".join(paths_lines),
+        "PROXY_CHECK_STEP": proxy_check_step,
+        "INSTALL_STEPS": install_steps,
+        "REPORT_STEP": report_step,
+    })
+    return v
+
+
+def render_env_install_prompt(values: dict[str, str], template: Optional[str] = None) -> str:
+    """The custom environment builder prompt: ENV_INSTALL_TEMPLATE rendered like the repin one."""
+    if template is None:
+        template = ENV_INSTALL_TEMPLATE.read_text(encoding="utf-8")
     return render_repin_prompt(values, template)
 
 

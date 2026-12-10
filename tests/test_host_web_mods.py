@@ -274,13 +274,12 @@ class OpenTest(_Base):
         self.assertIn(("open_chains_mod", "c1"), self.app.calls)
         self.assertNotIn(("open_mod", "apps"), self.app.calls)
 
-    def test_show_mod_tk_wins_when_the_host_has_it(self):
-        """SPEC main 15: "Открыть окно мода (Tk)" - always the Tk window (app.show_mod_tk), never open_mod."""
-        self.app.show_mod_tk = lambda mod_id, focus="": self.app.calls.append(("show_mod_tk", mod_id, focus))
+    def test_start_mod_service_wins_when_the_host_has_it(self):
+        self.app.start_mod_service = lambda mod_id, focus="": self.app.calls.append(("start_mod_service", mod_id, focus))
         self.call("mods.open", id="profiles")
         self.call("mods.open", id="apps", focus="discord")
-        self.assertEqual([c for c in self.app.calls if c[0] == "show_mod_tk"],
-                         [("show_mod_tk", "profiles", ""), ("show_mod_tk", "apps", "discord")])
+        self.assertEqual([c for c in self.app.calls if c[0] == "start_mod_service"],
+                         [("start_mod_service", "profiles", ""), ("start_mod_service", "apps", "discord")])
         self.assertNotIn(("open_mod", "profiles"), self.app.calls)
 
     def test_refusals(self):
@@ -302,11 +301,10 @@ class OpenTest(_Base):
 
 
 class SettingsTest(_Base):
-    def test_set_order_writes_mod_keys_and_reorders_tk(self):
+    def test_set_order_writes_mod_keys(self):
         d = self.call("mods.set_order", order=["profiles", "chains"])
         self.assertEqual(d["order"], ["profiles", "chains", "apps"])
         self.assertEqual(settings_manager.get_setting("mods_tab_order"), ["mod:profiles", "mod:chains", "mod:apps"])
-        self.assertIn(("restore_order", "mods_tab_order", ["mod:profiles", "mod:chains", "mod:apps"]), self.app.calls)
 
     def test_set_order_refuses_unknown(self):
         with self.assertRaises(WebError) as e:
@@ -315,12 +313,9 @@ class SettingsTest(_Base):
         self.assertIsNone(settings_manager.get_setting("mods_tab_order"))
 
     def test_autostart(self):
-        var = _Var(True)
-        self.app.__dict__["_mod_autostart_vars"]["profiles"] = var
         self.assertEqual(self.call("mods.set_autostart", id="profiles", on=False),
                          {"ok": True, "key": "profiles_console_autostart", "value": False})
         self.assertIs(settings_manager.get_setting("profiles_console_autostart"), False)
-        self.assertFalse(var.get())
         with self.assertRaises(WebError) as e:
             self.call("mods.set_autostart", id="chains", on=True)
         self.assertEqual(e.exception.code, "not_found")

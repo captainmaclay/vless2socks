@@ -12,10 +12,10 @@ import { MODS_KEY, openMod, setAutostart, type ModInfo, type ModsData } from "./
 export function ModStatus({ m }: { m: ModInfo }) {
   let v: "ok" | "slow" | "unknown" | "dead" = "unknown";
   let text = "не запущен";
-  let tip = "Мод не отвечает на своём порту. «Открыть окно» запустит его.";
+  let tip = "Мод не отвечает на своём порту. «Запустить службу» запустит его.";
   if (!m.enabled) { v = "dead"; text = "выключен"; tip = "Мод выключен в настройках (mods_disabled) - включается правкой настроек и перезапуском vless2socks."; }
   else if (m.running === null) { text = "статус неизвестен"; tip = "У мода нет порта управления или vless2socks не ответил."; }
-  else if (m.running && m.code_stale) { v = "slow"; text = "ждёт обновления"; tip = "Код мода на диске новее запущенного. Окно мода предложит «Обновить сейчас» - сам мод не перезапускается."; }
+  else if (m.running && m.code_stale) { v = "slow"; text = "ждёт обновления"; tip = "Код мода на диске новее запущенного - сам мод не перезапускается."; }
   else if (m.running) { v = "ok"; text = "работает"; tip = `Мод отвечает на порту ${m.control_port ?? ""}.`; }
   return (
     <Tip text={tip}>
@@ -53,7 +53,7 @@ export function ModPage({ m }: { m: ModInfo }) {
         </div>
         <Button className="mt-4" variant="secondary" data-testid={`mod-open-${m.id}`} disabled={!m.enabled}
           onClick={() => void openMod(m.id, m.title, undefined, qc)}>
-          <ExternalLink />Открыть окно
+          <ExternalLink />Запустить службу
         </Button>
         {m.autostart && (
           <label className="mt-3 flex cursor-pointer items-center gap-2 text-sm">

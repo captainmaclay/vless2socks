@@ -19,17 +19,17 @@ LANGS = (("en", "🇬🇧 English (По умолчанию)"), ("ru", "🇷🇺 
 #: key -> when it takes effect: now (read at each use), host (the host keeps it in memory: applied by its handler),
 #: restart (at the next start of vless2socks)
 APPLIED = {
-    "window_aspect_lock": "host", "sp_pin_top": "host", "sp_chain_geo_block": "host", "proxy_start_port": "now",
+    "sp_pin_top": "host", "sp_chain_geo_block": "host", "proxy_start_port": "now",
     "force_port_takeover": "now", "launch_at_startup": "host", "start_minimized_tray": "restart",
     "reconnect_intervals": "now", "auto_rotation_vless_count": "now", "auto_rotation_awg_count": "now",
     "telegram_proxy_port": "host", "restart_wsl": "host", "restart_work_proxy": "host",
     "restart_system_proxy": "host", "restart_telegram_proxy": "host", "wsl_watchdog_enabled": "host",
-    "language": "host", "webui_default": "now", "lean_startup": "now", "chains_bridge_reserve": "now",
+    "language": "host", "lean_startup": "now", "chains_bridge_reserve": "now",
     "startup_extra_reserve": "restart", "awg_engine": "now", "awg_bind_interface": "now",
 }
-BOOL_KEYS = ("window_aspect_lock", "sp_pin_top", "sp_chain_geo_block", "force_port_takeover", "launch_at_startup",
+BOOL_KEYS = ("sp_pin_top", "sp_chain_geo_block", "force_port_takeover", "launch_at_startup",
              "start_minimized_tray", "restart_wsl", "restart_work_proxy", "restart_system_proxy",
-             "restart_telegram_proxy", "wsl_watchdog_enabled", "webui_default", "lean_startup")
+             "restart_telegram_proxy", "wsl_watchdog_enabled", "lean_startup")
 RESTART_FLAG = {"restart_wsl": "wsl", "restart_work_proxy": "work", "restart_system_proxy": "system",
                 "restart_telegram_proxy": "telegram"}
 TRAY_KEYS = ("launch_at_startup", "start_minimized_tray", "wsl_watchdog_enabled", "restart_wsl",
@@ -108,7 +108,6 @@ def values(app) -> dict:
     sm = _sm()
     flags = shell.restart_flags(app)
     return {
-        "window_aspect_lock": bool(sm.get_setting("window_aspect_lock", True)),
         "sp_pin_top": bool(sm.get_setting("sp_pin_top", True)),
         "sp_chain_geo_block": geo_block_on(app),
         "proxy_start_port": subscriptions.get_start_port(),
@@ -122,9 +121,7 @@ def values(app) -> dict:
         "telegram_proxy_port": sm.get_telegram_proxy_port(),
         "restart_wsl": flags["wsl"], "restart_work_proxy": flags["work"],
         "restart_system_proxy": flags["system"], "restart_telegram_proxy": flags["telegram"],
-        "wsl_watchdog_enabled": bool(sm.get_setting("wsl_watchdog_enabled", True)),
-        # 15.11.2026: windows of the host and of the mods open the web view by default (no key = True); off - Tk
-        "webui_default": sm.get_setting("webui_default", True) is not False,
+        "wsl_watchdog_enabled": bool(sm.get_setting("wsl_watchdog_enabled", False)),
         # 16.11.2026 lean startup: the Watcher keeps up of the chain pools only what the chains use + N spares
         "lean_startup": _lean_reserve() is not None,
         "chains_bridge_reserve": _reserve_count(),
@@ -266,80 +263,34 @@ def validate(app, key: str, v):
     raise ValueError(f"неизвестный ключ {key}")
 
 
-# ── Tk sync helpers ──
-def _set_var(app, name: str, value) -> None:
-    var = getattr(app, name, None)
-    if var is None:
-        return
-    try:
-        var.set(value)
-    except Exception:                                # noqa: BLE001 - a destroyed tab
-        pass
-
-
-def _set_entry(app, name: str, text: str) -> None:
-    e = getattr(app, name, None)
-    if e is None:
-        return
-    try:
-        if e.winfo_exists():
-            e.delete(0, "end")
-            e.insert(0, text)
-    except Exception:                                # noqa: BLE001
-        pass
-
-
 def _apply_one(app, key: str, v, out: dict) -> None:
     import auto_rotation
     import subscriptions
     sm = _sm()
-    if key == "window_aspect_lock":                       # Options O1: checkbox + wm_aspect at once
-        sm.set_setting("window_aspect_lock", v)
-        _set_var(app, "aspect_lock_var", v)
-        if hasattr(app, "_apply_aspect_lock"):
-            app._apply_aspect_lock(v)
-    elif key == "sp_pin_top":                             # O2: _on_pin_top_toggled reads the Tk variable
-        if getattr(app, "sp_pin_top_var", None) is not None:
-            _set_var(app, "sp_pin_top_var", v)
-            app._on_pin_top_toggled()
-        else:
-            sm.set_setting("sp_pin_top", v)
-            app._log(f"🖼 [View] SystemProfile pinned on top: {'on' if v else 'off'}")
-            if hasattr(app, "refresh_overview"):
-                app.refresh_overview()
-    elif key == "sp_chain_geo_block":                     # O3b: the warning was asked by the web (confirm_geo_off)
-        _set_var(app, "chains_geo_block_var", v)
-        if getattr(app, "chains_geo_block_var", None) is None and hasattr(app, "_chains_geo_block_on"):
-            # no Tk variable: the handler toggles the current state - only call it when it changes
-            if geo_block_on(app) != v:
-                app._on_chains_geo_block_toggled(ask=lambda: True)
-        else:
+    if key == "sp_pin_top":
+        sm.set_setting("sp_pin_top", v)
+        app._log(f"🖼 [View] SystemProfile pinned on top: {'on' if v else 'off'}")
+        if hasattr(app, "refresh_overview"):
+            app.refresh_overview()
+    elif key == "sp_chain_geo_block":                     # the warning was asked by the web (confirm_geo_off)
+        if geo_block_on(app) != v and hasattr(app, "_on_chains_geo_block_toggled"):
             app._on_chains_geo_block_toggled(ask=lambda: True)
-    elif key == "proxy_start_port":                       # O4
+        else:
+            sm.set_setting("sp_chain_geo_block", v)
+    elif key == "proxy_start_port":
         subscriptions.set_start_port(v)
-        _set_var(app, "start_port_var", str(v))
-    elif key == "force_port_takeover":                    # O5
+    elif key == "force_port_takeover":
         sm.set_setting("force_port_takeover", v)
-        _set_var(app, "force_port_var", v)
-    elif key == "launch_at_startup":                      # O6: settings + HKCU Run (autostart.set_enabled)
+    elif key == "launch_at_startup":                      # settings + HKCU Run (autostart.set_enabled)
         app._set_launch_at_startup(v)
-    elif key == "start_minimized_tray":                   # O7
+    elif key == "start_minimized_tray":
         app._set_start_minimized_tray(v)
-    elif key == "reconnect_intervals":                    # O8
+    elif key == "reconnect_intervals":
         sm.set_setting("reconnect_intervals", v)
-        _set_entry(app, "intervals_entry", v)
-    elif key in ("auto_rotation_vless_count", "auto_rotation_awg_count"):   # O9
+    elif key in ("auto_rotation_vless_count", "auto_rotation_awg_count"):
         kind = "vless" if "vless" in key else "awg"
-        n = auto_rotation.set_count(kind, v)
-        spin = (getattr(app, "auto_rotation_spins", None) or {}).get(kind)
-        if spin is not None:
-            try:
-                spin.delete(0, "end")
-                spin.insert(0, str(n))
-            except Exception:                         # noqa: BLE001
-                pass
-    elif key == "telegram_proxy_port":                    # O10: apply_telegram_port moves the dispatcher
-        _set_entry(app, "tg_port_entry", str(v))
+        auto_rotation.set_count(kind, v)
+    elif key == "telegram_proxy_port":                    # apply_telegram_port moves the dispatcher
         d = tg_dispatcher()
         same = d is not None and int(getattr(d, "listen_port", 0) or 0) == v and sm.get_telegram_proxy_port() == v
         ok = app.apply_telegram_port(v)
@@ -352,10 +303,6 @@ def _apply_one(app, key: str, v, out: dict) -> None:
         if wd is not None:
             wd.set_enabled(v)
         shell.refresh_tray(app)
-    elif key == "webui_default":                          # read by the host at each window open (host_web.launch)
-        sm.set_setting("webui_default", v)
-        _set_var(app, "webui_default_var", v)
-        app._log(f"🌐 [View] new interface by default: {'on' if v else 'off (Tk)'}")
     elif key in ("lean_startup", "chains_bridge_reserve"):   # read by the Watcher at each tick (chain_nodes)
         sm.set_setting(key, v)
         app._log(f"⟳ [Watcher] lean startup: " + (f"on, {_reserve_count()} spare(s) per chain" if _lean_reserve()
@@ -405,7 +352,6 @@ def set_language(app, lang: str) -> None:
     from i18n import get_current_language
     if lang == get_current_language():
         return
-    _set_var(app, "lang_var", lang)
     app._apply_language(lang)
 
 
@@ -765,11 +711,11 @@ def system_tun_bypass(app, args: dict) -> dict:
 
 
 def _schedule_tun_tick(app) -> None:
-    """Run _system_tun_tick immediately on the main thread (via after(0, ...) on Tk loop, else direct call)."""
+    """Run _system_tun_tick immediately on the main thread (via after(0, ...) on event loop, else direct call)."""
     if not callable(getattr(app, "_system_tun_tick", None)):
         return
     after = getattr(app, "after", None)
-    if callable(after) and getattr(app, "tk", None) is not None:
+    if callable(after):
         try:
             after(0, lambda: _tun_tick(app))
             return
@@ -935,7 +881,9 @@ def tray_action(app, args: dict) -> dict:
     aid = str(args.get("id") or "")
     shell.ensure_log(app)
     if aid == "show":
-        return shell.show(app, {})
+        from host_web import launch as web_launch
+        web_launch.open_main_webui(app)
+        return {"opened": "webui"}
     if aid == "restart_services":
         return shell.services_restart(app, {})
     if aid == "restart_telegram":

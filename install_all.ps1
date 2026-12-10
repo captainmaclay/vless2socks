@@ -1,4 +1,4 @@
-# Master Orchestrator: Complete Zero-Touch Installation and Hardening for vless2socks
+﻿# Master Orchestrator: Complete Zero-Touch Installation and Hardening for vless2socks
 # Coordinates Steps 1 to 8 in sequence
 [CmdletBinding()]
 param(
@@ -35,8 +35,8 @@ if ($wslStat -match "0x80370114" -or $wslStat -match "error" -or $wslStat -match
 # 4. Apply Linux Kernel Network Prison
 & "$scriptsDir\04_lockdown_wsl_kernel_prison.ps1" -Port 1015
 
-# 5. Register Auto-Isolation Daemon
-& "$scriptsDir\05_register_auto_isolation_daemon.ps1"
+# 5. Auto-Isolation logon task is not registered by default (WSL is not auto-started on Windows boot).
+#    Run $scriptsDir\05_register_auto_isolation_daemon.ps1 manually only if you explicitly want WSL auto-start at logon.
 
 # 6. Setup Vendor C Claude Code CLI (1015 & 1016)
 & "$scriptsDir\06_setup_vendor_c_claude_cli.ps1"

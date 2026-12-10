@@ -1378,23 +1378,6 @@
         }
       }
     },
-    "/api/mod/show_tk": {
-      "post": {
-        "summary": "Show Tk",
-        "description": "\"Старый вид\": the mod's Tk window (live). The mod is down -> started first (blocks up to ~10 s), 503 only\nwhen it is switched off (mods_disabled) or does not come up.",
-        "operationId": "show_tk_api_mod_show_tk_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/main": {
       "post": {
         "summary": "Show Main",
@@ -3713,44 +3696,6 @@
         ],
         "summary": "App Refresh",
         "operationId": "app_refresh_api_main_app_refresh_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/main/app/show": {
-      "post": {
-        "tags": [
-          "main"
-        ],
-        "summary": "App Show",
-        "operationId": "app_show_api_main_app_show_post",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/main/app/hide": {
-      "post": {
-        "tags": [
-          "main"
-        ],
-        "summary": "App Hide",
-        "operationId": "app_hide_api_main_app_hide_post",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -8935,6 +8880,58 @@
         }
       }
     },
+    "/api/main/mod/profiles/{pid}/install_prompt": {
+      "post": {
+        "tags": [
+          "main"
+        ],
+        "summary": "Install Prompt",
+        "operationId": "install_prompt_api_main_mod_profiles__pid__install_prompt_post",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Pid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/main/mod/profiles/{pid}/unpin_check": {
       "get": {
         "tags": [
@@ -9561,6 +9558,94 @@
         }
       }
     },
+    "/api/main/mod/profiles/backup/export": {
+      "post": {
+        "tags": [
+          "main"
+        ],
+        "summary": "Mod Profiles Backup Export",
+        "operationId": "mod_profiles_backup_export_api_main_mod_profiles_backup_export_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/main/mod/profiles/backup/import": {
+      "post": {
+        "tags": [
+          "main"
+        ],
+        "summary": "Mod Profiles Backup Import",
+        "operationId": "mod_profiles_backup_import_api_main_mod_profiles_backup_import_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/main/mod/profiles/_sandbox": {
       "get": {
         "tags": [
@@ -9630,6 +9715,106 @@
           "content": {
             "application/json": {
               "schema": {
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/main/mod/apps/launch_ip_check": {
+      "get": {
+        "tags": [
+          "main"
+        ],
+        "summary": "Get Launch Ip Check",
+        "description": "⚙ \"Проверять IP при запуске приложений\": settings \"apps_launch_ip_check\" -> {enabled} (no key - true).",
+        "operationId": "get_launch_ip_check_api_main_mod_apps_launch_ip_check_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "main"
+        ],
+        "summary": "Put Launch Ip Check",
+        "description": "{enabled: bool} - settings \"apps_launch_ip_check\"; 422 - not a bool.",
+        "operationId": "put_launch_ip_check_api_main_mod_apps_launch_ip_check_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/main/mod/apps/verify_ip": {
+      "post": {
+        "tags": [
+          "main"
+        ],
+        "summary": "Verify Ip",
+        "description": "On-demand IP check for one configured app: {sys, toast?} -> VerifyResult dict.",
+        "operationId": "verify_ip_api_main_mod_apps_verify_ip_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
                 "title": "Body"
               }
             }
@@ -10228,6 +10413,94 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profiles/backup/export": {
+      "post": {
+        "tags": [
+          "profiles-backup"
+        ],
+        "summary": "Profiles Backup Export",
+        "operationId": "profiles_backup_export_api_profiles_backup_export_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profiles/backup/import": {
+      "post": {
+        "tags": [
+          "profiles-backup"
+        ],
+        "summary": "Profiles Backup Import",
+        "operationId": "profiles_backup_import_api_profiles_backup_import_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }

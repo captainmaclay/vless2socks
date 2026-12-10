@@ -66,16 +66,6 @@ def app_refresh():
     return ctx.call("app.refresh")
 
 
-@router.post("/app/show")
-def app_show():
-    return ctx.call("app.show")
-
-
-@router.post("/app/hide")
-def app_hide():
-    return ctx.call("app.hide")
-
-
 @router.post("/app/exit")
 def app_exit(body: dict = Body(default={})):
     if (body or {}).get("confirm") is not True:

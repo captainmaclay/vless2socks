@@ -1,8 +1,5 @@
-"""host_web ops of the shell (header): state of the app, Refresh, show / hide the Tk window, exit, the host log,
-RestartServices (flags and start), the WorkSpace selector. docs/main/api_settings.md.
-
-Nothing in gui.py is changed for this: the log ring buffer wraps app._log on the first app.* / settings.* call
-(ensure_log), the RestartServices flags go through the same Tk variables the header menu and the tray use."""
+"""host_web ops of the shell (header): state of the app, Refresh, exit, the host log,
+RestartServices (flags and start), the WorkSpace selector. docs/main/api_settings.md."""
 
 from __future__ import annotations
 
@@ -16,10 +13,9 @@ from host_web import API_VERSION, WebError, op
 
 LOG_MAX = 500
 SERVICES = ("wsl", "work", "system", "telegram")
-#: RestartServices flag -> (settings.json key, Tk variable of gui.VlessApp)
-FLAG_KEYS = {"wsl": ("restart_wsl", "restart_wsl_var"), "work": ("restart_work_proxy", "restart_work_proxy_var"),
-             "system": ("restart_system_proxy", "restart_system_proxy_var"),
-             "telegram": ("restart_telegram_proxy", "restart_telegram_proxy_var")}
+#: RestartServices flag -> settings.json key
+FLAG_KEYS = {"wsl": "restart_wsl", "work": "restart_work_proxy",
+             "system": "restart_system_proxy", "telegram": "restart_telegram_proxy"}
 
 
 # ── log ring buffer (LOG_TAIL) ──
@@ -83,29 +79,18 @@ def services_busy(app) -> bool:
 
 
 def restart_flags(app) -> dict:
-    """The flags RestartServices really uses: the Tk variables (settings.json when there are none)."""
+    """The flags RestartServices uses (settings.json)."""
     sm = settings_mod()
-    out = {}
-    for k, (key, var) in FLAG_KEYS.items():
-        v = getattr(app, var, None)
-        try:
-            out[k] = bool(v.get()) if v is not None else bool(sm.get_setting(key, True))
-        except Exception:                            # noqa: BLE001
-            out[k] = bool(sm.get_setting(key, True))
-    return out
+    return {k: bool(sm.get_setting(key, k != "wsl")) for k, key in FLAG_KEYS.items()}
 
 
 def set_restart_flags(app, flags: dict) -> dict:
-    """Same as the header menu checkboxes: Tk variables + settings.json (all four at once) + the tray menu."""
+    """Persist RestartServices flags to settings.json and refresh the tray menu."""
     cur = restart_flags(app)
     for k, v in flags.items():
         if k not in FLAG_KEYS:
             raise WebError(f"неизвестный флаг {k}", "bad_args")
         cur[k] = bool(v)
-    for k, (_key, var) in FLAG_KEYS.items():
-        tv = getattr(app, var, None)
-        if tv is not None:
-            tv.set(cur[k])
     settings_mod().set_restart_services_flags(cur["wsl"], cur["work"], cur["system"], cur["telegram"])
     refresh_tray(app)
     return cur
@@ -123,7 +108,7 @@ def refresh_tray(app) -> None:
 def watchdog_state(app) -> dict:
     wd = getattr(app, "wsl_watchdog", None)
     if wd is None:
-        return {"enabled": bool(settings_mod().get_setting("wsl_watchdog_enabled", True)), "status": "off",
+        return {"enabled": bool(settings_mod().get_setting("wsl_watchdog_enabled", False)), "status": "off",
                 "recovering": False, "text": "off"}
     try:
         st = wd.get_state()
@@ -209,22 +194,6 @@ def refresh(app, args: dict) -> dict:
     else:
         app._refresh_views()
     return {}
-
-
-@op("app.show")
-def show(app, args: dict) -> dict:
-    """The Tk window ("Старый вид"): the same as IPC SHOW / tray "Показать окно"."""
-    app._do_show()
-    return {"hidden": False}
-
-
-@op("app.hide")
-def hide(app, args: dict) -> dict:
-    """The Tk window to the tray. Without a tray gui._hide_to_tray would EXIT - refused here."""
-    if not tray_supported(app):
-        raise WebError("нет значка в трее - окно нельзя скрыть (закрытие завершит приложение)", "no_tray")
-    app._hide_to_tray()
-    return {"hidden": True}
 
 
 @op("app.exit", danger=True)

@@ -4689,20 +4689,6 @@ def mod_start(body: dict = Body(default={})):
     return {"ok": True, "started": True}
 
 
-@app.post("/api/mod/show_tk")
-def show_tk():
-    """"Старый вид": the mod's Tk window (live). The mod is down -> started first (blocks up to ~10 s), 503 only
-    when it is switched off (mods_disabled) or does not come up."""
-    if not live():
-        return {"ok": True, "mock": True}
-    if not B.rt.mod_up and not (B.mod and B.mod.ping()):
-        if _mod_start_block(False):
-            raise HTTPException(503, "служба Цепочек выключена (Моды)")
-        if not _run_mod_start():
-            raise HTTPException(503, "служба Цепочек не запущена и не запускается")
-    return {"ok": B.mod.show_tk()}
-
-
 @app.post("/api/main")
 def show_main():
     """"⌂ vless2socks": bring up the main window (host IPC SHOW); live only."""

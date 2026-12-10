@@ -54,7 +54,7 @@ test("chains popout: /?view=chains&popout=1 renders only the chains view, title,
   await expect(page.getByTestId("mode-badge")).toBeVisible();
   await expect(page.getByTestId("btn-check-all")).toBeVisible();
   await expect(page.getByTestId("btn-sets")).toBeVisible();
-  await expect(page.getByTestId("btn-old-view")).toBeVisible();
+  await expect(page.getByTestId("btn-old-view")).toHaveCount(0);
   await expect(page.getByTestId("btn-popout")).toHaveCount(0);        // already the pop-out
   await expect(page.getByTestId("main-shell")).toHaveCount(0);        // no sidebar / top tabs
   await expect(page.getByTestId("nav-overview")).toHaveCount(0);

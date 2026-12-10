@@ -241,15 +241,14 @@ def _need(app, mod_id: str, must_be_enabled: bool = True):
 
 @op("mods.open")
 def mods_open(app, args: dict) -> dict:
-    """The same as a click on the mod's tab in Tk (app.open_mod), with FOCUS <arg> as the badges / menus do
-    (open_apps_mod / open_chains_mod: FOCUS retried while the mod comes up). Work runs in the host's background."""
+    """Ensure the headless mod service is started (and focused if supported)."""
     mod_id = str(args["id"])
     focus = str(args.get("focus") or "").strip()
     if focus and (len(focus) > 200 or any(c in focus for c in "\r\n")):
         raise WebError("bad focus", "bad_args")
     m = _need(app, mod_id)
-    if hasattr(app, "show_mod_tk"):                  # always the mod's Tk window, whatever "webui_default" (SPEC 15)
-        app.show_mod_tk(m.id, focus)
+    if hasattr(app, "start_mod_service"):
+        app.start_mod_service(m.id, focus)
     elif focus and mod_id == getattr(app, "APPS_MOD_ID", "apps") and hasattr(app, "open_apps_mod"):
         app.open_apps_mod(focus)
     elif focus and mod_id == getattr(app, "CHAINS_MOD_ID", "chains") and hasattr(app, "open_chains_mod"):
@@ -257,7 +256,7 @@ def mods_open(app, args: dict) -> dict:
     elif hasattr(app, "open_mod"):
         app.open_mod(m.id)
     else:
-        raise WebError("хост не умеет открывать моды", "unsupported")
+        raise WebError("хост не умеет запускать моды", "unsupported")
     return {"started": True, "id": m.id}
 
 
@@ -291,24 +290,11 @@ def mods_set_order(app, args: dict) -> dict:
     rest = [i for i in saved_order(mods) if i not in clean]
     names = [f"mod:{i}" for i in clean + rest]
     settings_manager.set_setting(ORDER_KEY, names)
-    _apply_tk_order(app)
     try:
         app._log("🗂 [GUI] tab order (web): " + ", ".join(names))
     except Exception:
         pass
     return {"order": clean + rest}
-
-
-def _apply_tk_order(app) -> None:
-    """The Tk row follows at once (gui._restore_tab_order with the saved key) - nothing else is rebuilt."""
-    nb, keys, fn = (getattr(app, "mods_notebook", None), getattr(app, "_mods_tab_keys", None),
-                    getattr(app, "_restore_tab_order", None))
-    if nb is None or not keys or fn is None:
-        return
-    try:
-        fn(nb, keys, ORDER_KEY)
-    except Exception:
-        pass
 
 
 @op("mods.set_autostart")
@@ -320,12 +306,6 @@ def mods_set_autostart(app, args: dict) -> dict:
     if not isinstance(on, bool):
         raise WebError("on: true или false", "bad_args")
     settings_manager.set_setting(m.autostart_setting, on)
-    var = (getattr(app, "__dict__", {}).get("_mod_autostart_vars") or {}).get(m.id)
-    if var is not None:                        # the Tk checkbox shows the new value too
-        try:
-            var.set(on)
-        except Exception:
-            pass
     return {"key": m.autostart_setting, "value": on}
 
 

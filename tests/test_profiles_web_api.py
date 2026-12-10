@@ -191,6 +191,47 @@ class TestNodesLaunchPrompts(Base):
         self.assertEqual(lines[0]["value"], "Profile-1")
         self.assertIn("Proxy-3", lines[2]["value"])
 
+    def test_install_prompt_builder(self):
+        # Pinned profile with a custom subset of components
+        d = self.call("install_prompt", id=1, components=["chrome", "claude_win", "agy"], now="09.12.2026 10:36")
+        self.assertTrue(d["ok"])
+        self.assertTrue(d["ready"])
+        self.assertTrue(d["pinned"])
+        self.assertEqual(d["port"], 1015)
+        self.assertEqual(d["components"], ["claude_win", "agy", "chrome"])
+        self.assertEqual(d["labels"], ["Claude-Win", "agy", "Chrome"])
+        self.assertIn("add_vendor_c_cli_instance.py", d["prompt"])
+        self.assertIn("agy_launch.py", d["prompt"])
+        self.assertIn("chrome_launch.py", d["prompt"])
+        self.assertIn("--ensure 1015", d["prompt"])
+        self.assertNotIn("add_vendor_c_gui_instance.py", d["prompt"])
+        self.assertNotIn("add_vendor_c_wslcli_instance.py", d["prompt"])
+
+        # Unpinned profile without target proxy -> placeholder & ready=False
+        u = self.call("install_prompt", id=2, components=["claude_gui_wsl", "claude_cli_wsl"])
+        self.assertTrue(u["ok"])
+        self.assertFalse(u["ready"])
+        self.assertFalse(u["pinned"])
+        self.assertIn(sp.TARGET_PLACEHOLDER, u["prompt"])
+        self.assertIn("add_vendor_c_gui_instance.py", u["prompt"])
+        self.assertIn("add_vendor_c_wslcli_instance.py", u["prompt"])
+        self.assertNotIn("add_vendor_c_cli_instance.py", u["prompt"])
+
+        # Unpinned profile with target port -> ready=True & target proxy included
+        u2 = self.call("install_prompt", id=2, components=["agy"], port=1018)
+        self.assertTrue(u2["ok"])
+        self.assertTrue(u2["ready"])
+        self.assertEqual(u2["port"], 1018)
+        self.assertIn("Proxy-6", u2["target"])
+        self.assertIn("Proxy-6", u2["prompt"])
+        self.assertIn("1018", u2["prompt"])
+        self.assertNotIn("leak_check.py", u2["prompt"])
+
+        # Validation errors
+        self.assertEqual(self.call("install_prompt", id=1, components=[])["code"], "bad_args")
+        self.assertEqual(self.call("install_prompt", id=1, components=["unknown"])["code"], "bad_args")
+        self.assertEqual(self.call("install_prompt", id=2, components=["agy"], port=9999)["code"], "not_found")
+
     def test_jobs(self):
         self.assertFalse(self.call("wsl_gui_confirm", ids=[])["ok_to_run"])
         self.assertEqual(self.call("wsl_gui_update", ids=[1])["code"], "bad_args")      # no GUI installed

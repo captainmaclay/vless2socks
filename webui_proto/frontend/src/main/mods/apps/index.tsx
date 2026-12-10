@@ -4,7 +4,7 @@
  * the journal. #/mods/apps/<sys> lights the program up (FOCUS of the host); .../chain/<cid> - the page "+ App.exe". */
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ExternalLink, Plus, RefreshCw, ScrollText, Settings2, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Plus, RefreshCw, ScrollText, Settings2, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,7 +13,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { errText } from "../../api";
-import { openMod, type ModInfo } from "../api";
+import { type ModInfo } from "../api";
 import { ModStatus } from "../ModPage";
 import { act, api, bindQc, refresh, taskText, tunLines, useAppsEvents, useAppsState, useAppsUi, type AppsState } from "./api";
 import { CappsPage } from "./CappsPage";
@@ -104,9 +104,6 @@ function Header({ st, m }: { st: AppsState; m: ModInfo }) {
         <div className="ml-auto flex flex-wrap items-center gap-1">
           <Tip text="Перечитать данные"><Button size="icon-xs" variant="ghost" onClick={() => void refresh()} data-testid="apps-refresh" aria-label="Обновить"><RefreshCw /></Button></Tip>
           <Button size="xs" variant="ghost" onClick={() => setJournal(true)} data-testid="apps-journal-open"><ScrollText />Журнал</Button>
-          <Tip text="Открыть окно мода (старый вид, Tk)">
-            <Button size="xs" variant="ghost" onClick={() => void openMod(m.id, m.title)} data-testid="apps-open-window"><ExternalLink /><span className="max-sm:hidden">Старый вид</span></Button>
-          </Tip>
           <AppsGear st={st} />
         </div>
       </div>
@@ -151,7 +148,7 @@ function Header({ st, m }: { st: AppsState; m: ModInfo }) {
       {!rt.available && (
         <div className="mt-2 flex items-start gap-2 rounded-md border border-slow/40 bg-slow/10 px-2 py-1.5 text-[12px] text-slow" data-testid="apps-runtime-off" data-reason={rt.reason}>
           <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-          <span>{rt.reason === "old" ? "Мод «Приложения» запущен старой версией: состояние TUN, права и журнал появятся после его перезапуска (кнопка «Обновить сейчас» в окне мода). Редактирование приложений работает." : rt.text}</span>
+          <span>{rt.reason === "old" ? "Мод «Приложения» запущен старой версией: состояние TUN, права и журнал появятся после его перезапуска. Редактирование приложений работает." : rt.text}</span>
         </div>
       )}
       {stale && rt.available && (
@@ -167,18 +164,26 @@ function Header({ st, m }: { st: AppsState; m: ModInfo }) {
 
 const NOCLONE_TEXT = "Подключать к цепочке без дубля";
 const NOCLONE_HINT = "Включено - приложение подключается к самой выбранной цепочке, без копии, и делит её с другими. Выключено - для приложения создаётся дубль цепочки со своим портом; повторный выбор той же цепочки берёт уже созданный дубль. Служебные цепочки On-Bridge копируются всегда.";
+const IPCHECK_TEXT = "Проверять IP при запуске приложений";
+const IPCHECK_HINT = "При запуске любого настроенного приложения проверяет выходной IP его прокси/цепочки и активность TUN, показывая уведомление в правом нижнем углу (с дедупликацией дочерних процессов).";
 
 /** ⚙ of the section -> the dialog «Настройки мода Приложения»: «Подключать к цепочке без дубля» = !settings apps_chain_clone
- * (on by default; GET/PUT /mod/apps/chain_clone). Read on open (the state's chain_clone until then); a change works from
- * the next choice of a chain. */
+ * (on by default; GET/PUT /mod/apps/chain_clone) and «Проверять IP при запуске приложений» (apps_launch_ip_check, on by default). */
 function AppsGear({ st }: { st: AppsState }) {
   const [open, setOpen] = useState(false);
   const [clone, setClone] = useState<boolean | null>(null);
+  const [ipCheck, setIpCheck] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
+  const [ipBusy, setIpBusy] = useState(false);
   const noclone = !(clone ?? !!st.chain_clone);
+  const launchIpOn = ipCheck ?? (st.launch_ip_check !== false);
   const show = async () => {
     setOpen(true);
-    try { setClone((await api.getChainClone()).enabled); } catch (e) { toast.error(errText(e)); }
+    try {
+      const [c, ip] = await Promise.all([api.getChainClone(), api.getLaunchIpCheck()]);
+      setClone(c.enabled);
+      setIpCheck(ip.enabled);
+    } catch (e) { toast.error(errText(e)); }
   };
   const flip = async (v: boolean) => {
     setBusy(true);
@@ -195,6 +200,21 @@ function AppsGear({ st }: { st: AppsState }) {
       void refresh();
     }
   };
+  const flipIpCheck = async (v: boolean) => {
+    setIpBusy(true);
+    setIpCheck(v);
+    try {
+      const r = await api.putLaunchIpCheck(v);
+      setIpCheck(r.enabled);
+      toast.success(r.enabled ? "Проверка IP при запуске приложений включена" : "Проверка IP при запуске приложений выключена");
+    } catch (e) {
+      setIpCheck(!v);
+      toast.error(errText(e));
+    } finally {
+      setIpBusy(false);
+      void refresh();
+    }
+  };
   return (
     <>
       <Tip text="Настройки мода «Приложения»">
@@ -206,14 +226,24 @@ function AppsGear({ st }: { st: AppsState }) {
             <DialogTitle>Настройки мода «Приложения»</DialogTitle>
             <DialogDescription className="sr-only">Настройки мода «Приложения»</DialogDescription>
           </DialogHeader>
-          <label className="flex cursor-pointer items-start gap-3 rounded-md border p-3" data-testid="apps-settings-noclone-row" data-on={noclone ? "1" : "0"}>
-            <span className="flex-1">
-              <span className="block text-[13px] font-medium">{NOCLONE_TEXT}</span>
-              <span className="mt-1 block text-xs text-muted-foreground" data-testid="apps-settings-noclone-hint">{NOCLONE_HINT}</span>
-            </span>
-            <Switch data-testid="apps-settings-noclone" checked={noclone} disabled={busy} aria-label={NOCLONE_TEXT}
-              onCheckedChange={(v) => void flip(v)} />
-          </label>
+          <div className="flex flex-col gap-2.5">
+            <label className="flex cursor-pointer items-start gap-3 rounded-md border p-3" data-testid="apps-settings-noclone-row" data-on={noclone ? "1" : "0"}>
+              <span className="flex-1">
+                <span className="block text-[13px] font-medium">{NOCLONE_TEXT}</span>
+                <span className="mt-1 block text-xs text-muted-foreground" data-testid="apps-settings-noclone-hint">{NOCLONE_HINT}</span>
+              </span>
+              <Switch data-testid="apps-settings-noclone" checked={noclone} disabled={busy} aria-label={NOCLONE_TEXT}
+                onCheckedChange={(v) => void flip(v)} />
+            </label>
+            <label className="flex cursor-pointer items-start gap-3 rounded-md border p-3" data-testid="apps-settings-ipcheck-row" data-on={launchIpOn ? "1" : "0"}>
+              <span className="flex-1">
+                <span className="block text-[13px] font-medium">{IPCHECK_TEXT}</span>
+                <span className="mt-1 block text-xs text-muted-foreground" data-testid="apps-settings-ipcheck-hint">{IPCHECK_HINT}</span>
+              </span>
+              <Switch data-testid="apps-settings-ipcheck" checked={launchIpOn} disabled={ipBusy} aria-label={IPCHECK_TEXT}
+                onCheckedChange={(v) => void flipIpCheck(v)} />
+            </label>
+          </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setOpen(false)} data-testid="apps-settings-close">Закрыть</Button>
           </DialogFooter>

@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { AppWindow, ArrowUpCircle, ChevronDown, FolderKanban, Loader2, RefreshCw, RotateCcw, ScrollText } from "lucide-react";
+import { ArrowUpCircle, ChevronDown, FolderKanban, Loader2, RefreshCw, RotateCcw, ScrollText } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
@@ -151,13 +151,6 @@ export function HeaderBar() {
       toast.success("Интерфейс обновлён");
     } catch (e) { toast.error(errText(e)); }
   };
-  const showTk = async () => {
-    try {
-      await mpost("/app/show");
-      toast.success("Окно Tk (старый вид) показано");
-      qc.invalidateQueries({ queryKey: QK.app });
-    } catch (e) { toast.error(errText(e)); }
-  };
 
   return (
     <div className="flex flex-wrap items-center gap-1.5" data-testid="hdr">
@@ -183,9 +176,6 @@ export function HeaderBar() {
       {st.error && !s && <span className="text-xs text-destructive" data-testid="hdr-error">{errText(st.error)}</span>}
       <Tip text="Обновить интерфейс (Обзор, карточки модов, блокировки маршрутов); прокси не перезапускаются">
         <Button size="icon-sm" variant="ghost" data-testid="hdr-refresh" onClick={refresh} aria-label="Обновить интерфейс"><RefreshCw /></Button>
-      </Tip>
-      <Tip text="Старый вид: показать окно Tk">
-        <Button size="icon-sm" variant="ghost" data-testid="hdr-oldview" onClick={showTk} aria-label="Старый вид"><AppWindow /></Button>
       </Tip>
       <Tip text="Журнал приложения">
         <Button size="icon-sm" variant={logOpen ? "secondary" : "ghost"} data-testid="hdr-log" aria-pressed={logOpen}

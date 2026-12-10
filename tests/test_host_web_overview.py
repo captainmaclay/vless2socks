@@ -23,23 +23,17 @@ import settings_manager
 import workspaces
 from host_web import WebError
 from host_web import overview as hov
-from tests.test_proxy_groups import _GroupsTestApp, _release_tk
-
-_EXTRA = ["set_watcher_enabled", "toggle_watcher_target", "_sync_watcher_rows", "toggle_auto_rotation",
-          "_auto_rotation_cards", "close_watcher_menu", "stop_outside_pool", "_auto_rotation_switched_on",
-          "_style_watcher_button", "watcher_refresh", "prompt_reorder_proxy", "prompt_rename_proxy"]
+from tests.gui_base import _HeadlessTestApp
 
 
-class _App(_GroupsTestApp):
-    """The groups test app + the Watcher methods; starts are only recorded."""
+class _App(_HeadlessTestApp):
+    """Headless test app + Watcher state; starts are only recorded."""
 
     def __init__(self):
         super().__init__()
         self.watcher_targets = [proxy_watcher.ALL]
         self.watcher_enabled = False
         self.watcher_reviver = proxy_watcher.Reviver()
-        self._watcher_menu_open = False
-        self._watcher_pills = {}
         self.started = []
 
     def _watcher_tick(self):
@@ -54,21 +48,13 @@ class _App(_GroupsTestApp):
         return len(q)
 
 
-for _n in _EXTRA:
-    if hasattr(gui.VlessApp, _n) and not hasattr(_GroupsTestApp, _n):
-        setattr(_App, _n, inspect.getattr_static(gui.VlessApp, _n))
-
-
 VLESS = "vless://00000000-0000-0000-0000-000000000000@192.0.2.1:443?security=reality#Demo"
 
 
 class HostWebOverviewTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="v2s_hweb_ov_"))
-        self.patches = [mock.patch.object(settings_manager, "SETTINGS_FILE", self.tmp / "settings.json"),
-                        mock.patch.object(gui.messagebox, "showerror"),
-                        mock.patch.object(gui.messagebox, "showinfo"),
-                        mock.patch.object(gui.messagebox, "askyesno", return_value=False)]
+        self.patches = [mock.patch.object(settings_manager, "SETTINGS_FILE", self.tmp / "settings.json")]
         self.patches.append(mock.patch.object(host_web, "_loaded", True))
         for p in self.patches:
             p.start()
@@ -82,7 +68,6 @@ class HostWebOverviewTest(unittest.TestCase):
             self.app.destroy()
         except Exception:
             pass
-        _release_tk(self)
         for p in reversed(self.patches):
             p.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -223,7 +208,6 @@ class HostWebOverviewTest(unittest.TestCase):
             r = self.call("overview.set", sids=["Proxy-1"], set={"system_proxy": False})
         self.assertEqual(r["refused"][0]["reason"], "закреплён за профилем")
         self.assertTrue(self.p[0].is_system_proxy())
-        gui.messagebox.showerror.assert_not_called()
 
     def test_start_stop_bulk(self):
         r = self.call("overview.start", sids=["Proxy-1", "Proxy-2"])

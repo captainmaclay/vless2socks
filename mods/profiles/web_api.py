@@ -434,6 +434,50 @@ class WebApi:
             "warning": _ru("sp_repin_warning", id=pid),
         }
 
+    def op_install_prompt(self, args: dict) -> dict:
+        pid = int(args["id"])
+        p = self._profile(self._data(), pid)
+        raw_components = args.get("components")
+        if not isinstance(raw_components, (list, tuple)):
+            raise WebError("Выберите хотя бы один компонент для установки.", "bad_args")
+        try:
+            selected = sp.normalize_env_components(raw_components)
+        except sp.SystemProfileError as e:
+            raise WebError(f"Некорректные компоненты: {e.detail}", "bad_args") from None
+        nodes = self._nodes()
+        cur = current_text(p, host_api.by_port(nodes, p.get("pinned_port")))
+        target = ""
+        target_port: Optional[int] = None
+        if args.get("port") not in (None, ""):
+            n = host_api.by_port(nodes, args["port"])
+            if n is None:
+                raise WebError(f"нет узла на порту :{args['port']}", "not_found")
+            target = target_text(n)
+            target_port = host_api.node_port(n)
+        now = str(args.get("now") or self.now())
+        values = sp.env_install_values(
+            p, cur, selected, target=target, target_port=target_port, now=now, host_name=host_api.HOST_NAME,
+        )
+        prompt = sp.render_env_install_prompt(values)
+        pinned = p.get("pinned_port") is not None
+        return {
+            "title": f"Установка окружения - {_title(p)}",
+            "now": now,
+            "current": cur or _ru("sp_not_pinned"),
+            "email": sp.shown_email(p) or _ru("sp_not_signed_in"),
+            "manual_ip": p.get("manual_ip") or _ru("sp_manual_ip_none"),
+            "pinned": pinned,
+            "port": p.get("pinned_port") if pinned else target_port,
+            "target": target,
+            "components": selected,
+            "labels": [sp.ENV_COMPONENT_LABELS[c] for c in selected],
+            "ready": pinned or bool(target),
+            "placeholder": sp.TARGET_PLACEHOLDER,
+            "prompt": prompt,
+            "warning": (f"Это окно ничего не меняет. Промпт запускайте в Claude Code ДРУГОГО профиля "
+                        f"(не Profile-{pid}): агент покажет план и спросит вас перед любым изменением."),
+        }
+
     def op_delete_prompt(self, args: dict) -> dict:
         pids = [int(x) for x in args.get("ids") or []]
         if not pids:

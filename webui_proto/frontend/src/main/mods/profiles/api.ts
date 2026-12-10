@@ -6,6 +6,22 @@ import { ApiError, errText, mget, mpatch, mpost, mput } from "../../api";
 
 export type Kind = "cli" | "gui" | "wslcli" | "chrome" | "agy";
 export type Dot = "up" | "unhealthy" | "down" | "unknown";
+export type EnvComponent = "claude_win" | "claude_gui_wsl" | "claude_cli_wsl" | "agy" | "chrome";
+
+export const ENV_COMPONENTS: { key: EnvComponent; label: string; desc: string }[] = [
+  { key: "claude_win", label: "Claude-Win", desc: "Claude Code CLI на Windows (%USERPROFILE%\\.claude-N, ярлык {L}_CLI.lnk)" },
+  { key: "claude_gui_wsl", label: "Claude-Gui-wsl", desc: "Claude Desktop GUI в WSL (/home/<user>/.claude-N, ярлык {L}_GUI.lnk)" },
+  { key: "claude_cli_wsl", label: "Claude-Cli-wsl", desc: "Claude Code CLI в WSL (claude-cli-N, ярлык {L}_WSL_CLI.lnk)" },
+  { key: "agy", label: "agy", desc: "Antigravity CLI на Windows (%USERPROFILE%\\.agy-N, кнопка agy на карточке)" },
+  { key: "chrome", label: "Chrome", desc: "Изолированный Chrome профиля (Proxy<port>, батник и ярлык с проверкой IP)" },
+];
+
+export interface EnvInstallPrompt {
+  title: string; now: string; current: string; email: string; manual_ip: string;
+  pinned: boolean; port: number | null; target: string;
+  components: EnvComponent[]; labels: string[]; ready: boolean;
+  placeholder: string; prompt: string; warning: string;
+}
 
 export interface Row {
   id: number; logical: number; sid: string; user_name: string; name: string;
@@ -84,6 +100,12 @@ export const api = {
     const s = q.toString();
     return mget<Repin>(`${B}/${id}/repin${s ? `?${s}` : ""}`);
   },
+  installPrompt: (id: number, body: { components: EnvComponent[]; port?: number | null; now?: string }) =>
+    mpost<EnvInstallPrompt>(`${B}/${id}/install_prompt`, {
+      components: body.components,
+      ...(body.port != null ? { port: body.port } : {}),
+      ...(body.now ? { now: body.now } : {}),
+    }),
   unpinCheck: (id: number) => mget<{ running: string[]; port: number; text: string }>(`${B}/${id}/unpin_check`),
   unpin: (id: number) => mpost<{ old_port: number | null }>(`${B}/${id}/unpin`),
   edit: (id: number, body: Partial<{ name: string; logical: string; email: string; manual_ip: string; agy: boolean }>) =>

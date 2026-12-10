@@ -40,6 +40,8 @@ export interface AppsState {
   protos: { proto: string; title: string }[]; chain_protos: string[]; chains_n: number; runtime: Runtime; rev: string;
   /** ⚙ «Создавать дубль цепочки» (settings apps_chain_clone): choosing an ordinary chain gives the app its own copy */
   chain_clone?: boolean;
+  /** ⚙ «Проверять IP при запуске приложений» (settings apps_launch_ip_check): true by default */
+  launch_ip_check?: boolean;
 }
 
 export const APPS_KEY = ["main", "mod_apps", "state"] as const;
@@ -91,6 +93,10 @@ export const api = {
   reveal: (path: string) => mpost<{ ok: boolean; note?: string }>("/mod/apps/reveal", { path }),
   getChainClone: () => mget<{ enabled: boolean }>("/mod/apps/chain_clone"),
   putChainClone: (enabled: boolean) => mput<{ enabled: boolean }>("/mod/apps/chain_clone", { enabled }),
+  getLaunchIpCheck: () => mget<{ enabled: boolean }>("/mod/apps/launch_ip_check"),
+  putLaunchIpCheck: (enabled: boolean) => mput<{ enabled: boolean }>("/mod/apps/launch_ip_check", { enabled }),
+  verifyIp: (sys: string, toast = false) =>
+    mpost<{ ok: boolean; title: string; detail: string; detected_ip: string; expected_ip: string; port: number }>("/mod/apps/verify_ip", { sys, toast }),
 };
 
 export interface HopRow { hop: HopRef; title: string; proto: string; node: NodeInfo | null; reason: string }

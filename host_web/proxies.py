@@ -309,48 +309,12 @@ def detail(app, inst) -> dict:
 
 
 def _changed(app, inst, *, tabs: bool = True) -> None:
-    """After an edit: widgets <- cfg, save_all, redraw (Tk tab, Overview card)."""
-    push_widgets(inst)
+    """After an edit: save_all and refresh Overview/views."""
     app.save_all()
     for name in ("update_overview_card",):
         _call(app, name, inst)
     if tabs:
         _call(app, "refresh_current_page_tabs")
-
-
-def push_widgets(inst) -> None:
-    """The node's Tk widgets (when its tab is built) take the values of cfg - save_all reads the widgets."""
-    def setv(var, val):
-        if var is not None:
-            try:
-                var.set(val)
-            except Exception:
-                pass
-
-    def sete(entry, val):
-        if entry is None:
-            return
-        try:
-            st = str(entry.cget("state"))
-            entry.config(state="normal")
-            entry.delete(0, "end")
-            entry.insert(0, val)
-            entry.config(state=st)
-        except Exception:
-            pass
-
-    url = str(inst.cfg.get("url", "") or "")
-    proto = proto_of(url) or "vless"
-    setv(getattr(inst, "proto_var", None), proto)
-    sete(getattr(inst, "url_entry", None), url if proto == "vless" else "")
-    h, p = inst.get_listen()
-    sete(getattr(inst, "host_entry", None), h)
-    sete(getattr(inst, "port_entry", None), p)
-    setv(getattr(inst, "killswitch_var", None), bool(inst.cfg.get("killswitch", p == "1015")))
-    for var, key in (("system_proxy_var", "system_proxy"), ("work_proxy_var", "work_proxy"),
-                     ("telegram_proxy_var", "telegram_proxy"), ("bridge_node_var", "bridge")):
-        if key in inst.cfg:
-            setv(getattr(inst, var, None), bool(inst.cfg.get(key)))
 
 
 def node(app, sid: str):
@@ -589,14 +553,12 @@ def proxies_update(app, args: dict) -> dict:
     if "killswitch" in args:
         b = _bool(args["killswitch"])
         if b != bool(inst.cfg.get("killswitch", _port_of(inst) == 1015)) or "killswitch" not in inst.cfg:
-            push_widgets(inst)
             inst.set_killswitch(b)                     # save_all, log; a running node is checked at once
             if b and inst.running:
                 inst.__dict__["_web_ks"] = {"state": "running", "text": "", "at": time.time()}
     if "bridge" in args:
         b = _bool(args["bridge"])
         if b != inst.is_bridge_node():
-            push_widgets(inst)
             inst.set_bridge_node(b)
     return {"node": detail(app, inst)}
 

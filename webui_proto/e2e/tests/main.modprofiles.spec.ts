@@ -166,6 +166,67 @@ test("profiles: Смена SystemProxy - placeholder until a pick, then the targ
   await expect(page.getByTestId("prof-repin-install-copy")).toBeDisabled();       // not pinned: no install prompt
 });
 
+test("profiles: ⚙ env builder on each card - checkboxes, Apply -> prompt, Back to Builder preserves state, unpinned picker", async ({ page }) => {
+  await open(page);
+  // Profile-2: cli=true, gui=false, wslcli=true, agy=false, chrome=true -> missing pre-checked (gui + agy)
+  await page.getByTestId("prof-card-2-gear").click();
+  const m = page.getByTestId("prof-env-modal");
+  await expect(m).toHaveAttribute("data-step", "builder");
+  await expect(m.getByTestId("prof-env-chk-claude_gui_wsl")).toBeChecked();
+  await expect(m.getByTestId("prof-env-chk-agy")).toBeChecked();
+  await expect(m.getByTestId("prof-env-chk-claude_win")).not.toBeChecked();
+
+  // Uncheck all disables Apply
+  await m.getByTestId("prof-env-none").click();
+  await expect(m.getByTestId("prof-env-apply")).toBeDisabled();
+  await expect(m.getByTestId("prof-env-empty-hint")).toBeVisible();
+
+  // Pick Claude-Win, agy, Chrome -> Apply -> Prompt view
+  await m.getByTestId("prof-env-chk-claude_win").check();
+  await m.getByTestId("prof-env-chk-agy").check();
+  await m.getByTestId("prof-env-chk-chrome").check();
+  await expect(m.getByTestId("prof-env-apply")).toBeEnabled();
+  await m.getByTestId("prof-env-apply").click();
+  await expect(m).toHaveAttribute("data-step", "prompt");
+  await expect(m.getByTestId("prof-env-badges")).toContainText("Claude-Win");
+  await expect(m.getByTestId("prof-env-badges")).toContainText("agy");
+  await expect(m.getByTestId("prof-env-badges")).toContainText("Chrome");
+  await expect(m.getByTestId("prof-env-prompt")).toContainText("Claude-Win");
+  await expect(m.getByTestId("prof-env-prompt")).not.toContainText("Claude-Gui-wsl");
+  await m.getByTestId("prof-env-copy").click();
+  await expect(m.getByTestId("prof-env-copy")).toHaveText("✓ Промпт скопирован");
+
+  // Back to Builder keeps checked state and allows editing + re-applying
+  await m.getByTestId("prof-env-back").click();
+  await expect(m).toHaveAttribute("data-step", "builder");
+  await expect(m.getByTestId("prof-env-chk-claude_win")).toBeChecked();
+  await expect(m.getByTestId("prof-env-chk-agy")).toBeChecked();
+  await expect(m.getByTestId("prof-env-chk-chrome")).toBeChecked();
+  await expect(m.getByTestId("prof-env-chk-claude_gui_wsl")).not.toBeChecked();
+  await m.getByTestId("prof-env-chk-claude_gui_wsl").check();
+  await m.getByTestId("prof-env-apply").click();
+  await expect(m).toHaveAttribute("data-step", "prompt");
+  await expect(m.getByTestId("prof-env-prompt")).toContainText("Claude-Gui-wsl");
+  await m.getByTestId("prof-env-close").click();
+  await expect(m).toHaveCount(0);
+
+  // Unpinned Profile-3: Apply without proxy -> hint + disabled copy -> Back -> pick proxy -> ready
+  await page.getByTestId("prof-card-3-gear").click();
+  await expect(m).toHaveAttribute("data-step", "builder");
+  await m.getByTestId("prof-env-apply").click();
+  await expect(m).toHaveAttribute("data-step", "prompt");
+  await expect(m.getByTestId("prof-env-copy")).toBeDisabled();
+  await expect(m.getByTestId("prof-env-unpinned-hint")).toBeVisible();
+  await m.getByTestId("prof-env-back").click();
+  await m.getByTestId("prof-env-pick").click();
+  await page.getByTestId("prof-picker-1103").dblclick();
+  await expect(m.getByTestId("prof-env-choice")).toContainText("Proxy-23");
+  await m.getByTestId("prof-env-apply").click();
+  await expect(m.getByTestId("prof-env-copy")).toBeEnabled();
+  await expect(m.getByTestId("prof-env-prompt")).toContainText("Proxy-23");
+  await m.getByTestId("prof-env-close").click();
+});
+
 test("profiles: ☑ select - count with GUI, bulk 🗑 prompt (2+), bulk ⬆ GUI_WSL job, card menu for the selected", async ({ page }) => {
   await open(page);
   await page.getByTestId("prof-select").click();

@@ -475,3 +475,33 @@ class OpenVPNTunnel:
                 pass
             self._server = None
 
+
+def profile_dir(root: Path, instance_id) -> Path:
+    """Directory storing the self-contained client.ovpn for an instance."""
+    return Path(root) / "instances" / "openvpn" / str(instance_id)
+
+
+def summary(url: str) -> str:
+    """One-line human summary of an openvpn:// URL."""
+    if not str(url or "").lower().startswith(("openvpn://", "ovpn://")):
+        try:
+            from i18n import t
+            return t("openvpn_not_configured")
+        except Exception:
+            return "OpenVPN not configured"
+    try:
+        from vless2socks.url import parse_openvpn_url
+        srv = parse_openvpn_url(url)
+    except Exception:
+        return url
+    name = f"[{srv.remark}] " if srv.remark else ""
+    via_lbl = "via"
+    try:
+        from i18n import t
+        via_lbl = t("ovpn_via_short")
+    except Exception:
+        pass
+    via = f" • {via_lbl} {srv.via}" if srv.via else ""
+    return f"{name}{srv.address}:{srv.port}/{srv.proto} (OpenVPN{via})"
+
+

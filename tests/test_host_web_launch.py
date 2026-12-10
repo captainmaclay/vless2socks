@@ -147,24 +147,22 @@ class ProfilesWindowTests(unittest.TestCase):
         self.assertIsNone(launch.window_app("chains"))
 
     def test_open_mod_view(self):
-        opener, show_tk = mock.Mock(), mock.Mock()
-        on, off = (lambda k, d=None: True), (lambda k, d=None: False)
-        self.assertEqual(launch.open_mod_view("app", "profiles", show_tk=show_tk, get=on, opener=opener), "web")
+        opener = mock.Mock()
+        self.assertEqual(launch.open_mod_view("app", "profiles", opener=opener), "web")
         opener.assert_called_once_with("app")                 # the profiles window, no route
         opener.reset_mock()
-        self.assertEqual(launch.open_mod_view("app", "apps", show_tk=show_tk, get=on, opener=opener), "web")
+        self.assertEqual(launch.open_mod_view("app", "apps", opener=opener), "web")
         opener.assert_called_once_with("app", "mods/apps")    # other mods: the main shell
-        opener.reset_mock()
-        self.assertEqual(launch.open_mod_view("app", "profiles", show_tk=show_tk, get=off, opener=opener), "tk")
-        opener.assert_not_called()
-        show_tk.assert_called_once_with()
 
     def test_main_py_knows_the_profiles_tab(self):
         import main
         self.assertIn("profiles", main.WEBUI_TABS)
 
     def test_profiles_console_show_default_opens_the_window(self):
-        src = (launch.ROOT / "mods" / "profiles" / "profiles_console.py").read_text(encoding="utf-8")
+        p = launch.ROOT / "mods" / "profiles" / "profiles_console.py"
+        if not p.is_file():
+            self.skipTest("mods/profiles not installed")
+        src = p.read_text(encoding="utf-8")
         body = src.split("def show_default(self)", 1)[1].split("\n    def ", 1)[0]
         self.assertIn("open_profiles_webui(", body)
         self.assertNotIn("open_main_webui(", body)
@@ -215,46 +213,32 @@ class RouteAndDefaultTests(unittest.TestCase):
         self.assertEqual(popen.call_args.args[0][-2:], ["--route", "mods/chains/c1"])
 
     def test_wants_web(self):
-        wants = getattr(launch, "_real_wants_web", launch.wants_web)     # tests/__init__ wraps it (GUI tests: Tk)
-        self.assertTrue(wants(lambda k, d=None: d))                       # no key / no default -> True
-        self.assertTrue(wants(lambda k, d=None: True))
-        self.assertFalse(wants(lambda k, d=None: False))
-        with mock.patch.dict("settings_manager.DEFAULT_SETTINGS", {launch.SETTING: True}),                 mock.patch("settings_manager._snapshot", return_value={}):
-            self.assertTrue(wants())                                       # the real default: True
-        self.assertTrue(wants(mock.Mock(side_effect=OSError("x"))))
-        import settings_manager
-        import inspect
-        self.assertIn('"webui_default": True', inspect.getsource(settings_manager))
+        self.assertTrue(launch.wants_web())
+        self.assertTrue(launch.wants_web(lambda k, d=None: False))
+        self.assertTrue(launch.wants_web(lambda k, d=None: True))
 
-    def test_open_view_branches(self):
-        opener, show_tk = mock.Mock(), mock.Mock()
-        self.assertEqual(launch.open_view("app", "overview", show_tk=show_tk, get=lambda k, d=None: True,
-                                          opener=opener), "web")
+    def test_open_view_always_web(self):
+        opener = mock.Mock()
+        self.assertEqual(launch.open_view("app", "overview", opener=opener), "web")
         opener.assert_called_once_with("app", "overview")
-        show_tk.assert_not_called()
-        opener.reset_mock()
-        self.assertEqual(launch.open_view("app", "overview", show_tk=show_tk, get=lambda k, d=None: False,
-                                          opener=opener), "tk")
-        opener.assert_not_called()
-        show_tk.assert_called_once_with()
 
-    def test_texts_have_the_new_keys(self):
+    def test_texts_have_required_keys(self):
         for lang in ("ru", "en"):
-            for key in ("old_view", "opt_title", "opt_desc"):
+            for key in ("btn", "tip", "started", "no_dist", "no_python", "failed"):
                 self.assertTrue(launch.TEXTS[lang][key])
 
 
 class _App:
-    """The bits of gui.VlessApp the user paths touch; the real methods are bound to it."""
+    """The bits of headless gui.VlessApp the user paths touch; the real methods are bound to it."""
     APPS_MOD_ID, CHAINS_MOD_ID = "apps", "chains"
     APPS_FOCUS_TRIES, APPS_FOCUS_PAUSE_S = 1, 0
     MOD_SERVICE_START_MS = 1500
 
     def __init__(self, gui, mods):
         self.calls, self._mods = [], mods
-        for name in ("open_mod", "open_mod_window", "show_mod_tk", "_open_mod_web", "open_apps_mod",
+        for name in ("open_mod", "open_mod_window", "start_mod_service", "_open_mod_web", "open_apps_mod",
                      "open_chains_mod", "open_profiles_console",
-                     "_show_from_tray", "_show_tk_from_tray", "_show_main_view", "_ipc_on_show", "_start_mods"):
+                     "_show_from_tray", "_show_main_view", "_ipc_on_show", "_start_mods"):
             setattr(self, name, getattr(gui.VlessApp, name).__get__(self))
 
     def _mod(self, mod_id):
@@ -273,9 +257,6 @@ class _App:
         if fn is not None:
             fn()
 
-    def _do_show(self):
-        self.calls.append(("tk_show",))
-
     def _run_bg(self, name, work):
         work(lambda msg: self.calls.append(("say", msg)))
 
@@ -284,7 +265,7 @@ class _App:
 
 
 class GuiBranchTests(unittest.TestCase):
-    """gui.py user paths with "webui_default" on / off - no windows, no processes (all mocked)."""
+    """Headless gui.py user paths - no windows, no processes (all mocked)."""
 
     @classmethod
     def setUpClass(cls):
@@ -299,7 +280,6 @@ class GuiBranchTests(unittest.TestCase):
         self.mods = [mk("profiles", auto="profiles_console_autostart"), mk("apps"), mk("chains")]
         self.app = _App(self.gui, self.mods)
         self.opened = []
-
         self.windows = []
 
         def fake_open(app=None, route=None, **kw):
@@ -309,12 +289,9 @@ class GuiBranchTests(unittest.TestCase):
                 self.windows.append(kw["window"])
             return True, ""
 
-        def fake_mod_open(m, show="SHOW", **kw):
-            self.app.calls.append(("mod_open", m.id, show))
-            return "shown"
         self.patches = [
             mock.patch.object(launch, "open_main_webui", side_effect=fake_open),
-            mock.patch.object(self.gui.mod_host, "open_mod", side_effect=fake_mod_open),
+            mock.patch.object(self.gui.mod_host, "ensure_running", return_value=True),
             mock.patch.object(self.gui.mod_host, "send_control", return_value="OK"),
         ]
         for p in self.patches:
@@ -324,51 +301,26 @@ class GuiBranchTests(unittest.TestCase):
         for p in self.patches:
             p.stop()
 
-    def web(self, on: bool):
-        return mock.patch.object(launch, "wants_web", return_value=on)
-
-    def tk_mod_opens(self):
-        return [c for c in self.app.calls if c[0] == "mod_open"]
-
     def test_tray_show_and_ipc_show_open_web(self):
-        with self.web(True):
-            self.app._show_from_tray()
-            self.app._ipc_on_show()
+        self.app._show_from_tray()
+        self.app._ipc_on_show()
         self.assertEqual(self.opened, [None, None])
-        self.assertNotIn(("tk_show",), self.app.calls)
-
-    def test_tray_show_and_ipc_show_tk_when_off(self):
-        with self.web(False):
-            self.app._show_from_tray()
-            self.app._ipc_on_show()
-        self.assertEqual(self.opened, [])
-        self.assertEqual(self.app.calls.count(("tk_show",)), 2)
-
-    def test_old_view_tray_item_always_tk(self):
-        with self.web(True):
-            self.app._show_tk_from_tray()
-        self.assertEqual(self.opened, [])
-        self.assertIn(("tk_show",), self.app.calls)
 
     def test_open_mod_web_starts_in_background(self):
         """Mod "profiles": its OWN web window (app_window --app profiles), not the main shell; mod in background."""
-        with self.web(True):
-            self.app.open_mod("profiles")
+        self.app.open_mod("profiles")
         self.assertEqual(self.opened, [])
         self.assertEqual(self.windows, ["profiles"])
         self.assertIn(("bg_start", "profiles"), self.app.calls)
-        self.assertEqual(self.tk_mod_opens(), [])
 
     def test_open_mod_other_mods_go_to_the_shell(self):
-        with self.web(True):
-            self.app.open_mod("apps")
-            self.app.open_mod("chains")
+        self.app.open_mod("apps")
+        self.app.open_mod("chains")
         self.assertEqual(self.opened, ["mods/apps", "mods/chains"])
         self.assertEqual(self.windows, [])
 
     def test_open_profiles_console_alias_opens_the_window(self):
-        with self.web(True):
-            self.app.open_profiles_console()
+        self.app.open_profiles_console()
         self.assertEqual(self.windows, ["profiles"])
         self.assertEqual(self.opened, [])
 
@@ -379,71 +331,44 @@ class GuiBranchTests(unittest.TestCase):
         self.assertEqual(self.windows, ["profiles"])
         self.assertEqual([c for c in self.app.calls if c[0] == "bg_start"], [("bg_start", "profiles")])
 
-    def test_open_mod_tk_when_off(self):
-        with self.web(False):
-            self.app.open_mod("profiles")
-        self.assertEqual(self.opened, [])
-        self.assertEqual(self.tk_mod_opens(), [("mod_open", "profiles", "SHOW_TK")])
+    def test_start_mod_service(self):
+        self.assertTrue(self.app.start_mod_service("chains"))
+        self.assertIn(("bg_start", "chains"), self.app.calls)
+        self.assertTrue(self.app.start_mod_service("chains", "chain-3"))
+        self.assertFalse(self.app.start_mod_service("nope"))
 
     def test_focus_openers_web(self):
-        with self.web(True):
-            self.assertTrue(self.app.open_apps_mod("chrome.exe"))
-            self.assertTrue(self.app.open_chains_mod("chain-3"))
+        self.assertTrue(self.app.open_apps_mod("chrome.exe"))
+        self.assertTrue(self.app.open_chains_mod("chain-3"))
         self.assertEqual(self.opened, ["mods/apps/chrome.exe", "mods/chains/chain-3"])
-        self.assertEqual(self.tk_mod_opens(), [])
         self.assertIn(("bg_start", "apps"), self.app.calls)
         self.assertIn(("bg_start", "chains"), self.app.calls)
 
-    def test_focus_openers_tk_when_off(self):
-        with self.web(False):
-            self.app.open_apps_mod("chrome.exe")
-            self.app.open_chains_mod("chain-3")
-        self.assertEqual(self.opened, [])
-        self.assertEqual(self.tk_mod_opens(), [("mod_open", "apps", "SHOW_TK"), ("mod_open", "chains", "SHOW")])
-
-    def test_show_mod_tk_always_tk(self):
-        """Web "Открыть окно мода (Tk)": Tk whatever the setting; chains gets SHOW_TK (its SHOW = web)."""
-        with self.web(True):
-            self.app.show_mod_tk("profiles")
-            self.app.show_mod_tk("chains")
-            self.app.show_mod_tk("apps", "chrome.exe")
-            self.app.show_mod_tk("chains", "chain-3")
-        self.assertEqual(self.opened, [])
-        self.assertEqual(self.tk_mod_opens(), [("mod_open", "profiles", "SHOW_TK"), ("mod_open", "chains", "SHOW_TK"),
-                                               ("mod_open", "apps", "SHOW_TK"), ("mod_open", "chains", "SHOW_TK")])
-
-    def test_autostart_profiles_in_background_when_web(self):
-        """Autostart + web default: profiles started in the background AND its own window opened (no Tk)."""
-        with self.web(True), mock.patch.object(self.gui.settings_manager, "get_setting", return_value=True):
+    def test_autostart_profiles_in_background(self):
+        """Autostart: profiles started in the background AND its own web window opened."""
+        with mock.patch.object(self.gui.settings_manager, "get_setting", return_value=True):
             self.app._start_mods()
-        self.assertEqual(self.tk_mod_opens(), [])
         self.assertEqual(self.windows, ["profiles"])
         self.assertEqual(self.opened, [])
         self.assertEqual([c for c in self.app.calls if c[0] == "bg_start"],
                          [("bg_start", "profiles"), ("bg_start", "apps"), ("bg_start", "chains")])
 
     def test_autostart_off_no_window(self):
-        with self.web(True), mock.patch.object(self.gui.settings_manager, "get_setting", return_value=False):
+        with mock.patch.object(self.gui.settings_manager, "get_setting", return_value=False):
             self.app._start_mods()
         self.assertEqual(self.windows, [])
 
-    def test_autostart_profiles_opens_window_when_off(self):
-        with self.web(False), mock.patch.object(self.gui.settings_manager, "get_setting", return_value=True):
-            self.app._start_mods()
-        self.assertEqual(self.tk_mod_opens(), [("mod_open", "profiles", "SHOW_TK")])
-
     def test_mod_not_installed(self):
-        with self.web(True):
-            self.app.open_mod("nope")
+        self.app.open_mod("nope")
         self.assertEqual(self.opened, [])
         self.assertTrue(any(c[0] == "log" for c in self.app.calls))
 
     def test_startup_branch_in_source(self):
-        """The host start: Tk hidden when web is the default, the web view opened unless the start goes to tray."""
+        """Headless start: opens web UI unless start_minimized_tray is enabled."""
         import inspect
         src = inspect.getsource(self.gui.VlessApp.__init__)
-        self.assertIn("if HAS_TRAY and (start_tray or web_default):", src)
-        self.assertIn("if web_default and not start_tray:", src)
+        self.assertIn("if not start_tray:", src)
+        self.assertIn("_web_launch.open_main_webui(self)", src)
 
 
 class QuitWebuiTests(unittest.TestCase):

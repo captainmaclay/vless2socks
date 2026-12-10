@@ -28,13 +28,13 @@ test("mods: chips in mods_tab_order, mod page with texts / version / status, no 
   expect(errs).toEqual([]);
 });
 
-test("mods: «Открыть окно» -> POST open (mock), the status becomes running", async ({ page, request }) => {
+test("mods: POST open (mock) marks mod running, 404 on unknown", async ({ page, request }) => {
   await page.goto("/main#/mods/profiles");
-  const reqP = page.waitForRequest((r) => r.url().endsWith("/api/main/mods/profiles/open") && r.method() === "POST");
-  await page.getByTestId("prof-gear").click();                    // the web section: "Открыть окно мода (Tk)" in ⚙
-  await page.getByTestId("prof-gear-window").click();
-  await reqP;
-  await expect(page.getByText("Профиль: окно открывается")).toBeVisible();
+  await page.getByTestId("prof-gear").click();
+  await expect(page.getByTestId("prof-gear-window")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  const r0 = await (await request.post("/api/main/mods/profiles/open", { data: {} })).json();
+  expect(r0).toMatchObject({ started: true, mock: true });
   await expect(page.getByTestId("mods-section-profiles").getByTestId("mod-status-profiles")).toHaveAttribute("data-status", "running", { timeout: 10_000 });
   const r = await (await request.post("/api/main/mods/apps/open", { data: { focus: "discord" } })).json();
   expect(r).toMatchObject({ started: true, mock: true });
@@ -153,7 +153,7 @@ test("mods: Цепочки is the chains window built into the shell; focus via 
   await expect(sec.getByTestId("mode-badge")).toBeVisible();
   await expect(sec.getByTestId("btn-main")).toHaveCount(0);                 // the shell is the main window
   await expect(sec.getByTestId("btn-theme")).toHaveCount(0);
-  await expect(sec.getByTestId("btn-old-view")).toBeVisible();
+  await expect(sec.getByTestId("btn-old-view")).toHaveCount(0);
   const chains = state.chains as { id: string; name: string }[];
   await expect(sec.getByTestId("chain-row")).toHaveCount(chains.length);
   // the section fills the tab area (no inner scroll of the shell)
@@ -166,8 +166,7 @@ test("mods: Цепочки is the chains window built into the shell; focus via 
     await page.reload();
     await expect(sec.getByTestId("chain-title")).toHaveText(c.name);
   }
-  const r = await (await request.post("/api/mod/show_tk")).json();          // "Старый вид" in the sandbox
-  expect(r.mock).toBe(true);
+  expect([404, 405]).toContain((await request.post("/api/mod/show_tk")).status());
   // the chains SSE /api/events is open while the section is mounted; the shell stays functional after leaving
   await page.getByTestId("nav-overview").click();
   await expect(page.getByTestId("main-tab-overview")).toBeVisible();

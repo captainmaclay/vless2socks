@@ -154,7 +154,6 @@ export function ProfilesSection({ m, standalone }: { m: ModInfo; sub: string[]; 
               {!standalone && (
                 <DropdownMenuItem data-testid="prof-gear-separate" onSelect={() => void openWindow()}><AppWindow />Отдельное окно</DropdownMenuItem>
               )}
-              <DropdownMenuItem data-testid="prof-gear-window" onSelect={() => void openMod(m.id, m.title)}><ExternalLink />Открыть окно мода (Tk)</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
@@ -221,7 +220,7 @@ export function ProfilesSection({ m, standalone }: { m: ModInfo; sub: string[]; 
               <div className="whitespace-pre-line text-destructive">{errText(err)}</div>
               {modDown && (
                 <Button size="sm" variant="outline" className="mt-2" data-testid="prof-error-open"
-                  onClick={async () => { await openMod(m.id, m.title, undefined, qc); setTimeout(refresh, 2500); }}><ExternalLink />Открыть окно мода</Button>
+                  onClick={async () => { await openMod(m.id, m.title, undefined, qc); setTimeout(refresh, 2500); }}><ExternalLink />Запустить службу</Button>
               )}
             </div>
           )}

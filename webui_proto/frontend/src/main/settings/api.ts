@@ -17,7 +17,6 @@ export interface AwgEngineMeta {
 }
 
 export interface OptionValues {
-  window_aspect_lock: boolean;
   sp_pin_top: boolean;
   sp_chain_geo_block: boolean;
   proxy_start_port: number;
@@ -33,8 +32,6 @@ export interface OptionValues {
   restart_system_proxy: boolean;
   restart_telegram_proxy: boolean;
   wsl_watchdog_enabled: boolean;
-  /** 15.11.2026: windows of the host / mods open the web view by default (no key = true); missing - an older host */
-  webui_default?: boolean;
   /** 16.11.2026 lean startup: the Watcher keeps up of the chain pools only what the chains use + spares; missing - an older host */
   lean_startup?: boolean;
   chains_bridge_reserve?: number;

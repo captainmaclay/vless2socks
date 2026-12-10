@@ -41,9 +41,7 @@ class HostWebProxies2Test(_Base):
         for p in (mock.patch.object(ip_history, "STORE_FILE", self.tmp / "ip_history.json"),
                   mock.patch.object(host_web, "_loaded", True),
                   mock.patch.object(host_web, "token_path", return_value=self.tmp / "runtime" / "web_token"),
-                  mock.patch.object(gui, "is_port_free", return_value=True),
-                  mock.patch.object(gui.messagebox, "showinfo"),
-                  mock.patch.object(gui.messagebox, "askyesno", return_value=False)):
+                  mock.patch.object(gui, "is_port_free", return_value=True)):
             p.start()
             self.patches.append(p)
         ip_history.reload()

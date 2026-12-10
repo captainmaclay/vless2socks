@@ -24,7 +24,10 @@ if str(MOD_DIR) not in sys.path:
 import apps_model  # noqa: E402
 import chains_model  # noqa: E402
 import chains_host  # noqa: E402
-import chains_picker  # noqa: E402
+try:
+    import chains_picker  # noqa: E402
+except ImportError:
+    chains_picker = None  # removed with Tkinter UI
 import chains_texts  # noqa: E402
 import chains_watcher  # noqa: E402
 

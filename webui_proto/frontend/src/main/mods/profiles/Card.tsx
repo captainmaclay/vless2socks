@@ -1,7 +1,7 @@
 /** Пульт профилей: the profile card (Tk ProfilesConsole._card) + its menu (right click or ⋮: the console's and the
  * Overview SystemProfile menu of dialogs.py together) + "…" service names (a click copies). */
 import { useState } from "react";
-import { EllipsisVertical, GripVertical, MoreHorizontal, Pencil } from "lucide-react";
+import { EllipsisVertical, GripVertical, MoreHorizontal, Pencil, Settings } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
@@ -85,6 +85,12 @@ export function ProfileCard({ r, c, drag }: { r: Row; c: CardCtx; drag: DragProp
             {one && <span className="ml-auto flex flex-wrap items-center gap-1"><Buttons r={r} c={c} t={t} short /></span>}
           </div>
           <div className="flex shrink-0 items-center">
+            <Tip text="Билдер установки окружения (Claude-Win, WSL, agy, Chrome)">
+              <Button size="icon-xs" variant="ghost" className="size-6" data-testid={`${t}-gear`}
+                aria-label="Билдер установки окружения" onClick={() => dlg.envBuilder(r)}>
+                <Settings className="size-3.5" />
+              </Button>
+            </Tip>
             <NamesMenu r={r} testid={`${t}-sid`} />
             <MenuButton r={r} c={c} testid={`${t}-menu`} />
           </div>
@@ -236,6 +242,7 @@ function MenuItems({ r, c, kind }: { r: Row; c: CardCtx; kind: "ctx" | "dd" }) {
   const items: It[] = [{ label: `🧩 {${r.logical}} · ${r.name}`, header: true }, { sep: true }];
   if (r.node_found && r.node_sid) items.push({ label: `Открыть SystemProxy ${r.node || r.node_sid} :${r.port}`, id: "open-node", on: () => go("proxies", r.node_sid) });
   items.push({ label: "Сменить SystemProxy...", id: "repin", on: () => dlg.repin(r.id) });
+  items.push({ label: "⚙ Билдер окружения…", id: "env-builder", on: () => dlg.envBuilder(r) });
   if (r.port == null) items.push({ label: "📌 Закрепить за SystemProxy…", id: "pin", on: () => pinFlow(r, c.refresh) });
   else items.push({ label: "Открепить от SystemProfile", id: "unpin", on: () => void unpinFlow(r, c.refresh) });
   if (r.node_found) {

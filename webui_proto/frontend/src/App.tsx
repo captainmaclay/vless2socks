@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckSquare, ExternalLink, History, Home, Link2, Moon, RotateCw, Settings, Star, Sun } from "lucide-react";
+import { AlertTriangle, CheckSquare, ExternalLink, Home, Link2, Moon, RotateCw, Settings, Star, Sun } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -122,12 +122,6 @@ export default function App({ embedded = false }: { embedded?: boolean } = {}) {
           {!embedded && <Tip text={theme === "dark" ? "Светлая тема" : "Тёмная тема"}>
             <Button size="icon-sm" variant="ghost" data-testid="btn-theme" onClick={toggleTheme}>{theme === "dark" ? <Sun /> : <Moon />}</Button>
           </Tip>}
-          <Tip text="Открыть старый вид «Цепочек» (окно Tk)">
-            <Button size="sm" variant="ghost" data-testid="btn-old-view" onClick={() => {
-              if (isMock()) { toast("Старый вид: в демо-режиме нет"); return; }
-              api.showTk().catch((e: unknown) => toast.error(e instanceof Error ? e.message : String(e)));
-            }}><History /><span className="hidden sm:inline">Старый вид</span></Button>
-          </Tip>
           {embedded && <Tip text={T.popout_tip}>
             <Button size="icon-sm" variant="ghost" data-testid="btn-popout" aria-label={T.popout} onClick={openPopout}><ExternalLink /></Button>
           </Tip>}

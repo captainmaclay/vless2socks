@@ -23,12 +23,12 @@ MODS = [{"id": "chains", "icon": "⛓", "title": "Цепочки"}, {"id": "apps
         {"id": "profiles", "icon": "👤", "title": "Пульт профилей"}]
 
 APPLIED = {
-    "window_aspect_lock": "host", "sp_pin_top": "host", "sp_chain_geo_block": "host", "proxy_start_port": "now",
+    "sp_pin_top": "host", "sp_chain_geo_block": "host", "proxy_start_port": "now",
     "force_port_takeover": "now", "launch_at_startup": "host", "start_minimized_tray": "restart",
     "reconnect_intervals": "now", "auto_rotation_vless_count": "now", "auto_rotation_awg_count": "now",
     "telegram_proxy_port": "host", "restart_wsl": "host", "restart_work_proxy": "host",
     "restart_system_proxy": "host", "restart_telegram_proxy": "host", "wsl_watchdog_enabled": "host",
-    "language": "host", "webui_default": "now", "lean_startup": "now", "chains_bridge_reserve": "now",
+    "language": "host", "lean_startup": "now", "chains_bridge_reserve": "now",
     "startup_extra_reserve": "restart", "awg_engine": "now", "awg_bind_interface": "now",
 }
 AWG_ENGINE_CHOICES = ("auto", "mihomo", "xray-native", "awg-wireproxy")
@@ -67,9 +67,9 @@ AWG_ENGINES_META = [
         "note": "Эталонная библиотека amneziawg-go (~12 МБ): только прямое подключение без via и interface-name.",
     },
 ]
-BOOL_KEYS = ("window_aspect_lock", "sp_pin_top", "sp_chain_geo_block", "force_port_takeover", "launch_at_startup",
+BOOL_KEYS = ("sp_pin_top", "sp_chain_geo_block", "force_port_takeover", "launch_at_startup",
              "start_minimized_tray", "restart_wsl", "restart_work_proxy", "restart_system_proxy",
-             "restart_telegram_proxy", "wsl_watchdog_enabled", "webui_default", "lean_startup")
+             "restart_telegram_proxy", "wsl_watchdog_enabled", "lean_startup")
 RESTART_FLAG = {"restart_wsl": "wsl", "restart_work_proxy": "work", "restart_system_proxy": "system",
                 "restart_telegram_proxy": "telegram"}
 TRAY_KEYS = ("launch_at_startup", "start_minimized_tray", "wsl_watchdog_enabled", "restart_wsl",
@@ -90,12 +90,12 @@ PLAN = [
 def seed() -> dict:
     return {
         "values": {
-            "window_aspect_lock": True, "sp_pin_top": True, "sp_chain_geo_block": True, "proxy_start_port": START_DEF,
+            "sp_pin_top": True, "sp_chain_geo_block": True, "proxy_start_port": START_DEF,
             "force_port_takeover": True, "launch_at_startup": False, "start_minimized_tray": False,
             "reconnect_intervals": RECONNECT_DEFAULT, "auto_rotation_vless_count": 15, "auto_rotation_awg_count": 5,
-            "telegram_proxy_port": TG_DEF, "restart_wsl": True, "restart_work_proxy": True,
-            "restart_system_proxy": True, "restart_telegram_proxy": True, "wsl_watchdog_enabled": True,
-            "webui_default": True, "lean_startup": True, "chains_bridge_reserve": RESERVE_DEF,
+            "telegram_proxy_port": TG_DEF, "restart_wsl": False, "restart_work_proxy": True,
+            "restart_system_proxy": True, "restart_telegram_proxy": True, "wsl_watchdog_enabled": False,
+            "lean_startup": True, "chains_bridge_reserve": RESERVE_DEF,
             "startup_extra_reserve": EXTRA_DEF, "awg_engine": "auto", "awg_bind_interface": "",
         },
         "tg": {"listen_port": TG_DEF, "running": True, "move_at": 0.0},
@@ -250,8 +250,6 @@ def apply(state: dict, vals, confirm_geo_off: bool = False) -> dict:
                 st["tg"]["move_at"] = time.time() + TG_MOVE_S
             out["tg_port"] = {"state": "applied" if same else "applying", "port": v}
             continue
-        if k == "webui_default" and st["values"].get(k) != v:
-            shell.log(state, f"🌐 [View] new interface by default: {'on' if v else 'off (Tk)'}")
         if k in ("lean_startup", "chains_bridge_reserve") and st["values"].get(k) != v:
             lean = v if k == "lean_startup" else st["values"].get("lean_startup", True)
             n = v if k == "chains_bridge_reserve" else st["values"].get("chains_bridge_reserve", RESERVE_DEF)
@@ -409,7 +407,8 @@ def tray_set(state, args):
 def tray_action(state, args):
     aid = str(args.get("id") or "")
     if aid == "show":
-        return shell.app_show(state, {})
+        shell.log(state, "🌐 [Web] open main window (sandbox)")
+        return {"opened": "webui"}
     if aid == "restart_services":
         return shell.app_services_restart(state, {})
     if aid == "restart_telegram":

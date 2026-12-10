@@ -107,7 +107,7 @@ def backup_get(app, args: dict) -> dict:
 
 @op("backup.set")
 def backup_set(app, args: dict) -> dict:
-    """{dir?, auto_enabled?, interval_hours?} -> settings.json (as the Tk widgets do) + the built Tk widgets."""
+    """{dir?, auto_enabled?, interval_hours?} -> settings.json."""
     sm, bm = _sm(), _bm()
     if "interval_hours" in args:
         try:
@@ -121,31 +121,13 @@ def backup_set(app, args: dict) -> dict:
         if not d:
             raise WebError("Укажите папку для бэкапов", "bad_args")
         bm.set_backup_dir(d)
-        if hasattr(app, "backup_dir_entry"):
-            try:
-                app.backup_dir_entry.delete(0, "end")
-                app.backup_dir_entry.insert(0, d)
-            except Exception:
-                pass
-        _tk_refresh_list(app)
     if "auto_enabled" in args:
         v = bool(args["auto_enabled"])
         sm.set_setting("auto_backup_enabled", v)
-        if hasattr(app, "auto_backup_var"):
-            try:
-                app.auto_backup_var.set(v)
-            except Exception:
-                pass
     if "interval_hours" in args:
         h = float(args["interval_hours"])
         value = int(h) if h == int(h) else h
         sm.set_setting("backup_interval_hours", value)
-        if hasattr(app, "backup_interval_entry"):
-            try:
-                app.backup_interval_entry.delete(0, "end")
-                app.backup_interval_entry.insert(0, str(value))
-            except Exception:
-                pass
     return _state()
 
 
@@ -157,13 +139,6 @@ def backup_set_password(app, args: dict) -> dict:
     if not pwd:
         raise WebError(EMPTY_PWD, "bad_args")
     bm.save_backup_password(pwd)
-    if hasattr(app, "backup_pwd_entry"):
-        try:
-            app.backup_pwd_entry.delete(0, "end")
-            app.backup_pwd_entry.insert(0, pwd)
-            app._on_pwd_key()
-        except Exception:
-            pass
     st = _state()
     return {"has_password": st["has_password"], "fingerprint": st["fingerprint"]}
 
@@ -178,7 +153,7 @@ def backup_list(app, args: dict) -> dict:
 
 @op("backup.export", tk=False)
 def backup_export(app, args: dict) -> dict:
-    """_export_backup: save_all on the Tk thread, then encrypt here (PBKDF2 must not freeze the window)."""
+    """_export_backup: save_all on the host thread, then encrypt here (PBKDF2 runs off the main loop)."""
     bm = _bm()
     pwd = _password(args)
     d = _dir_arg(args)
@@ -187,21 +162,11 @@ def backup_export(app, args: dict) -> dict:
         out = bm.export_encrypted_backup(pwd, dest_dir=Path(d))
     except OSError as e:
         raise WebError(f"Экспорт не удался: {e}", "io")
-    _tk_refresh_list(app)
-
-    def lbl():
-        if hasattr(app, "last_backup_time_lbl"):
-            try:
-                from i18n import t
-                app.last_backup_time_lbl.config(text=t("lbl_last_backup_time", time=_state()["last_backup_time"]))
-            except Exception:
-                pass
-    _later(app, lbl)
     return {"path": str(out), "filename": Path(out).name, "last_backup_time": _state()["last_backup_time"]}
 
 
 def _reload_after_restore(app) -> list:
-    """The host part of gui.py _restore_specific_backup after the files are back (no messagebox)."""
+    """The host part of gui.py _restore_specific_backup after the files are back."""
     import settings_manager
     warnings = []
 
@@ -214,16 +179,6 @@ def _reload_after_restore(app) -> list:
     step("stop_all", app.stop_all)
     step("load", app._load_saved_data)
     app.current_page = 0
-    for var, key, default in (("force_restart_var", "force_restart", True), ("auto_reconnect_var", "auto_reconnect", True),
-                              ("start_tray_var", "start_minimized_tray", False),
-                              ("launch_at_startup_var", "launch_at_startup", False)):
-        if hasattr(app, var):
-            step(var, lambda v=var, k=key, d=default: getattr(app, v).set(bool(settings_manager.get_setting(k, d))))
-    if hasattr(app, "start_port_var"):
-        def sp():
-            import subscriptions
-            app.start_port_var.set(str(subscriptions.get_start_port()))
-        step("start_port", sp)
 
     def auto():
         import autostart
@@ -234,12 +189,6 @@ def _reload_after_restore(app) -> list:
     def tg():
         settings_manager.set_setting("telegram_proxy_port_migrated", True)
         port = settings_manager.get_telegram_proxy_port()
-        if hasattr(app, "tg_port_entry"):
-            try:
-                app.tg_port_entry.delete(0, "end")
-                app.tg_port_entry.insert(0, str(port))
-            except Exception:
-                pass
         app.apply_telegram_port(port)
     step("telegram", tg)
 
@@ -253,7 +202,6 @@ def _reload_after_restore(app) -> list:
     step("groups", app.on_groups_changed)
     step("header", app._update_header_stats)
     step("mods", lambda: app._mod_event("backup_restored", {}))
-    _tk_refresh_list(app)
     return warnings
 
 

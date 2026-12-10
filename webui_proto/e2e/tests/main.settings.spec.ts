@@ -21,12 +21,15 @@ test("settings: every card O2-O10 + tray, applied badges, no errors", async ({ p
   const errs: string[] = [];
   page.on("pageerror", (e) => errs.push(e.message));
   await openSettings(page);
-  for (const id of ["opt-aspect-lock", "opt-sp-pin-top", "opt-onbridge-migrate", "opt-geo-block", "opt-start-port",
+  for (const id of ["opt-sp-pin-top", "opt-onbridge-migrate", "opt-geo-block", "opt-start-port",
     "opt-start-port-save", "opt-force-port", "opt-launch-startup", "opt-start-tray", "opt-reconnect", "opt-reconnect-reset",
     "opt-rot-vless", "opt-rot-awg", "opt-tg-port", "opt-tg-port-reset", "opt-tg-link", "tray-panel", "opt-footer"])
     await expect(page.getByTestId(id), id).toBeVisible();
+  await expect(page.getByTestId("opt-aspect-lock")).toHaveCount(0);
+  await expect(page.getByTestId("opt-webui-default")).toHaveCount(0);
   await expect(page.getByTestId("opt-start-tray").locator("xpath=ancestor::label").getByTestId("opt-applied")).toHaveAttribute("data-applied", "restart");
-  for (const id of ["show", "mods", "launch_at_startup", "start_minimized_tray", "restart_services", "restart_telegram",
+  await expect(page.getByTestId("tray-item-show")).toHaveCount(0);
+  for (const id of ["mods", "launch_at_startup", "start_minimized_tray", "restart_services", "restart_telegram",
     "wsl_watchdog", "rs_wsl", "rs_work", "rs_system", "rs_telegram", "exit"])
     await expect(page.getByTestId(`tray-item-${id}`), id).toBeVisible();
   await expect(page.getByTestId("tray-icon")).toHaveAttribute("data-icon", /green|yellow|red/);
@@ -140,6 +143,10 @@ test("settings: launch_at_startup / start_minimized_tray in sync with the tray (
   await expect(sw(page, "opt-start-tray")).toHaveAttribute("data-state", "checked");
   const t = await (await page.request.get("/api/main/tray")).json();
   expect(t.values).toMatchObject({ launch_at_startup: true, start_minimized_tray: true });
+  await expect(page.getByTestId("tray-item-rs_wsl")).toHaveAttribute("data-checked", "false");
+  await sw(page, "tray-switch-rs_wsl").click();
+  await expect(page.getByTestId("tray-item-rs_wsl")).toHaveAttribute("data-checked", "true");
+  expect((await (await page.request.get("/api/main/app/services/flags")).json()).flags.wsl).toBe(true);
   await sw(page, "tray-switch-rs_wsl").click();
   await expect(page.getByTestId("tray-item-rs_wsl")).toHaveAttribute("data-checked", "false");
   expect((await (await page.request.get("/api/main/app/services/flags")).json()).flags.wsl).toBe(false);
@@ -170,7 +177,7 @@ test("tray: exit needs a confirmation (No sends nothing, Yes -> POST confirm), A
   expect((await page.request.post("/api/main/app/exit", { data: {} })).status()).toBe(422);
   expect((await page.request.post("/api/main/tray/action", { data: { id: "exit" } })).status()).toBe(422);
   const show = await (await page.request.post("/api/main/tray/action", { data: { id: "show" } })).json();
-  expect(show).toMatchObject({ hidden: false, mock: true });
+  expect(show).toMatchObject({ opened: "webui", mock: true });
 });
 
 test("localization: ru -> en via the host, toast, kept after reload; unknown -> 422", async ({ page }) => {
@@ -202,9 +209,10 @@ test("header: count = sandbox nodes, update button, RestartServices (nothing cho
   await expect(cnt).toHaveAttribute("data-running", String(st.counts.running));
   await expect.poll(() => cnt.innerText()).toBe(`Вкладок: ${st.counts.total} | Активных: ${st.counts.running}`); // visible text (the " / " of phones hidden)
   await expect(page.getByTestId("hdr-update")).toHaveCount(st.update.available ? 1 : 0);
-  // all flags off -> "choose at least one"
+  // all flags off -> "choose at least one" (wsl is off by default)
   await page.getByTestId("hdr-restart-menu").click();
-  for (const k of ["wsl", "work", "system", "telegram"]) {
+  await expect(page.getByTestId("rs-flag-wsl")).toHaveAttribute("data-state", "unchecked");
+  for (const k of ["work", "system", "telegram"]) {
     await page.getByTestId(`rs-flag-${k}`).click();
     await expect(page.getByTestId(`rs-flag-${k}`)).toHaveAttribute("data-state", "unchecked");
   }
